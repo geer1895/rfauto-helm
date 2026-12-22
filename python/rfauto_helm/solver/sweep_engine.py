@@ -1,0 +1,1547 @@
+"""Top-level wideband frequency sweep engine integrating all 4 pillars + v0.2 hyper-accel.
+
+Architecture:
+1. One-shot `rayon`-parallel PEC/PMC parity folding via Rust `fold_symmetric_csr_batch`
+   (handles arbitrary asymmetric multi-port excitations, Iron Rule 7).
+2. Optional concurrent subspace execution via `ThreadPoolExecutor` with deterministic merge.
+3. Pre-aligned `_SemiAffineSubspaceTemplate` + **MKL PARDISO Symbolic Pool** (`phase=11` ONCE,
+   `phase=22` per anchor) + vectorized diagonal equilibration + FP64 iterative refinement.
+4. **Batched `O(r^2)` exact Roussopoulos Dual-Absolute Gate** (Iron Rules 1 & 2), covering
+   reciprocal full-port, reciprocal partial-port (`#314`), and non-reciprocal ferrite systems
+   in one vectorized `np.linalg.solve` + `einsum` pass (zero full-space SpMV on skipped points!).
+5. Fast `< 0.1 ms` reduced-pencil pole hints (or Pradovera MRI fallback for black-box operators).
+6. Recycled `Block-GCRO-DR` (Iron Rule 5) + deterministic Rust `RooflineFsm` (Iron Rule 6)
+   with dynamic `update_t_fact` after the first `phase=22` anchor.
+7. Zero-concealment `SweepAccounting` wall-time ledger & duck-typed `SolveReceipt` output.
+   NEVER applies silent passivity enforcement or matrix symmetrization.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+from scipy import sparse
+
+from rfauto_helm import __version__
+from rfauto_helm.backends import select_backend
+from rfauto_helm.backends.base import LinearBackend
+from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend, FaerSymbolicPool
+from rfauto_helm.backends.mkl_pardiso_backend import (
+    MKLPardisoBackend,
+    MKLPardisoSymbolicPool,
+    _align_csr_values_to_pattern,
+    _prepare_upper_csr_with_explicit_diag,
+)
+from rfauto_helm.config import GateConfig, SolverConfig, SweepAccounting
+from rfauto_helm.hardware import resolve_runtime_plan
+from rfauto_helm.solver.bilin import bilin_batch_dot, check_complex_symmetry
+from rfauto_helm.solver.block_gcro_dr import RecycleSubspace, block_gcro_dr_solve
+from rfauto_helm.solver.equilibration import symmetric_diagonal_equilibrate
+from rfauto_helm.solver.pradovera_mri import PradoveraMRI
+from rfauto_helm.solver.reduced_basis import SemiAffineReducedBasis
+from rfauto_helm.solver.roussopoulos_gate import (
+    evaluate_roussopoulos_from_residual,
+    evaluate_roussopoulos_gate,
+)
+from rfauto_helm.spi import (
+    EngineIdentity,
+    SolveReceipt,
+    SParamData,
+    build_partial_measured_mask,
+)
+
+
+class SweepCancelledError(RuntimeError):
+    """Raised when a frequency sweep is cooperatively cancelled via `cancel_token`."""
+
+
+def _is_cancelled(cancel_token: Any | None) -> bool:
+    """Return True if a cooperative cancellation token signals stop."""
+    if cancel_token is None:
+        return False
+    if isinstance(cancel_token, bool):
+        return cancel_token
+    is_cancelled_fn = getattr(cancel_token, "is_cancelled", None)
+    if callable(is_cancelled_fn):
+        return bool(is_cancelled_fn())
+    is_set_fn = getattr(cancel_token, "is_set", None)
+    if callable(is_set_fn):
+        return bool(is_set_fn())
+    if hasattr(cancel_token, "cancelled"):
+        return bool(cancel_token.cancelled)
+    if callable(cancel_token):
+        return bool(cancel_token())
+    return False
+
+
+def _emit_progress(
+    progress_cb: Callable[[Mapping[str, Any]], Any] | None,
+    stage: str,
+    progress: float,
+    message: str,
+    *,
+    iteration: int | None = None,
+    residual: float | None = None,
+) -> None:
+    """Invoke optional progress callback with the standard RFAuto event dict."""
+    if progress_cb is None:
+        return
+    event: dict[str, Any] = {
+        "stage": str(stage),
+        "progress": float(max(0.0, min(1.0, progress))),
+        "message": str(message),
+        "iteration": iteration,
+        "residual": None if residual is None else float(residual),
+    }
+    progress_cb(event)
+
+
+class _SemiAffineSubspaceTemplate:
+    """Pre-aligned shared CSR sparsity template for zero-overhead anchor assembly & scaling."""
+
+    __slots__ = (
+        "comp_f_data",
+        "comp_f_im",
+        "comp_f_re",
+        "comp_u_data",
+        "comp_u_im",
+        "comp_u_re",
+        "diag_pos_f",
+        "diag_pos_u",
+        "ia_f",
+        "ia_u",
+        "is_sym",
+        "ja_f",
+        "ja_u",
+        "n",
+        "row_ids_u",
+    )
+
+    def __init__(self, components: Sequence[sparse.spmatrix], *, is_sym: bool) -> None:
+        self.is_sym = bool(is_sym)
+        self.n = int(components[0].shape[0])
+
+        pat = sparse.csr_matrix((self.n, self.n), dtype=np.float64)
+        for comp in components:
+            c_csr = comp.tocsr()
+            ones = sparse.csr_matrix(
+                (np.ones(c_csr.nnz, dtype=np.float64), c_csr.indices, c_csr.indptr),
+                shape=(self.n, self.n),
+            )
+            pat = (pat + ones).tocsr()
+        pat.sum_duplicates()
+        pat.sort_indices()
+
+        self.ia_f = np.ascontiguousarray(pat.indptr, dtype=np.int32)
+        self.ja_f = np.ascontiguousarray(pat.indices, dtype=np.int32)
+        self.comp_f_data = np.vstack(
+            [
+                _align_csr_values_to_pattern(c, self.ia_f, self.ja_f, upper_only=False)
+                for c in components
+            ]
+        )
+
+        if self.is_sym:
+            pat_u = _prepare_upper_csr_with_explicit_diag(pat)
+            self.ia_u = np.ascontiguousarray(pat_u.indptr, dtype=np.int32)
+            self.ja_u = np.ascontiguousarray(pat_u.indices, dtype=np.int32)
+            self.comp_u_data = np.vstack(
+                [
+                    _align_csr_values_to_pattern(c, self.ia_u, self.ja_u, upper_only=True)
+                    for c in components
+                ]
+            )
+            # In upper-triangular explicit-diag CSR, every row starts with its diagonal slot!
+            self.diag_pos_u = self.ia_u[:-1]
+            self.row_ids_u = np.repeat(
+                np.arange(self.n, dtype=np.int32), np.diff(self.ia_u)
+            )
+        else:
+            self.ia_u = self.ia_f
+            self.ja_u = self.ja_f
+            self.comp_u_data = self.comp_f_data
+            self.diag_pos_u = np.empty(0, dtype=np.int32)
+            self.row_ids_u = np.repeat(
+                np.arange(self.n, dtype=np.int32), np.diff(self.ia_f)
+            )
+        self.diag_pos_f = np.empty(0, dtype=np.int32)
+        self.comp_f_re = np.ascontiguousarray(self.comp_f_data.real, dtype=np.float64)
+        self.comp_f_im = np.ascontiguousarray(self.comp_f_data.imag, dtype=np.float64)
+        self.comp_u_re = np.ascontiguousarray(self.comp_u_data.real, dtype=np.float64)
+        self.comp_u_im = np.ascontiguousarray(self.comp_u_data.imag, dtype=np.float64)
+
+    def _combine_soa(
+        self,
+        c_vec: np.ndarray,
+        data: np.ndarray,
+        d_re: np.ndarray,
+        d_im: np.ndarray,
+    ) -> np.ndarray:
+        if d_re.shape[1] >= 16_384:
+            try:
+                from rfauto_helm import _helm_core
+
+                fn = getattr(_helm_core, "axpby_csr_complex128_soa", None)
+                if fn is not None:
+                    out_re, out_im = fn(
+                        np.ascontiguousarray(c_vec.real, dtype=np.float64),
+                        np.ascontiguousarray(c_vec.imag, dtype=np.float64),
+                        d_re,
+                        d_im,
+                    )
+                    return np.asarray(out_re, dtype=np.float64) + 1j * np.asarray(
+                        out_im, dtype=np.float64
+                    )
+            except ImportError:
+                pass
+        return c_vec @ data
+
+    def assemble_full(self, coeffs: Sequence[complex] | np.ndarray) -> sparse.csr_matrix:
+        c_vec = np.asarray(coeffs, dtype=np.complex128)
+        f_data = self._combine_soa(c_vec, self.comp_f_data, self.comp_f_re, self.comp_f_im)
+        return sparse.csr_matrix((f_data, self.ja_f, self.ia_f), shape=(self.n, self.n))
+
+    def assemble_equilibrated_values(
+        self,
+        coeffs: Sequence[complex] | np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, sparse.csr_matrix]:
+        """Return `(u_eq_values, d_scale, A_full_csr)` with zero `triu`/`sort`/`D@A@D`."""
+        c_vec = np.asarray(coeffs, dtype=np.complex128)
+        u_data = self._combine_soa(c_vec, self.comp_u_data, self.comp_u_re, self.comp_u_im)
+        A_full = self.assemble_full(c_vec)
+        diag = np.abs(u_data[self.diag_pos_u]) if self.is_sym else np.abs(A_full.diagonal())
+        if bool(np.any(diag <= 1e-30)):
+            row_inf = np.asarray(np.abs(A_full).max(axis=1).toarray()).ravel()
+            scale_ref = np.where(diag > 1e-30, diag, np.maximum(row_inf, 1.0))
+        else:
+            scale_ref = diag
+        d = (1.0 / np.sqrt(scale_ref)).astype(np.float64, copy=False)
+        u_eq = u_data * (d[self.row_ids_u] * d[self.ja_u])
+        return u_eq, d, A_full
+
+
+@dataclass(slots=True)
+class _AnchorEntry:
+    freq_idx: int
+    freq_hz: float
+    backend: Any  # LinearBackend or MKLPardisoPoolSlot
+    d_scale: np.ndarray
+    is_sym: bool
+
+    def precond(self, V: np.ndarray) -> np.ndarray:
+        """Apply equilibrated anchor preconditioner `D * A_eq^{-1} * (D * V)`."""
+        is_1d = V.ndim == 1
+        if is_1d:
+            v_eq = self.d_scale * V
+            return self.d_scale * self.backend.solve(v_eq, transpose=False)
+        v_eq = np.asfortranarray(self.d_scale[:, np.newaxis] * V)
+        x_eq = self.backend.solve(v_eq, transpose=False)
+        return self.d_scale[:, np.newaxis] * x_eq
+
+    def precond_transpose(self, V: np.ndarray) -> np.ndarray:
+        """Apply equilibrated transposed anchor preconditioner `D * A_eq^{-T} * (D * V)`."""
+        is_1d = V.ndim == 1
+        if is_1d:
+            v_eq = self.d_scale * V
+            return self.d_scale * self.backend.solve(v_eq, transpose=True)
+        v_eq = np.asfortranarray(self.d_scale[:, np.newaxis] * V)
+        x_eq = self.backend.solve(v_eq, transpose=True)
+        return self.d_scale[:, np.newaxis] * x_eq
+
+
+def _refine_direct_anchor(
+    A: sparse.spmatrix,
+    B: np.ndarray,
+    anchor: _AnchorEntry,
+    *,
+    tol: float,
+    transpose: bool = False,
+    max_steps: int = 8,
+) -> tuple[np.ndarray, float]:
+    """FP64 iterative refinement using equilibrated (possibly `complex64`) anchor factor."""
+    X = np.zeros_like(B, dtype=np.complex128)
+    b_norms = np.maximum(np.linalg.norm(B, axis=0), 1e-30)
+    A_op = A.T.tocsr() if transpose else A
+    solve_fn = anchor.precond_transpose if transpose else anchor.precond
+    rel = 1.0
+    for _ in range(max_steps):
+        R = B - (A_op @ X)
+        rel = float(np.max(np.linalg.norm(R, axis=0) / b_norms))
+        if rel <= tol:
+            break
+        X = X + solve_fn(R)
+    R = B - (A_op @ X)
+    rel = float(np.max(np.linalg.norm(R, axis=0) / b_norms))
+    return X, rel
+
+
+def _make_roofline_fsm(
+    t_fact: float, t_iter: float, t_verify: float, cfg: SolverConfig
+) -> Any | None:
+    try:
+        from rfauto_helm._helm_core import RooflineFsm
+
+        return RooflineFsm(
+            max(t_fact, 1e-6),
+            max(t_iter, 1e-7),
+            max(t_verify, 0.0),
+            cfg.roofline.gamma,
+            cfg.roofline.stall_rho,
+            cfg.roofline.stall_patience,
+            cfg.roofline.hysteresis_trips,
+            cfg.roofline.passthrough_window,
+        )
+    except ImportError:
+        return None
+
+
+def _merge_accounting(dst: SweepAccounting, src: SweepAccounting) -> None:
+    dst.t_assemble_s += src.t_assemble_s
+    dst.t_equilibrate_s += src.t_equilibrate_s
+    dst.t_anchor_factor_s += src.t_anchor_factor_s
+    dst.t_draft_s += src.t_draft_s
+    dst.t_verify_s += src.t_verify_s
+    dst.t_iter_s += src.t_iter_s
+    dst.n_anchors += src.n_anchors
+    dst.n_variational_skips += src.n_variational_skips
+    dst.n_iter_converged += src.n_iter_converged
+    dst.n_fsm_fuses += src.n_fsm_fuses
+    dst.n_passthroughs += src.n_passthroughs
+    dst.max_rel_residual = max(dst.max_rel_residual, src.max_rel_residual)
+    dst.max_var_correction = max(dst.max_var_correction, src.max_var_correction)
+    dst.is_complex_symmetric = dst.is_complex_symmetric and src.is_complex_symmetric
+    if not dst.backend_name and src.backend_name:
+        dst.backend_name = src.backend_name
+
+
+def _solve_single_space(
+    freqs_hz: np.ndarray,
+    assemble_at: Callable[[float], sparse.spmatrix],
+    B_all: np.ndarray,
+    obs_all: np.ndarray,
+    excited_cols: list[int],
+    *,
+    config: SolverConfig,
+    accounting: SweepAccounting,
+    semi_affine_components: Sequence[sparse.spmatrix] | None = None,
+    coeff_fn: Callable[[float], Sequence[complex]] | None = None,
+    tau_abs_per_freq: np.ndarray | None = None,
+    persistent_rb: SemiAffineReducedBasis | None = None,
+    persistent_template: _SemiAffineSubspaceTemplate | None = None,
+    persistent_pools: list[MKLPardisoSymbolicPool] | None = None,
+    is_sym_override: bool | None = None,
+    progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
+    cancel_token: Any | None = None,
+    seed_anchor_indices: Sequence[int] | None = None,
+) -> tuple[np.ndarray, bool]:
+    """Run the synergistic 4-pillar sweep in one linear space (full or symmetry-folded)."""
+    if _is_cancelled(cancel_token):
+        raise SweepCancelledError("Frequency sweep cancelled before subspace setup.")
+    n_freqs = int(freqs_hz.size)
+    n_dof = int(B_all.shape[0])
+    n_ports = int(B_all.shape[1])
+    B_exc = np.ascontiguousarray(B_all[:, excited_cols], dtype=np.complex128)
+    C_obs = np.ascontiguousarray(obs_all, dtype=np.complex128)
+    n_exc = len(excited_cols)
+
+    use_rb = (
+        config.enable_reduced_basis
+        and coeff_fn is not None
+        and (persistent_rb is not None or semi_affine_components is not None)
+    )
+    all_coeffs: np.ndarray | None = (
+        np.asarray([coeff_fn(float(f)) for f in freqs_hz], dtype=np.complex128)
+        if (use_rb and coeff_fn is not None)
+        else None
+    )
+
+    # Probe reciprocity at midpoint frequency (Iron Rule 1)
+    mid_idx = n_freqs // 2
+    A_mid: sparse.spmatrix | None = None
+    if is_sym_override is not None:
+        is_sym = bool(is_sym_override)
+    else:
+        t_asm = time.perf_counter()
+        if persistent_template is not None and all_coeffs is not None:
+            A_mid = persistent_template.assemble_full(all_coeffs[mid_idx])
+        else:
+            A_mid = assemble_at(float(freqs_hz[mid_idx])).tocsr()
+        accounting.t_assemble_s += time.perf_counter() - t_asm
+        is_sym, _ = check_complex_symmetry(A_mid, tol=config.gate.symmetry_tol)
+    accounting.is_complex_symmetric = accounting.is_complex_symmetric and is_sym
+
+    # Universal hardware-aware runtime plan (resolves backend='auto' & precision='auto')
+    rt_plan = resolve_runtime_plan(config, n_dof=n_dof, n_subspaces=1)
+    eff_backend = rt_plan.backend_name
+    eff_prec = rt_plan.anchor_precision
+
+    # Template & symbolic pool setup (fast path for semi-affine sweeps on MKL or pure-Rust faer)
+    sa_template = persistent_template
+    if sa_template is None and use_rb and semi_affine_components is not None:
+        sa_template = _SemiAffineSubspaceTemplate(semi_affine_components, is_sym=is_sym)
+
+    use_mkl_pool = (
+        sa_template is not None
+        and eff_backend == "mkl_pardiso"
+        and MKLPardisoBackend.is_available()
+    )
+    use_faer_pool = (
+        sa_template is not None
+        and not use_mkl_pool
+        and eff_backend == "faer_sparse"
+        and FaerSparseBackend.is_available()
+    )
+    owned_pools: list[Any] = []
+    pools: list[Any] = persistent_pools if persistent_pools is not None else owned_pools
+    owns_pool = persistent_pools is None
+
+    solved_mask = np.zeros(n_freqs, dtype=bool)
+    S_out = np.zeros((n_freqs, n_ports, n_ports), dtype=np.complex128)
+    anchor_indices: list[int] = []
+    anchor_snaps_fwd: list[np.ndarray] = []
+    anchor_snaps_adj: list[np.ndarray] = []
+    anchors: dict[int, _AnchorEntry] = {}
+
+    rb = persistent_rb
+    if rb is None and use_rb and semi_affine_components is not None:
+        rb = SemiAffineReducedBasis(
+            semi_affine_components,
+            is_complex_symmetric=is_sym,
+            max_basis=config.max_reduced_basis,
+            enable_mla_latent=config.enable_mla_latent,
+            enable_srht_prescreen=config.enable_srht_prescreen,
+        )
+
+    mri_fwd = PradoveraMRI()
+    mri_adj = PradoveraMRI() if not is_sym else None
+    recycle_fwd: RecycleSubspace | None = None
+    fsm: Any | None = None
+    p22_calibrated = False
+    is_full_sym_ports = is_sym and n_exc == n_ports and np.array_equal(B_exc, C_obs)
+    tau_arr = (
+        np.asarray(tau_abs_per_freq, dtype=np.float64)
+        if tau_abs_per_freq is not None
+        else np.full(n_freqs, config.gate.tau_abs, dtype=np.float64)
+    )
+    freq_span = max(float(freqs_hz[-1] - freqs_hz[0]), 1.0)
+    sa_comps_csr = [c.tocsr() for c in semi_affine_components] if semi_affine_components else None
+
+    def _compute_hermite_snaps(
+        fi: int,
+        entry: _AnchorEntry,
+        X0: np.ndarray,
+        *,
+        transpose: bool = False,
+    ) -> list[np.ndarray]:
+        """Compute normalized Hermite frequency-derivative snapshots strictly inside band."""
+        order = config.hermite_order
+        if order <= 0 or coeff_fn is None or sa_comps_csr is None or n_freqs < 2:
+            return [X0]
+        f_lo = float(freqs_hz[0])
+        f_hi = float(freqs_hz[-1])
+        f0 = float(freqs_hz[fi])
+        h = max(1e-5 * freq_span, 1e-4 * abs(f0), 1.0)
+        # Strictly in-band one-sided difference at band endpoints prevents cutoff/clip kinks (S2)
+        if f0 - h < f_lo:
+            h_in = min(h, 0.25 * max(f_hi - f0, 1.0))
+            if h_in <= 0.0:
+                return [X0]
+            c_0 = np.asarray(coeff_fn(f0), dtype=np.complex128)
+            c_p1 = np.asarray(coeff_fn(f0 + h_in), dtype=np.complex128)
+            dc = (c_p1 - c_0) / h_in
+            c_p2 = (
+                np.asarray(coeff_fn(f0 + 2.0 * h_in), dtype=np.complex128)
+                if f0 + 2.0 * h_in <= f_hi
+                else None
+            )
+            d2c = ((c_p2 - 2.0 * c_p1 + c_0) / (h_in * h_in)) if c_p2 is not None else None
+        elif f0 + h > f_hi:
+            h_in = min(h, 0.25 * max(f0 - f_lo, 1.0))
+            if h_in <= 0.0:
+                return [X0]
+            c_0 = np.asarray(coeff_fn(f0), dtype=np.complex128)
+            c_m1 = np.asarray(coeff_fn(f0 - h_in), dtype=np.complex128)
+            dc = (c_0 - c_m1) / h_in
+            c_m2 = (
+                np.asarray(coeff_fn(f0 - 2.0 * h_in), dtype=np.complex128)
+                if f0 - 2.0 * h_in >= f_lo
+                else None
+            )
+            d2c = ((c_0 - 2.0 * c_m1 + c_m2) / (h_in * h_in)) if c_m2 is not None else None
+        else:
+            c_p = np.asarray(coeff_fn(f0 + h), dtype=np.complex128)
+            c_m = np.asarray(coeff_fn(f0 - h), dtype=np.complex128)
+            c_0 = np.asarray(coeff_fn(f0), dtype=np.complex128)
+            dc = (c_p - c_m) / (2.0 * h)
+            d2c = (c_p - 2.0 * c_0 + c_m) / (h * h)
+        # Skip if operator is frequency-independent at this anchor
+        if float(np.max(np.abs(dc))) <= 1e-30:
+            return [X0]
+
+        solve_fn = entry.precond_transpose if transpose else entry.precond
+        ops = sa_comps_csr if not transpose else [c.T.tocsr() for c in sa_comps_csr]
+
+        def _apply_dA(vec: np.ndarray, dcoef: np.ndarray) -> np.ndarray:
+            out = np.zeros_like(vec, dtype=np.complex128)
+            for q_c, mat_q in zip(dcoef, ops, strict=True):
+                if abs(q_c) > 0.0:
+                    out += q_c * (mat_q @ vec)
+            return out
+
+        snaps = [X0]
+        rhs1 = -_apply_dA(X0, dc)
+        n1 = np.maximum(np.linalg.norm(rhs1, axis=0), 1e-30)
+        X1 = solve_fn(rhs1 / n1[np.newaxis, :])
+        if np.all(np.isfinite(X1)):
+            snaps.append(X1)
+            if order >= 2 and d2c is not None:
+                # X1 was scaled by 1/n1; unscale term consistently while normalizing RHS2
+                rhs2 = -2.0 * _apply_dA(X1 * n1[np.newaxis, :], dc) - _apply_dA(X0, d2c)
+                n2 = np.maximum(np.linalg.norm(rhs2, axis=0), 1e-30)
+                X2 = solve_fn(rhs2 / n2[np.newaxis, :])
+                if np.all(np.isfinite(X2)):
+                    snaps.append(X2)
+        return snaps
+
+    def _acquire_pool_slot(u_eq: np.ndarray, *, prec_override: str | None = None) -> Any:
+        assert sa_template is not None
+        use_p = eff_prec if prec_override is None else prec_override
+        if use_mkl_pool:
+            if (
+                prec_override is not None
+                or not pools
+                or not isinstance(pools[-1], MKLPardisoSymbolicPool)
+                or not pools[-1].has_capacity()
+            ):
+                pools.append(
+                    MKLPardisoSymbolicPool(
+                        sa_template.n,
+                        sa_template.ia_u,
+                        sa_template.ja_u,
+                        is_complex_symmetric=is_sym,
+                        precision=use_p,
+                        maxfct=32,
+                        a_init=u_eq,
+                    )
+                )
+            return pools[-1].factorize_values(u_eq)
+        assert use_faer_pool
+        if prec_override is not None or not pools or not isinstance(pools[-1], FaerSymbolicPool):
+            A_csc = sparse.csr_matrix(
+                (u_eq, sa_template.ja_f, sa_template.ia_f), shape=(sa_template.n, sa_template.n)
+            ).tocsc()
+            A_csc.sum_duplicates()
+            A_csc.sort_indices()
+            pools.append(
+                FaerSymbolicPool(
+                    sa_template.n,
+                    sa_template.n,
+                    A_csc.indptr,
+                    A_csc.indices,
+                    precision=use_p,
+                )
+            )
+            return pools[-1].factorize_values(A_csc.data)
+        A_csc = sparse.csr_matrix(
+            (u_eq, sa_template.ja_f, sa_template.ia_f), shape=(sa_template.n, sa_template.n)
+        ).tocsc()
+        A_csc.sum_duplicates()
+        A_csc.sort_indices()
+        return pools[-1].factorize_values(A_csc.data)
+
+    def build_anchor(
+        fi: int, A_mat: sparse.spmatrix | None = None
+    ) -> tuple[_AnchorEntry, np.ndarray, np.ndarray]:
+        nonlocal fsm, p22_calibrated, eff_prec
+        u_eq_saved: np.ndarray | None = None
+        if use_mkl_pool and sa_template is not None and all_coeffs is not None:
+            t_eq = time.perf_counter()
+            u_eq, d_scale, A_full = sa_template.assemble_equilibrated_values(all_coeffs[fi])
+            u_eq_saved = u_eq
+            accounting.t_equilibrate_s += time.perf_counter() - t_eq
+            if not accounting.backend_name:
+                accounting.backend_name = "mkl_pardiso"
+            t_fac = time.perf_counter()
+            backend_obj: Any = _acquire_pool_slot(u_eq)
+            dt_fac = time.perf_counter() - t_fac
+            accounting.t_anchor_factor_s += dt_fac
+            A_use = A_full
+        elif use_faer_pool and sa_template is not None and all_coeffs is not None:
+            t_eq = time.perf_counter()
+            A_full = sa_template.assemble_full(all_coeffs[fi])
+            A_eq, d_scale = symmetric_diagonal_equilibrate(A_full)
+            u_eq_saved = A_eq.data
+            accounting.t_equilibrate_s += time.perf_counter() - t_eq
+            if not accounting.backend_name:
+                accounting.backend_name = "faer_sparse"
+            t_fac = time.perf_counter()
+            backend_obj = _acquire_pool_slot(A_eq.data)
+            dt_fac = time.perf_counter() - t_fac
+            accounting.t_anchor_factor_s += dt_fac
+            A_use = A_full
+        else:
+            assert A_mat is not None
+            t_eq = time.perf_counter()
+            A_eq, d_scale = symmetric_diagonal_equilibrate(A_mat)
+            u_eq_saved = A_eq.data
+            accounting.t_equilibrate_s += time.perf_counter() - t_eq
+            backend_inst: LinearBackend = select_backend(eff_backend)
+            if not accounting.backend_name:
+                accounting.backend_name = backend_inst.name
+            t_fac = time.perf_counter()
+            backend_inst.factorize(
+                A_eq, is_complex_symmetric=is_sym, precision=eff_prec
+            )
+            dt_fac = time.perf_counter() - t_fac
+            accounting.t_anchor_factor_s += dt_fac
+            backend_obj = backend_inst
+            A_use = A_mat
+
+        entry = _AnchorEntry(
+            freq_idx=fi,
+            freq_hz=float(freqs_hz[fi]),
+            backend=backend_obj,
+            d_scale=d_scale,
+            is_sym=is_sym,
+        )
+        # Guarded auto FP32->FP64 promotion (U4): allow 3 IR steps on auto complex64;
+        # if residual fails outer_tol, automatically re-factorize in complex128!
+        auto_fp32 = eff_prec == "complex64" and config.anchor_precision == "auto"
+        ir_steps = 3 if auto_fp32 else 8
+        X_f, rel_f = _refine_direct_anchor(
+            A_use, B_exc, entry, tol=config.outer_tol, transpose=False, max_steps=ir_steps
+        )
+        if is_sym:
+            X_a = X_f
+            rel_a = rel_f
+        else:
+            X_a, rel_a = _refine_direct_anchor(
+                A_use, C_obs, entry, tol=config.outer_tol, transpose=True, max_steps=ir_steps
+            )
+        if max(rel_f, rel_a) > config.outer_tol and eff_prec == "complex64":
+            import warnings as _warnings
+
+            _warnings.warn(
+                f"complex64 anchor IR residual {max(rel_f, rel_a):.3e} exceeded "
+                f"outer_tol={config.outer_tol:.3e} at f={freqs_hz[fi] / 1e9:.4f} GHz; "
+                "promoting to complex128.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            eff_prec = "complex128"
+            t_fac2 = time.perf_counter()
+            if (
+                (use_mkl_pool or use_faer_pool)
+                and sa_template is not None
+                and u_eq_saved is not None
+            ):
+                backend_obj = _acquire_pool_slot(u_eq_saved, prec_override="complex128")
+            else:
+                A_eq_fb, d_scale = symmetric_diagonal_equilibrate(A_use)
+                backend_fb: LinearBackend = select_backend(eff_backend)
+                backend_fb.factorize(A_eq_fb, is_complex_symmetric=is_sym, precision="complex128")
+                backend_obj = backend_fb
+            accounting.t_anchor_factor_s += time.perf_counter() - t_fac2
+            entry = _AnchorEntry(
+                freq_idx=fi,
+                freq_hz=float(freqs_hz[fi]),
+                backend=backend_obj,
+                d_scale=d_scale,
+                is_sym=is_sym,
+            )
+            X_f, rel_f = _refine_direct_anchor(
+                A_use, B_exc, entry, tol=config.outer_tol, transpose=False
+            )
+            if is_sym:
+                X_a, rel_a = X_f, rel_f
+            else:
+                X_a, rel_a = _refine_direct_anchor(
+                    A_use, C_obs, entry, tol=config.outer_tol, transpose=True
+                )
+
+        accounting.max_rel_residual = max(accounting.max_rel_residual, rel_f, rel_a)
+        anchors[fi] = entry
+        anchor_indices.append(fi)
+        anchor_snaps_fwd.append(X_f)
+        if not is_sym:
+            anchor_snaps_adj.append(X_a)
+        accounting.n_anchors += 1
+
+        if rb is not None:
+            t_h0 = time.perf_counter()
+            snaps_f = _compute_hermite_snaps(fi, entry, X_f, transpose=False)
+            X_f_pack = np.hstack(snaps_f) if len(snaps_f) > 1 else X_f
+            if is_sym:
+                X_a_pack: np.ndarray | None = None
+            else:
+                snaps_a = _compute_hermite_snaps(fi, entry, X_a, transpose=True)
+                n_keep = min(len(snaps_f), len(snaps_a))
+                X_f_pack = np.hstack(snaps_f[:n_keep]) if n_keep > 1 else X_f
+                X_a_pack = np.hstack(snaps_a[:n_keep]) if n_keep > 1 else X_a
+            accounting.t_draft_s += time.perf_counter() - t_h0
+            rb.add_snapshots(X_f_pack, X_a_pack)
+
+        S_blk = bilin_batch_dot(C_obs, X_f)
+        for loc_c, port_i in enumerate(excited_cols):
+            S_out[fi, :, port_i] = S_blk[:, loc_c]
+        solved_mask[fi] = True
+
+        if fsm is None:
+            t_v0 = time.perf_counter()
+            _ = A_use @ X_f[:, :1]
+            dt_ver = time.perf_counter() - t_v0
+            dt_iter = max(dt_ver * 2.0 + dt_fac * 0.01, 1e-6)
+            fsm = _make_roofline_fsm(dt_fac, dt_iter, dt_ver, config)
+        elif use_mkl_pool and not p22_calibrated and accounting.n_anchors >= 2:
+            # Update Roofline cost model with true phase=22 incremental factorization time
+            fsm.update_t_fact(max(dt_fac, 1e-6))
+            p22_calibrated = True
+        return entry, X_f, X_a
+
+    A_cache: dict[int, sparse.spmatrix] = {}
+
+    def get_A(fi: int) -> sparse.spmatrix:
+        if fi in A_cache:
+            return A_cache[fi]
+        t_a = time.perf_counter()
+        if sa_template is not None and all_coeffs is not None:
+            A_f = sa_template.assemble_full(all_coeffs[fi])
+        else:
+            A_f = assemble_at(float(freqs_hz[fi])).tocsr()
+        accounting.t_assemble_s += time.perf_counter() - t_a
+        if n_freqs <= 401 and n_dof <= 50000:
+            A_cache[fi] = A_f
+        return A_f
+
+    def refit_mri() -> None:
+        if rb is not None:
+            return  # Skip wasted full-space MRI SVD when semi-affine O(r^2) RB is active!
+        if anchor_indices:
+            mri_fwd.fit(freqs_hz[anchor_indices], anchor_snaps_fwd)
+            if mri_adj is not None:
+                mri_adj.fit(freqs_hz[anchor_indices], anchor_snaps_adj)
+
+    try:
+        # 0. Warm-start persistent parametric sessions via O(r^2) before seeding anchors
+        if persistent_rb is not None and rb is not None and rb.size > 0 and all_coeffs is not None:
+            t_d0 = time.perf_counter()
+            obs_arg = None if is_full_sym_ports else C_obs
+            batch_out = rb.predict_roussopoulos_r2_batch(all_coeffs, B_exc, obs_C=obs_arg)
+            accounting.t_draft_s += time.perf_counter() - t_d0
+            if batch_out is not None:
+                S_b, rel_b, var_b, valid_b = batch_out
+                acc_m = valid_b & (rel_b <= 0.9 * config.gate.tau_res) & (var_b <= tau_arr)
+                if bool(np.any(acc_m)):
+                    acc_ids = np.nonzero(acc_m)[0]
+                    for loc_c, port_i in enumerate(excited_cols):
+                        S_out[acc_ids, :, port_i] = S_b[acc_ids, :, loc_c]
+                    solved_mask[acc_ids] = True
+                    accounting.n_variational_skips += int(acc_ids.size)
+                    accounting.max_rel_residual = max(
+                        accounting.max_rel_residual, float(np.max(rel_b[acc_ids]))
+                    )
+                    accounting.max_var_correction = max(
+                        accounting.max_var_correction, float(np.max(var_b[acc_ids]))
+                    )
+            if not bool(np.all(solved_mask)):
+                rem_init = np.nonzero(~solved_mask)[0]
+                # Seed 1 worst failing point as anchor so persistent sessions add minimal anchors
+                if batch_out is not None:
+                    _, rel_b, var_b, valid_b = batch_out
+                    scores = np.where(
+                        valid_b[rem_init],
+                        np.maximum(
+                            rel_b[rem_init] / config.gate.tau_res,
+                            var_b[rem_init] / tau_arr[rem_init],
+                        ),
+                        np.inf,
+                    )
+                    seed_fi = int(rem_init[int(np.argmax(scores))])
+                else:
+                    seed_fi = int(rem_init[len(rem_init) // 2])
+                A_seed = None if use_mkl_pool else get_A(seed_fi)
+                build_anchor(seed_fi, A_seed)
+        else:
+            # 1. Standard cold sweep: seed endpoints (+ midpoint or advisory seed hints)
+            seed_ids = [0]
+            if n_freqs >= 3:
+                seed_ids.append(mid_idx)
+            if n_freqs >= 2:
+                seed_ids.append(n_freqs - 1)
+            if seed_anchor_indices:
+                for s_raw in seed_anchor_indices:
+                    s_i = max(0, min(n_freqs - 1, int(s_raw)))
+                    if s_i not in seed_ids:
+                        seed_ids.append(s_i)
+                seed_ids.sort()
+            for seed_pos, fi in enumerate(seed_ids):
+                if _is_cancelled(cancel_token):
+                    raise SweepCancelledError(
+                        f"Frequency sweep cancelled before seed anchor at f={freqs_hz[fi]:.3e} Hz."
+                    )
+                frac = 0.1 + 0.2 * (float(seed_pos) / max(len(seed_ids), 1))
+                _emit_progress(
+                    progress_cb,
+                    "anchor",
+                    frac,
+                    f"Seed anchor {seed_pos + 1}/{len(seed_ids)} at {freqs_hz[fi] / 1e9:.4f} GHz",
+                    iteration=seed_pos,
+                    residual=accounting.max_rel_residual if seed_pos > 0 else None,
+                )
+                if use_mkl_pool:
+                    build_anchor(fi, None)
+                else:
+                    A_f = A_mid if fi == mid_idx and A_mid is not None else get_A(fi)
+                    build_anchor(fi, A_f)
+            refit_mri()
+
+        # 2. Coupled Batched O(r^2) Roussopoulos + Pole-Aware Greedy + Block-GCRO-DR loop
+        greedy_iter = 0
+        while not bool(np.all(solved_mask)):
+            if _is_cancelled(cancel_token):
+                raise SweepCancelledError(
+                    f"Frequency sweep cancelled at greedy iteration {greedy_iter}."
+                )
+            rem_arr = np.nonzero(~solved_mask)[0]
+            if rem_arr.size == 0:
+                break
+            solved_frac = float(np.count_nonzero(solved_mask)) / max(n_freqs, 1)
+            _emit_progress(
+                progress_cb,
+                "sweep",
+                0.3 + 0.65 * solved_frac,
+                f"Greedy sweep iter {greedy_iter}: {n_freqs - int(rem_arr.size)}/{n_freqs} solved",
+                iteration=greedy_iter,
+                residual=accounting.max_rel_residual,
+            )
+            greedy_iter += 1
+
+            best_err_score = -1.0
+            best_fi = int(rem_arr[0])
+            best_draft_fwd: np.ndarray | None = None
+
+            if rb is not None and rb.size > 0 and all_coeffs is not None and coeff_fn is not None:
+                t_d0 = time.perf_counter()
+                obs_arg = None if is_full_sym_ports else C_obs
+                batch_out = rb.predict_roussopoulos_r2_batch(
+                    all_coeffs[rem_arr], B_exc, obs_C=obs_arg
+                )
+                accounting.t_draft_s += time.perf_counter() - t_d0
+                if batch_out is not None:
+                    S_b, rel_b, var_b, valid_b = batch_out
+                    tau_rem = tau_arr[rem_arr]
+                    acc_m = valid_b & (rel_b <= 0.9 * config.gate.tau_res) & (var_b <= tau_rem)
+                    if bool(np.any(acc_m)):
+                        acc_pos = np.nonzero(acc_m)[0]
+                        acc_ids = rem_arr[acc_pos]
+                        for loc_c, port_i in enumerate(excited_cols):
+                            S_out[acc_ids, :, port_i] = S_b[acc_pos, :, loc_c]
+                        solved_mask[acc_ids] = True
+                        accounting.n_variational_skips += int(acc_ids.size)
+                        accounting.max_rel_residual = max(
+                            accounting.max_rel_residual, float(np.max(rel_b[acc_pos]))
+                        )
+                        accounting.max_var_correction = max(
+                            accounting.max_var_correction, float(np.max(var_b[acc_pos]))
+                        )
+                    if bool(np.all(solved_mask)):
+                        break
+
+                    fail_pos = np.nonzero(~acc_m)[0]
+                    fail_ids = rem_arr[fail_pos]
+                    f_fail = freqs_hz[fail_ids]
+                    scores = np.where(
+                        valid_b[fail_pos],
+                        np.maximum(
+                            rel_b[fail_pos] / config.gate.tau_res,
+                            var_b[fail_pos] / tau_rem[fail_pos],
+                        ),
+                        1e12,
+                    )
+                    poles = rb.extract_reduced_poles(freqs_hz, coeff_fn)
+                    if poles.size > 0:
+                        d_min = np.min(np.abs(f_fail[:, np.newaxis] - poles[np.newaxis, :]), axis=1)
+                        scores = scores * np.where(d_min / freq_span < 0.05, 1.25, 1.0)
+                    best_fi = int(fail_ids[int(np.argmax(scores))])
+                    # Speculative-K: if multiple well-separated high-error peaks exist, anchor them
+                    # together in one batch round to cut sequential greedy passes!
+                    if (
+                        config.speculative_k > 1
+                        and (use_mkl_pool or use_faer_pool)
+                        and fail_ids.size > 1
+                    ):
+                        min_gap = max(5, n_freqs // 12)
+                        picked: list[int] = []
+                        for pos_ord in np.argsort(scores)[::-1]:
+                            cand_fi = int(fail_ids[int(pos_ord)])
+                            if all(abs(cand_fi - p_fi) >= min_gap for p_fi in picked):
+                                picked.append(cand_fi)
+                                if len(picked) >= config.speculative_k:
+                                    break
+                        if len(picked) > 1:
+                            allow_k = (
+                                len(picked)
+                                if config.max_anchors is None
+                                else max(0, config.max_anchors - len(anchor_indices))
+                            )
+                            for p_fi in picked[:allow_k]:
+                                if not solved_mask[p_fi]:
+                                    build_anchor(p_fi, None)
+                            continue
+                    best_draft_fwd = rb.predict(all_coeffs[best_fi], B_exc)
+                else:
+                    # Unexpected RB failure: fall back to black-box MRI sweep below
+                    best_fi = int(rem_arr[0])
+                    best_draft_fwd = None
+            else:
+                # Black-box non-semi-affine path (Pradovera MRI + full-space gate)
+                poles = mri_fwd.extract_poles() if mri_fwd.is_fitted else np.empty(0)
+                for fi_np in rem_arr:
+                    fi = int(fi_np)
+                    f_hz = float(freqs_hz[fi])
+                    gate_cfg = GateConfig(
+                        tau_abs=float(tau_arr[fi]),
+                        tau_res=config.gate.tau_res,
+                        symmetry_tol=config.gate.symmetry_tol,
+                    )
+                    t_d = time.perf_counter()
+                    rb_pair = (
+                        rb.predict_and_residual(all_coeffs[fi], B_exc)
+                        if (rb is not None and rb.size > 0 and all_coeffs is not None)
+                        else None
+                    )
+                    x_mri = mri_fwd.predict(f_hz) if mri_fwd.is_fitted else None
+                    accounting.t_draft_s += time.perf_counter() - t_d
+
+                    A_f = get_A(fi)
+                    t_v = time.perf_counter()
+                    if rb_pair is not None and x_mri is not None:
+                        x_rb, r_rb = rb_pair
+                        res_mri = float(np.linalg.norm(B_exc - (A_f @ x_mri)))
+                        res_rb = float(np.linalg.norm(r_rb))
+                        x_draft = x_rb if res_rb < res_mri else x_mri
+                    elif rb_pair is not None:
+                        x_draft = rb_pair[0]
+                    elif x_mri is not None:
+                        x_draft = x_mri
+                    else:
+                        x_draft = np.zeros_like(B_exc)
+
+                    if is_sym:
+                        y_full_draft = np.zeros((n_dof, n_ports), dtype=np.complex128)
+                        for loc_c, port_i in enumerate(excited_cols):
+                            y_full_draft[:, port_i] = x_draft[:, loc_c]
+                    else:
+                        assert mri_adj is not None
+                        y_full_draft = mri_adj.predict(f_hz)
+
+                    all_ok = True
+                    worst_res_fi = 0.0
+                    worst_var_fi = 0.0
+                    s_cand = np.zeros((n_ports, n_exc), dtype=np.complex128)
+                    for loc_c, _port_i in enumerate(excited_cols):
+                        b_i = B_exc[:, loc_c]
+                        x_i = x_draft[:, loc_c]
+                        for port_j in range(n_ports):
+                            b_j = C_obs[:, port_j]
+                            if is_sym and port_j not in excited_cols:
+                                all_ok = False
+                                break
+                            y_j = y_full_draft[:, port_j]
+                            if rb_pair is not None and x_draft is rb_pair[0]:
+                                gres = evaluate_roussopoulos_from_residual(
+                                    b_i, b_j, x_i, y_j, rb_pair[1][:, loc_c], gate_cfg
+                                )
+                            else:
+                                gres = evaluate_roussopoulos_gate(A_f, b_i, b_j, x_i, y_j, gate_cfg)
+                            worst_res_fi = max(worst_res_fi, gres.rel_field_residual)
+                            worst_var_fi = max(worst_var_fi, gres.variational_correction_abs)
+                            s_cand[port_j, loc_c] = gres.s_roussopoulos
+                            if not gres.accepted:
+                                all_ok = False
+                        if not all_ok:
+                            break
+                    accounting.t_verify_s += time.perf_counter() - t_v
+
+                    if all_ok:
+                        for loc_c, port_i in enumerate(excited_cols):
+                            S_out[fi, :, port_i] = s_cand[:, loc_c]
+                        solved_mask[fi] = True
+                        accounting.n_variational_skips += 1
+                        accounting.max_rel_residual = max(
+                            accounting.max_rel_residual, worst_res_fi
+                        )
+                        accounting.max_var_correction = max(
+                            accounting.max_var_correction, worst_var_fi
+                        )
+                    else:
+                        pole_boost = 1.0
+                        if poles.size > 0:
+                            d_min_f = float(np.min(np.abs(poles - f_hz))) / freq_span
+                            if d_min_f < 0.05:
+                                pole_boost = 1.25
+                        score_f = (
+                            max(
+                                worst_res_fi / config.gate.tau_res,
+                                worst_var_fi / float(tau_arr[fi]),
+                            )
+                            * pole_boost
+                        )
+                        if score_f > best_err_score:
+                            best_err_score = score_f
+                            best_fi = fi
+                            best_draft_fwd = x_draft
+                if bool(np.all(solved_mask)):
+                    break
+
+            # Resolve worst remaining frequency `best_fi`
+            action = fsm.begin_frequency() if fsm is not None else "continue_iter"
+            allow_anchor = config.max_anchors is None or len(anchor_indices) < config.max_anchors
+
+            if action == "direct_passthrough" and allow_anchor:
+                accounting.n_passthroughs += 1
+                build_anchor(best_fi, None if use_mkl_pool else get_A(best_fi))
+                refit_mri()
+                continue
+
+            if not anchors:
+                build_anchor(best_fi, None if use_mkl_pool else get_A(best_fi))
+                refit_mri()
+                continue
+
+            A_best = get_A(best_fi)
+            nearest_ai = min(
+                anchors.keys(), key=lambda idx: abs(freqs_hz[idx] - freqs_hz[best_fi])
+            )
+            nearest_anchor = anchors[nearest_ai]
+
+            t_it = time.perf_counter()
+            gcro_res = block_gcro_dr_solve(
+                A_best,
+                B_exc,
+                precond=nearest_anchor.precond,
+                x0=best_draft_fwd,
+                recycle=recycle_fwd,
+                tol=config.outer_tol,
+                max_restart_m=config.max_restart_m,
+                recycle_k=config.recycle_k,
+                fsm=fsm,
+            )
+            accounting.t_iter_s += time.perf_counter() - t_it
+
+            if gcro_res.converged and not gcro_res.fused:
+                recycle_fwd = gcro_res.recycle
+                X_f = np.asarray(gcro_res.x, dtype=np.complex128).reshape(n_dof, n_exc)
+                if is_sym:
+                    X_a = X_f
+                else:
+                    gcro_adj = block_gcro_dr_solve(
+                        A_best.T.tocsr(),
+                        C_obs,
+                        precond=nearest_anchor.precond_transpose,
+                        tol=config.outer_tol,
+                        max_restart_m=config.max_restart_m,
+                        recycle_k=config.recycle_k,
+                    )
+                    X_a = np.asarray(gcro_adj.x, dtype=np.complex128).reshape(n_dof, n_ports)
+                if rb is not None:
+                    rb.add_snapshots(X_f, None if is_sym else X_a)
+                S_blk = bilin_batch_dot(C_obs, X_f)
+                for loc_c, port_i in enumerate(excited_cols):
+                    S_out[best_fi, :, port_i] = S_blk[:, loc_c]
+                solved_mask[best_fi] = True
+                accounting.n_iter_converged += 1
+                accounting.max_rel_residual = max(
+                    accounting.max_rel_residual, float(np.max(gcro_res.rel_residuals))
+                )
+                anchor_indices.append(best_fi)
+                anchor_snaps_fwd.append(X_f)
+                if not is_sym:
+                    anchor_snaps_adj.append(X_a)
+                refit_mri()
+            else:
+                if gcro_res.fused:
+                    accounting.n_fsm_fuses += 1
+                if allow_anchor:
+                    build_anchor(best_fi, None if use_mkl_pool else A_best)
+                    refit_mri()
+                else:
+                    from scipy.sparse import linalg as spla
+
+                    X_f = np.asarray(
+                        spla.spsolve(A_best.tocsc(), B_exc), dtype=np.complex128
+                    ).reshape(n_dof, n_exc)
+                    S_blk = bilin_batch_dot(C_obs, X_f)
+                    for loc_c, port_i in enumerate(excited_cols):
+                        S_out[best_fi, :, port_i] = S_blk[:, loc_c]
+                    solved_mask[best_fi] = True
+    finally:
+        if owns_pool:
+            for pool in owned_pools:
+                pool.close()
+
+    return S_out, is_sym
+
+
+def run_frequency_sweep(
+    freqs_hz: np.ndarray,
+    assemble_fn: Callable[[float], sparse.spmatrix],
+    rhs: np.ndarray,
+    *,
+    obs: np.ndarray | None = None,
+    port_z: np.ndarray | float = 50.0,
+    excited_ports: Sequence[int] | None = None,
+    config: SolverConfig | None = None,
+    semi_affine_components: Sequence[sparse.spmatrix] | None = None,
+    coeff_fn: Callable[[float], Sequence[complex]] | None = None,
+    tau_abs_per_freq: np.ndarray | None = None,
+    symmetry_perms_signs: tuple[list[np.ndarray], list[np.ndarray]] | None = None,
+    general_symmetry_involutions: Sequence[sparse.csr_matrix] | None = None,
+    s_postprocess_fn: Callable[[float, np.ndarray], np.ndarray] | None = None,
+    s_error_scale_fn: Callable[[float], float] | None = None,
+    source: str | None = None,
+    ir_hash: str = "",
+    progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
+    cancel_token: Any | None = None,
+    seed_anchor_indices: Sequence[int] | None = None,
+) -> tuple[SolveReceipt, SweepAccounting]:
+    """Execute a full end-to-end frequency-domain EM sweep with zero-concealment accounting."""
+    if _is_cancelled(cancel_token):
+        raise SweepCancelledError("Frequency sweep cancelled before setup.")
+    eff_source = f"rfauto-helm:{__version__}:sweep" if source is None else source
+    t_e2e_start = time.perf_counter()
+    cfg = config or SolverConfig()
+    freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
+    if freqs.size == 0:
+        raise ValueError("freqs_hz must be non-empty")
+    if freqs.size > 1 and not bool(np.all(np.diff(freqs) > 0.0)):
+        raise ValueError("freqs_hz must be strictly ascending")
+    _emit_progress(
+        progress_cb,
+        "setup",
+        0.05,
+        f"Prepared sweep with {freqs.size} frequencies",
+    )
+    cb_lock = threading.Lock()
+
+    def _safe_progress(event: Mapping[str, Any]) -> None:
+        if progress_cb is None:
+            return
+        with cb_lock:
+            progress_cb(event)
+
+    B_raw = np.asarray(rhs, dtype=np.complex128)
+    B_all = B_raw[:, np.newaxis] if B_raw.ndim == 1 else B_raw
+    obs_raw = B_all if obs is None else np.asarray(obs, dtype=np.complex128)
+    obs_all = obs_raw[:, np.newaxis] if obs_raw.ndim == 1 else obs_raw
+    n_ports = int(B_all.shape[1])
+
+    if excited_ports is None:
+        excited_cols = list(range(n_ports))
+        measured_mask: np.ndarray | None = None
+    else:
+        excited_cols = [int(p) for p in excited_ports]
+        measured_mask = build_partial_measured_mask(excited_cols, n_ports)
+
+    accounting = SweepAccounting(n_freqs=int(freqs.size))
+
+    eff_tau_per_freq: np.ndarray | None = tau_abs_per_freq
+    if s_error_scale_fn is not None:
+        base_tau = (
+            np.asarray(tau_abs_per_freq, dtype=np.float64)
+            if tau_abs_per_freq is not None
+            else np.full(freqs.size, cfg.gate.tau_abs, dtype=np.float64)
+        )
+        scales = np.array([max(float(s_error_scale_fn(float(f))), 1e-30) for f in freqs])
+        eff_tau_per_freq = base_tau * scales
+
+    if (
+        cfg.enable_symmetry_folding
+        and general_symmetry_involutions
+        and semi_affine_components is not None
+        and coeff_fn is not None
+    ):
+        from rfauto_helm.fem.symmetry_p2 import build_general_parity_subspaces
+
+        gen_subs = build_general_parity_subspaces(
+            semi_affine_components, B_all, obs_all, general_symmetry_involutions
+        )
+        if gen_subs:
+            accounting.n_subspaces = len(gen_subs)
+            b_scale = max(float(np.max(np.abs(B_all[:, excited_cols]))), 1e-30)
+            c_scale = max(float(np.max(np.abs(obs_all))), 1e-30)
+            active_subs = [
+                sub_obj
+                for sub_obj in gen_subs
+                if float(np.max(np.abs(sub_obj.B[:, excited_cols]))) > 1e-14 * b_scale
+                and float(np.max(np.abs(sub_obj.C))) > 1e-14 * c_scale
+            ]
+            if not active_subs:
+                S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
+            else:
+                n_subs_denom = max(len(active_subs), 1)
+                sub_tau_per_freq = (
+                    (eff_tau_per_freq / n_subs_denom)
+                    if eff_tau_per_freq is not None
+                    else np.full(freqs.size, cfg.gate.tau_abs / n_subs_denom, dtype=np.float64)
+                )
+
+                def _exec_gen_sub(item: tuple[int, Any]) -> tuple[int, np.ndarray, SweepAccounting]:
+                    s_idx, sub_obj = item
+                    s_comps = sub_obj.components
+
+                    def _s_asm(f_hz: float, comps: list[sparse.csr_matrix] = s_comps) -> Any:
+                        coeffs = coeff_fn(f_hz)
+                        out_m = complex(coeffs[0]) * comps[0]
+                        for c_val, m_val in zip(coeffs[1:], comps[1:], strict=True):
+                            out_m = out_m + complex(c_val) * m_val
+                        return out_m.tocsr()
+
+                    loc_acc = SweepAccounting(n_freqs=int(freqs.size))
+                    S_sub, _ = _solve_single_space(
+                        freqs,
+                        _s_asm,
+                        sub_obj.B,
+                        sub_obj.C,
+                        excited_cols,
+                        config=cfg,
+                        accounting=loc_acc,
+                        semi_affine_components=s_comps,
+                        coeff_fn=coeff_fn,
+                        tau_abs_per_freq=sub_tau_per_freq,
+                        progress_cb=_safe_progress if progress_cb is not None else None,
+                        cancel_token=cancel_token,
+                        seed_anchor_indices=seed_anchor_indices,
+                    )
+                    return s_idx, S_sub, loc_acc
+
+                gen_items = list(enumerate(active_subs))
+                use_par = (
+                    cfg.enable_parallel_subspaces
+                    and len(gen_items) >= 2
+                    and B_all.shape[0] >= 12_000
+                )
+                if use_par:
+                    import os as _os
+
+                    from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+
+                    n_workers = min(len(gen_items), 4)
+                    phys_est = max((_os.cpu_count() or 2) // 2, 1)
+                    quota = max(1, phys_est // n_workers)
+
+                    def _exec_gen_sub_q(
+                        item: tuple[int, Any], _q: int = quota
+                    ) -> tuple[int, np.ndarray, SweepAccounting]:
+                        with mkl_local_threads(_q):
+                            return _exec_gen_sub(item)
+
+                    with ThreadPoolExecutor(max_workers=n_workers) as ex:
+                        results = list(ex.map(_exec_gen_sub_q, gen_items))
+                else:
+                    results = [_exec_gen_sub(it) for it in gen_items]
+                results.sort(key=lambda item: item[0])
+                S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
+                for _, S_sub, loc_acc in results:
+                    S_total += S_sub
+                    _merge_accounting(accounting, loc_acc)
+        else:
+            S_total, _ = _solve_single_space(
+                freqs,
+                assemble_fn,
+                B_all,
+                obs_all,
+                excited_cols,
+                config=cfg,
+                accounting=accounting,
+                semi_affine_components=semi_affine_components,
+                coeff_fn=coeff_fn,
+                tau_abs_per_freq=eff_tau_per_freq,
+                progress_cb=progress_cb,
+                cancel_token=cancel_token,
+                seed_anchor_indices=seed_anchor_indices,
+            )
+    elif cfg.enable_symmetry_folding and symmetry_perms_signs is not None:
+        from rfauto_helm import _helm_core
+
+        perms, signs = symmetry_perms_signs
+        perms_arr = [np.ascontiguousarray(p, dtype=np.int64) for p in perms]
+        signs_arr = [np.ascontiguousarray(s, dtype=np.float64) for s in signs]
+
+        sub_tasks: list[
+            tuple[
+                int,
+                Callable[[float], sparse.spmatrix],
+                np.ndarray,
+                np.ndarray,
+                list[sparse.csr_matrix] | None,
+            ]
+        ] = []
+
+        if semi_affine_components is not None and coeff_fn is not None:
+            # One-shot Rust batch orbit computation + parallel reduction of all Q components
+            ip_list, ix_list, vr_list, vi_list = [], [], [], []
+            for comp in semi_affine_components:
+                c_csr = comp.tocsr()
+                ip_list.append(np.ascontiguousarray(c_csr.indptr, dtype=np.int64))
+                ix_list.append(np.ascontiguousarray(c_csr.indices, dtype=np.int64))
+                vr_list.append(np.ascontiguousarray(c_csr.data.real, dtype=np.float64))
+                vi_list.append(np.ascontiguousarray(c_csr.data.imag, dtype=np.float64))
+            subs_meta = _helm_core.fold_symmetric_csr_batch(
+                ip_list, ix_list, vr_list, vi_list, perms_arr, signs_arr
+            )
+            accounting.n_subspaces = len(subs_meta)
+            for sub_idx, meta in enumerate(subs_meta):
+                n_red = int(meta["n_red"])
+                if n_red == 0:
+                    continue
+                f2r = meta["full_to_red"]
+                fs = meta["full_sign"]
+                br, bi = _helm_core.fold_rhs(
+                    np.ascontiguousarray(B_all.real),
+                    np.ascontiguousarray(B_all.imag),
+                    f2r,
+                    fs,
+                    n_red,
+                )
+                cr, ci = _helm_core.fold_rhs(
+                    np.ascontiguousarray(obs_all.real),
+                    np.ascontiguousarray(obs_all.imag),
+                    f2r,
+                    fs,
+                    n_red,
+                )
+                sub_comps = [
+                    sparse.csr_matrix(
+                        (mc["val_re"] + 1j * mc["val_im"], mc["indices"], mc["indptr"]),
+                        shape=(n_red, n_red),
+                    )
+                    for mc in meta["components"]
+                ]
+
+                def _sub_asm_sa(
+                    f_hz: float,
+                    comps: list[sparse.csr_matrix] = sub_comps,
+                ) -> sparse.csr_matrix:
+                    coeffs = coeff_fn(f_hz)
+                    out_mat = complex(coeffs[0]) * comps[0]
+                    for c_val, m_val in zip(coeffs[1:], comps[1:], strict=True):
+                        out_mat = out_mat + complex(c_val) * m_val
+                    return out_mat.tocsr()
+
+                sub_tasks.append((sub_idx, _sub_asm_sa, br + 1j * bi, cr + 1j * ci, sub_comps))
+        else:
+            A_ref = assemble_fn(float(freqs[len(freqs) // 2])).tocsr()
+            subs_meta = _helm_core.fold_symmetric_csr(
+                A_ref.indptr.astype(np.int64),
+                A_ref.indices.astype(np.int64),
+                np.ascontiguousarray(A_ref.data.real),
+                np.ascontiguousarray(A_ref.data.imag),
+                perms_arr,
+                signs_arr,
+            )
+            accounting.n_subspaces = len(subs_meta)
+            for sub_idx, meta in enumerate(subs_meta):
+                n_red = int(meta["n_red"])
+                if n_red == 0:
+                    continue
+                f2r = meta["full_to_red"]
+                fs = meta["full_sign"]
+                br, bi = _helm_core.fold_rhs(
+                    np.ascontiguousarray(B_all.real),
+                    np.ascontiguousarray(B_all.imag),
+                    f2r,
+                    fs,
+                    n_red,
+                )
+                cr, ci = _helm_core.fold_rhs(
+                    np.ascontiguousarray(obs_all.real),
+                    np.ascontiguousarray(obs_all.imag),
+                    f2r,
+                    fs,
+                    n_red,
+                )
+
+                def _sub_asm_gen(f_hz: float, idx: int = sub_idx) -> sparse.csr_matrix:
+                    A_full = assemble_fn(f_hz).tocsr()
+                    subs_f = _helm_core.fold_symmetric_csr(
+                        A_full.indptr.astype(np.int64),
+                        A_full.indices.astype(np.int64),
+                        np.ascontiguousarray(A_full.data.real),
+                        np.ascontiguousarray(A_full.data.imag),
+                        perms_arr,
+                        signs_arr,
+                    )
+                    m_f = subs_f[idx]
+                    return sparse.csr_matrix(
+                        (m_f["val_re"] + 1j * m_f["val_im"], m_f["indices"], m_f["indptr"]),
+                        shape=(int(m_f["n_red"]), int(m_f["n_red"])),
+                    )
+
+                sub_tasks.append((sub_idx, _sub_asm_gen, br + 1j * bi, cr + 1j * ci, None))
+
+        n_subs_denom = max(accounting.n_subspaces, 1)
+        sub_tau_per_freq = (
+            (eff_tau_per_freq / n_subs_denom)
+            if eff_tau_per_freq is not None
+            else np.full(freqs.size, cfg.gate.tau_abs / n_subs_denom, dtype=np.float64)
+        )
+
+        def _exec_sub(
+            task: tuple[
+                int,
+                Callable[[float], sparse.spmatrix],
+                np.ndarray,
+                np.ndarray,
+                list[sparse.csr_matrix] | None,
+            ],
+        ) -> tuple[int, np.ndarray, SweepAccounting]:
+            s_idx, s_asm, s_b, s_c, s_comps = task
+            local_acc = SweepAccounting(n_freqs=int(freqs.size))
+            S_sub, _ = _solve_single_space(
+                freqs,
+                s_asm,
+                s_b,
+                s_c,
+                excited_cols,
+                config=cfg,
+                accounting=local_acc,
+                semi_affine_components=s_comps,
+                coeff_fn=coeff_fn if s_comps is not None else None,
+                tau_abs_per_freq=sub_tau_per_freq,
+                progress_cb=_safe_progress if progress_cb is not None else None,
+                cancel_token=cancel_token,
+            )
+            return s_idx, S_sub, local_acc
+
+        use_par = cfg.enable_parallel_subspaces and len(sub_tasks) >= 2 and B_all.shape[0] >= 12_000
+        if use_par:
+            import os as _os
+
+            from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+
+            n_w = min(len(sub_tasks), 4)
+            phys_est = max((_os.cpu_count() or 2) // 2, 1)
+            quota = max(1, phys_est // n_w)
+
+            def _exec_sub_q(
+                task: tuple[
+                    int,
+                    Callable[[float], sparse.spmatrix],
+                    np.ndarray,
+                    np.ndarray,
+                    list[sparse.csr_matrix] | None,
+                ],
+                _q: int = quota,
+            ) -> tuple[int, np.ndarray, SweepAccounting]:
+                with mkl_local_threads(_q):
+                    return _exec_sub(task)
+
+            with ThreadPoolExecutor(max_workers=n_w) as ex:
+                results = list(ex.map(_exec_sub_q, sub_tasks))
+        else:
+            results = [_exec_sub(t) for t in sub_tasks]
+
+        results.sort(key=lambda item: item[0])
+        S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
+        for _, S_sub, loc_acc in results:
+            S_total += S_sub
+            _merge_accounting(accounting, loc_acc)
+    else:
+        S_total, _ = _solve_single_space(
+            freqs,
+            assemble_fn,
+            B_all,
+            obs_all,
+            excited_cols,
+            config=cfg,
+            accounting=accounting,
+            semi_affine_components=semi_affine_components,
+            coeff_fn=coeff_fn,
+            tau_abs_per_freq=eff_tau_per_freq,
+            progress_cb=progress_cb,
+            cancel_token=cancel_token,
+            seed_anchor_indices=seed_anchor_indices,
+        )
+
+    if s_postprocess_fn is not None:
+        S_phys = np.empty_like(S_total)
+        for fi, f_hz in enumerate(freqs):
+            S_phys[fi] = s_postprocess_fn(float(f_hz), S_total[fi])
+        S_total = S_phys
+
+    accounting.t_total_e2e_s = time.perf_counter() - t_e2e_start
+
+    from rfauto_helm.hardware import detect_hardware_profile
+    from rfauto_helm.spi import AccuracyCertificate
+
+    hw = detect_hardware_profile()
+    var_db = (
+        float(20.0 * np.log10(max(accounting.max_var_correction, 1e-30)))
+        if accounting.max_var_correction > 0.0
+        else None
+    )
+    max_sv = float(np.max(np.linalg.svd(S_total, compute_uv=False))) if S_total.size > 0 else 0.0
+    rec_err = (
+        float(np.max(np.abs(S_total - np.swapaxes(S_total, 1, 2))))
+        if S_total.shape[1] > 1
+        else 0.0
+    )
+    pz_arr = np.atleast_1d(np.asarray(port_z)).ravel()
+    pz_tuple = tuple(float(np.real(v)) for v in pz_arr)
+    cert = AccuracyCertificate(
+        schema_version="3.0",
+        max_var_bound_db=var_db,
+        max_rel_residual=accounting.max_rel_residual,
+        passivity_max_sv=max_sv,
+        reciprocity_max_err=rec_err,
+        port_z0_ohm=pz_tuple,
+        active_plugins=tuple(k for k, v in cfg.plugins.to_dict().items() if v),
+        backend=accounting.backend_name or cfg.backend,
+        hardware_tier=f"{hw.cpu_vendor}/{hw.isa_tier}",
+    )
+    conv_dict = accounting.to_dict()
+    conv_dict["accuracy_certificate"] = cert.to_dict()
+
+    _emit_progress(
+        progress_cb,
+        "complete",
+        1.0,
+        f"Sweep complete: {freqs.size} frequencies, {accounting.n_anchors} anchors",
+        residual=accounting.max_rel_residual,
+    )
+
+    sparam = SParamData(
+        freqs_hz=freqs,
+        s_matrix=S_total,
+        port_z=np.asarray(port_z),
+        source=eff_source,
+    )
+    receipt = SolveReceipt(
+        engine_identity=EngineIdentity(
+            name="rfauto-helm",
+            version=__version__,
+            engine=accounting.backend_name or cfg.backend,
+            backends=(accounting.backend_name or cfg.backend,),
+        ),
+        ir_hash=ir_hash,
+        s_params=sparam,
+        measured_mask=measured_mask,
+        convergence=conv_dict,
+        artifacts={"sparams": "memory:SParamData"},
+        warnings=[],
+    )
+    return receipt, accounting
+
+
+__all__ = [
+    "SweepCancelledError",
+    "_SemiAffineSubspaceTemplate",
+    "run_frequency_sweep",
+]

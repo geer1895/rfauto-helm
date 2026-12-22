@@ -1,0 +1,213 @@
+"""Neutral file contracts: Touchstone `.sNp`, HDF5 split-SoA sparse CSR, and Matrix Market.
+
+Strictly preserves solved values without silent passivity enforcement or symmetrization.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy import io as sio
+from scipy import sparse
+
+from rfauto_helm.spi import SParamData
+
+_FREQ_SCALE: dict[str, float] = {
+    "HZ": 1.0,
+    "KHZ": 1e3,
+    "MHZ": 1e6,
+    "GHZ": 1e9,
+}
+
+
+def write_touchstone(
+    path: str | Path,
+    s_params: SParamData,
+    *,
+    fmt: str = "RI",
+    freq_unit: str = "GHz",
+) -> Path:
+    """Write standard Touchstone v1.1 `.sNp` file in FP64 RI (or MA) format."""
+    fmt_u = fmt.upper()
+    if fmt_u not in ("RI", "MA"):
+        raise ValueError(f"Unsupported Touchstone format {fmt!r}; use 'RI' or 'MA'")
+    unit_u = freq_unit.upper()
+    if unit_u not in _FREQ_SCALE:
+        raise ValueError(f"Unsupported frequency unit {freq_unit!r}")
+
+    n_freq, n_ports, _ = s_params.s_matrix.shape
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    r_ref = float(np.real(s_params.port_z[0]))
+    scale = _FREQ_SCALE[unit_u]
+
+    lines: list[str] = [
+        f"! Exported by rfauto-helm (source={s_params.source})",
+        f"! Zero silent passivity enforcement; {n_freq} frequencies, {n_ports} ports",
+        f"# {freq_unit} S {fmt_u} R {r_ref:.12g}",
+    ]
+
+    for fi in range(n_freq):
+        f_val = float(s_params.freqs_hz[fi]) / scale
+        s_mat = s_params.s_matrix[fi]
+        pairs: list[str] = []
+        if n_ports == 2:
+            # Touchstone 2-port canonical ordering: S11 S21 S12 S22
+            order = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            for r_i, c_i in order:
+                v = s_mat[r_i, c_i]
+                if fmt_u == "RI":
+                    pairs.append(f"{v.real:.16e} {v.imag:.16e}")
+                else:
+                    pairs.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
+            lines.append(f"{f_val:.16e} " + " ".join(pairs))
+        else:
+            row_vals: list[str] = []
+            for r_i in range(n_ports):
+                for c_i in range(n_ports):
+                    v = s_mat[r_i, c_i]
+                    if fmt_u == "RI":
+                        row_vals.append(f"{v.real:.16e} {v.imag:.16e}")
+                    else:
+                        row_vals.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
+            lines.append(f"{f_val:.16e} " + " ".join(row_vals))
+
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def read_touchstone(path: str | Path) -> SParamData:
+    """Read a standard Touchstone v1.1 `.sNp` file into `SParamData`."""
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if len(suffix) < 4 or not suffix.startswith(".s") or not suffix.endswith("p"):
+        raise ValueError(f"Cannot infer port count from Touchstone extension {suffix!r}")
+    n_ports = int(suffix[2:-1])
+
+    unit_scale = 1e9
+    fmt_u = "RI"
+    r_ref = 50.0
+    tokens: list[float] = []
+
+    for raw in p.read_text(encoding="utf-8").splitlines():
+        line = raw.split("!", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            parts = line[1:].upper().split()
+            for idx, tok in enumerate(parts):
+                if tok in _FREQ_SCALE:
+                    unit_scale = _FREQ_SCALE[tok]
+                elif tok in ("RI", "MA", "DB"):
+                    fmt_u = tok
+                elif tok == "R" and idx + 1 < len(parts):
+                    r_ref = float(parts[idx + 1])
+            continue
+        tokens.extend(float(x) for x in line.split())
+
+    stride = 1 + 2 * n_ports * n_ports
+    if len(tokens) == 0 or len(tokens) % stride != 0:
+        raise ValueError(f"Touchstone data token count {len(tokens)} not divisible by {stride}")
+    n_freq = len(tokens) // stride
+    freqs = np.empty(n_freq, dtype=np.float64)
+    s_mat = np.empty((n_freq, n_ports, n_ports), dtype=np.complex128)
+
+    for fi in range(n_freq):
+        chunk = tokens[fi * stride : (fi + 1) * stride]
+        freqs[fi] = chunk[0] * unit_scale
+        vals = chunk[1:]
+        if n_ports == 2:
+            order = [(0, 0), (1, 0), (0, 1), (1, 1)]
+        else:
+            order = [(r_i, c_i) for r_i in range(n_ports) for c_i in range(n_ports)]
+        for k_idx, (r_i, c_i) in enumerate(order):
+            a = vals[2 * k_idx]
+            b = vals[2 * k_idx + 1]
+            if fmt_u == "RI":
+                s_mat[fi, r_i, c_i] = complex(a, b)
+            elif fmt_u == "MA":
+                s_mat[fi, r_i, c_i] = a * np.exp(1j * np.radians(b))
+            else:
+                s_mat[fi, r_i, c_i] = (10.0 ** (a / 20.0)) * np.exp(1j * np.radians(b))
+
+    return SParamData(
+        freqs_hz=freqs,
+        s_matrix=s_mat,
+        port_z=np.full(n_ports, r_ref, dtype=np.float64),
+        source=f"touchstone:{p.name}",
+    )
+
+
+def write_sparse_hdf5(
+    path: str | Path,
+    A: sparse.spmatrix,
+    rhs: np.ndarray,
+    metadata: dict[str, Any] | None = None,
+) -> Path:
+    """Write split-SoA CSR matrix & Fortran column-major RHS to neutral HDF5."""
+    import h5py
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    A_csr = A.tocsr()
+    B_f = np.asfortranarray(rhs, dtype=np.complex128)
+
+    with h5py.File(target, "w") as hf:
+        grp = hf.create_group("matrix")
+        grp.attrs["shape"] = A_csr.shape
+        grp.create_dataset("indptr", data=A_csr.indptr.astype(np.int64))
+        grp.create_dataset("indices", data=A_csr.indices.astype(np.int64))
+        grp.create_dataset("val_re", data=np.ascontiguousarray(A_csr.data.real, dtype=np.float64))
+        grp.create_dataset("val_im", data=np.ascontiguousarray(A_csr.data.imag, dtype=np.float64))
+        rgrp = hf.create_group("rhs")
+        rgrp.create_dataset("re", data=np.asfortranarray(B_f.real, dtype=np.float64))
+        rgrp.create_dataset("im", data=np.asfortranarray(B_f.imag, dtype=np.float64))
+        if metadata:
+            mgrp = hf.create_group("metadata")
+            for k, v in metadata.items():
+                mgrp.attrs[str(k)] = v
+    return target
+
+
+def read_sparse_hdf5(path: str | Path) -> tuple[sparse.csr_matrix, np.ndarray]:
+    """Read split-SoA CSR matrix & Fortran column-major RHS from neutral HDF5."""
+    import h5py
+
+    with h5py.File(Path(path), "r") as hf:
+        grp = hf["matrix"]
+        shape = tuple(int(x) for x in grp.attrs["shape"])
+        indptr = np.asarray(grp["indptr"], dtype=np.int64)
+        indices = np.asarray(grp["indices"], dtype=np.int64)
+        data = np.asarray(grp["val_re"], dtype=np.float64) + 1j * np.asarray(
+            grp["val_im"], dtype=np.float64
+        )
+        A = sparse.csr_matrix((data, indices, indptr), shape=shape)
+        rgrp = hf["rhs"]
+        rhs = np.asfortranarray(
+            np.asarray(rgrp["re"], dtype=np.float64)
+            + 1j * np.asarray(rgrp["im"], dtype=np.float64)
+        )
+    return A, rhs
+
+
+def write_matrix_market(path: str | Path, A: sparse.spmatrix) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    sio.mmwrite(str(target), A.tocoo())
+    return target
+
+
+def read_matrix_market(path: str | Path) -> sparse.csr_matrix:
+    return sio.mmread(str(Path(path)), spmatrix=True).tocsr()
+
+
+__all__ = [
+    "read_matrix_market",
+    "read_sparse_hdf5",
+    "read_touchstone",
+    "write_matrix_market",
+    "write_sparse_hdf5",
+    "write_touchstone",
+]

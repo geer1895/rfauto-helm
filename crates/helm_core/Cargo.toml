@@ -1,0 +1,18 @@
+[package]
+name = "helm_core"
+version = "1.0.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Clean-room Rust core for rfauto-helm (Hilbert ordering, coloring, rayon assembly, PEC/PMC folding, Roofline FSM)"
+
+[lib]
+name = "_helm_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyo3 = { version = "0.23", features = ["abi3-py311"] }
+numpy = "0.23"
+rayon = "1.10"
+num-complex = "0.4"
+faer = "0.21"
+libloading = "0.8"

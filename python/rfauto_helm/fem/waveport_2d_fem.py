@@ -1,0 +1,1153 @@
+"""General 2D arbitrary-cross-section `p=2` `H(curl) x H^1` vector wave-port eigenmode solver.
+
+Matches the exact tangential trace space of the 3D 20-DOF hierarchical `p=2` Nedelec tetrahedron:
+- 8 vector basis functions per triangle:
+  * 3 order-1 Whitney edge modes `w_ab^(0) = sgn * (L_a grad L_b - L_b grad L_a)`
+  * 3 order-2 gradient edge modes `w_uv^(1) = L_u grad L_v + L_v grad L_u` (`curl_t = 0`)
+  * 2 order-2 face modes (`i < j < k`):
+      `f_1 = L_i (L_j grad L_k - L_k grad L_j)`, `f_2 = L_j (L_k grad L_i - L_i grad L_k)`
+- 6 `P2` scalar Lagrange modes per triangle for axial `e_z`:
+  * 3 vertex modes `L_a (2 L_a - 1)` + 3 edge-midpoint modes `4 L_a L_b`.
+
+Uses the exact 7-point positive-weight Dunavant degree-5 rule (exact for all degree-4 products).
+Strictly non-conjugate bilinear normalization `int (e_t . g_t) dS = 1` (ZERO `.vdot`, Iron Rule 1).
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+from scipy import linalg, sparse
+from scipy.sparse import linalg as spla
+
+from rfauto_helm.fem.analytical_gold import C0_M_PER_S
+from rfauto_helm.fem.waveguide_3d_ports import _DUNAVANT_7_PTS, _DUNAVANT_7_WTS
+from rfauto_helm.solver.bilin import bilin_dot
+
+MU0_H_PER_M = 4.0e-7 * np.pi
+_LOCAL_TRI_EDGES: tuple[tuple[int, int], ...] = ((0, 1), (1, 2), (2, 0))
+
+
+@dataclass(slots=True, frozen=True)
+class PortImpedanceInfo:
+    """Modal characteristic impedance metrics computed from 2D `p=2` port eigenfields."""
+
+    z_pi_ohm: complex | None
+    z_pv_ohm: complex | None
+    z_vi_ohm: complex | None
+    power_w: float
+    current_a: complex | None
+    voltage_v: complex | None
+    n_conductor_islands: int
+    z0_recommended_ohm: float | None
+
+
+def _cross2d(a: np.ndarray, b: np.ndarray) -> np.ndarray | float:
+    return a[..., 0] * b[..., 1] - a[..., 1] * b[..., 0]
+
+
+@dataclass(slots=True)
+class PortMode2DFEM:
+    """Computed `p=2` 2D vector wave-port mode on an arbitrary planar triangular port mesh."""
+
+    freq_hz: float
+    beta: complex
+    eps_eff: complex
+    u_hat: np.ndarray  # (3,)
+    v_hat: np.ndarray  # (3,)
+    n_hat: np.ndarray  # (3,)
+    origin: np.ndarray  # (3,)
+    local_verts_2d: np.ndarray  # (n_pv, 2)
+    local_tris: np.ndarray  # (n_pt, 3)
+    tri_vec_dofs: np.ndarray  # (n_pt, 8)
+    tri_edge_signs: np.ndarray  # (n_pt, 3)
+    tri_sca_dofs: np.ndarray  # (n_pt, 6)
+    tri_inv_mu_r: np.ndarray  # (n_pt,) complex128
+    e_t_full: np.ndarray  # (n_vec,) complex128
+    e_z_full: np.ndarray  # (n_sca,) complex128
+    tri_lookup: dict[tuple[int, int, int], int]
+
+    def _eval_on_tri(
+        self,
+        local_ti: int,
+        bary: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Evaluate tangential `(e_t, g_t)` 3D vectors at `(n_q, 3)` barycentric points on a tri."""
+        tri = self.local_tris[local_ti]
+        uv = self.local_verts_2d[tri]  # (3, 2)
+        mat = np.ones((3, 3), dtype=np.float64)
+        mat[:, 1:] = uv
+        grad_l = np.linalg.inv(mat)[1:, :].T  # (3, 2)
+        n_q = int(bary.shape[0])
+
+        et_2d = np.zeros((n_q, 2), dtype=np.complex128)
+        gz_2d = np.zeros((n_q, 2), dtype=np.complex128)
+        vd = self.tri_vec_dofs[local_ti]
+        sd = self.tri_sca_dofs[local_ti]
+
+        # 3 order-1 + 3 order-2 edge modes
+        for loc, (a, b) in enumerate(_LOCAL_TRI_EDGES):
+            sgn = float(self.tri_edge_signs[local_ti, loc])
+            et_2d += (self.e_t_full[int(vd[loc])] * sgn) * (
+                bary[:, a : a + 1] * grad_l[b] - bary[:, b : b + 1] * grad_l[a]
+            )
+            i0, i1 = (a, b) if sgn > 0.0 else (b, a)
+            et_2d += self.e_t_full[int(vd[3 + loc])] * (
+                bary[:, i0 : i0 + 1] * grad_l[i1] + bary[:, i1 : i1 + 1] * grad_l[i0]
+            )
+
+        # 2 order-2 face modes (vertices sorted by local_tris global-aligned id)
+        trip = sorted((0, 1, 2), key=lambda k: int(tri[k]))
+        i0, i1, i2 = trip[0], trip[1], trip[2]
+        l0, l1, l2 = bary[:, i0 : i0 + 1], bary[:, i1 : i1 + 1], bary[:, i2 : i2 + 1]
+        g0, g1, g2 = grad_l[i0], grad_l[i1], grad_l[i2]
+        et_2d += self.e_t_full[int(vd[6])] * (l0 * (l1 * g2 - l2 * g1))
+        et_2d += self.e_t_full[int(vd[7])] * (l1 * (l2 * g0 - l0 * g2))
+
+        # Gradient of P2 scalar axial mode `e_z`
+        for k in range(3):
+            gz_2d += (
+                self.e_z_full[int(sd[k])]
+                * (4.0 * bary[:, k : k + 1] - 1.0)
+                * grad_l[k][np.newaxis, :]
+            )
+        for loc, (a, b) in enumerate(_LOCAL_TRI_EDGES):
+            gz_2d += self.e_z_full[int(sd[3 + loc])] * (
+                4.0 * (bary[:, b : b + 1] * grad_l[a] + bary[:, a : a + 1] * grad_l[b])
+            )
+
+        imu = self.tri_inv_mu_r[local_ti]
+        gt_2d = imu * (et_2d + gz_2d)
+        et_3d = et_2d[:, 0:1] * self.u_hat + et_2d[:, 1:2] * self.v_hat
+        gt_3d = gt_2d[:, 0:1] * self.u_hat + gt_2d[:, 1:2] * self.v_hat
+        return et_3d, gt_3d
+
+
+def _build_port_frame(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute orthonormal planar frame `(origin, u_hat, v_hat, n_hat)` via SVD."""
+    origin = pts.mean(axis=0)
+    centered = pts - origin
+    _, _, vt = np.linalg.svd(centered, full_matrices=False)
+    u_hat = vt[0]
+    v_hat = vt[1]
+    n_hat = np.cross(u_hat, v_hat)
+    n_hat = n_hat / max(float(np.linalg.norm(n_hat)), 1e-30)
+    ax = int(np.argmax(np.abs(n_hat)))
+    if n_hat[ax] < 0.0:
+        n_hat = -n_hat
+        v_hat = -v_hat
+    return origin, u_hat, v_hat, n_hat
+
+
+@dataclass(slots=True)
+class _Port2DAssembly:
+    """Frequency-independent 2D `p=2` mixed `H(curl) x H^1` waveport operators."""
+
+    S_tt: sparse.csr_matrix
+    T_tt: sparse.csr_matrix
+    M_tt: sparse.csr_matrix
+    B_tz: sparse.csr_matrix
+    S_zz: sparse.csr_matrix
+    T_zz: sparse.csr_matrix
+    free_v: np.ndarray
+    free_s: np.ndarray
+    n_vec: int
+    n_sca: int
+    eps_t: np.ndarray
+    imu_t: np.ndarray
+    local_to_global: np.ndarray
+    uv: np.ndarray
+    local_tris: np.ndarray
+    tri_vec_dofs: np.ndarray
+    tri_edge_signs: np.ndarray
+    tri_sca_dofs: np.ndarray
+    tri_lookup: dict[tuple[int, int, int], int]
+    origin: np.ndarray
+    u_hat: np.ndarray
+    v_hat: np.ndarray
+    n_hat: np.ndarray
+    n_pec_edges: int
+    pec_edge_flags: np.ndarray
+    edge_local_pairs: tuple[tuple[int, int], ...]
+    outer_rim_bc: Literal["pec", "pmc", "abc"] = "pec"
+
+
+def _build_port_2d_assembly(
+    vertices_3d: np.ndarray,
+    port_tris: np.ndarray,
+    *,
+    tri_eps_r: np.ndarray | None = None,
+    tri_inv_mu_r: np.ndarray | None = None,
+    tri_eps_diag: np.ndarray | None = None,
+    tri_inv_mu_diag: np.ndarray | None = None,
+    pec_vertex_mask_global: np.ndarray | None = None,
+    pec_edge_set_global: set[tuple[int, int]] | None = None,
+    outer_rim_bc: Literal["pec", "pmc", "abc"] = "pec",
+) -> _Port2DAssembly:
+    """Assemble frequency-independent 2D `p=2` operators ONCE for any number of frequencies."""
+    verts = np.asarray(vertices_3d, dtype=np.float64)
+    tris_g = np.asarray(port_tris, dtype=np.int64)
+    n_pt = int(tris_g.shape[0])
+    if n_pt == 0:
+        raise ValueError("port_tris must be non-empty")
+
+    if tri_eps_diag is not None:
+        ed = np.asarray(tri_eps_diag, dtype=np.complex128)
+        eps_t = np.mean(ed, axis=1)
+        eps_z_t = ed[:, 2]
+    else:
+        eps_t = (
+            np.ones(n_pt, dtype=np.complex128)
+            if tri_eps_r is None
+            else np.asarray(tri_eps_r, dtype=np.complex128).ravel()
+        )
+        eps_z_t = eps_t
+
+    if tri_inv_mu_diag is not None:
+        imd = np.asarray(tri_inv_mu_diag, dtype=np.complex128)
+        imu_t = np.mean(imd, axis=1)
+        imu_z_t = imd[:, 2]
+    else:
+        imu_t = (
+            np.ones(n_pt, dtype=np.complex128)
+            if tri_inv_mu_r is None
+            else np.asarray(tri_inv_mu_r, dtype=np.complex128).ravel()
+        )
+        imu_z_t = imu_t
+
+    local_to_global, inv_map = np.unique(tris_g.ravel(), return_inverse=True)
+    local_tris = inv_map.reshape(tris_g.shape).astype(np.int64)
+    n_pv = int(local_to_global.size)
+    pts_3d = verts[local_to_global]
+    origin, u_hat, v_hat, n_hat = _build_port_frame(pts_3d)
+    rel = pts_3d - origin
+    uv = np.column_stack([rel @ u_hat, rel @ v_hat])
+
+    # Project diagonal 3D anisotropy onto port frame (transverse u/v mean vs axial n)
+    if tri_eps_diag is not None:
+        ed = np.asarray(tri_eps_diag, dtype=np.complex128)
+        u2, v2, n2 = u_hat**2, v_hat**2, n_hat**2
+        eps_t = 0.5 * (ed @ (u2 + v2))
+        eps_z_t = ed @ n2
+    if tri_inv_mu_diag is not None:
+        imd = np.asarray(tri_inv_mu_diag, dtype=np.complex128)
+        u2, v2, n2 = u_hat**2, v_hat**2, n_hat**2
+        imu_t = 0.5 * (imd @ (u2 + v2))
+        imu_z_t = imd @ n2
+
+    edge_map: dict[tuple[int, int], int] = {}
+    edge_global_pairs: list[tuple[int, int]] = []
+    edge_local_pairs: list[tuple[int, int]] = []
+    edge_tri_count: dict[tuple[int, int], int] = {}
+    tri_edge_ids = np.empty((n_pt, 3), dtype=np.int64)
+    tri_edge_signs = np.empty((n_pt, 3), dtype=np.float64)
+    tri_lookup: dict[tuple[int, int, int], int] = {}
+
+    for ti in range(n_pt):
+        gn = tris_g[ti]
+        ln = local_tris[ti]
+        sg = sorted((int(gn[0]), int(gn[1]), int(gn[2])))
+        tri_lookup[(sg[0], sg[1], sg[2])] = ti
+        for loc, (a, b) in enumerate(_LOCAL_TRI_EDGES):
+            ga, gb = int(gn[a]), int(gn[b])
+            la, lb = int(ln[a]), int(ln[b])
+            if ga < gb:
+                key, lpair, sgn = (ga, gb), (la, lb), 1.0
+            else:
+                key, lpair, sgn = (gb, ga), (lb, la), -1.0
+            eid = edge_map.get(key)
+            if eid is None:
+                eid = len(edge_map)
+                edge_map[key] = eid
+                edge_global_pairs.append(key)
+                edge_local_pairs.append(lpair)
+            tri_edge_ids[ti, loc] = eid
+            tri_edge_signs[ti, loc] = sgn
+            edge_tri_count[key] = edge_tri_count.get(key, 0) + 1
+
+    n_pe = len(edge_global_pairs)
+    n_vec = 2 * n_pe + 2 * n_pt
+    n_sca = n_pv + n_pe
+
+    tri_vec_dofs = np.empty((n_pt, 8), dtype=np.int64)
+    tri_vec_dofs[:, :3] = tri_edge_ids
+    tri_vec_dofs[:, 3:6] = n_pe + tri_edge_ids
+    tri_vec_dofs[:, 6] = 2 * n_pe + 2 * np.arange(n_pt, dtype=np.int64)
+    tri_vec_dofs[:, 7] = tri_vec_dofs[:, 6] + 1
+
+    tri_sca_dofs = np.empty((n_pt, 6), dtype=np.int64)
+    tri_sca_dofs[:, :3] = local_tris
+    tri_sca_dofs[:, 3:6] = n_pv + tri_edge_ids
+
+    pec_vec = np.zeros(n_vec, dtype=bool)
+    pec_sca = np.zeros(n_sca, dtype=bool)
+    pec_edge_flags = np.zeros(n_pe, dtype=bool)
+    n_pec_edges = 0
+    for eid, gpair in enumerate(edge_global_pairs):
+        is_bnd = edge_tri_count[gpair] == 1
+        in_set = pec_edge_set_global is not None and gpair in pec_edge_set_global
+        if in_set or (is_bnd and outer_rim_bc == "pec" and pec_edge_set_global is None):
+            pec_vec[eid] = True
+            pec_vec[n_pe + eid] = True
+            la, lb = edge_local_pairs[eid]
+            pec_sca[la] = True
+            pec_sca[lb] = True
+            pec_sca[n_pv + eid] = True
+            pec_edge_flags[eid] = True
+            n_pec_edges += 1
+    if pec_vertex_mask_global is not None:
+        pv_g = np.asarray(pec_vertex_mask_global, dtype=bool)
+        pec_sca[:n_pv] |= pv_g[local_to_global]
+
+    # Fused Rust rayon 2D p=2 port assembler (<= 1e-12 vs Python reference)
+    try:
+        from rfauto_helm import _helm_core
+
+        rs_fn = getattr(_helm_core, "assemble_port_2d_p2_rs", None)
+        if rs_fn is not None and n_pt >= 8:
+            et_c = np.ascontiguousarray(eps_t, dtype=np.complex128)
+            ez_c = np.ascontiguousarray(eps_z_t, dtype=np.complex128)
+            it_c = np.ascontiguousarray(imu_t, dtype=np.complex128)
+            iz_c = np.ascontiguousarray(imu_z_t, dtype=np.complex128)
+            res_rs = rs_fn(
+                np.ascontiguousarray(uv, dtype=np.float64),
+                np.ascontiguousarray(local_tris, dtype=np.int64),
+                np.ascontiguousarray(tri_vec_dofs, dtype=np.int64),
+                np.ascontiguousarray(tri_edge_signs, dtype=np.float64),
+                np.ascontiguousarray(tri_sca_dofs, dtype=np.int64),
+                int(n_vec),
+                int(n_sca),
+                np.ascontiguousarray(et_c.real),
+                np.ascontiguousarray(et_c.imag),
+                np.ascontiguousarray(ez_c.real),
+                np.ascontiguousarray(ez_c.imag),
+                np.ascontiguousarray(it_c.real),
+                np.ascontiguousarray(it_c.imag),
+                np.ascontiguousarray(iz_c.real),
+                np.ascontiguousarray(iz_c.imag),
+            )
+
+            def _mk_csr(pfx: str, nr: int, nc: int) -> sparse.csr_matrix:
+                return sparse.csr_matrix(
+                    (
+                        res_rs[f"{pfx}_re"] + 1j * res_rs[f"{pfx}_im"],
+                        res_rs[f"{pfx}_indices"],
+                        res_rs[f"{pfx}_indptr"],
+                    ),
+                    shape=(nr, nc),
+                    dtype=np.complex128,
+                )
+
+            free_v = np.flatnonzero(~pec_vec)
+            free_s = np.flatnonzero(~pec_sca)
+            if free_v.size == 0:
+                raise ValueError("All port DOFs are marked PEC; no propagating modes possible")
+            return _Port2DAssembly(
+                S_tt=_mk_csr("S_tt", n_vec, n_vec),
+                T_tt=_mk_csr("T_tt", n_vec, n_vec),
+                M_tt=_mk_csr("M_tt", n_vec, n_vec),
+                B_tz=_mk_csr("B_tz", n_vec, n_sca),
+                S_zz=_mk_csr("S_zz", n_sca, n_sca),
+                T_zz=_mk_csr("T_zz", n_sca, n_sca),
+                free_v=free_v,
+                free_s=free_s,
+                n_vec=n_vec,
+                n_sca=n_sca,
+                eps_t=eps_t,
+                imu_t=imu_t,
+                local_to_global=local_to_global,
+                uv=uv,
+                local_tris=local_tris,
+                tri_vec_dofs=tri_vec_dofs,
+                tri_edge_signs=tri_edge_signs,
+                tri_sca_dofs=tri_sca_dofs,
+                tri_lookup=tri_lookup,
+                origin=origin,
+                u_hat=u_hat,
+                v_hat=v_hat,
+                n_hat=n_hat,
+                n_pec_edges=n_pec_edges,
+                pec_edge_flags=pec_edge_flags,
+                edge_local_pairs=tuple(edge_local_pairs),
+                outer_rim_bc=outer_rim_bc,
+            )
+    except ValueError:
+        raise
+    except Exception:  # noqa: BLE001
+        pass
+
+    pts_q = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
+    wts_q = np.asarray(_DUNAVANT_7_WTS, dtype=np.float64)
+    n_q = int(wts_q.size)
+
+    stt_r, stt_c, stt_v = [], [], []
+    ttt_r, ttt_c, ttt_v = [], [], []
+    mtt_r, mtt_c, mtt_v = [], [], []
+    btz_r, btz_c, btz_v = [], [], []
+    szz_r, szz_c, szz_v = [], [], []
+    tzz_r, tzz_c, tzz_v = [], [], []
+
+    ii8, jj8 = np.meshgrid(np.arange(8), np.arange(8), indexing="ij")
+    i8, j8 = ii8.ravel(), jj8.ravel()
+    ii6, jj6 = np.meshgrid(np.arange(6), np.arange(6), indexing="ij")
+    i6, j6 = ii6.ravel(), jj6.ravel()
+    ii86, jj86 = np.meshgrid(np.arange(8), np.arange(6), indexing="ij")
+    i86, j86 = ii86.ravel(), jj86.ravel()
+
+    for ti in range(n_pt):
+        ln = local_tris[ti]
+        mat = np.ones((3, 3), dtype=np.float64)
+        mat[:, 1:] = uv[ln]
+        area = 0.5 * abs(float(np.linalg.det(mat)))
+        if area <= 1e-24:
+            continue
+        grad_l = np.linalg.inv(mat)[1:, :].T
+        eps_e = eps_t[ti]
+        eps_ze = eps_z_t[ti]
+        imu_e = imu_t[ti]
+        imu_ze = imu_z_t[ti]
+
+        phi = np.zeros((8, n_q, 2), dtype=np.float64)
+        curl_p = np.zeros((8, n_q), dtype=np.float64)
+        for loc, (a, b) in enumerate(_LOCAL_TRI_EDGES):
+            sgn = float(tri_edge_signs[ti, loc])
+            phi[loc] = sgn * (pts_q[:, a : a + 1] * grad_l[b] - pts_q[:, b : b + 1] * grad_l[a])
+            curl_p[loc] = 2.0 * sgn * float(_cross2d(grad_l[a], grad_l[b]))
+            i0, i1 = (a, b) if sgn > 0.0 else (b, a)
+            phi[3 + loc] = pts_q[:, i0 : i0 + 1] * grad_l[i1] + pts_q[:, i1 : i1 + 1] * grad_l[i0]
+
+        trip = sorted((0, 1, 2), key=lambda k: int(ln[k]))
+        i0, i1, i2 = trip[0], trip[1], trip[2]
+        l0, l1, l2 = pts_q[:, i0 : i0 + 1], pts_q[:, i1 : i1 + 1], pts_q[:, i2 : i2 + 1]
+        g0, g1, g2 = grad_l[i0], grad_l[i1], grad_l[i2]
+        t1 = l1 * g2 - l2 * g1
+        t2 = l2 * g0 - l0 * g2
+        phi[6] = l0 * t1
+        curl_p[6] = _cross2d(g0[np.newaxis, :], t1) + 2.0 * l0[:, 0] * float(_cross2d(g1, g2))
+        phi[7] = l1 * t2
+        curl_p[7] = _cross2d(g1[np.newaxis, :], t2) + 2.0 * l1[:, 0] * float(_cross2d(g2, g0))
+
+        psi = np.zeros((6, n_q), dtype=np.float64)
+        gpsi = np.zeros((6, n_q, 2), dtype=np.float64)
+        for k in range(3):
+            lk = pts_q[:, k]
+            psi[k] = lk * (2.0 * lk - 1.0)
+            gpsi[k] = (4.0 * lk - 1.0)[:, np.newaxis] * grad_l[k][np.newaxis, :]
+        for loc, (a, b) in enumerate(_LOCAL_TRI_EDGES):
+            psi[3 + loc] = 4.0 * pts_q[:, a] * pts_q[:, b]
+            gpsi[3 + loc] = 4.0 * (
+                pts_q[:, b : b + 1] * grad_l[a] + pts_q[:, a : a + 1] * grad_l[b]
+            )
+
+        wq = wts_q * area
+        s_loc = np.einsum("q,iq,jq->ij", wq, curl_p, curl_p, optimize=True)
+        m_loc = np.einsum("q,iqc,jqc->ij", wq, phi, phi, optimize=True)
+        btz_loc = np.einsum("q,iqc,kqc->ik", wq, phi, gpsi, optimize=True)
+        szz_loc = np.einsum("q,kqc,lqc->kl", wq, gpsi, gpsi, optimize=True)
+        tzz_loc = np.einsum("q,kq,lq->kl", wq, psi, psi, optimize=True)
+
+        vd = tri_vec_dofs[ti]
+        sd = tri_sca_dofs[ti]
+        stt_r.append(vd[i8])
+        stt_c.append(vd[j8])
+        stt_v.append((imu_ze * s_loc).ravel())
+        ttt_r.append(vd[i8])
+        ttt_c.append(vd[j8])
+        ttt_v.append((eps_e * m_loc).ravel())
+        mtt_r.append(vd[i8])
+        mtt_c.append(vd[j8])
+        mtt_v.append((imu_e * m_loc).ravel())
+        btz_r.append(vd[i86])
+        btz_c.append(sd[j86])
+        btz_v.append((imu_e * btz_loc).ravel())
+        szz_r.append(sd[i6])
+        szz_c.append(sd[j6])
+        szz_v.append((imu_e * szz_loc).ravel())
+        tzz_r.append(sd[i6])
+        tzz_c.append(sd[j6])
+        tzz_v.append((eps_ze * tzz_loc).ravel())
+
+    S_tt = sparse.csr_matrix(
+        (np.concatenate(stt_v), (np.concatenate(stt_r), np.concatenate(stt_c))),
+        shape=(n_vec, n_vec),
+        dtype=np.complex128,
+    )
+    T_tt = sparse.csr_matrix(
+        (np.concatenate(ttt_v), (np.concatenate(ttt_r), np.concatenate(ttt_c))),
+        shape=(n_vec, n_vec),
+        dtype=np.complex128,
+    )
+    M_tt = sparse.csr_matrix(
+        (np.concatenate(mtt_v), (np.concatenate(mtt_r), np.concatenate(mtt_c))),
+        shape=(n_vec, n_vec),
+        dtype=np.complex128,
+    )
+    B_tz = sparse.csr_matrix(
+        (np.concatenate(btz_v), (np.concatenate(btz_r), np.concatenate(btz_c))),
+        shape=(n_vec, n_sca),
+        dtype=np.complex128,
+    )
+    S_zz = sparse.csr_matrix(
+        (np.concatenate(szz_v), (np.concatenate(szz_r), np.concatenate(szz_c))),
+        shape=(n_sca, n_sca),
+        dtype=np.complex128,
+    )
+    T_zz = sparse.csr_matrix(
+        (np.concatenate(tzz_v), (np.concatenate(tzz_r), np.concatenate(tzz_c))),
+        shape=(n_sca, n_sca),
+        dtype=np.complex128,
+    )
+
+    free_v = np.flatnonzero(~pec_vec)
+    free_s = np.flatnonzero(~pec_sca)
+    if free_v.size == 0:
+        raise ValueError("All port DOFs are marked PEC; no propagating modes possible")
+
+    return _Port2DAssembly(
+        S_tt=S_tt,
+        T_tt=T_tt,
+        M_tt=M_tt,
+        B_tz=B_tz,
+        S_zz=S_zz,
+        T_zz=T_zz,
+        free_v=free_v,
+        free_s=free_s,
+        n_vec=n_vec,
+        n_sca=n_sca,
+        eps_t=eps_t,
+        imu_t=imu_t,
+        local_to_global=local_to_global,
+        uv=uv,
+        local_tris=local_tris,
+        tri_vec_dofs=tri_vec_dofs,
+        tri_edge_signs=tri_edge_signs,
+        tri_sca_dofs=tri_sca_dofs,
+        tri_lookup=tri_lookup,
+        origin=origin,
+        u_hat=u_hat,
+        v_hat=v_hat,
+        n_hat=n_hat,
+        n_pec_edges=n_pec_edges,
+        pec_edge_flags=pec_edge_flags,
+        edge_local_pairs=tuple(edge_local_pairs),
+        outer_rim_bc=outer_rim_bc,
+    )
+
+
+def port_cross_section_fingerprint(asm: _Port2DAssembly) -> tuple[object, ...]:
+    """Canonical geometric + material + conductor-layout fingerprint (zero collisions, P3)."""
+    uv_span = np.ptp(asm.uv, axis=0)
+    uv_min = np.min(asm.uv, axis=0)
+    # Hash quantized PEC edge midpoints relative to port origin (captures trace width & position!)
+    pec_mids = []
+    for eid, is_pec in enumerate(asm.pec_edge_flags):
+        if is_pec:
+            la, lb = asm.edge_local_pairs[eid]
+            mid = 0.5 * (asm.uv[la] + asm.uv[lb]) - uv_min
+            pec_mids.append((round(float(mid[0]), 8), round(float(mid[1]), 8)))
+    pec_mids.sort()
+    pec_hash = hashlib.blake2b(repr(pec_mids).encode("ascii"), digest_size=8).hexdigest()
+
+    # Quantized dielectric spatial moments (captures layer thicknesses & positions!)
+    cens = asm.uv[asm.local_tris].mean(axis=1) - uv_min
+    eps_items = []
+    for ti in range(asm.local_tris.shape[0]):
+        eps_items.append(
+            (
+                round(float(cens[ti, 0]), 7),
+                round(float(cens[ti, 1]), 7),
+                round(float(asm.eps_t[ti].real), 5),
+                round(float(asm.eps_t[ti].imag), 5),
+                round(float(asm.imu_t[ti].real), 5),
+            )
+        )
+    eps_items.sort()
+    mat_hash = hashlib.blake2b(repr(eps_items).encode("ascii"), digest_size=8).hexdigest()
+    return (
+        int(asm.local_to_global.size),
+        int(asm.local_tris.shape[0]),
+        int(asm.free_v.size),
+        int(asm.free_s.size),
+        int(asm.n_pec_edges),
+        round(float(uv_span[0]), 9),
+        round(float(uv_span[1]), 9),
+        asm.outer_rim_bc,
+        pec_hash,
+        mat_hash,
+    )
+
+
+def _filter_physical_modes(
+    evals: np.ndarray,
+    k0_sq: float,
+    eps_t: np.ndarray,
+    imu_t: np.ndarray | None = None,
+    *,
+    tol_above: float = 0.03,
+) -> np.ndarray:
+    """Return indices of physically bounded eigenvalues sorted by descending `Re(eps_eff)`."""
+    if imu_t is not None:
+        safe_imu = np.where(np.abs(imu_t) > 1e-18, imu_t, 1.0)
+        n_sq_t = eps_t / safe_imu
+    else:
+        n_sq_t = eps_t
+    eps_max_re = float(np.max(np.real(n_sq_t)))
+    im_cap = max(0.5, 5.0 * float(np.max(np.abs(np.imag(n_sq_t)))))
+    ee_all = -evals / max(k0_sq, 1e-30)
+    mask = (
+        np.isfinite(ee_all)
+        & (np.abs(evals) > 1e-8)
+        & (np.real(ee_all) <= eps_max_re + tol_above)
+        & (np.real(ee_all) >= -100.0)
+        & (np.abs(np.imag(ee_all)) <= im_cap)
+    )
+    cands = np.flatnonzero(mask)
+    if cands.size == 0:
+        return np.empty(0, dtype=np.int64)
+    return cands[np.argsort(-np.real(ee_all[cands]))]
+
+
+def _solve_port_at_freq(
+    asm: _Port2DAssembly,
+    freq_hz: float,
+    *,
+    n_modes: int = 1,
+    align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    use_fast_sparse: bool = True,
+    sigma_eps_hint: float | None = None,
+    v0_warm: np.ndarray | None = None,
+) -> tuple[list[tuple[PortMode2DFEM, np.ndarray]], np.ndarray | None]:
+    """Solve one frequency on a pre-assembled `_Port2DAssembly`."""
+    k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+    k0_sq = k0 * k0
+    free_v, free_s = asm.free_v, asm.free_s
+    n_fv, n_fs = int(free_v.size), int(free_s.size)
+
+    A_tt = (asm.S_tt - k0_sq * asm.T_tt)[free_v, :][:, free_v].tocsr()
+    B_tt = asm.M_tt[free_v, :][:, free_v].tocsr()
+    B_tz_f = (
+        asm.B_tz[free_v, :][:, free_s].tocsr()
+        if n_fs > 0
+        else sparse.csr_matrix((n_fv, 0), dtype=np.complex128)
+    )
+    B_zz_f = (
+        (asm.S_zz - k0_sq * asm.T_zz)[free_s, :][:, free_s].tocsr()
+        if n_fs > 0
+        else sparse.csr_matrix((0, 0), dtype=np.complex128)
+    )
+
+    eps_max_re = float(np.max(np.real(asm.eps_t)))
+    eps_min_re = float(np.min(np.real(asm.eps_t)))
+    mode_pairs: list[tuple[complex, np.ndarray, np.ndarray]] = []
+    next_warm: np.ndarray | None = None
+
+    if use_fast_sparse and n_fv > 120:
+        Z_fs = sparse.csr_matrix((n_fs, n_fs), dtype=np.complex128)
+        Z_vs = sparse.csr_matrix((n_fv, n_fs), dtype=np.complex128)
+        A_blk = sparse.bmat([[A_tt, Z_vs], [Z_vs.T, Z_fs]], format="csc")
+        B_blk = sparse.bmat([[B_tt, B_tz_f], [B_tz_f.T, B_zz_f]], format="csc")
+        n_blk = n_fv + n_fs
+        k_req = min(max(n_modes + 6, 8), max(n_blk - 2, 1))
+        sig_eps_list: list[float] = []
+        if sigma_eps_hint is not None:
+            sig_eps_list.append(float(sigma_eps_hint))
+        else:
+            sig_eps_list.append(0.55 * (eps_min_re + eps_max_re))
+        sig_eps_list.append(0.985 * eps_max_re)
+
+        collected: list[tuple[complex, np.ndarray, np.ndarray]] = []
+        for idx_s, sig_eps in enumerate(sig_eps_list):
+            sigma_lam = -(k0_sq * sig_eps)
+            v0 = v0_warm if (idx_s == 0 and v0_warm is not None and v0_warm.size == n_blk) else None
+            try:
+                evals, evecs = spla.eigs(A_blk, k=k_req, M=B_blk, sigma=sigma_lam, v0=v0, tol=1e-12)
+            except Exception:
+                continue
+            picked = _filter_physical_modes(evals, k0_sq, asm.eps_t, asm.imu_t, tol_above=0.03)
+            for idx_m in picked:
+                ev_vec = evecs[:, idx_m].astype(np.complex128)
+                lam = complex(evals[idx_m])
+                # Strict generalized eigenpair residual gate rejects ALL singular ARPACK ghosts!
+                bv = B_blk @ ev_vec
+                res_norm = float(np.linalg.norm(A_blk @ ev_vec - lam * bv))
+                denom = max(abs(lam) * float(np.linalg.norm(bv)), 1e-30)
+                if res_norm / denom > 1e-6:
+                    continue
+                et_cand = ev_vec[:n_fv]
+                et_norm = float(np.linalg.norm(et_cand))
+                et_ratio = et_norm / max(float(np.linalg.norm(ev_vec)), 1e-30)
+                if et_ratio < 1e-3:
+                    continue
+                # Preserve orthogonal degenerate modes (e.g. TE10/TE01 in square waveguide, P4)!
+                # Reject only near-collinear duplicate eigenvectors via mass-weighted overlap.
+                m_et_cand = B_tt @ et_cand
+                cand_m_norm = float(np.sqrt(max(abs(np.sum(np.conj(et_cand) * m_et_cand)), 1e-30)))
+                is_dup = False
+                for _, et_prev, _ in collected:
+                    ov = abs(np.sum(np.conj(et_prev) * m_et_cand))
+                    prev_m_norm = float(
+                        np.sqrt(max(abs(np.sum(np.conj(et_prev) * (B_tt @ et_prev))), 1e-30))
+                    )
+                    if ov / max(cand_m_norm * prev_m_norm, 1e-30) > 0.97:
+                        is_dup = True
+                        break
+                if is_dup:
+                    continue
+                collected.append((complex(-lam), et_cand, ev_vec[n_fv:]))
+                if next_warm is None:
+                    next_warm = ev_vec
+            if len(collected) >= n_modes:
+                break
+        if len(collected) >= n_modes:
+            collected.sort(key=lambda item: -item[0].real)
+            mode_pairs = collected[:n_modes]
+
+    if len(mode_pairs) < n_modes:
+        # Exact dense Schur-reduced fallback (guaranteed zero spurious lambda=0 scalar roots)
+        B_tt_d = B_tt.toarray()
+        if n_fs > 0:
+            B_tz_d = B_tz_f.toarray()
+            X_tmp = np.linalg.solve(B_zz_f.toarray(), B_tz_d.T)
+            B_red = B_tt_d - (B_tz_d @ X_tmp)
+        else:
+            X_tmp = np.zeros((0, n_fv), dtype=np.complex128)
+            B_red = B_tt_d
+        evals, evecs_t = linalg.eig(A_tt.toarray(), B_red, check_finite=False)
+        picked = _filter_physical_modes(evals, k0_sq, asm.eps_t, asm.imu_t, tol_above=0.05)
+        if picked.size == 0:
+            ee_all = -evals / max(k0_sq, 1e-30)
+            cands = np.flatnonzero(np.isfinite(ee_all) & (np.real(ee_all) <= eps_max_re + 0.2))
+            picked = cands[np.argsort(-np.real(ee_all[cands]))]
+        mode_pairs = []
+        for idx_m in picked[:n_modes]:
+            e_t_f = evecs_t[:, idx_m].astype(np.complex128)
+            e_z_f = -(X_tmp @ e_t_f) if n_fs > 0 else np.empty(0, dtype=np.complex128)
+            mode_pairs.append((complex(-evals[idx_m]), e_t_f, e_z_f))
+
+    results: list[tuple[PortMode2DFEM, np.ndarray]] = []
+    for beta_sq, e_t_f, e_z_f in mode_pairs:
+        beta = np.sqrt(beta_sq)
+        if beta.real < -1e-12 or (abs(beta.real) <= 1e-12 and beta.imag > 0.0):
+            beta = -beta
+
+        g_t_proj = B_tt @ e_t_f
+        if n_fs > 0:
+            g_t_proj = g_t_proj + B_tz_f @ e_z_f
+        norm_sq = bilin_dot(e_t_f, g_t_proj)
+        if abs(norm_sq) > 1e-30:
+            scale = np.sqrt(norm_sq)
+            e_t_f = e_t_f / scale
+            e_z_f = e_z_f / scale
+
+        e_t_full = np.zeros(asm.n_vec, dtype=np.complex128)
+        e_t_full[free_v] = e_t_f
+        e_z_full = np.zeros(asm.n_sca, dtype=np.complex128)
+        if n_fs > 0:
+            e_z_full[free_s] = e_z_f
+
+        mode = PortMode2DFEM(
+            freq_hz=float(freq_hz),
+            beta=complex(beta),
+            eps_eff=complex(beta_sq / max(k0_sq, 1e-30)),
+            u_hat=asm.u_hat.copy(),
+            v_hat=asm.v_hat.copy(),
+            n_hat=asm.n_hat.copy(),
+            origin=asm.origin.copy(),
+            local_verts_2d=asm.uv.copy(),
+            local_tris=asm.local_tris.copy(),
+            tri_vec_dofs=asm.tri_vec_dofs.copy(),
+            tri_edge_signs=asm.tri_edge_signs.copy(),
+            tri_sca_dofs=asm.tri_sca_dofs.copy(),
+            tri_inv_mu_r=asm.imu_t.copy(),
+            e_t_full=e_t_full,
+            e_z_full=e_z_full,
+            tri_lookup=asm.tri_lookup,
+        )
+
+        if align_dir is not None:
+            adir = np.asarray(align_dir, dtype=np.float64)
+            adir = adir / max(float(np.linalg.norm(adir)), 1e-30)
+            proj_sum = 0.0 + 0.0j
+            mag_sum = 0.0
+            best_e_mag = -1.0
+            best_e_vec = np.zeros(3, dtype=np.complex128)
+            bary_c = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
+            for ti in range(asm.local_tris.shape[0]):
+                et_c, _ = mode._eval_on_tri(ti, bary_c)
+                ev_t = et_c[0]
+                proj_sum += complex(ev_t @ adir)
+                em = float(np.linalg.norm(ev_t))
+                mag_sum += em
+                if em > best_e_mag:
+                    best_e_mag = em
+                    best_e_vec = ev_t
+            # If global integral cancels (coaxial / odd / TE20 mode, P4), align peak-energy tri
+            ref_proj = proj_sum
+            if abs(proj_sum) <= 1e-6 * max(mag_sum, 1e-30):
+                p_loc = complex(best_e_vec @ adir)
+                if abs(p_loc) > 1e-12 * max(best_e_mag, 1e-30):
+                    ref_proj = p_loc
+                else:
+                    # Canonical dominant-axis component sign
+                    dom_ax = int(np.argmax(np.abs(best_e_vec)))
+                    ref_proj = complex(best_e_vec[dom_ax])
+            if abs(ref_proj) > 1e-18:
+                if abs(ref_proj.real) >= abs(ref_proj.imag):
+                    if ref_proj.real < 0.0:
+                        mode.e_t_full = -mode.e_t_full
+                        mode.e_z_full = -mode.e_z_full
+                elif ref_proj.imag < 0.0:
+                    mode.e_t_full = -mode.e_t_full
+                    mode.e_z_full = -mode.e_z_full
+
+        results.append((mode, asm.local_to_global.copy()))
+    return results, next_warm
+
+
+def track_modes_by_mac(
+    asm: _Port2DAssembly,
+    ref_modes: list[tuple[PortMode2DFEM, np.ndarray]],
+    cand_modes: list[tuple[PortMode2DFEM, np.ndarray]],
+) -> list[tuple[PortMode2DFEM, np.ndarray]]:
+    """Reorder & phase-align `cand_modes` to match `ref_modes` via bilinear MAC (P3)."""
+    n_ref = len(ref_modes)
+    n_cand = len(cand_modes)
+    if n_ref == 0 or n_cand == 0:
+        return cand_modes
+    M_f = asm.M_tt[asm.free_v, :][:, asm.free_v]
+    r_vecs = [m.e_t_full[asm.free_v] for m, _ in ref_modes]
+    c_vecs = [m.e_t_full[asm.free_v] for m, _ in cand_modes]
+    r_norms = [max(abs(bilin_dot(rv, M_f @ rv)), 1e-30) for rv in r_vecs]
+    c_norms = [max(abs(bilin_dot(cv, M_f @ cv)), 1e-30) for cv in c_vecs]
+    mac = np.zeros((n_ref, n_cand), dtype=np.float64)
+    ov_mat = np.zeros((n_ref, n_cand), dtype=np.complex128)
+    for i in range(n_ref):
+        mrv = M_f @ r_vecs[i]
+        for j in range(n_cand):
+            ov = bilin_dot(c_vecs[j], mrv)
+            ov_mat[i, j] = ov
+            mac[i, j] = float((abs(ov) ** 2) / (r_norms[i] * c_norms[j]))
+
+    used: set[int] = set()
+    ordered: list[tuple[PortMode2DFEM, np.ndarray]] = []
+    for i in range(n_ref):
+        best_j = -1
+        best_val = -1.0
+        for j in range(n_cand):
+            if j not in used and mac[i, j] > best_val:
+                best_val = mac[i, j]
+                best_j = j
+        if best_j < 0:
+            break
+        used.add(best_j)
+        m_obj, l2g = cand_modes[best_j]
+        ov = ov_mat[i, best_j]
+        if abs(ov) > 1e-18 and (
+            (abs(ov.real) >= abs(ov.imag) and ov.real < 0.0)
+            or (abs(ov.real) < abs(ov.imag) and ov.imag < 0.0)
+        ):
+            m_obj.e_t_full = -m_obj.e_t_full
+            m_obj.e_z_full = -m_obj.e_z_full
+        ordered.append((m_obj, l2g))
+    for j in range(n_cand):
+        if j not in used:
+            ordered.append(cand_modes[j])
+    return ordered
+
+
+def _find_pec_conductor_islands(asm: _Port2DAssembly) -> list[set[int]]:
+    """Return connected components of PEC vertices inside the 2D port cross-section."""
+    adj: dict[int, set[int]] = {}
+    for eid, is_pec in enumerate(asm.pec_edge_flags):
+        if not is_pec:
+            continue
+        la, lb = asm.edge_local_pairs[eid]
+        adj.setdefault(la, set()).add(lb)
+        adj.setdefault(lb, set()).add(la)
+    visited: set[int] = set()
+    islands: list[set[int]] = []
+    for start in sorted(adj.keys()):
+        if start in visited:
+            continue
+        comp: set[int] = set()
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            if u in visited:
+                continue
+            visited.add(u)
+            comp.add(u)
+            for nb in adj.get(u, ()):
+                if nb not in visited:
+                    stack.append(nb)
+        islands.append(comp)
+    islands.sort(key=lambda c: len(c), reverse=True)
+    return islands
+
+
+def compute_port_modal_impedance(
+    asm: _Port2DAssembly,
+    mode: PortMode2DFEM,
+) -> PortImpedanceInfo:
+    """Extract modal `Z_pi`, `Z_pv`, `Z_vi` from a 2D `p=2` port eigenmode (P2 fix).
+
+    For multi-conductor transmission lines (microstrip, SISL, stripline, CPW, coax), the
+    largest PEC vertex island is treated as ground/shield and the smallest interior island as
+    the signal conductor. For hollow single-conductor waveguides (`n_islands <= 1`), returns
+    `z0_recommended_ohm=None` so Kurokawa renormalization is NOT mistakenly applied.
+    """
+    omega = 2.0 * np.pi * max(float(mode.freq_hz), 1.0)
+    pts_q = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
+    wts_q = np.asarray(_DUNAVANT_7_WTS, dtype=np.float64)
+    n_pt = int(asm.local_tris.shape[0])
+
+    # Total complex modal power: P = 0.5 * Re(int (E_t x H_t^*) . n_hat dS)
+    # Using H_t = (beta / (omega * mu0)) * (n_hat x g_t)
+    # => (E_t x H_t^*) . n = (beta^*/(w*mu0)) (E_t . g_t^*)
+    power_sum = 0.0 + 0.0j
+    for ti in range(n_pt):
+        ln = asm.local_tris[ti]
+        uv_t = asm.uv[ln]
+        mat = np.ones((3, 3), dtype=np.float64)
+        mat[:, 1:] = uv_t
+        area = 0.5 * abs(float(np.linalg.det(mat)))
+        if area <= 1e-24:
+            continue
+        et_3d, gt_3d = mode._eval_on_tri(ti, pts_q)
+        integrand = np.sum(et_3d * np.conj(gt_3d), axis=1)
+        power_sum += np.sum(wts_q * area * integrand)
+    p_complex = 0.5 * (np.conj(mode.beta) / (omega * MU0_H_PER_M)) * power_sum
+    power_w = float(max(abs(p_complex.real), 1e-30))
+
+    islands = _find_pec_conductor_islands(asm)
+    if len(islands) < 2:
+        return PortImpedanceInfo(
+            z_pi_ohm=None,
+            z_pv_ohm=None,
+            z_vi_ohm=None,
+            power_w=power_w,
+            current_a=None,
+            voltage_v=None,
+            n_conductor_islands=len(islands),
+            z0_recommended_ohm=None,
+        )
+
+    gnd_nodes = islands[0]
+    sig_nodes = islands[-1]
+
+    # Integrate current I = oint_{sig_contour} H_t . dl along triangles touching signal PEC edges
+    # Map each PEC edge on signal island to its adjacent triangle(s)
+    sig_edges: dict[tuple[int, int], list[int]] = {}
+    for ti in range(n_pt):
+        ln = asm.local_tris[ti]
+        for a, b in _LOCAL_TRI_EDGES:
+            u, v = int(ln[a]), int(ln[b])
+            if u in sig_nodes and v in sig_nodes:
+                key = (u, v) if u < v else (v, u)
+                sig_edges.setdefault(key, []).append(ti)
+
+    i_total = 0.0 + 0.0j
+    scale_h = mode.beta / (omega * MU0_H_PER_M)
+    for (u, v), t_list in sig_edges.items():
+        p_u = asm.uv[u]
+        p_v = asm.uv[v]
+        dl_2d = p_v - p_u
+        dl_3d = dl_2d[0] * mode.u_hat + dl_2d[1] * mode.v_hat
+        mid_uv = 0.5 * (p_u + p_v)
+        for ti in t_list:
+            ln = asm.local_tris[ti]
+            tri_uv = asm.uv[ln]
+            tri_cen = tri_uv.mean(axis=0)
+            out_dir_2d = tri_cen - mid_uv
+            # Orient tangent right-handed around n_hat pointing outward from conductor
+            tan_dir = np.array([-out_dir_2d[1], out_dir_2d[0]])
+            sgn = 1.0 if float(np.dot(dl_2d, tan_dir)) >= 0.0 else -1.0
+            bary_edge = np.array(
+                [[0.5 if int(ln[k]) in (u, v) else 0.0 for k in range(3)]], dtype=np.float64
+            )
+            _, gt_3d = mode._eval_on_tri(ti, bary_edge)
+            h_3d = scale_h * np.cross(mode.n_hat, gt_3d[0])
+            i_total += sgn * complex(h_3d @ dl_3d)
+
+    # Integrate voltage V = -int_{gnd -> sig} E_t . dl along closest pair of gnd/sig vertices
+    gnd_idx = np.array(sorted(gnd_nodes), dtype=np.int64)
+    sig_idx = np.array(sorted(sig_nodes), dtype=np.int64)
+    gnd_pts = asm.uv[gnd_idx]
+    sig_pts = asm.uv[sig_idx]
+    dists = np.linalg.norm(sig_pts[:, None, :] - gnd_pts[None, :, :], axis=2)
+    si_best, gi_best = np.unravel_index(int(np.argmin(dists)), dists.shape)
+    p0 = gnd_pts[gi_best]
+    p1 = sig_pts[si_best]
+
+    # Sample 32 points along segment p0 -> p1 and locate containing triangles via barycentric coords
+    n_seg = 32
+    ts = (np.arange(n_seg, dtype=np.float64) + 0.5) / n_seg
+    seg_pts = p0[None, :] + ts[:, None] * (p1 - p0)[None, :]
+    seg_dl_3d = ((p1 - p0) / n_seg)
+    seg_dl_3d = seg_dl_3d[0] * mode.u_hat + seg_dl_3d[1] * mode.v_hat
+    v_total = 0.0 + 0.0j
+    hit_count = 0
+    for q in range(n_seg):
+        pq = seg_pts[q]
+        for ti in range(n_pt):
+            tri_uv = asm.uv[asm.local_tris[ti]]
+            mat = np.ones((3, 3), dtype=np.float64)
+            mat[:, 1:] = tri_uv
+            det = float(np.linalg.det(mat))
+            if abs(det) <= 1e-24:
+                continue
+            bary = np.linalg.solve(mat.T, np.array([1.0, pq[0], pq[1]]))
+            if np.all(bary >= -1e-6):
+                et_3d, _ = mode._eval_on_tri(ti, bary[None, :])
+                v_total -= complex(et_3d[0] @ seg_dl_3d)
+                hit_count += 1
+                break
+
+    z_pi: complex | None = None
+    z_pv: complex | None = None
+    z_vi: complex | None = None
+    if abs(i_total) > 1e-18:
+        z_pi = complex((2.0 * power_w) / (abs(i_total) ** 2))
+    if hit_count >= n_seg // 2 and abs(v_total) > 1e-18:
+        z_pv = complex((abs(v_total) ** 2) / (2.0 * power_w))
+    if z_pi is not None and z_pv is not None:
+        z_vi = complex(np.sqrt(z_pi * z_pv))
+
+    z_rec: float | None = None
+    if z_pi is not None and 1.0 <= z_pi.real <= 1000.0:
+        z_rec = float(z_pi.real)
+    elif z_pv is not None and 1.0 <= z_pv.real <= 1000.0:
+        z_rec = float(z_pv.real)
+    return PortImpedanceInfo(
+        z_pi_ohm=z_pi,
+        z_pv_ohm=z_pv,
+        z_vi_ohm=z_vi,
+        power_w=power_w,
+        current_a=i_total if abs(i_total) > 1e-18 else None,
+        voltage_v=v_total if hit_count >= n_seg // 2 else None,
+        n_conductor_islands=len(islands),
+        z0_recommended_ohm=z_rec,
+    )
+
+
+def compute_port_beta_sq_dk0_sq(asm: _Port2DAssembly, mode: PortMode2DFEM) -> complex:
+    """Exact non-conjugate bilinear Hellmann-Feynman derivative `d(beta^2) / d(k0^2)`."""
+    e_t = mode.e_t_full[asm.free_v]
+    e_z = mode.e_z_full[asm.free_s]
+    T_tt = asm.T_tt[asm.free_v, :][:, asm.free_v]
+    M_tt = asm.M_tt[asm.free_v, :][:, asm.free_v]
+    num = bilin_dot(e_t, T_tt @ e_t)
+    den = bilin_dot(e_t, M_tt @ e_t)
+    if asm.free_s.size > 0:
+        B_tz = asm.B_tz[asm.free_v, :][:, asm.free_s]
+        T_zz = asm.T_zz[asm.free_s, :][:, asm.free_s]
+        num = num + (mode.beta**2) * bilin_dot(e_z, T_zz @ e_z)
+        den = den + bilin_dot(e_t, B_tz @ e_z)
+    if abs(den) <= 1e-30:
+        return complex(mode.eps_eff)
+    return complex(num / den)
+
+
+def solve_waveport_2d_fem_multi_freq(
+    vertices_3d: np.ndarray,
+    port_tris: np.ndarray,
+    freqs_hz: list[float] | np.ndarray,
+    *,
+    tri_eps_r: np.ndarray | None = None,
+    tri_inv_mu_r: np.ndarray | None = None,
+    pec_vertex_mask_global: np.ndarray | None = None,
+    pec_edge_set_global: set[tuple[int, int]] | None = None,
+    n_modes: int = 1,
+    align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    use_fast_sparse: bool = True,
+) -> tuple[_Port2DAssembly, list[list[tuple[PortMode2DFEM, np.ndarray]]]]:
+    """Assemble a 2D `p=2` port ONCE and solve across multiple frequencies with warm start."""
+    asm = _build_port_2d_assembly(
+        vertices_3d,
+        port_tris,
+        tri_eps_r=tri_eps_r,
+        tri_inv_mu_r=tri_inv_mu_r,
+        pec_vertex_mask_global=pec_vertex_mask_global,
+        pec_edge_set_global=pec_edge_set_global,
+    )
+    out: list[list[tuple[PortMode2DFEM, np.ndarray]]] = []
+    warm: np.ndarray | None = None
+    sig_hint: float | None = None
+    for f_hz in freqs_hz:
+        modes_f, warm = _solve_port_at_freq(
+            asm,
+            float(f_hz),
+            n_modes=n_modes,
+            align_dir=align_dir,
+            use_fast_sparse=use_fast_sparse,
+            sigma_eps_hint=sig_hint,
+            v0_warm=warm,
+        )
+        if modes_f:
+            sig_hint = float(np.real(modes_f[0][0].eps_eff))
+        out.append(modes_f)
+    return asm, out
+
+
+def solve_waveport_2d_fem(
+    vertices_3d: np.ndarray,
+    port_tris: np.ndarray,
+    freq_hz: float,
+    *,
+    tri_eps_r: np.ndarray | None = None,
+    tri_inv_mu_r: np.ndarray | None = None,
+    pec_vertex_mask_global: np.ndarray | None = None,
+    pec_edge_set_global: set[tuple[int, int]] | None = None,
+    n_modes: int = 1,
+    align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    use_fast_sparse: bool = True,
+    sigma_eps_hint: float | None = None,
+) -> list[tuple[PortMode2DFEM, np.ndarray]]:
+    """Solve exact `p=2` planar 2D `H(curl) x H^1` wave-port eigenproblem."""
+    asm = _build_port_2d_assembly(
+        vertices_3d,
+        port_tris,
+        tri_eps_r=tri_eps_r,
+        tri_inv_mu_r=tri_inv_mu_r,
+        pec_vertex_mask_global=pec_vertex_mask_global,
+        pec_edge_set_global=pec_edge_set_global,
+    )
+    modes, _ = _solve_port_at_freq(
+        asm,
+        float(freq_hz),
+        n_modes=n_modes,
+        align_dir=align_dir,
+        use_fast_sparse=use_fast_sparse,
+        sigma_eps_hint=sigma_eps_hint,
+    )
+    return modes
+
+
+def eval_port_mode_on_tet_face(
+    mode: PortMode2DFEM,
+    local_to_global: np.ndarray,
+    tet_face_global_nodes: np.ndarray,
+    bary_face: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate `(e_t, g_t)` at `(n_q, 3)` barycentric points on a global tet port triangle."""
+    g_nodes = [int(x) for x in tet_face_global_nodes]
+    sg = sorted(g_nodes)
+    lti = mode.tri_lookup[(sg[0], sg[1], sg[2])]
+    g2col = {gid: col for col, gid in enumerate(g_nodes)}
+    l_nodes = mode.local_tris[lti]
+    cols = [g2col[int(local_to_global[int(lv)])] for lv in l_nodes]
+    bary_local = bary_face[:, cols]
+    return mode._eval_on_tri(lti, bary_local)
+
+
+__all__ = [
+    "PortMode2DFEM",
+    "compute_port_beta_sq_dk0_sq",
+    "eval_port_mode_on_tet_face",
+    "port_cross_section_fingerprint",
+    "solve_waveport_2d_fem",
+    "solve_waveport_2d_fem_multi_freq",
+]

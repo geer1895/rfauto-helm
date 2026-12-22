@@ -1,0 +1,181 @@
+"""Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
+
+All 5 tools are direct-callable deterministic Python functions returning JSON-serializable
+dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
+package unless :func:`run_stdio_server` is invoked.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from rfauto_helm import __version__
+from rfauto_helm.io.neutral_contract import read_touchstone, write_touchstone
+from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
+from rfauto_helm.plugin import _probe_backends, rfauto_helm_solver
+from rfauto_helm.plugins_registry import PLUGIN_REGISTRY, ProblemDescriptor, recommend_plugins
+from rfauto_helm.signoff.rf_signoff import audit_sparam_physics
+
+
+def helm_info() -> dict[str, Any]:
+    """Return engine version, available compute backends, and plugin capabilities."""
+    caps = rfauto_helm_solver.capabilities()
+    return {
+        "name": "rfauto-helm",
+        "version": __version__,
+        "license": "Apache-2.0",
+        "standalone": True,
+        "uses_llm": False,
+        "backends": _probe_backends(),
+        "capabilities": caps,
+    }
+
+
+def helm_recommend_plugins(problem: Mapping[str, Any]) -> dict[str, Any]:
+    """Read-only plugin recommendation from a :class:`ProblemDescriptor` mapping."""
+    valid_fields = set(ProblemDescriptor.__dataclass_fields__.keys())
+    filtered = {k: v for k, v in problem.items() if k in valid_fields}
+    desc = ProblemDescriptor(**filtered)
+    rec = recommend_plugins(desc)
+    return {
+        "universal_defaults": list(rec.universal_defaults),
+        "recommended_specialized": list(rec.recommended_specialized),
+        "reasons": dict(rec.reasons),
+        "total_plugins": len(PLUGIN_REGISTRY),
+    }
+
+
+def helm_audit_snp(path: str) -> dict[str, Any]:
+    """Audit a Touchstone ``.sNp`` file for passivity, reciprocity, and Kramers-Kronig causality."""
+    sp = read_touchstone(path)
+    aud = audit_sparam_physics(sp.freqs_hz, sp.s_matrix)
+    return {
+        "path": str(path),
+        "ok": bool(aud.is_passive and aud.is_reciprocal),
+        "n_freqs": int(sp.freqs_hz.size),
+        "n_ports": int(sp.s_matrix.shape[1]),
+        "audit": aud.to_dict(),
+    }
+
+
+def helm_solve_case(
+    case: str,
+    f_start_hz: float,
+    f_stop_hz: float,
+    n_freqs: int = 21,
+    *,
+    compute_adjoint: bool = False,
+    out_touchstone: str | None = None,
+) -> dict[str, Any]:
+    """Run a deterministic built-in case sweep and return accounting & summary metrics."""
+    if n_freqs < 2:
+        raise ValueError("n_freqs must be >= 2")
+    if f_stop_hz <= f_start_hz:
+        raise ValueError("f_stop_hz must be > f_start_hz")
+    freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
+    rec = rfauto_helm_solver.solve(
+        {"case": str(case), "freqs_hz": freqs},
+        compute_adjoint=bool(compute_adjoint),
+    )
+    ts_written: str | None = None
+    if out_touchstone is not None:
+        ts_written = str(write_touchstone(out_touchstone, rec.s_params))
+
+    s_mat = rec.s_params.s_matrix
+    max_sv = float(np.max(np.linalg.svd(s_mat, compute_uv=False))) if s_mat.size > 0 else 0.0
+    out: dict[str, Any] = {
+        "ok": True,
+        "engine_version": __version__,
+        "case": str(case),
+        "n_freqs": int(freqs.size),
+        "n_ports": int(s_mat.shape[1]),
+        "passivity_max_sv": max_sv,
+        "touchstone_path": ts_written,
+        "convergence": {
+            "n_anchors": int(rec.convergence.get("n_anchors", 0)),
+            "anchor_ratio": float(rec.convergence.get("anchor_ratio", 0.0)),
+            "n_variational_skips": int(rec.convergence.get("n_variational_skips", 0)),
+            "max_rel_residual": float(rec.convergence.get("max_rel_residual", 0.0)),
+            "t_total_e2e_s": float(rec.convergence.get("t_total_e2e_s", 0.0)),
+            "backend_name": str(rec.convergence.get("backend_name", "")),
+            "adjoint": rec.convergence.get("adjoint"),
+            "accuracy_certificate": rec.convergence.get("accuracy_certificate"),
+        },
+        "warnings": list(rec.warnings),
+    }
+    if compute_adjoint and isinstance(rec.artifacts.get("gradients"), dict):
+        out["gradients"] = {k: float(v) for k, v in rec.artifacts["gradients"].items()}
+    return out
+
+
+def helm_export_rfpack(
+    out_zip: str,
+    case: str,
+    f_start_hz: float,
+    f_stop_hz: float,
+    n_freqs: int = 21,
+    *,
+    compute_adjoint: bool = False,
+) -> dict[str, Any]:
+    """Solve a built-in case and bundle results into a §10 ``.rfpack.zip`` archive."""
+    if n_freqs < 2:
+        raise ValueError("n_freqs must be >= 2")
+    if f_stop_hz <= f_start_hz:
+        raise ValueError("f_stop_hz must be > f_start_hz")
+    freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
+    rec = rfauto_helm_solver.solve(
+        {"case": str(case), "freqs_hz": freqs},
+        compute_adjoint=bool(compute_adjoint),
+    )
+    import tempfile
+
+    target_zip = Path(out_zip)
+    with tempfile.TemporaryDirectory() as td:
+        grad_path: Path | None = None
+        if compute_adjoint and isinstance(rec.artifacts.get("adjoint_dS_dp"), dict):
+            grad_path = export_gradients_json(rec, Path(td) / "gradients.json", case=str(case))
+        export_rfpack(target_zip, rec, gradients_path=grad_path)
+
+    return {
+        "ok": True,
+        "engine_version": __version__,
+        "case": str(case),
+        "rfpack_path": str(target_zip),
+        "has_gradients": bool(
+            compute_adjoint and isinstance(rec.artifacts.get("adjoint_dS_dp"), dict)
+        ),
+        "warnings": list(rec.warnings),
+    }
+
+
+def run_stdio_server() -> None:
+    """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
+    try:
+        from mcp.server.fastmcp import FastMCP
+    except ImportError as exc:
+        raise RuntimeError(
+            "Optional dependency 'mcp' is not installed. "
+            "Install with: pip install 'rfauto-helm[mcp] @ git+https://github.com/geer1895/rfauto-helm.git'"
+        ) from exc
+
+    server = FastMCP("rfauto-helm")
+    server.tool()(helm_info)
+    server.tool()(helm_recommend_plugins)
+    server.tool()(helm_audit_snp)
+    server.tool()(helm_solve_case)
+    server.tool()(helm_export_rfpack)
+    server.run(transport="stdio")
+
+
+__all__ = [
+    "helm_audit_snp",
+    "helm_export_rfpack",
+    "helm_info",
+    "helm_recommend_plugins",
+    "helm_solve_case",
+    "run_stdio_server",
+]

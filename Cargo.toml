@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/helm_core"]
+resolver = "2"

@@ -1,0 +1,181 @@
+[English](README.md) | [简体中文](README_zh.md)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/rfauto-ecosystem-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/rfauto-ecosystem-zh-light.svg" />
+    <img alt="RFAuto 射频自动化开源生态架构图" src="assets/rfauto-ecosystem-zh-light.svg" width="100%" />
+  </picture>
+</p>
+
+<h1 align="center">rfauto-helm</h1>
+
+<p align="center">
+  <img alt="Version: 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-EA580C?style=flat-square" />
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
+  <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
+  <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
+  <img alt="100% Standalone" src="https://img.shields.io/badge/100%25-Standalone-EA580C?style=flat-square" />
+</p>
+
+## 30 秒看懂：它是干什么的？
+
+可以把 **`rfauto-helm`** 理解成**高速、无商业许可证墙的开源频域电磁扫频引擎**：基于 Apache-2.0 净室实现的麦克斯韦/亥姆霍兹求解器（Python + Rust `PyO3`/`rayon`/`faer`），内置可移植运行时硬件探测与路由，自动适配 Intel、AMD、Apple Silicon、ARM64、NVIDIA CUDA 与 AMD ROCm 服务器。
+
+- 输入半仿射算子（或内置 6 类典型射频器件）与扫频频点表；
+- 自动路由最优后端（`cuDSS -> mkl_pardiso -> faer_sparse -> scipy`），仅在极少数均衡锚点执行矩阵分解并附带 Hermite 导数快照，其余频点经精确 $O(r^2)$ QR 无抵消非共轭 Roussopoulos 双绝对门控判定，难频点交由回收 `Block-GCRO-DR` 精修；
+- 输出原始物理 `SParamData` / `SolveReceipt`（严格保留 `#314` `measured_mask` 与 `v3.0` `AccuracyCertificate`）、标准 Touchstone `.sNp` 与 Zero-CDN `Loop Bench v3.1` 双主题 HTML 报告。
+
+> **无需安装全家桶。** 本仓库属于 **RFAuto** 开源生态，**100% 独立可用**：纯数学物理引擎，零 `rfauto` 依赖、零大模型依赖、零 GPL/AGPL 传染。
+
+### 本仓库在 RFAuto 家族中的位置
+
+| 仓库 / 包名 | 架构分层 | 一句话说清做什么 | 能否独立安装 |
+| :--- | :--- | :--- | :--- |
+| `rfauto` | 编排与智能体层 | 统筹 AI Agent、优化闭环与仿真器调度 | 可选宿主 |
+| `rfauto-kb`（`design-kb`） | 记忆与先验层 | 本地离线沉淀历史电路资产与热启动先验 | 可以（`MCP / JSON`） |
+| `rfauto-contract`（`rf-contract`） | 法典与验收层 | 算物理极限、做 `.sNp` 体检、验 YAML 契约 | 可以（零求解器、零大模型） |
+| **`rfauto-helm`** | **物理算力层** | **本仓库** — 开源频域麦克斯韦/亥姆霍兹电磁加速引擎 | **可以（零大模型、零 GPL）** |
+
+> **用 AI Coding Agent 操作本仓库？** 请先让 Agent 阅读仓库根目录的 [AGENTS.md](AGENTS.md)（以及 [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md)）以获取命令表、退出码和安全红线。
+
+---
+
+## 跨求解器 3D 精度与速度双账本基准（AMD Ryzen 7 7700，8C/16T CPU）
+
+为确保加速不以牺牲精度为代价，所有 3D 实测严格按两本独立账本披露：
+- **Layer A（同网格纯算法加速比）**：完全相同网格下对比 `rfauto-helm` 与直接 FP64 `mkl_pardiso`，汇报全频最坏扫频误差 $E_{\text{sweep}} = \max |S_{\text{fast}} - S_{\text{direct FP64}}|$。
+- **Layer B（进程外跨求解器对决）**：对比真机 **Ansys HFSS 2025 R1**、**COMSOL 6.3**、**openEMS 0.37.0 (FDTD)**、**NGSolve 6.2.2607** 及解析解，汇报最坏复数绝对误差 $\max |\Delta S|$、幅相偏差与端到端墙钟（明确拆分组装 + 扫频）。
+
+| 3D 算例（频点网格） | 参考 / 对比引擎 | 耗时（组装 + 扫频） | Layer-A 同网格 | 精度 vs 参考（`max\|dS\|` / 关键指标） | `E_sweep` (FP64) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 平行板 TEM（`1–10 GHz`, `51f`） | HFSS 2025 R1 / COMSOL 6.3 / NGSolve 6.2 | `38.70 s` / `17.18 s` / `93.58 s` | — | `2.66e-3` / `2.22e-7` / `1.56e-6` vs ABCD | — |
+| | **`rfauto-helm` `high_accuracy`（`2,896` DOFs）** | **`0.109 s`**（`0.035+0.074 s`, `3/51` 锚点） | **`9.5×`**（`dir=0.70 s`） | **`2.35e-4`**（`d\|S21\|=0.000 dB`, `dPh=0.01°`） | **`9.59e-14`** |
+| WR-90 氧化铝介质板（`8.2–12.4 GHz`, `101f`） | HFSS 2025 R1 / COMSOL 6.3（`42,925` 四面体） | `32.35 s` / `185.38 s` | — | `5.37e-3` / `2.56e-4` vs ABCD | — |
+| | **`rfauto-helm` `high_accuracy`（`25,336` DOFs）** | **`1.101 s`**（`0.240+0.860 s`, `3/101` 锚点） | **`18.6×`**（`dir=16.03 s`） | **`1.10e-3`**（`d\|S21\|=0.002 dB`, `dPh=0.04°`） | **`5.33e-10`** |
+| WR-90 感应膜片滤波器（`8.2–12.4 GHz`, `101f`） | HFSS 2025 R1 / COMSOL 6.3（`36,656` 四面体） | `75.09 s` / `136.70 s` | — | `f0=10.0058` / `10.0129 GHz`（`d\|S21\|=0.276 dB`） | — |
+| | **`rfauto-helm` `x-fine`（`42,722` DOFs, v2.3 双面折叠）** | **`1.678 s`**（`0.352+0.258+1.068 s`, `4` 子空间） | — | **`f0=10.0076 GHz`**（`+1.8 MHz`, `d\|S21\|=0.074 dB`, `dPh=0.81°`, **vs HFSS `44.8×`**） | `2.65e-13` *(`fine`)* |
+| 50 Ω RO4350B 微带 `mline`（`1–5 GHz`, `41f`） | HFSS 2025 R1 / openEMS 0.37（`L_eff=86.67 mm`） | `71.78 s` / `28.09 s` | — | `eps_eff=2.9163` / `2.9343`（HJ `2.8526`） | — |
+| | **`rfauto-helm` v2.3.0（`20,984` DOFs, 不折叠 / 双面折叠）** | **`1.743 s` / `3.587 s`**（`v2.0: 1.396 s`, **vs HFSS `41.2×`**） | **`6.6×`** | **`eps_eff=2.8786`**（vs HJ `+0.91%`, vs HFSS `-1.29%`） | **`4.80e-13`**（`fold=7.58e-13`） |
+| 35 µm SISL 悬置带线（`10–40 GHz`, `41f`） | HFSS 2025 R1（`MaxDeltaS=0.005`） | `45.95 s` | — | `eps_eff=1.6013`, `IL=0.0176..0.0815 dB` | — |
+| | **`rfauto-helm` v2.3.0（`25,522` DOFs, 不折叠 / 双面折叠）** | **`2.128 s` / `4.993 s`**（`v2.0: 1.986 s`, **vs HFSS `21.6×`**） | **`5.2×`** | **`eps_eff=1.5842`**（`-1.06%`）, **`dIL=0.0022 dB`** | **`6.23e-14`**（`fold=6.23e-14`） |
+| SISL 线 MKL 线程治理折叠（`10–40 GHz`, `61f`） | **`rfauto-helm` v3.0.0（`16,886` DOFs, 不折叠 / 双面折叠）** | **`0.817 s` → `0.521 s`**（`3` / `6` 锚点，**折叠提速 `1.57×`**） | — | 不折叠 vs 折叠 `max\|dS\|=3.36e-10` | *(一致)* |
+| 24×16 35 µm 实体铜像素 SISL BPF（`10–30 GHz`, `41f`） | **`rfauto-helm` v3.0.0（`67,662` DOFs, `5/41` 锚点）** | **`1.41 + 5.28 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.849 dB`（`max=1.702 dB`） | `passive=True`, `KK=0.999` |
+| | **`rfauto-helm` v3.0.0（`105,762` DOFs, `5/41` 锚点）** | **`16.11 + 9.91 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.815 dB`（`max=1.665 dB`） | `recip=5.66e-13`, `KK=0.999` |
+
+*其他 v1.2.0 专项实测亮点*：
+- **50 组 3D 像素化 SISL 重构扫频（`LocalPatchSchur3D`，`2,384` DOFs, `16` 像素, `21f`）**：预计算 `693.4 ms` + **50 组完整 21 频点全波扫频总计 `882.8 ms`（`17.66 ms/设计`）**，与单体 3D FEM 精确误差 **`2.563e-15`**。
+- **外部 `Gmsh` 闭环 AMR（WR-90 膜片滤波器）**：严格单调加密 `1,814 → 2,020 → 2,802 → 4,052` 四面体（`rel_eta: 0.216 → 0.169`，`max|dS vs HFSS|: 0.273 → 0.237`，每轮均仅 `3` 锚点）。
+- **3D `SubdomainSchur3D`（`9,932` DOFs, `gamma=1,693`）**：初始化精确误差 `2.941e-14`，单子域局部修改精确误差 `5.363e-15`。
+- *完整实验方法、COMSOL 单频点 `BoundaryModeAnalysis` 异常记录与端口极性说明均透明公开于 [docs/FIDELITY.md](docs/FIDELITY.md)。*
+
+## 本机算法级 CPU 实测基准（单颗 AMD Ryzen 7 7700，8C/16T，AVX-512，无 GPU）
+
+所有二进制均采用可移植编译（严禁 `target-cpu=native`），SIMD 核（`AVX-512` / `AVX2+FMA` / `NEON` / 标量）与稀疏后端在运行期自动探测并分发。
+
+| 基准算例 | 自由度 | 工作量 | SuperLU FP64 | `rfauto-helm` v1.0.0 | 加速比（vs SuperLU） | 最坏误差 $E_{\max}^{\text{dB}}$ / 相对误差 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 单次扫频（`mkl_pardiso`, H=1, 6/402 锚点） | 28,800 | 201 频点 | 113.56 s *(5 点)* | **193.65 ms** | **586.4×** | **-93.77 dB** *(5 点)* |
+| 单次扫频（`mkl_pardiso`, H=2, 6/402 锚点） | 28,800 | 201 频点 | 113.56 s *(5 点)* | **273.89 ms** | **414.6×** | **-221.90 dB** *(5 点)* |
+| 单次扫频（`faer_sparse` 纯 Rust, H=1） | 28,800 | 201 频点 | 113.56 s *(5 点)* | **295.90 ms** | **383.8×** | **-93.77 dB** *(5 点)* |
+| `ParametricSweepSession`（12 锚点, 19/25 零锚） | 28,800 | 25 × 201f | 2,839.0 s *(推算)* | **0.674 s** *(v1.1)* | **4,210×** | **-130.35 dB** *(3 点)* |
+| `BroadbandAPFEngine`（`exact` / `adaptive_aaa`） | 12,800 | 50 × 201f | 1,200.2 s *(推算)* | **1.68 s / 1.22 s** | **715× / 981×** | **exact / AAA** |
+| 15 轮 `L-BFGS-B`（`BroadbandOptimizerBridge`） | 8 优化量 | 9 迭代 | — | **3.16 ms** | 零额外求解 | 损失 `0.6604 -> 0.5519` |
+| 4 腔稀疏 Schur 级联（`2/4` 瓦片分解） | 4 × 1,200 | 单腔修改 | 7.92 ms *(整体)* | **6.04 ms / 2.66 ms** | **2.98×** *(修改)* | `9.87e-16` |
+| 3D `p=2` Nédélec 组装（162 四面体） | 1,314 | 单次组装 | 102.84 ms *(py)* | **1.37 ms** *(Rust)* | **75.3×** | `1.08e-15` |
+| 无矩阵 3D Helmholtz / 2.5D PML | 32,768 / 28,800 | 单次乘积 | — | **0.088 / 0.064 ms** | 零 CSR 内存 | `<= 1e-12` vs CSR |
+
+*注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。注：`NGSolve` 默认适配器走逐频 `umfpack` 且网格更密，对比已同时列明自由度与误差口径。
+
+## 通用默认开启 vs 专属按需插件架构（v1.0.0 — 共 33 项）
+
+对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`27` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
+
+| 分类 | 插件名称 | 默认状态 | 说明 |
+| :--- | :--- | :---: | :--- |
+| 通用 | `fast_sparse_waveport` | **开启** | 残差门控稀疏 Shift-Invert 2D `p=2` 波端口与截面去重（组装提速 `10×–14×`） |
+| 通用 | `multimode_bordered_waveport` | **开启** | 稀疏 bordered rank-1 多模波端口耦合（零稠密填充） |
+| 通用 | `p2_mirror_symmetry_folding` | **开启** | 带代数不变门控（`<= 1e-10`）的 3D `p=2` 1/2/3 面 PEC/PMC 折叠（自动跳过铁氧体与非对称网格） |
+| 通用 | `rust_p2_topology_axpby` | **开启** | 可移植 Rust `rayon` `p=2` 拓扑提取、CSR 切片与分实虚 SoA `axpby`（`<= 1e-13`） |
+| 通用 | `guarded_fp32_anchor_auto` | **开启** | `>= 40k` DOFs 自动启用 `complex64` 锚点 + FP64 IR（3 步未达标自动回退 `complex128`） |
+| 通用 | `p2_hierarchical_self_audit` | **开启** | 零额外求解的 `p=2` 分层高阶电能占比自检 |
+| 专属 | `goal_oriented_dwr_amr` | 关闭 | 主/伴随对偶加权残差（DWR）外部 `.pos` AMR 加密 |
+| 专属 | `implicit_krylov_schur_ddm` | 关闭 | 无稠密接口块的隐式 Krylov-Schur 区域分解 |
+| 专属 | `differentiable_pixel_topology` | 关闭 | SIMP + Heaviside 延拓与密度滤波（离散损失 `7.45 -> 0.29`） |
+| 专属 | `low_freq_stabilization` | 关闭 | 混合 `E-phi` 散度约束 FEM，稳定下探至 `1 kHz` |
+| 专属 | `passive_macromodel_tdr` | 关闭 | 标量/矩阵 Vector Fitting、哈密顿无源修正、SPICE `.subckt` 与 TDR/眼图 |
+| 专属 | `huray_conductor_loss` | 关闭 | Huray 雪球表面粗糙度与有限厚度 `coth` 导体阻抗 |
+| 专属 | `active_circuit_cosim` | 关闭 | Schur 内部端口、Bosma 噪声、单音 HB Load-Pull 与双音 HB IM3/OIP3（`8.5 ms`） |
+| 专属 | `radiation_ntff_3d` | 关闭 | 3D 惠更斯盒 NTFF 远场、方向性系数、轴比与相控阵有源扫描 `S` |
+| 专属 | `electro_thermal_ale_coupling` | 关闭 | 同网格 Rust `P1` 热传导 + `ALE-CBF` 零重网格温漂（`5.0 ms` / `4,320` 四面体） |
+| 专属 | `speculative_multifidelity` | 关闭 | 批量候选草算-精验推测筛选器（零未核验放行） |
+| 专属 | `layout_neutral_bridge` | 关闭 | 净室 JSON Layout IR + 纯标准库 GDSII / KiCad `.kicad_pcb` 导入器 |
+| 专属 | `adaptive_hp_local` | 关闭 | 协调混合 `p=1/p=2` 子空间切片（`25,522 -> 9,453` DOFs，`-63.0%` / `18.4 ms`） |
+| 专属 | `multiaxis_tensor_ale` | 关闭 | 多区域三轴坐标拉伸 ALE 与解析导数 `dA/ds`（`<= 1e-7` vs 有限差分） |
+| 专属 | `scalable_ams_preconditioner` | 关闭 | 对称乘性 Hiptmair-Xu AMS-lite 辅助空间 Maxwell 预条件器 |
+| 专属 | `floquet_dispersion_3d` | 关闭 | 3D Bloch 周期 `Gamma->X->M->Gamma` 色散与 EBG 带隙扫描（`8.7 ms` / 10 点） |
+| 专属 | `tolerance_yield` | 关闭 | 伴随驱动 1,000 次蒙特卡洛良率评估（`2.1 ms`）与最坏角点精确复核 |
+| 专属 | `gsm_brick_cache` | 关闭 | 磁盘复用多模 GSM 砖块缓存（`.npz`/`.json`）与 Redheffer 星积级联 |
+| 专属 | `static_condensed_p3_fem` | 关闭 | 带单元级内部气泡静态凝聚的分层 `p=3` Nédélec 四面体 |
+| 专属 | `curved_isoparametric_tet` | 关闭 | 面向曲面几何的 10 节点二阶等参四面体单元 |
+| 专属 | `subcell_anisotropic_smoothing` | 关闭 | 亚网格介质界面的各向异性算术/调和张量平滑 |
+| 专属 | `oras_robin_ddm_3d` | 关闭 | 重叠限制加性 Schwarz（ORAS）Robin 区域分解求解器 |
+| 专属 | `blr_interface_precond` | 关闭 | 面向 DDM 界面的分块低秩（BLR）SVD 压缩预条件 |
+| 专属 | `febi_radiation_truncation` | 关闭 | 自由空间 EFIE 格林函数边界积分辐射截断算子 |
+| 专属 | `epr_loss_analysis` | 关闭 | 能量参与比（EPR）与介质/表面损耗 `Q_d` 分解 |
+| 专属 | `nitsche_nonconforming_stitch` | 关闭 | 跨非协调网格的对称 Nitsche 弱切向连续耦合 |
+| 专属 | `nonlinear_dispersive_eigen` | 关闭 | Chebyshev 线性化 CORK 风格非线性色散/有损本征求解器 |
+| 专属 | `broadband_ephi_p2_gauge` | 关闭 | 二阶混合 `E-phi` 散度稳定 FEM，消除低频击穿 |
+
+*v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
+
+## v1.0.0 核心能力
+- **家族中性交换契约（`v1.0`）、外部网格/角点/去嵌 CLI 与可选 MCP**：新增 `solve-mesh`（外部标签化 Gmsh v4.1 `.msh` + `ports.json`）、`corners`（高斯角点与 `corner_manifest.json`）、`deembed`（逐端口相位去嵌 `S' = D S D`，零静默无源强制）、`solver/contract_mask.py`（`contract_mask.json`、频移不变 FSI 早杀与 `solver_hints.json` 建议锚点/插件）、`io/rfpack.py`（`gradients.json`、ParaView `.vtk` 与带 SHA-256/防穿越校验的 `.rfpack.zip`）、`report_html.py` 参数灵敏度排序 SVG、惰性零 LLM `mcp_server.py`（5 项工具 + `rfauto-helm mcp`）、`examples/public_arena_60s.py` 及四平台（含 Linux `manylinux_2_28`）GitHub Release 工作流（永不发 PyPI）。
+- **v3.0.1 家族 SPI 对齐、协作取消/进度回调与真实 3D 几何伴随**：在 `run_frequency_sweep` 贯通 `cancel_token`（`SweepCancelledError`）与 `progress_cb`；新增 `geometric_adjoint.py`（严格非共轭双线性、零 `.vdot(`），支持 `wr90_3d_fem`/`parallel_plate_3d` 精确 Laurent z-缩放 `dS/d(length_m)` 与解析 `dS/d(eps_r)`（对照中心有限差分相对误差 `10^-8`–`10^-10`）、`cavity_2p5d` `dS/d(iris_eps)`/`dS/d(a_m)` 及通用 `exact_operator_adjoint`；未实现算例诚实标注（不以 `dS/df` 冒充参数伴随）；修复极小 `n < k` 矩阵 `PradoveraMRI` 回退 QR；补全 201 行标准 Apache-2.0 `LICENSE` 与 PEP 639 元数据。
+- **v3.0.0 精度加固、协调 3D AMR、签核与集成契约**：落地 17 项精度缺陷修复（Petrov-Galerkin 对偶残差界、3D 预解极点扫描、Kurokawa 实/复阻抗重归一、常右端复对称 Affine-POD 波端口、EIM-CFS-PML、`DjordjevicSarkarMaterial`/`MultiPoleDebyeMaterial`/`CausalHurayConductor`、简并 `TE10/TE01` 追踪、`complex64` IR 自动升阶），净室 Bey (1995) 协调 3D Red-Green AMR（`amr_nvb.rs`）与 HFSS 风格 `MaxDeltaS` 闭环，7 点融合 Rust 2D 端口组装（`surface_asm.rs`），`mkl_local_threads` 线程治理，TRL/开短路/混合模/Kramers-Kronig 签核（`rf_signoff.py`），以及冻结 `AccuracyCertificate`（`schema_version: "3.0"`）与 CLI `audit-snp` / `benchmark --manifest`。
+- **通用标签化 3D FEM 与任意截面 2D 波端口**（`mesh_solver_3d.py`、`waveport_2d_fem.py`）：纯 Rust Gmsh v4.1 标签网格读取（`$PhysicalNames`、`$Entities`、自动正雅可比翻转）、对角复各向异性与 UPML Rust `p=2` 组装（`assembly_p2.rs`）、Silver-Müller `abc`、无源 Leontovich `sibc`、集总端口，以及与 3D 迹空间精确匹配的 `p=2` 2D `H(curl) × H^1` 波端口（稀疏 bordered rank-1 模态耦合，零稠密填充，无损 SISL 严格幺正 `1.000000`，含精确同质/3 点准 TEM 色散）。
+- **求解器侧误差估计、外部 AMR 协议与 3D 区域分解**：Rust `rayon` 并行 `H(curl)` 跳跃误差估计（`error_est.rs`）与波长分辨率守卫、中性 `.pos` 背景尺寸场导出（`amr_protocol.py`）、代数子域 Schur 分解 `SubdomainSchur3D`（`ddm_3d.py`）与 3D 像素化局部补丁 Schur 重构 `LocalPatchSchur3D`（`pixel_schur_3d.py`）。
+- **跨硬件自动路由**：`rfauto-helm info --json` 自动探测 CPU 厂商/核数/指令集（`AVX-512`/`AVX2+FMA`/`NEON`/标量）、NVIDIA CUDA、AMD ROCm、Intel MKL 与纯 Rust MIT `faer` 稀疏 LU 符号复用池，零 `target-cpu=native` 绑定。
+- **5 类通用物理算子**（`rfauto_helm.fem.operators`）：因果色散 `DjordjevicSarkar`/`Debye`/`Lorentz`/`Drude`（含解析一/二阶频导）、含 Hammerstad 粗糙度的 `LeontovichSIBC`、多模 2D 波端口去嵌与集总端口/RLC 负载、`FloquetPeriodicOperator`（斜入射自动切非互易伴随）及 `NTFF` 远场 / 复本征模 `Q_u` / 损耗密度。
+- **6 类射频基准器件**（`rfauto_helm.fem.devices`）：3D WR-90 腔（`p=1/p=2`）、梳状谐振腔滤波器（SIBC）、微带阶梯阻抗滤波器（Djordjevic-Sarkar）、4 端口差分封装过孔（混合模 `Sdd`/`Scd`）、3 端口磁化铁氧体环行器（无源非互易）与周期性 FSS 贴片阵列。
+- **3D 高阶单元、变形与无矩阵**：20 自由度分层 `p=2` Nédélec 四面体（精确 36 点 `4×3×3` Duffy-Gauss-Legendre 积分 + Rust 零原子加组装）、`ALE-CBF` 雅可比防翻转网格变形（严守铁律 8 规范拉回不变性 + 分段仿射几何会话）与无矩阵 2.5D PML / 3D Helmholtz 算子。
+- **底层与系统级加速**：运行期 SIMD 融合 CGS2、SymCSR 上三角 SpMM、无 GIL Rust `batch_roussopoulos_r2_qr_complex128`、动态 `libloading` `RustMklSymbolicPool`、Hermite 1/2 阶导数快照、MLA 潜基、`RadixOperatorTree`、谐振汇点 POD、零额外求解宽带梯度 + 自适应强迫容差 `L-BFGS-B` 桥、`GSMCascadeNetwork`（Redheffer 星积 + 瓦片实例化）、`PartitionedChainSolver`（稀疏 Schur）与 `PDSessionPool`（零拷贝 `SharedMemory`）。
+
+## 快速开始
+
+```bash
+# 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.0.0/rfauto_helm-1.0.0-cp311-abi3-win_amd64.whl
+# 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
+maturin develop --release
+
+# 1. 探测硬件/后端并运行内置自检
+rfauto-helm info --json
+rfauto-helm self-test --json
+
+# 2. 执行 101 频点高 Q 扫频并导出 .s2p、伴随梯度、rfpack 与 HTML 报告
+rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json
+
+# 3. 求解外部 Gmsh v4.1 网格、生成角点扫描或逐端口相位去嵌
+rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out mesh.s2p --json
+rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json
+rfauto-helm deembed out.s2p --delay-ps 12.5 --out out_deembed.s2p --json
+
+# 4. 运行 60 秒公开擂台基准或进程外基准沙盒
+python examples/public_arena_60s.py
+python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
+
+# 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0"
+```
+
+## 文档索引
+- [架构总览](docs/ARCHITECTURE.md)
+- [数学规范](docs/MATHEMATICAL_SPEC.md)
+- [物理保真度与已知局限](docs/FIDELITY.md)
+- [进程外基准沙盒规范](docs/BENCHMARKS_HARNESS_SPEC.md)
+- [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可证](THIRD_PARTY_LICENSES.md)
+
+## 更新日志
+
+更新日志：本次首次公开发布 `rfauto-helm v1.0.0`，包含净室 Apache-2.0 Python + Rust（`PyO3`/`rayon`/`faer`）频域麦克斯韦/亥姆霍兹电磁加速引擎、3D `p=2` Nédélec 有限元与 2D 模态波端口、协调 3D Red-Green AMR、精确非共轭伴随灵敏度、33 项插件（6 项通用默认开启 / 27 项专属按需开启）、零外部 CDN 双语 HTML 报告、中性 `.rfpack.zip` v1.0 便携交换与可选 MCP 服务；优化了四平台预编译 wheel 发布流程（Linux `manylinux_2_28` x86_64/ARM64、Windows、macOS）并避免 CI 双重编译 Rust；以及对于依赖策略实现了更改（仅从 GitHub Release / 源码安装，永久不发布 PyPI）。目前版本 v1.0.0。

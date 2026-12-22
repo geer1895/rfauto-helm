@@ -1,0 +1,46 @@
+---
+name: rfauto-helm
+description: Clean-room Apache-2.0 frequency-domain Maxwell/Helmholtz EM sweep acceleration engine (Python + Rust CPU default, portable Intel/AMD/ARM/Apple Silicon dispatch, optional MKL/Warp/cuDSS/ROCm). Use for fast high-Q sweeps, Touchstone .sNp export, APF local tuning reanalysis, 3D p=2 Nedelec / ALE-CBF morphing, GSM cascades, and reciprocal/non-reciprocal adjoint sensitivities.
+---
+
+# `rfauto-helm` Agent Skill (v1.0.0)
+
+Pure-mathematics frequency-domain EM engine in the RFAuto family (100% standalone, zero `import rfauto`, zero LLM runtime, zero GPL/AGPL). `6` universal optimizations (`fast_sparse_waveport`, `multimode_bordered_waveport`, `p2_mirror_symmetry_folding`, `rust_p2_topology_axpby`, `guarded_fp32_anchor_auto`, `p2_hierarchical_self_audit`) default ON; `27` specialized domain plugins (including conforming 3D AMR companions, `p=3` static condensation, curved isoparametric tets, subcell smoothing, ORAS/BLR DDM, FE-BI truncation, EPR loss, Nitsche coupling, CORK dispersive eigen, and order-2 mixed `E-phi`) default OFF (`rfauto-helm plugins --json`). Every `SolveReceipt` embeds an `AccuracyCertificate` (`schema_version: "3.0"`).
+
+## Commands
+
+| Task | Command |
+| :--- | :--- |
+| Probe hardware, ISA & backends | `rfauto-helm info --json` |
+| Run built-in math & physics self-test | `rfauto-helm self-test --json` |
+| Run 2.5D PML / 3D sweep + `.s2p` + adjoint + `.rfpack.zip` | `rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --manifest run.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip --json` |
+| Solve external tagged Gmsh v4.1 `.msh` | `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p --json` |
+| Generate Gaussian corners + `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
+| Deterministic per-port phase de-embedding | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
+| Optional zero-LLM stdio MCP server | `rfauto-helm mcp` |
+| Audit Touchstone `.sNp` physics | `rfauto-helm audit-snp out.s2p --json` |
+| Run WR-90 / Combline / Microstrip cases | `rfauto-helm benchmark --case {wr90_waveguide,combline_cavity,microstrip_filter} --n-freqs 51 --json` |
+| 60s public arena / out-of-process harness | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
+
+## Exit Codes
+- `0`: success / self-test PASS
+- `1`: self-test numerical or integrity FAIL
+- `2`: invalid CLI input
+
+## Minimal Python API
+```python
+import numpy as np
+from rfauto_helm.plugin import rfauto_helm_solver
+
+freqs_hz = np.linspace(8.2e9, 12.4e9, 101)
+receipt = rfauto_helm_solver.solve({"case": "cavity_2p5d", "freqs_hz": freqs_hz})
+print(receipt.s_params.s_matrix.shape, receipt.convergence["anchor_ratio"])
+```
+
+## Non-Negotiable Guardrails
+1. Never call `.vdot` in bilinear variational gates, adjoint sensitivities, or port mode projections — always use `rfauto_helm.solver.bilin.bilin_dot`.
+2. Never apply silent passivity enforcement or matrix symmetrization before exporting `.sNp`.
+3. Never import `rfauto`, `emerge`, `sparta_solver`, `corvid`, or introduce OpenMP in `crates/helm_core`.
+4. Never add `-C target-cpu=native` to Cargo/pyproject manifests (use runtime ISA dispatch).
+5. Always preserve `#314` `measured_mask` when exciting only a subset of ports (`excited_ports=[...]`).
+6. Run `cargo clippy --all-targets -- -D warnings`, `cargo test --workspace`, `ruff check python tests examples`, `mypy python`, and `pytest -v` after edits.

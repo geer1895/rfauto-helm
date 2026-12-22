@@ -1,0 +1,181 @@
+[English](README.md) | [简体中文](README_zh.md)
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/rfauto-ecosystem-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/rfauto-ecosystem-light.svg" />
+    <img alt="RFAuto Ecosystem Architecture" src="assets/rfauto-ecosystem-light.svg" width="100%" />
+  </picture>
+</p>
+
+<h1 align="center">rfauto-helm</h1>
+
+<p align="center">
+  <img alt="Version: 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-EA580C?style=flat-square" />
+  <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
+  <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
+  <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
+  <img alt="100% Standalone" src="https://img.shields.io/badge/100%25-Standalone-EA580C?style=flat-square" />
+</p>
+
+## What Is This in 30 Seconds?
+
+Think of **`rfauto-helm`** as **a fast, license-free frequency-domain EM sweep engine**: Apache-2.0 clean-room Maxwell/Helmholtz solver built in Python + Rust (`PyO3`/`rayon`/`faer`) with portable runtime hardware dispatch across Intel, AMD, Apple Silicon, ARM64, NVIDIA CUDA, and AMD ROCm hosts.
+
+- Give it a semi-affine operator (or one of the built-in RF devices) and a frequency grid.
+- It auto-routes to the best installed backend (`cuDSS -> mkl_pardiso -> faer_sparse -> scipy`), solves a tiny fraction of equilibrated anchors with Hermite derivative snapshots, certifies every remaining frequency via exact $O(r^2)$ QR-stabilized non-conjugate Roussopoulos Dual-Absolute gating, and iterates only where needed with recycled `Block-GCRO-DR`.
+- It outputs raw physical `SParamData` / `SolveReceipt` (with `#314` `measured_mask` and `v3.0` `AccuracyCertificate`), Touchstone `.sNp`, and a Zero-CDN Loop Bench v3.1 HTML report.
+
+> **No suite lock-in.** Part of the **RFAuto** open-source ecosystem — **100% standalone** pure-math engine with zero dependency on `rfauto`, zero LLM dependency, and zero GPL/AGPL copyleft terms.
+
+### Where `rfauto-helm` Fits in the RFAuto Family
+
+| Repository | Layer | What It Does | Standalone? |
+| :--- | :--- | :--- | :--- |
+| `rfauto` | Orchestration | Runs AI agents, optimization loops, and solver schedules | Optional host |
+| `rfauto-kb` (`design-kb`) | Memory | Stores reusable past RF designs and priors offline | Yes (`MCP / JSON`) |
+| `rfauto-contract` (`rf-contract`) | Verification | Checks physics limits, `.sNp` health, and spec rules | Yes (zero solver, zero LLM) |
+| **`rfauto-helm`** | **Compute** | **This Repo** — Fast open-source frequency-domain EM sweep engine | **Yes (zero LLM, zero GPL)** |
+
+> **Using an AI coding agent?** Point it to [AGENTS.md](AGENTS.md) (and [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md)) for commands, exit codes, and guardrails.
+
+---
+
+## Cross-Solver 3D Accuracy & Speed Benchmarks (Dual-Ledger, AMD Ryzen 7 7700, 8C/16T CPU)
+
+To verify that acceleration never compromises physical accuracy, every 3D case is reported on two separate ledgers:
+- **Layer A (Same-Mesh Algorithmic Speedup)**: `rfauto-helm` vs direct FP64 `mkl_pardiso` on the identical mesh, reporting worst-case sweep error $E_{\text{sweep}} = \max |S_{\text{fast}} - S_{\text{direct FP64}}|$.
+- **Layer B (Out-of-Process Cross-Solver Comparison)**: `rfauto-helm` vs live **Ansys HFSS 2025 R1**, **COMSOL 6.3**, **openEMS 0.37.0 (FDTD)**, **NGSolve 6.2.2607**, and analytical references, reporting worst-case complex error $\max |\Delta S|$, magnitude/phase drift, and total wall-clock (assembly + sweep).
+
+| 3D Case (Freq Grid) | Reference / Solver | Wall Time (Asm + Swp) | Layer-A Same-Mesh | Accuracy vs Ref (`max\|dS\|` / key metric) | `E_sweep` (FP64) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Parallel-plate TEM (`1–10 GHz`, `51f`) | HFSS 2025 R1 / COMSOL 6.3 / NGSolve 6.2 | `38.70 s` / `17.18 s` / `93.58 s` | — | `2.66e-3` / `2.22e-7` / `1.56e-6` vs ABCD | — |
+| | **`rfauto-helm` `high_accuracy` (`2,896` DOFs)** | **`0.109 s`** (`0.035+0.074 s`, `3/51` anc) | **`9.5×`** (`dir=0.70 s`) | **`2.35e-4`** (`d\|S21\|=0.000 dB`, `dPh=0.01°`) | **`9.59e-14`** |
+| WR-90 + alumina slab (`8.2–12.4 GHz`, `101f`) | HFSS 2025 R1 / COMSOL 6.3 (`42,925` tets) | `32.35 s` / `185.38 s` | — | `5.37e-3` / `2.56e-4` vs ABCD | — |
+| | **`rfauto-helm` `high_accuracy` (`25,336` DOFs)** | **`1.101 s`** (`0.240+0.860 s`, `3/101` anc) | **`18.6×`** (`dir=16.03 s`) | **`1.10e-3`** (`d\|S21\|=0.002 dB`, `dPh=0.04°`) | **`5.33e-10`** |
+| WR-90 iris cavity filter (`8.2–12.4 GHz`, `101f`) | HFSS 2025 R1 / COMSOL 6.3 (`36,656` tets) | `75.09 s` / `136.70 s` | — | `f0=10.0058` / `10.0129 GHz` (`d\|S21\|=0.276 dB`) | — |
+| | **`rfauto-helm` `x-fine` (`42,722` DOFs, v2.3 2-plane fold)** | **`1.678 s`** (`0.352+0.258+1.068 s`, `4` subs) | — | **`f0=10.0076 GHz`** (`+1.8 MHz`, `d\|S21\|=0.074 dB`, `dPh=0.81°`, **`44.8×` vs HFSS**) | `2.65e-13` *(fine)* |
+| 50 Ω RO4350B `mline` (`1–5 GHz`, `41f`) | HFSS 2025 R1 / openEMS 0.37 (`L_eff=86.67 mm`) | `71.78 s` / `28.09 s` | — | `eps_eff=2.9163` / `2.9343` (HJ `2.8526`) | — |
+| | **`rfauto-helm` v2.3.0 (`20,984` DOFs, unfold / 2-pl fold)** | **`1.743 s` / `3.587 s`** (`v2.0: 1.396 s`, **`41.2×` vs HFSS**) | **`6.6×`** | **`eps_eff=2.8786`** (`+0.91%` vs HJ, `-1.29%` vs HFSS) | **`4.80e-13`** (`fold=7.58e-13`) |
+| 35 µm SISL suspended line (`10–40 GHz`, `41f`) | HFSS 2025 R1 (`MaxDeltaS=0.005`) | `45.95 s` | — | `eps_eff=1.6013`, `IL=0.0176..0.0815 dB` | — |
+| | **`rfauto-helm` v2.3.0 (`25,522` DOFs, unfold / 2-pl fold)** | **`2.128 s` / `4.993 s`** (`v2.0: 1.986 s`, **`21.6×` vs HFSS**) | **`5.2×`** | **`eps_eff=1.5842`** (`-1.06%`), **`dIL=0.0022 dB`** | **`6.23e-14`** (`fold=6.23e-14`) |
+| SISL line MKL-guarded fold (`10–40 GHz`, `61f`) | **`rfauto-helm` v3.0.0 (`16,886` DOFs, unfold / 2-pl fold)** | **`0.817 s` → `0.521 s`** (`3` / `6` anc, **`1.57×` fold speedup**) | — | `max\|dS\|` unfold vs fold: **`3.36e-10`** | *(parity)* |
+| 24×16 35 µm solid-Cu SISL BPF (`10–30 GHz`, `41f`) | **`rfauto-helm` v3.0.0 (`67,662` DOFs, `5/41` anc)** | **`1.41 + 5.28 s`** (`846` Cu tets hollowed) | — | vs HFSS 8-pass PB `mean\|dS21\|=0.849 dB` (`max=1.702 dB`) | `passive=True`, `KK=0.999` |
+| | **`rfauto-helm` v3.0.0 (`105,762` DOFs, `5/41` anc)** | **`16.11 + 9.91 s`** (`846` Cu tets hollowed) | — | vs HFSS 8-pass PB `mean\|dS21\|=0.815 dB` (`max=1.665 dB`) | `recip=5.66e-13`, `KK=0.999` |
+
+*Highlights from additional v1.2.0 benchmarks*:
+- **50-pattern 3D pixelated SISL sweep (`LocalPatchSchur3D`, `2,384` DOFs, 16 pixels, `21f`)**: `693.4 ms` precompute + **`882.8 ms` for all 50 full-wave sweeps (`17.66 ms/design`)**, exact parity **`2.563e-15`** vs monolithic 3D FEM.
+- **Closed-loop external Gmsh AMR on WR-90 iris**: strictly monotonic growth `1,814 → 2,020 → 2,802 → 4,052` tets (`rel_eta: 0.216 → 0.169`, `max|dS vs HFSS|: 0.273 → 0.237`, `3` anchors per pass).
+- **3D `SubdomainSchur3D` (`9,932` DOFs, `gamma=1,693`)**: exact parity `2.941e-14` init / `5.363e-15` single-subdomain update.
+- *Full raw methodology, COMSOL single-frequency `bma` anomalies, and polarity notes are published openly in [docs/FIDELITY.md](docs/FIDELITY.md).*
+
+## Measured Algorithmic CPU Benchmarks (Single AMD Ryzen 7 7700, 8C/16T, AVX-512, No GPU)
+
+All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-512` / `AVX2+FMA` / `NEON` / scalar) and sparse backends are selected automatically at runtime.
+
+| Benchmark | DOFs | Work | SuperLU FP64 | `rfauto-helm` v1.0.0 | Speedup (vs SuperLU) | Worst Error $E_{\max}^{\text{dB}}$ / Rel |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single sweep (`mkl_pardiso`, H=1, 6/402 anc) | 28,800 | 201 freqs | 113.56 s *(5-pt)* | **193.65 ms** | **586.4×** | **-93.77 dB** *(5-pt)* |
+| Single sweep (`mkl_pardiso`, H=2, 6/402 anc) | 28,800 | 201 freqs | 113.56 s *(5-pt)* | **273.89 ms** | **414.6×** | **-221.90 dB** *(5-pt)* |
+| Single sweep (`faer_sparse` pure-Rust, H=1) | 28,800 | 201 freqs | 113.56 s *(5-pt)* | **295.90 ms** | **383.8×** | **-93.77 dB** *(5-pt)* |
+| `ParametricSweepSession` (12 anc, 19/25 zero) | 28,800 | 25 × 201f | 2,839.0 s *(est.)* | **0.674 s** *(v1.1)* | **4,210×** | **-130.35 dB** *(3-pt)* |
+| `BroadbandAPFEngine` (`exact` / `adaptive_aaa`) | 12,800 | 50 × 201f | 1,200.2 s *(est.)* | **1.68 s / 1.22 s** | **715× / 981×** | **exact / AAA** |
+| 15-iter `L-BFGS-B` (`BroadbandOptimizerBridge`) | 8 opt DOFs | 9 iters | — | **3.16 ms** | zero extra solve | loss `0.6604 -> 0.5519` |
+| 4-cavity sparse Schur chain (`2/4` tile facs) | 4 × 1,200 | 1 mut | 7.92 ms *(mono)* | **6.04 ms / 2.66 ms** | **2.98×** *(mut)* | `9.87e-16` |
+| 3D `p=2` Nédélec assembly (162 tets) | 1,314 | 1 asm | 102.84 ms *(py)* | **1.37 ms** *(Rust)* | **75.3×** | `1.08e-15` |
+| Matrix-Free 3D Helmholtz / 2.5D PML | 32,768 / 28,800 | 1 matvec | — | **0.088 / 0.064 ms** | zero CSR | `<= 1e-12` vs CSR |
+
+*Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`). Note `NGSolve` uses its default per-frequency `umfpack` adapter on a finer mesh, while `rfauto-helm` uses semi-affine `p=2` + Hermite + MKL symbolic pool.
+
+## Universal Default-ON vs Opt-In Specialized Plugins (v1.0.0 — 33 Total)
+
+Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `27` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)` or `rfauto-helm plugins --json`.
+
+| Category | Plugin | Default | Purpose |
+| :--- | :--- | :---: | :--- |
+| Universal | `fast_sparse_waveport` | **ON** | Residual-gated sparse shift-invert 2D `p=2` waveports + cross-section dedup (`14×` faster setup) |
+| Universal | `multimode_bordered_waveport` | **ON** | Sparse bordered rank-1 multi-mode waveport coupling (zero dense fill) |
+| Universal | `p2_mirror_symmetry_folding` | **ON** | Algebraically gated 1/2/3-plane PEC/PMC folding for 3D `p=2` FEM (`<= 1e-10`; auto-skips ferrites/asymmetric meshes) |
+| Universal | `rust_p2_topology_axpby` | **ON** | Portable Rust `rayon` `p=2` DOF extraction, CSR slicing & split-SoA `axpby` (`<= 1e-13` vs golden) |
+| Universal | `guarded_fp32_anchor_auto` | **ON** | Auto `complex64` anchor at `>= 40k` DOFs with automatic `complex128` fallback if 3 IR steps miss `outer_tol` |
+| Universal | `p2_hierarchical_self_audit` | **ON** | Zero-extra-solve order-2 hierarchical electric-energy ratio self-audit |
+| Specialized | `goal_oriented_dwr_amr` | OFF | Primal + adjoint Dual-Weighted Residual error weighting for external `.pos` AMR |
+| Specialized | `implicit_krylov_schur_ddm` | OFF | Matrix-free Krylov-Schur subdomain DDM avoiding dense `Gamma x Gamma` blocks |
+| Specialized | `differentiable_pixel_topology` | OFF | SIMP + Heaviside continuation & density filter (`loss_disc: 7.45 -> 0.29`) |
+| Specialized | `low_freq_stabilization` | OFF | Mixed `E-phi` divergence-constrained FEM stable down to `1 kHz` |
+| Specialized | `passive_macromodel_tdr` | OFF | Scalar/matrix Vector Fitting, Hamiltonian passivity check, SPICE `.subckt` & TDR/Eye |
+| Specialized | `huray_conductor_loss` | OFF | Huray snowball surface roughness + finite-thickness `coth` conductor impedance |
+| Specialized | `active_circuit_cosim` | OFF | Schur internal ports, Bosma noise, single-tone HB Load-Pull & two-tone HB IM3/OIP3 (`8.5 ms`) |
+| Specialized | `radiation_ntff_3d` | OFF | 3D Huygens-box NTFF far-field, directivity, axial ratio & array active scan `S` |
+| Specialized | `electro_thermal_ale_coupling` | OFF | Same-mesh Rust `P1` thermal solve + `ALE-CBF` expansion (`5.0 ms` / `4,320` tets) |
+| Specialized | `speculative_multifidelity` | OFF | Draft-and-verify batch candidate screening with zero unverified accepts |
+| Specialized | `layout_neutral_bridge` | OFF | Neutral JSON Layout IR + pure-stdlib GDSII / KiCad `.kicad_pcb` importers |
+| Specialized | `adaptive_hp_local` | OFF | Conformal hybrid `p=1/p=2` slicing (`25,522 -> 9,453` DOFs, `-63.0%` in `18.4 ms`) |
+| Specialized | `multiaxis_tensor_ale` | OFF | Multi-zone 3-axis coordinate-stretch ALE with exact analytic `dA/ds` (`<= 1e-7` vs FD) |
+| Specialized | `scalable_ams_preconditioner` | OFF | Symmetric multiplicative Hiptmair-Xu AMS-lite preconditioner for `H(curl)` GMRES |
+| Specialized | `floquet_dispersion_3d` | OFF | 3D Bloch-periodic `Gamma->X->M->Gamma` dispersion & EBG scanner (`8.7 ms` / 10 k-pts) |
+| Specialized | `tolerance_yield` | OFF | Adjoint 1,000-sample Monte Carlo yield (`2.1 ms`) with exact worst-corner check |
+| Specialized | `gsm_brick_cache` | OFF | Disk-backed multi-mode GSM brick cache (`.npz`/`.json`) + Redheffer star cascade |
+| Specialized | `static_condensed_p3_fem` | OFF | Hierarchical `p=3` Nédélec tet with element-level interior-bubble static condensation |
+| Specialized | `curved_isoparametric_tet` | OFF | 10-node quadratic isoparametric tetrahedral element for curved geometries |
+| Specialized | `subcell_anisotropic_smoothing` | OFF | Anisotropic arithmetic/harmonic tensor averaging across sub-cell interfaces |
+| Specialized | `oras_robin_ddm_3d` | OFF | Overlapping restricted additive Schwarz (ORAS) Robin DDM solver |
+| Specialized | `blr_interface_precond` | OFF | Block low-rank (BLR) SVD compression preconditioner for DDM interfaces |
+| Specialized | `febi_radiation_truncation` | OFF | Free-space EFIE Green's boundary integral radiation truncation operator |
+| Specialized | `epr_loss_analysis` | OFF | Energy participation ratio (EPR) and dielectric/surface `Q_d` breakdown |
+| Specialized | `nitsche_nonconforming_stitch` | OFF | Symmetric Nitsche weak tangential continuity across non-conforming grids |
+| Specialized | `nonlinear_dispersive_eigen` | OFF | Chebyshev-linearized CORK-style nonlinear dispersive/lossy eigensolver |
+| Specialized | `broadband_ephi_p2_gauge` | OFF | Order-2 mixed `E-phi` divergence-stabilized FEM eliminating low-freq breakdown |
+
+*Additional v2.3.0 plugin timings*: **Heaviside pixel continuation (`16 px`, `4/11` anc)**: `loss_cont=0.1318`, `loss_disc=0.2921` (vs `7.4458` without continuation); **Two-Tone HB (`max_order=3`)**: `8.47 ms` (`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`); **1,000-sample adjoint MC yield**: `2.10 ms`; **Floquet 3D (10 k-pts)**: `8.7 ms`; **Hybrid `p=1/p=2` (`63.0%` DOF cut)**: `18.4 ms`; **MultiAxisALE `dA/dsz`**: `113.5 ms`.
+
+## Key Capabilities in v1.0.0
+- **Neutral Family Interchange (`v1.0`), Mesh/Corner/De-embed CLIs & Optional MCP**: added `solve-mesh` (external tagged Gmsh v4.1 `.msh` + `ports.json`), `corners` (`corner_manifest.json`), `deembed` (phase de-embedding `S' = D S D`, zero silent passivity enforcement), `solver/contract_mask.py` (`contract_mask.json`, shift-invariant FSI early-kill, advisory `solver_hints.json`), `io/rfpack.py` (`gradients.json`, ParaView `.vtk`, SHA-256 verified `.rfpack.zip`), zero-CDN SVG Parameter Sensitivity Ranking in `report_html.py`, lazy zero-LLM `mcp_server.py` (`5` tools + `rfauto-helm mcp`), `examples/public_arena_60s.py`, and 4-OS GitHub Release workflow with `manylinux_2_28` (no PyPI).
+- **v3.0.1 Family SPI, Cooperative Cancel/Progress & Real 3D Geometric Adjoint**: wired `cancel_token` (`SweepCancelledError`) and `progress_cb` across `run_frequency_sweep`; added `geometric_adjoint.py` (strict non-conjugate bilinear, zero `.vdot(`) with exact `wr90_3d_fem`/`parallel_plate_3d` Laurent z-scaling `dS/d(length_m)` & analytic `dS/d(eps_r)` (`10^-8`–`10^-10` vs centered FD), `cavity_2p5d` `dS/d(iris_eps)` & `dS/d(a_m)`, and general `exact_operator_adjoint`; honest unsupported-case metadata (never faking `dS/df` as parameter adjoint); tiny `n < k` `PradoveraMRI` reduced-QR guard; full 201-line Apache-2.0 `LICENSE` & PEP 639 metadata.
+- **v3.0.0 Accuracy, Conforming AMR, Signoff & Integration**: 17 accuracy fixes (Petrov-Galerkin dual-residual bound, 3D resolvent pole scan, Kurokawa real/complex renormalization, constant-RHS complex-symmetric Affine-POD waveports, EIM-CFS-PML, `DjordjevicSarkarMaterial`/`MultiPoleDebyeMaterial`/`CausalHurayConductor`, degenerate `TE10/TE01` tracking, guarded `complex64` IR auto-promotion), clean-room Bey (1995) conforming 3D Red-Green AMR (`amr_nvb.rs`) + HFSS-style `MaxDeltaS` loop, fused 7-pt Rust 2D port assembly (`surface_asm.rs`), `mkl_local_threads` governance, TRL/Open-Short/mixed-mode/Kramers-Kronig signoff (`rf_signoff.py`), and frozen `AccuracyCertificate` (`schema_version: "3.0"`) with CLI `audit-snp` and `benchmark --manifest`.
+- **Universal Tagged-Mesh 3D FEM & 2D Waveports** (`mesh_solver_3d.py`, `waveport_2d_fem.py`): pure-Rust Gmsh v4.1 reader (`$PhysicalNames`, `$Entities`, auto positive Jacobian), complex diagonal anisotropic / UPML Rust `p=2` assembly (`assembly_p2.rs`), Silver-Müller `abc`, passive Leontovich `sibc`, lumped ports, and exact matching `p=2` 2D `H(curl) × H^1` waveports with sparse bordered rank-1 modal coupling (zero dense fill, unitary `1.000000` on lossless SISL) and exact homogeneous/3-point quasi-TEM dispersion.
+- **Solver-Side Error Estimator, External AMR & 3D Decomposition**: Rust `rayon`-parallel `H(curl)` jump estimator (`error_est.rs`) with wavelength guardrail and neutral `.pos` export (`amr_protocol.py`), `SubdomainSchur3D` (`ddm_3d.py`) for exact algebraic domain decomposition, and `LocalPatchSchur3D` (`pixel_schur_3d.py`) for sub-20 ms 3D binary pixel reconfiguration.
+- **Portable Hardware Auto-Router**: `rfauto-helm info --json` detects CPU vendor/cores/ISA (`AVX-512`/`AVX2+FMA`/`NEON`/scalar), NVIDIA CUDA, AMD ROCm, Intel MKL, and pure-Rust MIT `faer` sparse LU with zero `target-cpu=native` lock-in.
+- **5 Universal EM Operators** (`rfauto_helm.fem.operators`): causal `DjordjevicSarkar`/`Debye`/`Lorentz`/`Drude` dispersion (exact analytic 1st/2nd derivatives), `LeontovichSIBC` with Hammerstad roughness, multi-mode 2D waveport de-embedding + lumped RLC ports/loads, `FloquetPeriodicOperator` (automatic oblique non-reciprocal switch), and `NTFF` far-field / complex eigenmode `Q_u` / power-loss density.
+- **6 Built-in RF Device Testbeds** (`rfauto_helm.fem.devices`): 3D WR-90 cavity (`p=1/p=2`), combline cavity filter (SIBC), microstrip filter (Djordjevic-Sarkar), 4-port differential package via (mixed-mode `Sdd`/`Scd`), 3-port magnetized ferrite circulator (passive non-reciprocal), and periodic FSS patch array.
+- **3D Higher-Order & Geometric Reuse**: 20-DOF hierarchical `p=2` Nédélec (exact 36-point Duffy-Gauss-Legendre `4×3×3` quadrature, zero-atomic Rust Gather-by-DOF), `ALE-CBF` Jacobian-barrier mesh morphing with Iron Rule 8 canonical pullback invariance and piecewise-affine geometric sessions, and matrix-free 2.5D PML / 3D Helmholtz stencils.
+- **Metal, LLM-Inspired & Scale Infra**: runtime SIMD fused CGS2, SymCSR upper-only SpMM, GIL-free Rust `batch_roussopoulos_r2_qr_complex128`, dynamic `libloading` `RustMklSymbolicPool`, Hermite order-1/2 snapshots, MLA latent basis, `RadixOperatorTree`, Resonance-Sink POD, zero-solve broadband gradients + adaptive-forcing `L-BFGS-B` bridge, `GSMCascadeNetwork` (Redheffer star + Tile Instancing), `PartitionedChainSolver` (sparse Schur), and `PDSessionPool` (zero-copy `SharedMemory`).
+
+## Quickstart
+
+```bash
+# 0. Install from GitHub Release wheel or source (not published to PyPI)
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.0.0/rfauto_helm-1.0.0-cp311-abi3-win_amd64.whl
+# Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
+maturin develop --release
+
+# 1. Check detected hardware/backends and run built-in self-test
+rfauto-helm info --json
+rfauto-helm self-test --json
+
+# 2. Run a 101-frequency high-Q sweep with .s2p, adjoint gradients, rfpack & HTML report
+rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json
+
+# 3. Solve an external Gmsh v4.1 mesh, generate corners, or phase de-embed
+rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out mesh.s2p --json
+rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json
+rfauto-helm deembed out.s2p --delay-ps 12.5 --out out_deembed.s2p --json
+
+# 4. Run 60s public arena benchmark or out-of-process benchmark harness
+python examples/public_arena_60s.py
+python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
+
+# Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0"
+```
+
+## Documentation
+- [Architecture Overview](docs/ARCHITECTURE.md)
+- [Mathematical Specification](docs/MATHEMATICAL_SPEC.md)
+- [Fidelity & Honest Limitations](docs/FIDELITY.md)
+- [Out-of-Process Benchmark Harness Spec](docs/BENCHMARKS_HARNESS_SPEC.md)
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Third-Party Licenses](THIRD_PARTY_LICENSES.md)
+
+## Release Notes
+
+Release Notes: Initial public release of `rfauto-helm` (`v1.0.0`) — clean-room Apache-2.0 Python + Rust (`PyO3`/`rayon`/`faer`) frequency-domain Maxwell/Helmholtz EM sweep engine with 3D `p=2` Nédélec FEM, 2D modal waveports, conforming Red-Green AMR, exact non-conjugate adjoint sensitivities, 33 plugins (6 universal default-ON / 27 specialized default-OFF), zero-CDN bilingual HTML reports, neutral `.rfpack.zip` v1.0 interchange, optional MCP server, and portable 4-OS GitHub Release wheels (`manylinux_2_28` / Windows / macOS, zero PyPI uploads). Current version: `v1.0.0`.

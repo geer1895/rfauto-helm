@@ -1,0 +1,123 @@
+"""Opt-in conformal hybrid `p=1 / p=2` H(curl) subsystem builder.
+
+Because `rfauto-helm`'s 20-DOF `p=2` Nedelec space is strictly hierarchical (`DOFs 0..6` are the
+exact order-1 Whitney edge modes, `6..12` are order-2 gradient edges, and `12..20` are order-2
+face modes), dropping higher-order DOFs outside `upgrade_tets` preserves exact tangential
+continuity across `p=1` / `p=2` element interfaces with zero hanging nodes!
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import sparse
+
+from rfauto_helm.fem.mesh_solver_3d import General3DPortSystem, _slice_csr_fast
+
+
+@dataclass(slots=True)
+class HybridSubsystem:
+    """Sliced conformal `p=1 / p=2` subsystem mapped into a `General3DPortSystem`."""
+
+    keep_aug_dofs: np.ndarray
+    keep_field_free_dofs: np.ndarray
+    n_order1_kept: int
+    n_order2_kept: int
+    n_full_dofs: int
+    components: tuple[sparse.csr_matrix, ...]
+    B: np.ndarray
+    system: General3DPortSystem
+
+
+def build_hybrid_p1_p2_subsystem(
+    sys_p2: General3DPortSystem,
+    upgrade_tets: np.ndarray,
+    *,
+    keep_port_p2: bool = True,
+) -> HybridSubsystem:
+    """Slice a conformal `p=1 / p=2` H(curl) subspace from a full `p=2` `General3DPortSystem`.
+
+    - Retains ALL order-1 Whitney edge DOFs (`global_id < n_edges`) everywhere.
+    - Retains ALL order-2 gradient-edge and face DOFs belonging to `upgrade_tets`.
+    - Optionally retains order-2 DOFs touching nonzero port columns (`keep_port_p2=True`).
+    - Retains all trailing bordered waveport scalar DOFs.
+    """
+    n_edges = int(np.max(sys_p2.elem_dofs[:, :6]) + 1) if sys_p2.elem_dofs.size > 0 else 0
+    upg = np.asarray(upgrade_tets, dtype=np.int64).ravel()
+    upg = upg[(upg >= 0) & (upg < sys_p2.n_tets)]
+
+    keep_global = np.zeros(sys_p2.n_total_dofs, dtype=bool)
+    keep_global[:n_edges] = True
+    if upg.size > 0:
+        hi_dofs = sys_p2.elem_dofs[upg, 6:].ravel()
+        hi_dofs = hi_dofs[(hi_dofs >= 0) & (hi_dofs < sys_p2.n_total_dofs)]
+        keep_global[hi_dofs] = True
+
+    n_field = sys_p2.n_field_free_dofs
+    field_keep_mask = keep_global[sys_p2.free_dofs]
+    if keep_port_p2 and sys_p2.n_ports > 0:
+        b_field = sys_p2.B[:n_field, :]
+        port_touch = np.any(np.abs(b_field) > 0.0, axis=1)
+        field_keep_mask = field_keep_mask | port_touch
+
+    keep_field_free = np.flatnonzero(field_keep_mask).astype(np.int64)
+    port_aux = np.arange(n_field, sys_p2.n_free_dofs, dtype=np.int64)
+    keep_aug = np.concatenate([keep_field_free, port_aux])
+
+    # Count order-1 vs order-2 retained field DOFs
+    kept_gids = sys_p2.free_dofs[keep_field_free]
+    n_o1 = int(np.sum(kept_gids < n_edges))
+    n_o2 = int(kept_gids.size - n_o1)
+
+    K_h = _slice_csr_fast(sys_p2.K, keep_aug)
+    M_h = _slice_csr_fast(sys_p2.M, keep_aug)
+    Mp_h = _slice_csr_fast(sys_p2.M_ports, keep_aug)
+    Ma_h = _slice_csr_fast(sys_p2.M_abc, keep_aug) if sys_p2.M_abc is not None else None
+    Ms_h = _slice_csr_fast(sys_p2.M_sibc, keep_aug) if sys_p2.M_sibc is not None else None
+    P_h = tuple(_slice_csr_fast(pg, keep_aug) for pg in sys_p2.P_groups)
+    B_h = np.ascontiguousarray(sys_p2.B[keep_aug, :], dtype=np.complex128)
+
+    hyb_sys = General3DPortSystem(
+        name=f"{sys_p2.name}_hybrid_hp",
+        order=2,
+        n_total_dofs=sys_p2.n_total_dofs,
+        n_free_dofs=int(keep_aug.size),
+        n_tets=sys_p2.n_tets,
+        n_ports=sys_p2.n_ports,
+        K=K_h,
+        M=M_h,
+        M_ports=Mp_h,
+        M_abc=Ma_h,
+        M_sibc=Ms_h,
+        B=B_h,
+        port_eps_eff=sys_p2.port_eps_eff.copy(),
+        port_betas_ref=sys_p2.port_betas_ref.copy(),
+        port_mode_freq_hz=sys_p2.port_mode_freq_hz,
+        port_z_refs=sys_p2.port_z_refs.copy(),
+        free_dofs=sys_p2.free_dofs[keep_field_free],
+        vertices=sys_p2.vertices,
+        tets=sys_p2.tets,
+        elem_dofs=sys_p2.elem_dofs,
+        elem_signs=sys_p2.elem_signs,
+        eps_diag=sys_p2.eps_diag,
+        inv_mu_diag=sys_p2.inv_mu_diag,
+        sibc_sigma=sys_p2.sibc_sigma,
+        n_field_free_dofs=int(keep_field_free.size),
+        port_dispersion=list(sys_p2.port_dispersion),
+        port_group_indices=list(sys_p2.port_group_indices),
+        P_groups=P_h,
+    )
+    return HybridSubsystem(
+        keep_aug_dofs=keep_aug,
+        keep_field_free_dofs=keep_field_free,
+        n_order1_kept=n_o1,
+        n_order2_kept=n_o2,
+        n_full_dofs=sys_p2.n_free_dofs,
+        components=hyb_sys.semi_affine_components,
+        B=B_h,
+        system=hyb_sys,
+    )
+
+
+__all__ = ["HybridSubsystem", "build_hybrid_p1_p2_subsystem"]

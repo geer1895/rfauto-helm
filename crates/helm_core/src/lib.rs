@@ -1,0 +1,106 @@
+//! Clean-room Rust core for `rfauto-helm`.
+//!
+//! Strictly avoids C/C++ OpenMP runtimes (uses `rayon`) to eliminate Windows
+//! `libiomp5md.dll` conflicts and maintains 100% Apache-2.0 licensing.
+
+pub mod ale_cbf;
+pub mod amr_nvb;
+pub mod assembly_cpu;
+pub mod assembly_p2;
+pub mod batch_r2;
+pub mod coloring;
+pub mod error_est;
+pub mod hilbert;
+pub mod matrix_free;
+pub mod mesh_io;
+pub mod mkl_bridge;
+pub mod roofline_fsm;
+pub mod simd_kernels;
+pub mod small_dense;
+pub mod sparse_lu_faer;
+pub mod surface_asm;
+pub mod symmetry;
+pub mod thermal_cpu;
+pub mod topology_p2;
+
+use pyo3::prelude::*;
+
+#[pyfunction]
+fn core_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[pymodule]
+fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(core_version, m)?)?;
+    m.add_class::<roofline_fsm::RooflineFsm>()?;
+
+    // Hilbert ordering
+    m.add_function(wrap_pyfunction!(hilbert::hilbert_order_points, m)?)?;
+
+    // Conflict-free coloring & deterministic Gather-by-DOF
+    m.add_function(wrap_pyfunction!(coloring::build_gather_by_dof_map, m)?)?;
+    m.add_function(wrap_pyfunction!(coloring::color_elements, m)?)?;
+
+    // Columnar rayon assembly & split-SoA SpMV/SpMM
+    m.add_function(wrap_pyfunction!(assembly_cpu::assemble_nedelec_tet_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(assembly_cpu::csr_spmv_soa_complex128, m)?)?;
+    m.add_function(wrap_pyfunction!(assembly_cpu::csr_spmm_soa_complex128, m)?)?;
+
+    // Deterministic 1/2/3-plane PEC/PMC parity folding
+    m.add_function(wrap_pyfunction!(symmetry::detect_mirror_symmetry_edges, m)?)?;
+    m.add_function(wrap_pyfunction!(symmetry::fold_symmetric_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(symmetry::fold_symmetric_csr_batch, m)?)?;
+    m.add_function(wrap_pyfunction!(symmetry::fold_rhs, m)?)?;
+    m.add_function(wrap_pyfunction!(symmetry::unfold_solution, m)?)?;
+
+    // Small dense faer helpers (async harmonic Ritz + LS)
+    m.add_function(wrap_pyfunction!(small_dense::solve_small_ls_complex128, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        small_dense::harmonic_ritz_vectors_complex128,
+        m
+    )?)?;
+
+    // Runtime-dispatched SIMD fusion & SymCSR upper-only SpMM
+    m.add_function(wrap_pyfunction!(simd_kernels::fused_cgs2_project_subtract_soa, m)?)?;
+    m.add_function(wrap_pyfunction!(simd_kernels::sym_csr_upper_spmm_soa_complex128, m)?)?;
+
+    // GIL-free batched O(r^2) QR-stabilized Roussopoulos evaluator
+    m.add_function(wrap_pyfunction!(batch_r2::batch_roussopoulos_r2_qr_complex128, m)?)?;
+
+    // Zero-FFI dynamic Rust bridge to Intel oneMKL PARDISO (libloading, zero static OpenMP)
+    m.add_class::<mkl_bridge::RustMklSymbolicPool>()?;
+    m.add_function(wrap_pyfunction!(mkl_bridge::set_mkl_threads_local, m)?)?;
+
+    // v3.0 fused Rust 2D p=2 waveport assembler
+    m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_rs, m)?)?;
+
+    // Pure-Rust MIT faer sparse LU symbolic pool & runtime CPU ISA probe
+    m.add_function(wrap_pyfunction!(sparse_lu_faer::cpu_isa_info, m)?)?;
+    m.add_class::<sparse_lu_faer::FaerSparseSymbolicPool>()?;
+
+    // Phase 3: 3D p=2 Nedelec assembly, ALE-CBF morphing guard, and matrix-free operators
+    m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_aniso_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(error_est::compute_hcurl_error_indicators_p2, m)?)?;
+    m.add_function(wrap_pyfunction!(ale_cbf::ale_cbf_morph_and_check, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_free::apply_fdfd_2p5d_stencil_soa, m)?)?;
+    m.add_function(wrap_pyfunction!(matrix_free::apply_helmholtz_3d_mf_soa, m)?)?;
+
+    // Phase 4: same-mesh pure-Rust P1 steady-state thermal conduction assembler
+    m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_tet_p1_csr, m)?)?;
+
+    // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
+    m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;
+    m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tagged_mesh, m)?)?;
+
+    // v2.1 universal fast topology extraction, tri->tet lookup, CSR slice & SoA axpby
+    m.add_function(wrap_pyfunction!(topology_p2::extract_tet_p2_dofs_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(topology_p2::lookup_tri_owners_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(topology_p2::slice_csr_submatrix_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(topology_p2::axpby_csr_complex128_soa, m)?)?;
+
+    // v3.0 conforming 3D Red-Green tetrahedral mesh refinement (AMR)
+    m.add_function(wrap_pyfunction!(amr_nvb::refine_tet_mesh_nvb_rs, m)?)?;
+    Ok(())
+}

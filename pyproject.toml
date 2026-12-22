@@ -1,0 +1,113 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rfauto-helm"
+version = "1.0.0"
+description = "Apache-2.0 clean-room frequency-domain Maxwell/Helmholtz electromagnetic acceleration engine"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [{ name = "rfauto-helm contributors" }]
+keywords = ["electromagnetics", "helmholtz", "maxwell", "fem", "rf", "microwave", "gpu"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+]
+
+[project.optional-dependencies]
+cpu-mkl = [
+    "mkl>=2024.0",
+]
+gpu = [
+    "warp-lang>=1.15",
+    "nvmath-python>=1.1.0",
+]
+io = [
+    "h5py>=3.10",
+]
+mcp = [
+    "mcp>=1.2.0",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+    "mypy>=1.11",
+    "maturin>=1.7",
+    "h5py>=3.10",
+]
+
+[project.scripts]
+rfauto-helm = "rfauto_helm.cli:main"
+
+[project.entry-points."rfauto.solvers"]
+rfauto_helm = "rfauto_helm.plugin:rfauto_helm_solver"
+
+[project.urls]
+Homepage = "https://github.com/geer1895/rfauto-helm"
+Repository = "https://github.com/geer1895/rfauto-helm"
+Issues = "https://github.com/geer1895/rfauto-helm/issues"
+
+[tool.maturin]
+manifest-path = "crates/helm_core/Cargo.toml"
+python-source = "python"
+module-name = "rfauto_helm._helm_core"
+features = ["pyo3/extension-module"]
+include = [
+    "README.md",
+    "README_zh.md",
+    "LICENSE",
+    "THIRD_PARTY_LICENSES.md",
+    "AGENTS.md",
+    "CHANGELOG.md",
+    "Cargo.toml",
+    "crates/helm_core/**/*",
+    "python/rfauto_helm/**/*",
+    "assets/rfauto-ecosystem-dark.svg",
+    "assets/rfauto-ecosystem-light.svg",
+    "assets/rfauto-ecosystem-zh-dark.svg",
+    "assets/rfauto-ecosystem-zh-light.svg",
+    "skills/rfauto-helm/**/*",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = [
+    "gpu: tests requiring NVIDIA GPU or warp-lang runtime",
+    "rust_ext: tests requiring compiled rfauto_helm._helm_core Rust extension",
+    "contract: tests requiring rfauto-contract physics referee",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["python"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["rfauto_helm"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+ignore_missing_imports = true
+exclude = ["^tests/"]
+
+[[tool.mypy.overrides]]
+module = ["rfauto_helm.fem.warp_assembler"]
+disable_error_code = ["valid-type"]

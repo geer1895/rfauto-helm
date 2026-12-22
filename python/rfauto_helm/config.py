@@ -1,0 +1,137 @@
+"""Configuration dataclasses with strict numerical guardrails and end-to-end accounting."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from rfauto_helm.plugins_registry import AccelerationFlags
+
+
+@dataclass(slots=True)
+class GateConfig:
+    """Dual-Absolute Gate parameters for Roussopoulos variational verification (Iron Rule 2)."""
+
+    tau_abs: float = 1e-3  # -60 dB complex absolute S-parameter error ceiling
+    tau_res: float = 2e-2  # Global field relative residual anti-cancellation fuse
+    symmetry_tol: float = 1e-12  # ||A - A^T||_F / ||A||_F threshold for reciprocity
+
+    def __post_init__(self) -> None:
+        if self.tau_abs <= 0.0 or self.tau_res <= 0.0:
+            raise ValueError("Gate tolerances tau_abs and tau_res must be strictly positive.")
+
+
+@dataclass(slots=True)
+class RooflineConfig:
+    """Deterministic Roofline Hysteresis FSM configuration (Iron Rule 6)."""
+
+    gamma: float = 0.65
+    stall_rho: float = 0.92
+    stall_patience: int = 3
+    hysteresis_trips: int = 2
+    passthrough_window: int = 3
+
+
+@dataclass(slots=True)
+class SolverConfig:
+    """Top-level runtime solver configuration (Iron Rules 4 & 5)."""
+
+    backend: Literal["auto", "cudss", "rocm", "mkl_pardiso", "faer_sparse", "scipy"] = "auto"
+    anchor_precision: Literal["auto", "complex64", "complex128"] = "auto"
+    outer_tol: float = 1e-10
+    max_restart_m: int = 40  # Hard-capped <= 40 to bound FP64 Krylov VRAM
+    recycle_k: int = 16  # Hard-capped <= 16
+    enable_symmetry_folding: bool = True
+    enable_parallel_subspaces: bool = True
+    enable_reduced_basis: bool = True
+    enable_mla_latent: bool = True
+    enable_srht_prescreen: bool = False
+    hermite_order: int = 1
+    speculative_k: int = 1
+    max_reduced_basis: int = 48
+    max_anchors: int | None = None
+    gate: GateConfig = field(default_factory=GateConfig)
+    roofline: RooflineConfig = field(default_factory=RooflineConfig)
+    plugins: AccelerationFlags = field(default_factory=AccelerationFlags)
+
+    def __post_init__(self) -> None:
+        if self.max_restart_m > 40 or self.max_restart_m < 2:
+            raise ValueError("Iron Rule 5: max_restart_m must satisfy 2 <= m <= 40.")
+        if self.recycle_k > 16 or self.recycle_k < 0:
+            raise ValueError("Iron Rule 5: recycle_k must satisfy 0 <= k <= 16.")
+        if self.hermite_order < 0 or self.hermite_order > 2:
+            raise ValueError("hermite_order must be 0, 1, or 2.")
+        if self.speculative_k < 1 or self.speculative_k > 4:
+            raise ValueError("speculative_k must be in 1..4.")
+
+    @classmethod
+    def high_accuracy(cls, **kwargs: Any) -> SolverConfig:
+        """Return a signoff-grade SolverConfig targeting <= -100 dB sweep accuracy."""
+        defaults: dict[str, Any] = {
+            "hermite_order": 2,
+            "outer_tol": 1e-11,
+            "gate": GateConfig(tau_abs=1e-5, tau_res=5e-3),
+        }
+        defaults.update(kwargs)
+        return cls(**defaults)
+
+
+@dataclass(slots=True)
+class SweepAccounting:
+    """Zero-concealment end-to-end wall-time and accuracy ledger (Iron Rule 10)."""
+
+    t_load_s: float = 0.0
+    t_assemble_s: float = 0.0
+    t_equilibrate_s: float = 0.0
+    t_anchor_factor_s: float = 0.0
+    t_draft_s: float = 0.0
+    t_verify_s: float = 0.0
+    t_iter_s: float = 0.0
+    t_io_s: float = 0.0
+    t_total_e2e_s: float = 0.0
+
+    n_freqs: int = 0
+    n_anchors: int = 0
+    n_variational_skips: int = 0
+    n_iter_converged: int = 0
+    n_fsm_fuses: int = 0
+    n_passthroughs: int = 0
+    n_subspaces: int = 1
+
+    max_rel_residual: float = 0.0
+    max_var_correction: float = 0.0
+    e_max_db: float | None = None
+    peak_rss_mb: float = 0.0
+    backend_name: str = ""
+    is_complex_symmetric: bool = True
+
+    @property
+    def anchor_ratio(self) -> float:
+        return (self.n_anchors / self.n_freqs) if self.n_freqs > 0 else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "t_load_s": self.t_load_s,
+            "t_assemble_s": self.t_assemble_s,
+            "t_equilibrate_s": self.t_equilibrate_s,
+            "t_anchor_factor_s": self.t_anchor_factor_s,
+            "t_draft_s": self.t_draft_s,
+            "t_verify_s": self.t_verify_s,
+            "t_iter_s": self.t_iter_s,
+            "t_io_s": self.t_io_s,
+            "t_total_e2e_s": self.t_total_e2e_s,
+            "n_freqs": self.n_freqs,
+            "n_anchors": self.n_anchors,
+            "anchor_ratio": self.anchor_ratio,
+            "n_variational_skips": self.n_variational_skips,
+            "n_iter_converged": self.n_iter_converged,
+            "n_fsm_fuses": self.n_fsm_fuses,
+            "n_passthroughs": self.n_passthroughs,
+            "n_subspaces": self.n_subspaces,
+            "max_rel_residual": self.max_rel_residual,
+            "max_var_correction": self.max_var_correction,
+            "e_max_db": self.e_max_db,
+            "peak_rss_mb": self.peak_rss_mb,
+            "backend_name": self.backend_name,
+            "is_complex_symmetric": self.is_complex_symmetric,
+        }

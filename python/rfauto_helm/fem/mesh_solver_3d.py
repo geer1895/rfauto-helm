@@ -1,0 +1,1943 @@
+"""General-purpose mesh-agnostic 3D H(curl) p=2 FEM solver builder (Palace-style tagged mesh).
+
+Supports:
+- External tagged Gmsh v4.1 `.msh` meshes (`read_gmsh_v41_tagged_mesh`) with volume & surface tags.
+- Diagonal complex anisotropic materials & Uniaxial PML (UPML) via Rust
+  `assemble_nedelec_p2_tet_aniso_csr`.
+- General arbitrary-cross-section 2D `H(curl) x H^1` waveports (`solve_waveport_2d_fem`) —
+  handles inhomogeneous microstrip, CPW, coaxial, ridge waveguide, and SISL cavities automatically.
+- First-order Silver-Muller ABC (`+j k0`), passive Leontovich SIBC (`+(1+j) omega mu0 / (2 Rs)`),
+  uniform lumped ports, PEC, and PMC boundaries.
+- Clean-room parametric builders `build_sisl_line_3d_fem`, `build_sisl_pixel_patch_3d_fem`,
+  and `build_microstrip_3d_fem`.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+from scipy import interpolate, sparse
+
+from rfauto_helm.fem.analytical_gold import C0_M_PER_S
+from rfauto_helm.fem.materials import (
+    EPS0_F_PER_M,
+    CausalHurayConductor,
+    build_eim_affine_decomposition,
+)
+from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES, extract_tet_p2_dofs
+from rfauto_helm.fem.nedelec_ref import LOCAL_EDGES, build_graded_tet_box
+from rfauto_helm.fem.waveguide_3d_ports import _DUNAVANT_7_PTS, _DUNAVANT_7_WTS, ETA0_OHM
+from rfauto_helm.fem.waveport_2d_fem import (
+    PortImpedanceInfo,
+    PortMode2DFEM,
+    _build_port_2d_assembly,
+    _Port2DAssembly,
+    _solve_port_at_freq,
+    compute_port_modal_impedance,
+    eval_port_mode_on_tet_face,
+    port_cross_section_fingerprint,
+    track_modes_by_mac,
+)
+
+MU0_H_PER_M = 4.0e-7 * np.pi
+
+
+def renormalize_s_matrix_kurokawa(
+    s_mat: np.ndarray,
+    z_from: np.ndarray,
+    z_to: np.ndarray,
+) -> np.ndarray:
+    """Exact Kurokawa power-wave impedance renormalization `z_from -> z_to` (P2 fix).
+
+    Avoids open-circuit `(I - S)^{-1}` singularity and preserves exact complex symmetry
+    when `z_from` and `z_to` are real positive.
+    """
+    S = np.asarray(s_mat, dtype=np.complex128)
+    n_p = int(S.shape[0])
+    zf = np.asarray(z_from, dtype=np.complex128).ravel()
+    zt = np.asarray(z_to, dtype=np.complex128).ravel()
+    if zf.shape != (n_p,) or zt.shape != (n_p,):
+        raise ValueError(f"z_from/z_to must have length {n_p}")
+
+    # Skip trivial identity ports
+    if np.allclose(zf, zt, rtol=1e-12, atol=1e-12):
+        return S.copy()
+
+    # Guard passive ports (Re(Z) > 0) for Kurokawa (1965) generalized power waves.
+    if np.any(zf.real <= 1e-30) or np.any(zt.real <= 1e-30):
+        return S.copy()
+
+    rf = np.sqrt(np.maximum(zf.real, 1e-30))
+    rt = np.sqrt(np.maximum(zt.real, 1e-30))
+    denom = 2.0 * rf * rt
+    P = np.diag((np.conj(zf) + zt) / denom)
+    Q = np.diag((zf - zt) / denom)
+    lhs = P + Q @ S
+    rhs = np.conj(P) @ S + np.conj(Q)
+    try:
+        s_t = np.linalg.solve(lhs.T, rhs.T).T
+    except np.linalg.LinAlgError:
+        return S.copy()
+    return s_t.astype(np.complex128, copy=False)
+
+
+@dataclass(slots=True)
+class MaterialSpec:
+    """Isotropic, dispersive, or CFS-PML/UPML-stretched volume material assigned by volume tag."""
+
+    eps_r: float = 1.0
+    tan_delta: float = 0.0
+    mu_r: float = 1.0
+    # Optional PML stretch axis specification:
+    # tuple of (axis_idx, u_start, u_end) where u_start is interior face & u_end is outer wall.
+    upml_layers: tuple[tuple[int, float, float], ...] = ()
+    upml_alpha: float = 3.0
+    upml_kappa_max: float = 4.0
+    upml_cfs_alpha: float = 0.05
+    upml_mode: Literal["legacy", "cfs_eim"] = "cfs_eim"
+    # Optional causal dispersive dielectric model
+    # (DjordjevicSarkarMaterial / MultiPoleDebyeMaterial)
+    dispersive_model: Any | None = None
+
+
+@dataclass(slots=True)
+class BoundarySpec:
+    """Boundary condition assigned by physical surface tag."""
+
+    kind: Literal["pec", "pmc", "waveport", "lumped_port", "abc", "sibc"]
+    port_index: int | None = None
+    z_ref_ohm: float | None = None
+    sigma_s_per_m: float = 5.8e7
+    port_axis_dir: tuple[float, float, float] | None = None
+    lumped_width_m: float = 1.0
+    lumped_height_m: float = 1.0
+    n_modes: int = 1
+    deembed_length_m: float = 0.0
+    # Optional finite-thickness / causal Huray conductor roughness parameters for SIBC
+    thickness_m: float | None = None
+    huray_radius_m: float = 0.0
+    huray_n_spheres: float = 0.0
+    huray_tile_area_m2: float = 1.0
+    double_sided: bool = False
+
+
+@dataclass(slots=True)
+class PortDispersionSpec:
+    """Frequency-dependent propagation-constant law for a 2D waveport mode."""
+
+    kind: Literal["waveguide", "quasi_tem"]
+    eps_asym: complex = 1.0
+    kc_sq: complex = 0.0
+    # Polynomial coefficients in descending powers of normalized u = (f - f_mid) / f_span
+    poly_ee_re: tuple[float, ...] = ()
+    poly_ee_im: tuple[float, ...] = ()
+    f_mid_hz: float = 10.0e9
+    f_span_hz: float = 1.0e9
+    # Smooth PCHIP sample tables (P3 fix: eliminates flat clip kinks)
+    sample_freqs_hz: tuple[float, ...] = ()
+    sample_ee_re: tuple[float, ...] = ()
+    sample_ee_im: tuple[float, ...] = ()
+    eps_bounds: tuple[float, float] = (1.0, 20.0)
+    z0_sample_ohm: tuple[float, ...] = ()
+
+    def eval_eps_eff(self, freq_hz: float) -> complex:
+        f = float(freq_hz)
+        if len(self.sample_freqs_hz) >= 3:
+            fx = np.asarray(self.sample_freqs_hz, dtype=np.float64)
+            er_y = np.asarray(self.sample_ee_re, dtype=np.float64)
+            ei_y = np.asarray(self.sample_ee_im, dtype=np.float64)
+            if f <= fx[0]:
+                return complex(float(er_y[0]), float(ei_y[0]))
+            if f >= fx[-1]:
+                return complex(float(er_y[-1]), float(ei_y[-1]))
+            p_re = interpolate.PchipInterpolator(fx, er_y, extrapolate=False)
+            p_im = interpolate.PchipInterpolator(fx, ei_y, extrapolate=False)
+            er = float(np.clip(float(p_re(f)), self.eps_bounds[0] - 0.1, self.eps_bounds[1] + 0.1))
+            ei = float(p_im(f))
+            return complex(er, ei)
+        u = (f - self.f_mid_hz) / max(self.f_span_hz, 1.0)
+        if abs(u) > 1.0:
+            # Smooth rational clamp to asymptotes without sharp derivative kink
+            u = float(np.tanh(u))
+        return complex(
+            float(np.polyval(self.poly_ee_re, u)),
+            float(np.polyval(self.poly_ee_im, u)),
+        )
+
+    def eval_z0_ohm(self, freq_hz: float) -> float | None:
+        if len(self.z0_sample_ohm) == 0:
+            return None
+        if len(self.z0_sample_ohm) == 1 or len(self.sample_freqs_hz) != len(self.z0_sample_ohm):
+            return float(self.z0_sample_ohm[0])
+        fx = np.asarray(self.sample_freqs_hz, dtype=np.float64)
+        zy = np.asarray(self.z0_sample_ohm, dtype=np.float64)
+        f = float(np.clip(float(freq_hz), fx[0], fx[-1]))
+        return float(np.interp(f, fx, zy))
+
+    def eval_beta(self, freq_hz: float) -> complex:
+        """Evaluate passive branch (`Re >= 0, Im <= 0`) of `beta(f)`."""
+        f = float(freq_hz)
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
+        if self.kind == "waveguide":
+            beta = np.sqrt((k0**2) * self.eps_asym - self.kc_sq)
+        else:
+            ee = self.eval_eps_eff(f)
+            beta = k0 * np.sqrt(ee)
+        if beta.real < -1e-12 or (abs(beta.real) <= 1e-12 and beta.imag > 0.0):
+            beta = -beta
+        return complex(beta)
+
+    def signature(self) -> tuple[Any, ...]:
+        """Quantized key used to group ports sharing an identical dispersion law."""
+        if self.kind == "waveguide":
+            return (
+                "wg",
+                round(self.eps_asym.real, 7),
+                round(self.eps_asym.imag, 7),
+                round(self.kc_sq.real, 2),
+                round(self.kc_sq.imag, 2),
+            )
+        return (
+            "qt",
+            round(self.f_mid_hz, -3),
+            round(self.f_span_hz, -3),
+            tuple(round(c, 6) for c in self.sample_ee_re[:5])
+            if self.sample_ee_re
+            else tuple(round(c, 7) for c in self.poly_ee_re),
+            tuple(round(c, 6) for c in self.sample_ee_im[:5])
+            if self.sample_ee_im
+            else tuple(round(c, 7) for c in self.poly_ee_im),
+        )
+
+
+def _pad_csr_bottom_right(mat: sparse.csr_matrix, pad: int) -> sparse.csr_matrix:
+    """Zero-pad a square CSR matrix with `pad` trailing auxiliary rows and columns."""
+    if pad <= 0:
+        return mat
+    n = int(mat.shape[0])
+    coo = mat.tocoo()
+    out = sparse.csr_matrix(
+        (coo.data, (coo.row, coo.col)), shape=(n + pad, n + pad), dtype=mat.dtype
+    )
+    out.sum_duplicates()
+    return out
+
+
+def _passive_beta(beta: complex) -> complex:
+    if beta.real < -1e-12 or (abs(beta.real) <= 1e-12 and beta.imag > 0.0):
+        return complex(-beta)
+    return complex(beta)
+
+
+def _fit_port_dispersion_from_assembly(
+    asm: _Port2DAssembly,
+    modes_ref: list[tuple[PortMode2DFEM, np.ndarray]],
+    mode_freq_hz: float,
+    align_dir: tuple[float, float, float] | None,
+    port_freq_range_hz: tuple[float, float] | None,
+    *,
+    use_fast_sparse: bool = True,
+) -> list[PortDispersionSpec]:
+    """Fit exact homogeneous waveguide or 3-point quasi-TEM dispersion for every requested mode."""
+    n_m = len(modes_ref)
+    is_homogeneous = (
+        float(np.max(np.abs(asm.eps_t - asm.eps_t[0]))) <= 1e-10
+        and float(np.max(np.abs(asm.imu_t - asm.imu_t[0]))) <= 1e-10
+    )
+    if is_homogeneous:
+        eps_asym = complex(asm.eps_t[0] / asm.imu_t[0])
+        k0_ref = 2.0 * np.pi * float(mode_freq_hz) / C0_M_PER_S
+        specs_h: list[PortDispersionSpec] = []
+        for m_obj, _ in modes_ref:
+            kc_sq = (k0_ref**2) * eps_asym - (m_obj.beta**2)
+            if abs(kc_sq) < 1e-6 * (k0_ref**2):
+                kc_sq = 0.0 + 0.0j
+            specs_h.append(
+                PortDispersionSpec(kind="waveguide", eps_asym=eps_asym, kc_sq=complex(kc_sq))
+            )
+        return specs_h
+
+    if port_freq_range_hz is not None and port_freq_range_hz[1] > port_freq_range_hz[0]:
+        f_lo = float(port_freq_range_hz[0])
+        f_hi = float(port_freq_range_hz[1])
+        f_mid = 0.5 * (f_lo + f_hi)
+    else:
+        f_lo = 0.75 * float(mode_freq_hz)
+        f_mid = float(mode_freq_hz)
+        f_hi = 1.25 * float(mode_freq_hz)
+
+    # 5-point Chebyshev sampling for smooth wideband dispersion + modal impedance (P3 fix)
+    cheb_x = np.cos(np.pi * (np.arange(5, dtype=np.float64) + 0.5) / 5.0)[::-1]
+    sample_freqs = [float(f_lo)]
+    for cx in cheb_x[1:-1]:
+        sample_freqs.append(float(f_mid + 0.5 * (f_hi - f_lo) * cx))
+    sample_freqs.append(float(f_hi))
+    # Sort strictly ascending & deduplicate near mode_freq_hz
+    sample_freqs = sorted({round(f, 3): f for f in sample_freqs}.values())
+
+    sig_hint = float(np.real(modes_ref[0][0].eps_eff))
+    sampled_modes: list[list[tuple[PortMode2DFEM, np.ndarray]]] = []
+    for sf in sample_freqs:
+        if abs(sf - float(mode_freq_hz)) <= 1e-3 * max(f_hi - f_lo, 1.0):
+            ms_f = modes_ref
+        else:
+            ms_f, _ = _solve_port_at_freq(
+                asm,
+                sf,
+                n_modes=n_m,
+                align_dir=align_dir,
+                use_fast_sparse=use_fast_sparse,
+                sigma_eps_hint=sig_hint,
+            )
+            ms_f = track_modes_by_mac(asm, modes_ref, ms_f)
+        sampled_modes.append(ms_f)
+
+    eps_min_re = float(np.min(np.real(asm.eps_t)))
+    eps_max_re = float(np.max(np.real(asm.eps_t)))
+    f_span = max(f_hi - f_lo, 1.0)
+    specs_out: list[PortDispersionSpec] = []
+    for mi in range(n_m):
+        m_lo = sampled_modes[0][mi][0]
+        m_hi = sampled_modes[-1][mi][0]
+        if float(np.real(m_lo.eps_eff)) < 0.95 * eps_min_re:
+            k0_lo = 2.0 * np.pi * sample_freqs[0] / C0_M_PER_S
+            k0_hi = 2.0 * np.pi * sample_freqs[-1] / C0_M_PER_S
+            eps_asym = (m_hi.beta**2 - m_lo.beta**2) / (k0_hi**2 - k0_lo**2)
+            kc_sq = (k0_lo**2) * eps_asym - (m_lo.beta**2)
+            specs_out.append(
+                PortDispersionSpec(
+                    kind="waveguide", eps_asym=complex(eps_asym), kc_sq=complex(kc_sq)
+                )
+            )
+        else:
+            ee_pts = np.array([sm[mi][0].eps_eff for sm in sampled_modes], dtype=np.complex128)
+            u_pts = np.array([(sf - f_mid) / f_span for sf in sample_freqs], dtype=np.float64)
+            deg_fit = min(2, len(sample_freqs) - 1)
+            poly_re = np.polyfit(u_pts, ee_pts.real, deg=deg_fit)
+            poly_im = np.polyfit(u_pts, ee_pts.imag, deg=deg_fit)
+            # Extract modal impedance curve Z_0(f) when multi-conductor islands exist
+            z0_vals: list[float] = []
+            for sm in sampled_modes:
+                zinfo: PortImpedanceInfo = compute_port_modal_impedance(asm, sm[mi][0])
+                if zinfo.z0_recommended_ohm is not None:
+                    z0_vals.append(zinfo.z0_recommended_ohm)
+            z0_tuple = tuple(z0_vals) if len(z0_vals) == len(sample_freqs) else ()
+            specs_out.append(
+                PortDispersionSpec(
+                    kind="quasi_tem",
+                    poly_ee_re=tuple(float(c) for c in poly_re),
+                    poly_ee_im=tuple(float(c) for c in poly_im),
+                    f_mid_hz=f_mid,
+                    f_span_hz=f_span,
+                    sample_freqs_hz=tuple(float(sf) for sf in sample_freqs),
+                    sample_ee_re=tuple(float(v.real) for v in ee_pts),
+                    sample_ee_im=tuple(float(v.imag) for v in ee_pts),
+                    eps_bounds=(eps_min_re, eps_max_re),
+                    z0_sample_ohm=z0_tuple,
+                )
+            )
+    return specs_out
+
+
+def _fit_port_dispersion_and_modes(
+    asm: _Port2DAssembly,
+    modes_ref: list[tuple[PortMode2DFEM, np.ndarray]],
+    mode_freq_hz: float,
+    align_dir: tuple[float, float, float] | None,
+    port_freq_range_hz: tuple[float, float] | None,
+    *,
+    use_fast_sparse: bool = True,
+) -> tuple[list[PortDispersionSpec], list[float], list[list[tuple[PortMode2DFEM, np.ndarray]]]]:
+    """Fit dispersion AND return MAC-aligned sampled modes for Affine-POD port basis (P1)."""
+    specs = _fit_port_dispersion_from_assembly(
+        asm,
+        modes_ref,
+        mode_freq_hz,
+        align_dir,
+        port_freq_range_hz,
+        use_fast_sparse=use_fast_sparse,
+    )
+    if not specs or specs[0].kind == "waveguide" or len(specs[0].sample_freqs_hz) < 3:
+        return specs, [float(mode_freq_hz)], [modes_ref]
+    s_freqs = list(specs[0].sample_freqs_hz)
+    sig_hint = float(np.real(modes_ref[0][0].eps_eff))
+    n_m = len(modes_ref)
+    s_modes: list[list[tuple[PortMode2DFEM, np.ndarray]]] = []
+    for sf in s_freqs:
+        if abs(sf - float(mode_freq_hz)) <= 1e-3 * max(s_freqs[-1] - s_freqs[0], 1.0):
+            ms_f = modes_ref
+        else:
+            ms_f, _ = _solve_port_at_freq(
+                asm,
+                sf,
+                n_modes=n_m,
+                align_dir=align_dir,
+                use_fast_sparse=use_fast_sparse,
+                sigma_eps_hint=sig_hint,
+            )
+            ms_f = track_modes_by_mac(asm, modes_ref, ms_f)
+        s_modes.append(ms_f)
+    return specs, s_freqs, s_modes
+
+
+@dataclass(slots=True)
+class General3DPortSystem:
+    """Semi-affine general 3D H(curl) p=2 system compatible with `run_frequency_sweep`."""
+
+    name: str
+    order: int
+    n_total_dofs: int
+    n_free_dofs: int
+    n_tets: int
+    n_ports: int
+    K: sparse.csr_matrix
+    M: sparse.csr_matrix
+    M_ports: sparse.csr_matrix
+    M_abc: sparse.csr_matrix | None
+    M_sibc: sparse.csr_matrix | None
+    B: np.ndarray  # (n_free, n_ports)
+    port_eps_eff: np.ndarray  # (n_ports,) complex128
+    port_betas_ref: np.ndarray  # (n_ports,) complex128
+    port_mode_freq_hz: float
+    port_z_refs: np.ndarray  # (n_ports,) float64
+    free_dofs: np.ndarray
+    vertices: np.ndarray
+    tets: np.ndarray
+    elem_dofs: np.ndarray
+    elem_signs: np.ndarray
+    eps_diag: np.ndarray
+    inv_mu_diag: np.ndarray
+    sibc_sigma: float = 5.8e7
+    n_field_free_dofs: int = 0
+    port_dispersion: list[PortDispersionSpec] = field(default_factory=list)
+    port_group_indices: list[tuple[int, ...]] = field(default_factory=list)
+    P_groups: tuple[sparse.csr_matrix, ...] = ()
+    port_is_lumped: tuple[bool, ...] = ()
+    port_deembed_m: tuple[float, ...] = ()
+    port_renorm_enabled: tuple[bool, ...] = ()
+    sibc_groups: tuple[tuple[CausalHurayConductor, sparse.csr_matrix], ...] = ()
+    disp_groups: tuple[tuple[Any, sparse.csr_matrix], ...] = ()
+    pml_eim_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
+    affine_pod_ports: bool = False
+    affine_pod_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
+    _has_abc: bool = field(init=False)
+    _has_sibc: bool = field(init=False)
+    _has_lumped_ports: bool = field(init=False)
+    _sym_inv_cache: list[sparse.csr_matrix] | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.n_field_free_dofs <= 0:
+            self.n_field_free_dofs = int(self.free_dofs.size)
+        self._has_abc = self.M_abc is not None and self.M_abc.nnz > 0
+        self._has_sibc = (self.M_sibc is not None and self.M_sibc.nnz > 0) or len(
+            self.sibc_groups
+        ) > 0
+        self._has_lumped_ports = self.M_ports is not None and self.M_ports.nnz > 0
+
+    def detect_symmetry_involutions(
+        self,
+        *,
+        tol: float = 1e-10,
+        axes: tuple[int, ...] = (0, 1, 2),
+    ) -> list[sparse.csr_matrix]:
+        """Detect & cache algebraically verified `p=2` orthogonal mirror involutions."""
+        if self._sym_inv_cache is not None:
+            return self._sym_inv_cache
+        from rfauto_helm.fem.symmetry_p2 import detect_valid_p2_mirror_involutions
+
+        b_field = self.B[: self.n_field_free_dofs, :] if self.n_ports > 0 else None
+        invs = detect_valid_p2_mirror_involutions(
+            self.vertices,
+            self.tets,
+            self.free_dofs,
+            self.semi_affine_components,
+            B_field=b_field,
+            n_ports=self.n_ports,
+            tol=tol,
+            axes=axes,
+        )
+        self._sym_inv_cache = invs
+        return invs
+
+    def _port_betas_at(self, freq_hz: float) -> np.ndarray:
+        """Compute passive modal propagation constants `beta_p(f)` for every port."""
+        if len(self.port_dispersion) == self.n_ports and self.n_ports > 0:
+            return np.array(
+                [spec.eval_beta(freq_hz) for spec in self.port_dispersion],
+                dtype=np.complex128,
+            )
+        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        betas = np.empty(self.n_ports, dtype=np.complex128)
+        for p in range(self.n_ports):
+            betas[p] = _passive_beta(np.sqrt((k0**2) * complex(self.port_eps_eff[p])))
+        return betas
+
+    def _port_beta_at(self, freq_hz: float) -> complex:
+        """Compute representative scalar modal propagation constant `beta(f)`."""
+        betas = self._port_betas_at(freq_hz)
+        if betas.size == 0:
+            return 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        return complex(np.mean(betas))
+
+    def coeff_fn(self, freq_hz: float) -> tuple[complex, ...]:
+        f = float(freq_hz)
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
+        betas = self._port_betas_at(f)
+        coeffs: list[complex] = [1.0, -(k0**2)]
+        if self.affine_pod_ports and self.affine_pod_components:
+            for fn_p, _ in self.affine_pod_components:
+                coeffs.append(complex(fn_p(f)))
+            for p in range(self.n_ports):
+                bp = betas[p]
+                safe_bp = bp if abs(bp) > 1e-6 else complex(1e-6, 0.0)
+                coeffs.append(-1.0 / (1j * safe_bp))
+        elif self.P_groups:
+            for grp in self.port_group_indices:
+                coeffs.append(1j * complex(betas[grp[0]]))
+        if self._has_lumped_ports:
+            # Lumped port surface admittance scales strictly with j*k0 (D2 fix, NOT mean(betas)!)
+            coeffs.append(1j * complex(k0))
+        if self._has_abc:
+            coeffs.append(1j * complex(k0))
+        if self.sibc_groups:
+            for cond, _ in self.sibc_groups:
+                coeffs.append(cond.eval_sibc_coeff(f))
+        elif self.M_sibc is not None and self.M_sibc.nnz > 0:
+            omega = 2.0 * np.pi * f
+            rs = float(np.sqrt(np.pi * f * MU0_H_PER_M / max(self.sibc_sigma, 1.0)))
+            coeffs.append(complex(1.0, 1.0) * (omega * MU0_H_PER_M / (2.0 * max(rs, 1e-30))))
+        if self.disp_groups:
+            for model, _ in self.disp_groups:
+                eps_c = complex(model.eval_eps_r(f))
+                coeffs.append(-(k0**2) * eps_c)
+        if self.pml_eim_components:
+            for fn_q, _ in self.pml_eim_components:
+                coeffs.append(complex(fn_q(f)))
+        return tuple(coeffs)
+
+    @property
+    def semi_affine_components(self) -> tuple[sparse.csr_matrix, ...]:
+        comps: list[sparse.csr_matrix] = [self.K, self.M]
+        if self.affine_pod_ports and self.affine_pod_components:
+            for _, mat_ap in self.affine_pod_components:
+                comps.append(mat_ap)
+            comps.extend(self.P_groups)
+        elif self.P_groups:
+            comps.extend(self.P_groups)
+        if self._has_lumped_ports:
+            comps.append(self.M_ports)
+        if self._has_abc and self.M_abc is not None:
+            comps.append(self.M_abc)
+        if self.sibc_groups:
+            for _, mat_s in self.sibc_groups:
+                comps.append(mat_s)
+        elif self.M_sibc is not None and self.M_sibc.nnz > 0:
+            comps.append(self.M_sibc)
+        if self.disp_groups:
+            for _, mat_d in self.disp_groups:
+                comps.append(mat_d)
+        if self.pml_eim_components:
+            for _, mat_p in self.pml_eim_components:
+                comps.append(mat_p)
+        return tuple(comps)
+
+    def assemble(self, freq_hz: float) -> sparse.csr_matrix:
+        comps = self.semi_affine_components
+        coeffs = self.coeff_fn(freq_hz)
+        acc = coeffs[0] * comps[0]
+        for c, mat in zip(coeffs[1:], comps[1:], strict=True):
+            acc = acc + c * mat
+        return acc.tocsr()
+
+    def s_error_scale(self, freq_hz: float) -> float:
+        betas = self._port_betas_at(freq_hz)
+        if self.affine_pod_ports and betas.size > 0:
+            # S_phys = (-2j / sqrt(b_q b_p)) S_sweep + I  =>  |dS_phys| <= (2/b_min)|dS_sweep|
+            b_min = float(np.min(np.abs(betas)))
+            return max(b_min / 2.0, 1e-12)
+        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        scales = []
+        for p in range(self.n_ports):
+            is_lp = p < len(self.port_is_lumped) and self.port_is_lumped[p]
+            scales.append(abs(k0) if is_lp else abs(betas[p]))
+        # Strictly conservative scale 1 / (2 * b_max) (S1 fix!)
+        b_max = max(scales) if scales else 1.0
+        return max(1.0 / max(2.0 * b_max, 1e-12), 1e-12)
+
+    def s_postprocess(self, freq_hz: float, s_raw: np.ndarray) -> np.ndarray:
+        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        betas = self._port_betas_at(freq_hz)
+        eff_k = np.empty(self.n_ports, dtype=np.complex128)
+        for p in range(self.n_ports):
+            is_lp = p < len(self.port_is_lumped) and self.port_is_lumped[p]
+            eff_k[p] = k0 if is_lp else betas[p]
+        scale = np.sqrt(eff_k)
+        if self.affine_pod_ports:
+            # Exact constant-RHS Affine-POD bordered recovery:
+            #   S_phys(q, p) = (-2j / sqrt(beta_q * beta_p)) * S_sweep(q, p) + delta_{qp}
+            inv_outer = -2j / np.outer(scale, scale)
+            s_phys = inv_outer * np.asarray(s_raw, dtype=np.complex128).copy()
+            for p in range(self.n_ports):
+                s_phys[p, p] += 1.0
+        else:
+            s_phys = (2j * np.outer(scale, scale)) * np.asarray(s_raw, dtype=np.complex128).copy()
+            for p in range(self.n_ports):
+                s_phys[p, p] -= 1.0
+
+        # Kurokawa Z_0(f) -> port_z_refs renormalization ONLY on explicitly
+        # tagged multi-conductor ports (P2)
+        if len(self.port_renorm_enabled) == self.n_ports and any(self.port_renorm_enabled):
+            z_from = np.array(self.port_z_refs, dtype=np.complex128)
+            z_to = np.array(self.port_z_refs, dtype=np.complex128)
+            do_renorm = False
+            for p in range(self.n_ports):
+                if not self.port_renorm_enabled[p]:
+                    continue
+                if p < len(self.port_dispersion):
+                    z0_p = self.port_dispersion[p].eval_z0_ohm(freq_hz)
+                    if z0_p is not None and z0_p > 0.0:
+                        z_from[p] = z0_p
+                        do_renorm = True
+            if do_renorm:
+                s_phys = renormalize_s_matrix_kurokawa(s_phys, z_from, z_to)
+
+        # Optional analytical port reference-plane de-embedding (D1)
+        if len(self.port_deembed_m) == self.n_ports and any(
+            abs(d) > 0.0 for d in self.port_deembed_m
+        ):
+            de_fac = np.array(
+                [
+                    np.exp(1j * eff_k[p] * float(self.port_deembed_m[p]))
+                    for p in range(self.n_ports)
+                ],
+                dtype=np.complex128,
+            )
+            s_phys = (de_fac[:, np.newaxis] * s_phys) * de_fac[np.newaxis, :]
+        return s_phys
+
+    def expand_full_field(self, x_free: np.ndarray) -> np.ndarray:
+        """Expand reduced `x_free` (slicing trailing bordered port DOFs) to full DOF array."""
+        full = np.zeros(self.n_total_dofs, dtype=np.complex128)
+        xv = np.asarray(x_free, dtype=np.complex128).ravel()
+        full[self.free_dofs] = xv[: self.n_field_free_dofs]
+        return full
+
+
+def _compute_upml_stretch_diag(
+    centroid: np.ndarray,
+    spec: MaterialSpec,
+    freq_hz: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute diagonal complex `(eps_diag, inv_mu_diag)` including legacy or CFS-PML."""
+    if spec.dispersive_model is not None and freq_hz is not None:
+        eps_c = complex(spec.dispersive_model.eval_eps_r(freq_hz))
+    else:
+        eps_c = complex(float(spec.eps_r), -float(spec.eps_r) * float(spec.tan_delta))
+    mu_c = complex(float(spec.mu_r), 0.0)
+    s = np.ones(3, dtype=np.complex128)
+    for ax, u_start, u_end in spec.upml_layers:
+        d = u_end - u_start
+        if abs(d) <= 1e-18:
+            continue
+        xi = (float(centroid[ax]) - u_start) / d
+        if xi > 0.0:
+            xi_c = min(xi, 1.0)
+            if spec.upml_mode == "cfs_eim" and freq_hz is not None:
+                omega = 2.0 * np.pi * max(float(freq_hz), 1.0)
+                kappa = 1.0 + (float(spec.upml_kappa_max) - 1.0) * (xi_c**2)
+                # Optimal conductivity scaled by layer thickness & polynomial order
+                sig_max = float(spec.upml_alpha) / max(ETA0_OHM * abs(d), 1e-12)
+                sigma = sig_max * (xi_c**2)
+                alpha_c = float(spec.upml_cfs_alpha) * ((1.0 - xi_c) ** 1.0)
+                s[ax] = s[ax] * (kappa + sigma / complex(alpha_c, omega * EPS0_F_PER_M))
+            else:
+                s[ax] = s[ax] * complex(1.0, -float(spec.upml_alpha) * (xi_c**2))
+    prod = s[0] * s[1] * s[2]
+    lam = prod / (s * s)
+    eps_diag = eps_c * lam
+    inv_mu_diag = (1.0 / mu_c) / lam
+    return eps_diag, inv_mu_diag
+
+
+def _assemble_surface_mass_on_tris(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    elem_dofs: np.ndarray,
+    elem_signs: np.ndarray,
+    n_dofs: int,
+    tri_to_tet: dict[tuple[int, int, int], int],
+    target_tris: np.ndarray,
+    *,
+    port_mode: tuple[PortMode2DFEM, np.ndarray] | None = None,
+    weight_scalar: float = 1.0,
+    tri_weights: np.ndarray | None = None,
+    pol_dir: tuple[float, float, float] | np.ndarray | None = None,
+    emit_lumped_rhs: bool = False,
+) -> tuple[sparse.csr_matrix, np.ndarray | None]:
+    """Assemble tangential boundary mass `M_s` (and optional modal/lumped RHS `b_s`)."""
+    pts = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
+    wts = np.asarray(_DUNAVANT_7_WTS, dtype=np.float64)
+    ii, jj = np.meshgrid(np.arange(20), np.arange(20), indexing="ij")
+    ii_f = ii.ravel()
+    jj_f = jj.ravel()
+
+    rows: list[np.ndarray] = []
+    cols: list[np.ndarray] = []
+    vals: list[np.ndarray] = []
+    need_b = port_mode is not None or emit_lumped_rhs
+    b_vec = np.zeros(n_dofs, dtype=np.complex128) if need_b else None
+    pol_u: np.ndarray | None = None
+    if pol_dir is not None:
+        pv = np.asarray(pol_dir, dtype=np.float64).ravel()
+        pn = float(np.linalg.norm(pv))
+        if pn > 1e-18:
+            pol_u = pv / pn
+
+    # For uniform lumped port excitation, compute total area for normalization int |e_pol|^2 dS = 1
+    total_lp_area = 0.0
+    if emit_lumped_rhs:
+        for ti in range(target_tris.shape[0]):
+            gt = target_tris[ti]
+            p0, p1, p2 = vertices[int(gt[0])], vertices[int(gt[1])], vertices[int(gt[2])]
+            total_lp_area += 0.5 * float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)))
+
+    for ti in range(target_tris.shape[0]):
+        gn_tri = target_tris[ti]
+        sg = sorted((int(gn_tri[0]), int(gn_tri[1]), int(gn_tri[2])))
+        e = tri_to_tet.get((sg[0], sg[1], sg[2]))
+        if e is None:
+            continue
+        nodes = tets[e]
+        vs = vertices[nodes]
+        gset = {int(gn_tri[0]), int(gn_tri[1]), int(gn_tri[2])}
+        f_loc_idx = [loc for loc in range(4) if int(nodes[loc]) in gset]
+        if len(f_loc_idx) != 3:
+            continue
+        p0, p1, p2 = vs[f_loc_idx[0]], vs[f_loc_idx[1]], vs[f_loc_idx[2]]
+        nvec = np.cross(p1 - p0, p2 - p0)
+        nlen = float(np.linalg.norm(nvec))
+        area = 0.5 * nlen
+        if area <= 1e-24:
+            continue
+        nrm = nvec / nlen
+
+        mat = np.ones((4, 4), dtype=np.float64)
+        mat[:, 1:] = vs
+        grad_l = np.linalg.inv(mat)[1:, :].T
+
+        bary = np.zeros((7, 4), dtype=np.float64)
+        bary[:, f_loc_idx[0]] = pts[:, 0]
+        bary[:, f_loc_idx[1]] = pts[:, 1]
+        bary[:, f_loc_idx[2]] = pts[:, 2]
+
+        phi = np.zeros((20, 7, 3), dtype=np.float64)
+        for loc, (a, b) in enumerate(LOCAL_EDGES):
+            sgn = elem_signs[e, loc]
+            phi[loc] = sgn * (bary[:, a : a + 1] * grad_l[b] - bary[:, b : b + 1] * grad_l[a])
+        for loc, (a, b) in enumerate(LOCAL_EDGES):
+            i0, i1 = (a, b) if int(nodes[a]) < int(nodes[b]) else (b, a)
+            phi[6 + loc] = bary[:, i0 : i0 + 1] * grad_l[i1] + bary[:, i1 : i1 + 1] * grad_l[i0]
+        for fl, (a, b, c) in enumerate(LOCAL_FACES):
+            trip = sorted((a, b, c), key=lambda k: int(nodes[k]))
+            i0, i1, i2 = trip[0], trip[1], trip[2]
+            l0, l1, l2 = bary[:, i0 : i0 + 1], bary[:, i1 : i1 + 1], bary[:, i2 : i2 + 1]
+            g0, g1, g2 = grad_l[i0], grad_l[i1], grad_l[i2]
+            idx1 = 12 + 2 * fl
+            phi[idx1] = l0 * (l1 * g2 - l2 * g1)
+            phi[idx1 + 1] = l1 * (l2 * g0 - l0 * g2)
+
+        # Project strictly tangential to this triangle
+        dot_n = np.einsum("iqc,c->iq", phi, nrm)
+        phi_t = phi - dot_n[:, :, np.newaxis] * nrm[np.newaxis, np.newaxis, :]
+
+        tw = float(tri_weights[ti]) if tri_weights is not None else 1.0
+        wq = wts * area * float(weight_scalar) * tw
+        if pol_u is not None:
+            # Directed polarization projection (D2 fix for uniform lumped port)
+            pol_t = pol_u - float(np.dot(pol_u, nrm)) * nrm
+            pn_t = float(np.linalg.norm(pol_t))
+            if pn_t > 1e-12:
+                pol_t = pol_t / pn_t
+            phi_p = np.einsum("iqc,c->iq", phi_t, pol_t)
+            mp_loc = np.einsum("q,iq,jq->ij", wq, phi_p, phi_p, optimize=True)
+            if emit_lumped_rhs and b_vec is not None and total_lp_area > 1e-24:
+                b_scale = float(np.sqrt(max(float(weight_scalar), 1e-30) / total_lp_area))
+                b_vec[elem_dofs[e]] += np.einsum("q,iq->i", wts * area * b_scale, phi_p)
+        else:
+            mp_loc = np.einsum("q,iqc,jqc->ij", wq, phi_t, phi_t, optimize=True)
+            if emit_lumped_rhs and b_vec is not None and total_lp_area > 1e-24:
+                # Fallback canonical tangential unit direction when pol_dir not given
+                ref_d = (
+                    np.array([0.0, 1.0, 0.0])
+                    if abs(nrm[1]) < 0.9
+                    else np.array([1.0, 0.0, 0.0])
+                )
+                pol_t = ref_d - float(np.dot(ref_d, nrm)) * nrm
+                pol_t = pol_t / max(float(np.linalg.norm(pol_t)), 1e-30)
+                phi_p = np.einsum("iqc,c->iq", phi_t, pol_t)
+                b_scale = float(np.sqrt(max(float(weight_scalar), 1e-30) / total_lp_area))
+                b_vec[elem_dofs[e]] += np.einsum("q,iq->i", wts * area * b_scale, phi_p)
+
+        gdofs = elem_dofs[e]
+        rows.append(gdofs[ii_f])
+        cols.append(gdofs[jj_f])
+        vals.append(mp_loc.ravel().astype(np.complex128))
+
+        if port_mode is not None and b_vec is not None:
+            mode, l2g = port_mode
+            face_g = np.array(
+                [int(nodes[f_loc_idx[0]]), int(nodes[f_loc_idx[1]]), int(nodes[f_loc_idx[2]])],
+                dtype=np.int64,
+            )
+            e_t, g_t = eval_port_mode_on_tet_face(mode, l2g, face_g, pts)
+            del e_t
+            # Symmetric Robin form uses modal e_t^T g_t = 1; project onto g_t
+            b_vec[gdofs] += np.einsum("q,iqc,qc->i", wq, phi_t, g_t, optimize=True)
+
+    if not rows:
+        return sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128), b_vec
+    M_s = sparse.csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n_dofs, n_dofs),
+        dtype=np.complex128,
+    )
+    M_s.sum_duplicates()
+    return M_s, b_vec
+
+
+def _slice_csr_fast(mat: sparse.csr_matrix, keep_dofs: np.ndarray) -> sparse.csr_matrix:
+    """Slice principal CSR submatrix using Rust `rayon` kernel when available."""
+    if mat.nnz == 0:
+        n_k = int(keep_dofs.size)
+        return sparse.csr_matrix((n_k, n_k), dtype=mat.dtype)
+    try:
+        from rfauto_helm import _helm_core
+
+        fn = getattr(_helm_core, "slice_csr_submatrix_rs", None)
+        if fn is not None:
+            c_mat = mat.astype(np.complex128, copy=False)
+            out = fn(
+                np.ascontiguousarray(c_mat.indptr, dtype=np.int64),
+                np.ascontiguousarray(c_mat.indices, dtype=np.int64),
+                np.ascontiguousarray(c_mat.data.real, dtype=np.float64),
+                np.ascontiguousarray(c_mat.data.imag, dtype=np.float64),
+                int(c_mat.shape[0]),
+                np.ascontiguousarray(keep_dofs, dtype=np.int64),
+            )
+            n_k = int(out["shape"])
+            return sparse.csr_matrix(
+                (out["val_re"] + 1j * out["val_im"], out["indices"], out["indptr"]),
+                shape=(n_k, n_k),
+                dtype=np.complex128,
+            )
+    except ImportError:
+        pass
+    return mat[keep_dofs, :][:, keep_dofs].tocsr()
+
+
+def build_general_3d_fem_from_tagged_mesh(
+    mesh: dict[str, Any],
+    materials_by_tag: dict[int, MaterialSpec],
+    boundaries_by_tag: dict[int, BoundarySpec],
+    *,
+    name: str = "general_3d_fem",
+    mode_freq_hz: float = 10.0e9,
+    port_freq_range_hz: tuple[float, float] | None = None,
+    default_material: MaterialSpec | None = None,
+    use_fast_sparse_port: bool = True,
+    enable_affine_pod_ports: bool = False,
+) -> General3DPortSystem:
+    """Build a general 3D `p=2` Nedelec system from a tagged mesh dict + physics specs."""
+    from rfauto_helm import _helm_core
+
+    verts = np.ascontiguousarray(mesh["vertices"], dtype=np.float64)
+    tets = np.ascontiguousarray(mesh["tets"], dtype=np.int64)
+    tet_tags = np.asarray(mesh["tet_tags"], dtype=np.int64)
+    tris = np.ascontiguousarray(mesh["tris"], dtype=np.int64)
+    tri_tags = np.asarray(mesh["tri_tags"], dtype=np.int64)
+    n_tets = int(tets.shape[0])
+
+    def_mat = default_material if default_material is not None else MaterialSpec()
+    eps_diag = np.empty((n_tets, 3), dtype=np.complex128)
+    imu_diag = np.empty((n_tets, 3), dtype=np.complex128)
+    centroids = verts[tets].mean(axis=1)
+    disp_tags: dict[int, Any] = {}
+    cfs_pml_tets: list[int] = []
+    for e in range(n_tets):
+        ttag = int(tet_tags[e])
+        spec = materials_by_tag.get(ttag, def_mat)
+        if spec.dispersive_model is not None:
+            disp_tags[ttag] = spec.dispersive_model
+            # Exclude dispersive mass from baseline static M (added per group with eps_r(f))
+            eps_diag[e] = 0.0
+            imu_diag[e] = 1.0 / complex(float(spec.mu_r), 0.0)
+        elif spec.upml_layers and spec.upml_mode == "cfs_eim":
+            cfs_pml_tets.append(e)
+            ed, imd = _compute_upml_stretch_diag(centroids[e], spec, freq_hz=None)
+            eps_diag[e] = 0.0
+            imu_diag[e] = 0.0
+        else:
+            ed, imd = _compute_upml_stretch_diag(centroids[e], spec, freq_hz=mode_freq_hz)
+            eps_diag[e] = ed
+            imu_diag[e] = imd
+
+    edges, faces, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(tets)
+    out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
+        verts,
+        tets,
+        np.ascontiguousarray(elem_dofs, dtype=np.int64),
+        np.ascontiguousarray(elem_signs, dtype=np.float64),
+        n_dofs,
+        np.ascontiguousarray(eps_diag.real, dtype=np.float64),
+        np.ascontiguousarray(eps_diag.imag, dtype=np.float64),
+        np.ascontiguousarray(imu_diag.real, dtype=np.float64),
+        np.ascontiguousarray(imu_diag.imag, dtype=np.float64),
+    )
+    K = sparse.csr_matrix(
+        (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]), shape=(n_dofs, n_dofs)
+    )
+    M = sparse.csr_matrix(
+        (out["m_re"] + 1j * out["m_im"], out["indices"], out["indptr"]), shape=(n_dofs, n_dofs)
+    )
+
+    # Assemble causal dispersive dielectric groups (B2 fix: Djordjevic-Sarkar / Debye in 3D!)
+    disp_mats_full: list[tuple[Any, sparse.csr_matrix]] = []
+    for dtag, dmodel in sorted(disp_tags.items()):
+        mask_d = (tet_tags == dtag).astype(np.float64)
+        e_d = np.repeat(mask_d[:, np.newaxis], 3, axis=1)
+        z_d = np.zeros_like(e_d)
+        od = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
+            verts,
+            tets,
+            np.ascontiguousarray(elem_dofs, dtype=np.int64),
+            np.ascontiguousarray(elem_signs, dtype=np.float64),
+            n_dofs,
+            e_d,
+            z_d,
+            z_d,
+            z_d,
+        )
+        M_d = sparse.csr_matrix(
+            (od["m_re"] + 1j * od["m_im"], od["indices"], od["indptr"]), shape=(n_dofs, n_dofs)
+        )
+        disp_mats_full.append((dmodel, M_d))
+
+    # Assemble EIM-CFS-PML affine components (B1 fix: low-frequency CFS-PML reflection < -45 dB!)
+    pml_eim_full: list[tuple[Callable[[float], complex], sparse.csr_matrix]] = []
+    if cfs_pml_tets:
+        pml_idx = np.asarray(cfs_pml_tets, dtype=np.int64)
+        f_lo_p = port_freq_range_hz[0] if port_freq_range_hz else 0.5 * mode_freq_hz
+        f_hi_p = port_freq_range_hz[1] if port_freq_range_hz else 1.5 * mode_freq_hz
+        f_grid_p = np.linspace(f_lo_p, f_hi_p, 13, dtype=np.float64)
+
+        def _eval_pml_tensors(f_hz: float) -> np.ndarray:
+            arr = np.empty((pml_idx.size, 6), dtype=np.complex128)
+            for loc_i, e_id in enumerate(pml_idx):
+                spec_p = materials_by_tag.get(int(tet_tags[e_id]), def_mat)
+                ed_p, imd_p = _compute_upml_stretch_diag(centroids[e_id], spec_p, freq_hz=f_hz)
+                arr[loc_i, :3] = imd_p
+                arr[loc_i, 3:] = ed_p
+            return arr.ravel()
+
+        eim_pml = build_eim_affine_decomposition(_eval_pml_tensors, f_grid_p, tol=1e-4, max_terms=5)
+        for q_i in range(eim_pml.n_terms):
+            mode_q = eim_pml.basis[q_i].reshape(pml_idx.size, 6)
+            ed_q = np.zeros((n_tets, 3), dtype=np.complex128)
+            imd_q = np.zeros((n_tets, 3), dtype=np.complex128)
+            imd_q[pml_idx] = mode_q[:, :3]
+            ed_q[pml_idx] = mode_q[:, 3:]
+            op = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
+                verts,
+                tets,
+                np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                np.ascontiguousarray(elem_signs, dtype=np.float64),
+                n_dofs,
+                np.ascontiguousarray(ed_q.real, dtype=np.float64),
+                np.ascontiguousarray(ed_q.imag, dtype=np.float64),
+                np.ascontiguousarray(imd_q.real, dtype=np.float64),
+                np.ascontiguousarray(imd_q.imag, dtype=np.float64),
+            )
+            K_q = sparse.csr_matrix(
+                (op["k_re"] + 1j * op["k_im"], op["indices"], op["indptr"]), shape=(n_dofs, n_dofs)
+            )
+            M_q = sparse.csr_matrix(
+                (op["m_re"] + 1j * op["m_im"], op["indices"], op["indptr"]), shape=(n_dofs, n_dofs)
+            )
+            def _make_k_coeff(_e: Any = eim_pml, _q: int = q_i) -> Any:
+                def _kc(f: float) -> complex:
+                    return complex(_e.coeffs(f)[_q])
+
+                return _kc
+
+            def _make_m_coeff(_e: Any = eim_pml, _q: int = q_i) -> Any:
+                def _mc(f: float) -> complex:
+                    return -((2.0 * np.pi * float(f) / C0_M_PER_S) ** 2) * complex(
+                        _e.coeffs(f)[_q]
+                    )
+
+                return _mc
+
+            pml_eim_full.append((_make_k_coeff(), K_q))
+            pml_eim_full.append((_make_m_coeff(), M_q))
+        # Keep representative eps_diag at mode_freq_hz for downstream port/ABC material queries
+        for e_id in pml_idx:
+            spec_p = materials_by_tag.get(int(tet_tags[e_id]), def_mat)
+            ed_p, imd_p = _compute_upml_stretch_diag(centroids[e_id], spec_p, freq_hz=mode_freq_hz)
+            eps_diag[e_id] = ed_p
+            imu_diag[e_id] = imd_p
+    for dtag, dmodel in disp_tags.items():
+        ed_ref = complex(dmodel.eval_eps_r(mode_freq_hz))
+        eps_diag[tet_tags == dtag] = ed_ref
+
+    # Map every boundary triangle triple -> owning tet index (Rust accelerated when available)
+    tri_to_tet: dict[tuple[int, int, int], int] = {}
+    lookup_fn = getattr(_helm_core, "lookup_tri_owners_rs", None)
+    if lookup_fn is not None and tris.shape[0] > 0:
+        owners = np.asarray(
+            lookup_fn(tets, np.ascontiguousarray(tris, dtype=np.int64)), dtype=np.int64
+        )
+        for ti in range(tris.shape[0]):
+            if owners[ti] >= 0:
+                sf = sorted((int(tris[ti, 0]), int(tris[ti, 1]), int(tris[ti, 2])))
+                tri_to_tet[(sf[0], sf[1], sf[2])] = int(owners[ti])
+    else:
+        for e in range(n_tets):
+            nd = tets[e]
+            for a, b, c in LOCAL_FACES:
+                sf = sorted((int(nd[a]), int(nd[b]), int(nd[c])))
+                tri_to_tet[(sf[0], sf[1], sf[2])] = e
+
+    # Collect PEC edges, vertices & faces from all "pec" surface tags
+    n_edges = int(edges.shape[0])
+    edge_lookup = {(int(edges[i, 0]), int(edges[i, 1])): i for i in range(n_edges)}
+    face_lookup = {
+        (int(faces[i, 0]), int(faces[i, 1]), int(faces[i, 2])): i for i in range(faces.shape[0])
+    }
+    on_pec = np.zeros(n_dofs, dtype=bool)
+    pec_edge_set: set[tuple[int, int]] = set()
+    pec_vert_mask = np.zeros(verts.shape[0], dtype=bool)
+
+    for tag, bspec in boundaries_by_tag.items():
+        if bspec.kind != "pec":
+            continue
+        t_sel = tris[tri_tags == tag]
+        for row in t_sel:
+            v0, v1, v2 = int(row[0]), int(row[1]), int(row[2])
+            pec_vert_mask[[v0, v1, v2]] = True
+            for a, b in ((v0, v1), (v1, v2), (v2, v0)):
+                key = (a, b) if a < b else (b, a)
+                pec_edge_set.add(key)
+                eid = edge_lookup.get(key)
+                if eid is not None:
+                    on_pec[eid] = True
+                    on_pec[n_edges + eid] = True
+            fkey = tuple(sorted((v0, v1, v2)))
+            fid = face_lookup.get((fkey[0], fkey[1], fkey[2]))
+            if fid is not None:
+                on_pec[2 * n_edges + 2 * fid] = True
+                on_pec[2 * n_edges + 2 * fid + 1] = True
+
+    # Also include edges/vertices of SIBC boundaries in 2D port conductor masks (B2 fix!)
+    port_cond_edge_set = set(pec_edge_set)
+    port_cond_vert_mask = pec_vert_mask.copy()
+    has_abc_bc = any(bs.kind == "abc" for bs in boundaries_by_tag.values())
+    for tag, bspec in boundaries_by_tag.items():
+        if bspec.kind != "sibc":
+            continue
+        t_sel = tris[tri_tags == tag]
+        for row in t_sel:
+            v0, v1, v2 = int(row[0]), int(row[1]), int(row[2])
+            port_cond_vert_mask[[v0, v1, v2]] = True
+            for a, b in ((v0, v1), (v1, v2), (v2, v0)):
+                port_cond_edge_set.add((a, b) if a < b else (b, a))
+
+    # Assemble ports, ABC, and multi-metal SIBC
+    M_ports = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
+    M_abc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
+    M_sibc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
+    sibc_groups_raw: dict[tuple[object, ...], tuple[CausalHurayConductor, sparse.csr_matrix]] = {}
+    sibc_sigma = 5.8e7
+
+    port_entries: list[
+        tuple[int, int, np.ndarray, complex, complex, float, PortDispersionSpec, bool, float, bool]
+    ] = []
+    disp_cache: dict[tuple[Any, ...], tuple[float, list[PortDispersionSpec]]] = {}
+    pod_samples_by_port: list[tuple[list[float], np.ndarray]] = []
+    for tag, bspec in sorted(boundaries_by_tag.items()):
+        t_sel = tris[tri_tags == tag]
+        if t_sel.shape[0] == 0:
+            continue
+        if bspec.kind == "waveport":
+            tri_eps = np.empty(t_sel.shape[0], dtype=np.complex128)
+            tri_imu = np.empty(t_sel.shape[0], dtype=np.complex128)
+            tri_eps_d = np.empty((t_sel.shape[0], 3), dtype=np.complex128)
+            tri_imu_d = np.empty((t_sel.shape[0], 3), dtype=np.complex128)
+            for ti in range(t_sel.shape[0]):
+                sg = sorted((int(t_sel[ti, 0]), int(t_sel[ti, 1]), int(t_sel[ti, 2])))
+                e_own = tri_to_tet.get((sg[0], sg[1], sg[2]))
+                if e_own is not None:
+                    tri_eps[ti] = eps_diag[e_own, 0]
+                    tri_imu[ti] = imu_diag[e_own, 0]
+                    tri_eps_d[ti] = eps_diag[e_own]
+                    tri_imu_d[ti] = imu_diag[e_own]
+                else:
+                    tri_eps[ti] = 1.0
+                    tri_imu[ti] = 1.0
+                    tri_eps_d[ti] = 1.0
+                    tri_imu_d[ti] = 1.0
+            n_m = max(1, int(bspec.n_modes))
+            asm_p = _build_port_2d_assembly(
+                verts,
+                t_sel,
+                tri_eps_r=tri_eps,
+                tri_inv_mu_r=tri_imu,
+                tri_eps_diag=tri_eps_d,
+                tri_inv_mu_diag=tri_imu_d,
+                pec_vertex_mask_global=port_cond_vert_mask,
+                pec_edge_set_global=port_cond_edge_set,
+                outer_rim_bc="abc" if has_abc_bc else "pec",
+            )
+            fp_key = (port_cross_section_fingerprint(asm_p), n_m)
+            cached = disp_cache.get(fp_key)
+            sig_hint = cached[0] if cached is not None else None
+            modes, _ = _solve_port_at_freq(
+                asm_p,
+                mode_freq_hz,
+                n_modes=n_m,
+                align_dir=bspec.port_axis_dir,
+                use_fast_sparse=use_fast_sparse_port,
+                sigma_eps_hint=sig_hint,
+            )
+            if cached is not None:
+                disp_specs = cached[1]
+                s_freqs_p: list[float] = [float(mode_freq_hz)]
+                s_modes_p: list[list[tuple[PortMode2DFEM, np.ndarray]]] = [modes]
+            elif enable_affine_pod_ports:
+                disp_specs, s_freqs_p, s_modes_p = _fit_port_dispersion_and_modes(
+                    asm_p,
+                    modes,
+                    mode_freq_hz,
+                    bspec.port_axis_dir,
+                    port_freq_range_hz,
+                    use_fast_sparse=use_fast_sparse_port,
+                )
+                disp_cache[fp_key] = (float(np.real(modes[0][0].eps_eff)), disp_specs)
+            else:
+                disp_specs = _fit_port_dispersion_from_assembly(
+                    asm_p,
+                    modes,
+                    mode_freq_hz,
+                    bspec.port_axis_dir,
+                    port_freq_range_hz,
+                    use_fast_sparse=use_fast_sparse_port,
+                )
+                s_freqs_p = [float(mode_freq_hz)]
+                s_modes_p = [modes]
+                disp_cache[fp_key] = (float(np.real(modes[0][0].eps_eff)), disp_specs)
+            pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
+            z_ref_p = 50.0 if bspec.z_ref_ohm is None else float(bspec.z_ref_ohm)
+            # Only renormalize multi-conductor ports when z_ref_ohm was explicitly requested (P2)
+            renorm_p = bspec.z_ref_ohm is not None and len(disp_specs[0].z0_sample_ohm) > 0
+            for mi, ((mode, l2g), dspec) in enumerate(zip(modes, disp_specs, strict=True)):
+                _, bp = _assemble_surface_mass_on_tris(
+                    verts,
+                    tets,
+                    elem_dofs,
+                    elem_signs,
+                    n_dofs,
+                    tri_to_tet,
+                    t_sel,
+                    port_mode=(mode, l2g),
+                )
+                assert bp is not None
+                if enable_affine_pod_ports and len(s_modes_p) >= 3:
+                    b_cols = []
+                    for sm_f in s_modes_p:
+                        _, bp_f = _assemble_surface_mass_on_tris(
+                            verts,
+                            tets,
+                            elem_dofs,
+                            elem_signs,
+                            n_dofs,
+                            tri_to_tet,
+                            t_sel,
+                            port_mode=sm_f[mi],
+                        )
+                        assert bp_f is not None
+                        b_cols.append(bp_f)
+                    pod_samples_by_port.append((s_freqs_p, np.column_stack(b_cols)))
+                else:
+                    pod_samples_by_port.append(([float(mode_freq_hz)], bp[:, np.newaxis]))
+                port_entries.append(
+                    (
+                        pidx,
+                        mi,
+                        bp,
+                        mode.beta,
+                        mode.eps_eff,
+                        z_ref_p,
+                        dspec,
+                        False,
+                        float(bspec.deembed_length_m),
+                        renorm_p,
+                    )
+                )
+        elif bspec.kind == "abc":
+            # Dielectric-consistent local refractive-index ABC weight sqrt(Re(eps_r)) (B1 fix!)
+            abc_w = np.empty(t_sel.shape[0], dtype=np.float64)
+            for ti in range(t_sel.shape[0]):
+                sg = sorted((int(t_sel[ti, 0]), int(t_sel[ti, 1]), int(t_sel[ti, 2])))
+                e_own = tri_to_tet.get((sg[0], sg[1], sg[2]))
+                if e_own is not None:
+                    er_loc = max(float(np.real(eps_diag[e_own, 0])), 1.0)
+                    mr_loc = max(float(np.real(1.0 / max(abs(imu_diag[e_own, 0]), 1e-12))), 1.0)
+                    abc_w[ti] = float(np.sqrt(er_loc / mr_loc))
+                else:
+                    abc_w[ti] = 1.0
+            Ma, _ = _assemble_surface_mass_on_tris(
+                verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel, tri_weights=abc_w
+            )
+            M_abc = (M_abc + Ma).tocsr()
+        elif bspec.kind == "sibc":
+            cond = CausalHurayConductor(
+                sigma_s_per_m=float(bspec.sigma_s_per_m),
+                thickness_m=bspec.thickness_m,
+                huray_radius_m=float(bspec.huray_radius_m),
+                huray_n_spheres=float(bspec.huray_n_spheres),
+                huray_tile_area_m2=float(bspec.huray_tile_area_m2),
+                double_sided=bool(bspec.double_sided),
+            )
+            Ms, _ = _assemble_surface_mass_on_tris(
+                verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
+            )
+            sig_key = cond.signature()
+            if sig_key in sibc_groups_raw:
+                prev_c, prev_m = sibc_groups_raw[sig_key]
+                sibc_groups_raw[sig_key] = (prev_c, (prev_m + Ms).tocsr())
+            else:
+                sibc_groups_raw[sig_key] = (cond, Ms)
+            M_sibc = (M_sibc + Ms).tocsr()
+            sibc_sigma = float(bspec.sigma_s_per_m)
+        elif bspec.kind == "lumped_port":
+            z_ref = 50.0 if bspec.z_ref_ohm is None else float(bspec.z_ref_ohm)
+            wt = (ETA0_OHM / z_ref) * (bspec.lumped_height_m / max(bspec.lumped_width_m, 1e-12))
+            Mp, bp_lp = _assemble_surface_mass_on_tris(
+                verts,
+                tets,
+                elem_dofs,
+                elem_signs,
+                n_dofs,
+                tri_to_tet,
+                t_sel,
+                weight_scalar=wt,
+                pol_dir=bspec.port_axis_dir,
+                emit_lumped_rhs=True,
+            )
+            M_ports = (M_ports + Mp).tocsr()
+            assert bp_lp is not None
+            pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
+            k0_ref = 2.0 * np.pi * float(mode_freq_hz) / C0_M_PER_S
+            dspec_lp = PortDispersionSpec(kind="waveguide", eps_asym=1.0, kc_sq=0.0)
+            port_entries.append(
+                (
+                    pidx,
+                    0,
+                    bp_lp,
+                    complex(k0_ref),
+                    1.0 + 0.0j,
+                    z_ref,
+                    dspec_lp,
+                    True,
+                    float(bspec.deembed_length_m),
+                    False,
+                )
+            )
+
+    port_entries.sort(key=lambda item: (item[0], item[1]))
+    n_ports = len(port_entries)
+    free_dofs = np.flatnonzero(~on_pec)
+    n_field_free = int(free_dofs.size)
+    K_f = _slice_csr_fast(K, free_dofs)
+    M_f = _slice_csr_fast(M, free_dofs)
+    Mp_f = _slice_csr_fast(M_ports, free_dofs)
+    Ma_f = _slice_csr_fast(M_abc, free_dofs) if M_abc.nnz > 0 else None
+    Ms_f = _slice_csr_fast(M_sibc, free_dofs) if M_sibc.nnz > 0 else None
+    sibc_groups_f = [
+        (cond, _slice_csr_fast(mat_s, free_dofs))
+        for cond, mat_s in sibc_groups_raw.values()
+        if mat_s.nnz > 0
+    ]
+    disp_groups_f = [
+        (dmodel, _slice_csr_fast(mat_d, free_dofs))
+        for dmodel, mat_d in disp_mats_full
+        if mat_d.nnz > 0
+    ]
+    pml_eim_f = [
+        (fn_q, _slice_csr_fast(mat_p, free_dofs))
+        for fn_q, mat_p in pml_eim_full
+        if mat_p.nnz > 0
+    ]
+    B_field = (
+        np.column_stack([e[2][free_dofs] for e in port_entries]).astype(np.complex128)
+        if n_ports > 0
+        else np.zeros((n_field_free, 0), dtype=np.complex128)
+    )
+    disp_list = [e[6] for e in port_entries]
+    is_lumped_flags = tuple(bool(e[7]) for e in port_entries)
+    deembed_lens = tuple(float(e[8]) for e in port_entries)
+    renorm_flags = tuple(bool(e[9]) for e in port_entries)
+
+    # Build sparse complex-symmetric bordered waveport matrix component(s) (waveports only!)
+    port_group_indices: list[tuple[int, ...]] = []
+    P_groups_list: list[sparse.csr_matrix] = []
+    waveport_indices = [i for i, is_lp in enumerate(is_lumped_flags) if not is_lp]
+    n_aux = len(waveport_indices)
+    n_aug = n_field_free + n_aux
+    aux_pos_map = {p_idx: a_i for a_i, p_idx in enumerate(waveport_indices)}
+    if n_aux > 0:
+        sig_map: dict[tuple[Any, ...], list[int]] = {}
+        for p_idx in waveport_indices:
+            sig_map.setdefault(disp_list[p_idx].signature(), []).append(p_idx)
+        for p_list in sig_map.values():
+            rows_p: list[np.ndarray] = []
+            cols_p: list[np.ndarray] = []
+            vals_p: list[np.ndarray] = []
+            for p_idx in p_list:
+                a_col = n_field_free + aux_pos_map[p_idx]
+                nz = np.flatnonzero(B_field[:, p_idx] != 0.0)
+                if nz.size > 0:
+                    bv = B_field[nz, p_idx]
+                    aux = np.full(nz.size, a_col, dtype=np.int64)
+                    rows_p.extend([nz.astype(np.int64), aux])
+                    cols_p.extend([aux, nz.astype(np.int64)])
+                    vals_p.extend([bv, bv])
+                rows_p.append(np.array([a_col], dtype=np.int64))
+                cols_p.append(np.array([a_col], dtype=np.int64))
+                vals_p.append(np.array([-1.0 + 0.0j], dtype=np.complex128))
+            P_g = sparse.csr_matrix(
+                (np.concatenate(vals_p), (np.concatenate(rows_p), np.concatenate(cols_p))),
+                shape=(n_aug, n_aug),
+                dtype=np.complex128,
+            )
+            P_g.sum_duplicates()
+            port_group_indices.append(tuple(p_list))
+            P_groups_list.append(P_g)
+
+        K_f = _pad_csr_bottom_right(K_f, n_aux)
+        M_f = _pad_csr_bottom_right(M_f, n_aux)
+        Mp_f = _pad_csr_bottom_right(Mp_f, n_aux)
+        if Ma_f is not None:
+            Ma_f = _pad_csr_bottom_right(Ma_f, n_aux)
+        if Ms_f is not None:
+            Ms_f = _pad_csr_bottom_right(Ms_f, n_aux)
+        sibc_groups_f = [(c, _pad_csr_bottom_right(m, n_aux)) for c, m in sibc_groups_f]
+        disp_groups_f = [(dm, _pad_csr_bottom_right(m, n_aux)) for dm, m in disp_groups_f]
+        pml_eim_f = [(fq, _pad_csr_bottom_right(m, n_aux)) for fq, m in pml_eim_f]
+    # Optional constant-RHS Affine-POD frequency-dependent waveport basis (P1)
+    use_affine_pod = (
+        enable_affine_pod_ports
+        and n_aux == n_ports
+        and n_ports > 0
+        and len(pod_samples_by_port) == n_ports
+    )
+    affine_pod_comps: list[tuple[Callable[[float], complex], sparse.csr_matrix]] = []
+    if use_affine_pod:
+        # Rebuild diagonal -1/(j beta_p(f)) slots and POD rank-1 bordered couplings
+        pod_groups: list[sparse.csr_matrix] = []
+        for p_idx in range(n_ports):
+            a_col = n_field_free + p_idx
+            e_diag = sparse.csr_matrix(
+                (
+                    np.array([1.0 + 0.0j], dtype=np.complex128),
+                    (np.array([a_col], dtype=np.int64), np.array([a_col], dtype=np.int64)),
+                ),
+                shape=(n_aug, n_aug),
+                dtype=np.complex128,
+            )
+            pod_groups.append(e_diag)
+            sf_p, b_full_p = pod_samples_by_port[p_idx]
+            b_free_p = b_full_p[free_dofs, :]
+            if b_free_p.shape[1] >= 2:
+                U_p, s_p, Vt_p = np.linalg.svd(b_free_p, full_matrices=False)
+                r_p = int(np.sum(s_p / max(float(s_p[0]), 1e-30) > 5e-3))
+                r_p = max(1, min(3, r_p))
+            else:
+                U_p = b_free_p
+                s_p = np.array([1.0])
+                Vt_p = np.array([[1.0]])
+                r_p = 1
+            fx_p = np.asarray(sf_p, dtype=np.float64)
+            for m_i in range(r_p):
+                u_m = U_p[:, m_i]
+                nz = np.flatnonzero(np.abs(u_m) > 1e-14)
+                if nz.size == 0:
+                    continue
+                bv = u_m[nz].astype(np.complex128)
+                aux_idx = np.full(nz.size, a_col, dtype=np.int64)
+                P_m = sparse.csr_matrix(
+                    (
+                        np.concatenate([bv, bv]),
+                        (
+                            np.concatenate([nz.astype(np.int64), aux_idx]),
+                            np.concatenate([aux_idx, nz.astype(np.int64)]),
+                        ),
+                    ),
+                    shape=(n_aug, n_aug),
+                    dtype=np.complex128,
+                )
+                P_m.sum_duplicates()
+                c_vals = s_p[m_i] * Vt_p[m_i, :]
+                if fx_p.size >= 3:
+                    p_re = interpolate.PchipInterpolator(fx_p, np.real(c_vals), extrapolate=True)
+                    p_im = interpolate.PchipInterpolator(fx_p, np.imag(c_vals), extrapolate=True)
+
+                    def _make_pod_fn(
+                        _pr: Any = p_re, _pi: Any = p_im, _fx: np.ndarray = fx_p
+                    ) -> Callable[[float], complex]:
+                        def _fn(f_hz: float) -> complex:
+                            fc = float(np.clip(float(f_hz), _fx[0], _fx[-1]))
+                            return complex(float(_pr(fc)), float(_pi(fc)))
+
+                        return _fn
+
+                    _cf_pod = _make_pod_fn()
+                else:
+                    c0_const = complex(c_vals[0])
+
+                    def _make_pod_const(_c0: complex = c0_const) -> Callable[[float], complex]:
+                        def _fn(_f_hz: float) -> complex:
+                            return _c0
+
+                        return _fn
+
+                    _cf_pod = _make_pod_const()
+
+                affine_pod_comps.append((_cf_pod, P_m))
+        P_groups_list = pod_groups
+        port_group_indices = [(p_idx,) for p_idx in range(n_ports)]
+        B_aug = np.zeros((n_aug, n_ports), dtype=np.complex128)
+        for p_idx in range(n_ports):
+            B_aug[n_field_free + p_idx, p_idx] = -1.0 + 0.0j
+    elif n_aux > 0:
+        B_aug = np.vstack([B_field, np.zeros((n_aux, n_ports), dtype=np.complex128)])
+    else:
+        B_aug = B_field
+
+    return General3DPortSystem(
+        name=name,
+        order=2,
+        n_total_dofs=n_dofs,
+        n_free_dofs=n_aug,
+        n_tets=n_tets,
+        n_ports=n_ports,
+        K=K_f,
+        M=M_f,
+        M_ports=Mp_f,
+        M_abc=Ma_f,
+        M_sibc=Ms_f,
+        B=B_aug,
+        port_eps_eff=np.array([e[4] for e in port_entries], dtype=np.complex128),
+        port_betas_ref=np.array([e[3] for e in port_entries], dtype=np.complex128),
+        port_mode_freq_hz=float(mode_freq_hz),
+        port_z_refs=np.array([e[5] for e in port_entries], dtype=np.float64),
+        free_dofs=free_dofs,
+        vertices=verts,
+        tets=tets,
+        elem_dofs=elem_dofs,
+        elem_signs=elem_signs,
+        eps_diag=eps_diag,
+        inv_mu_diag=imu_diag,
+        sibc_sigma=sibc_sigma,
+        n_field_free_dofs=n_field_free,
+        port_dispersion=disp_list,
+        port_group_indices=port_group_indices,
+        P_groups=tuple(P_groups_list),
+        port_is_lumped=is_lumped_flags,
+        port_deembed_m=deembed_lens,
+        port_renorm_enabled=renorm_flags,
+        sibc_groups=tuple(sibc_groups_f),
+        disp_groups=tuple(disp_groups_f),
+        pml_eim_components=tuple(pml_eim_f),
+        affine_pod_ports=use_affine_pod,
+        affine_pod_components=tuple(affine_pod_comps),
+    )
+
+
+def build_sisl_line_3d_fem(
+    *,
+    w_cav_m: float = 0.0022,
+    h_cav_m: float = 0.001620,
+    sub_h_m: float = 0.000254,
+    z_sub_bot_m: float = 0.000683,
+    w_trace_m: float = 0.00090,
+    length_m: float = 0.010,
+    eps_r_sub: float = 3.66,
+    tan_delta_sub: float = 0.0037,
+    nx_side: int = 2,
+    nx_trace: int = 4,
+    ny_air_bot: int = 2,
+    ny_sub: int = 2,
+    ny_air_top: int = 2,
+    nz: int = 10,
+    mode_freq_hz: float = 28.0e9,
+    port_freq_range_hz: tuple[float, float] = (10.0e9, 40.0e9),
+    z_ref_ohm: float | None = None,
+    copper_thickness_m: float = 0.0,
+    sibc_sigma: float | None = None,
+) -> tuple[General3DPortSystem, np.ndarray]:
+    """Build clean-room 3D SISL shielded suspended-stripline using tagged mesh + 2D FEM ports.
+
+    Supports optional finite solid copper thickness (`copper_thickness_m > 0`) and conductor
+    Leontovich SIBC (`sibc_sigma is not None`).
+    """
+    x_l = 0.5 * (w_cav_m - w_trace_m)
+    x_r = x_l + w_trace_m
+    y_sub_b = z_sub_bot_m
+    y_sub_t = z_sub_bot_m + sub_h_m
+    t_cu = max(float(copper_thickness_m), 0.0)
+    y_cu_t = y_sub_t + t_cu
+
+    xs = np.concatenate(
+        [
+            np.linspace(0.0, x_l, nx_side + 1)[:-1],
+            np.linspace(x_l, x_r, nx_trace + 1)[:-1],
+            np.linspace(x_r, w_cav_m, nx_side + 1),
+        ]
+    )
+    if t_cu > 0.0 and y_cu_t < h_cav_m:
+        ys = np.concatenate(
+            [
+                np.linspace(0.0, y_sub_b, ny_air_bot + 1)[:-1],
+                np.linspace(y_sub_b, y_sub_t, ny_sub + 1)[:-1],
+                np.array([y_sub_t], dtype=np.float64),
+                np.linspace(y_cu_t, h_cav_m, ny_air_top + 1),
+            ]
+        )
+    else:
+        ys = np.concatenate(
+            [
+                np.linspace(0.0, y_sub_b, ny_air_bot + 1)[:-1],
+                np.linspace(y_sub_b, y_sub_t, ny_sub + 1)[:-1],
+                np.linspace(y_sub_t, h_cav_m, ny_air_top + 1),
+            ]
+        )
+    zs = np.linspace(0.0, length_m, nz + 1)
+    verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
+
+    # Tag tets: 1 = air, 2 = dielectric substrate
+    yc = verts[tets, 1].mean(axis=1)
+    tet_tags = np.where((yc > y_sub_b) & (yc < y_sub_t), 2, 1).astype(np.int64)
+
+    # Tag 13 = suspended signal strip (bottom/top + optional solid copper sidewalls)
+    tol = 1e-9
+    tris_list: list[list[int]] = []
+    tags_list: list[int] = []
+    seen_strip: set[tuple[int, int, int]] = set()
+    for e in range(tets.shape[0]):
+        nd = tets[e]
+        for a, b, c in LOCAL_FACES:
+            tri = [int(nd[a]), int(nd[b]), int(nd[c])]
+            pts_t = verts[tri]
+            if np.all(np.abs(pts_t[:, 2] - 0.0) <= tol):
+                tris_list.append(tri)
+                tags_list.append(11)
+            elif np.all(np.abs(pts_t[:, 2] - length_m) <= tol):
+                tris_list.append(tri)
+                tags_list.append(12)
+            elif (
+                np.all(np.abs(pts_t[:, 0] - 0.0) <= tol)
+                or np.all(np.abs(pts_t[:, 0] - w_cav_m) <= tol)
+                or np.all(np.abs(pts_t[:, 1] - 0.0) <= tol)
+                or np.all(np.abs(pts_t[:, 1] - h_cav_m) <= tol)
+            ):
+                tris_list.append(tri)
+                tags_list.append(10)
+            elif (
+                (
+                    np.all(np.abs(pts_t[:, 1] - y_sub_t) <= tol)
+                    or (t_cu > 0.0 and np.all(np.abs(pts_t[:, 1] - y_cu_t) <= tol))
+                )
+                and np.all(pts_t[:, 0] >= x_l - tol)
+                and np.all(pts_t[:, 0] <= x_r + tol)
+            ) or (
+                t_cu > 0.0
+                and np.all(pts_t[:, 1] >= y_sub_t - tol)
+                and np.all(pts_t[:, 1] <= y_cu_t + tol)
+                and (
+                    np.all(np.abs(pts_t[:, 0] - x_l) <= tol)
+                    or np.all(np.abs(pts_t[:, 0] - x_r) <= tol)
+                )
+            ):
+                key = tuple(sorted(tri))
+                if key not in seen_strip:
+                    seen_strip.add((key[0], key[1], key[2]))
+                    tris_list.append(tri)
+                    tags_list.append(13)
+
+    mesh = {
+        "vertices": verts,
+        "tets": tets,
+        "tet_tags": tet_tags,
+        "tris": np.asarray(tris_list, dtype=np.int64),
+        "tri_tags": np.asarray(tags_list, dtype=np.int64),
+    }
+    mats = {
+        1: MaterialSpec(eps_r=1.0, tan_delta=0.0),
+        2: MaterialSpec(eps_r=eps_r_sub, tan_delta=tan_delta_sub),
+    }
+    strip_bc = (
+        BoundarySpec(kind="sibc", sigma_s_per_m=float(sibc_sigma))
+        if sibc_sigma is not None
+        else BoundarySpec(kind="pec")
+    )
+    bcs = {
+        10: BoundarySpec(kind="pec"),
+        13: strip_bc,
+        11: BoundarySpec(
+            kind="waveport", port_index=0, z_ref_ohm=z_ref_ohm, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
+        12: BoundarySpec(
+            kind="waveport", port_index=1, z_ref_ohm=z_ref_ohm, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
+    }
+    sys_obj = build_general_3d_fem_from_tagged_mesh(
+        mesh,
+        mats,
+        bcs,
+        name="sisl_35um_line_3d",
+        mode_freq_hz=mode_freq_hz,
+        port_freq_range_hz=port_freq_range_hz,
+    )
+    # Return empty patch placeholder by default; pixel variant uses `build_sisl_pixel_patch_3d_fem`
+    return sys_obj, np.empty(0, dtype=np.int64)
+
+
+def build_sisl_pixel_patch_3d_fem(
+    *,
+    w_cav_m: float = 0.0022,
+    h_cav_m: float = 0.001620,
+    sub_h_m: float = 0.000254,
+    z_sub_bot_m: float = 0.000683,
+    w_trace_m: float = 0.00090,
+    length_m: float = 0.010,
+    patch_z_len_m: float = 0.006,
+    eps_r_sub: float = 3.66,
+    tan_delta_sub: float = 0.0037,
+    nx_side: int = 2,
+    nx_trace: int = 2,
+    ny_air_bot: int = 1,
+    ny_sub: int = 1,
+    ny_air_top: int = 1,
+    nz: int = 10,
+    mode_freq_hz: float = 28.0e9,
+    port_freq_range_hz: tuple[float, float] = (10.0e9, 40.0e9),
+) -> tuple[General3DPortSystem, list[np.ndarray]]:
+    """Build a 3D SISL cavity with switchable binary pixel-row DOFs on the central section.
+
+    Feed stubs remain fixed PEC (`[0, z_p0]` and `[z_p1, L]`), while the central plane
+    `z in [z_p0, z_p1]` is returned as a list of per-pixel DOF groups for `LocalPatchSchur3D`.
+    """
+    x_l = 0.5 * (w_cav_m - w_trace_m)
+    x_r = x_l + w_trace_m
+    y_sub_b = z_sub_bot_m
+    y_sub_t = z_sub_bot_m + sub_h_m
+    z_p0 = 0.5 * (length_m - patch_z_len_m)
+    z_p1 = z_p0 + patch_z_len_m
+
+    xs = np.concatenate(
+        [
+            np.linspace(0.0, x_l, nx_side + 1)[:-1],
+            np.linspace(x_l, x_r, nx_trace + 1)[:-1],
+            np.linspace(x_r, w_cav_m, nx_side + 1),
+        ]
+    )
+    ys = np.concatenate(
+        [
+            np.linspace(0.0, y_sub_b, ny_air_bot + 1)[:-1],
+            np.linspace(y_sub_b, y_sub_t, ny_sub + 1)[:-1],
+            np.linspace(y_sub_t, h_cav_m, ny_air_top + 1),
+        ]
+    )
+    zs = np.linspace(0.0, length_m, nz + 1)
+    verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
+    yc = verts[tets, 1].mean(axis=1)
+    tet_tags = np.where((yc > y_sub_b) & (yc < y_sub_t), 2, 1).astype(np.int64)
+
+    tol = 1e-9
+    tris_list: list[list[int]] = []
+    tags_list: list[int] = []
+    seen_strip: set[tuple[int, int, int]] = set()
+    for e in range(tets.shape[0]):
+        nd = tets[e]
+        for a, b, c in LOCAL_FACES:
+            tri = [int(nd[a]), int(nd[b]), int(nd[c])]
+            pts_t = verts[tri]
+            if np.all(np.abs(pts_t[:, 2] - 0.0) <= tol):
+                tris_list.append(tri)
+                tags_list.append(11)
+            elif np.all(np.abs(pts_t[:, 2] - length_m) <= tol):
+                tris_list.append(tri)
+                tags_list.append(12)
+            elif (
+                np.all(np.abs(pts_t[:, 0] - 0.0) <= tol)
+                or np.all(np.abs(pts_t[:, 0] - w_cav_m) <= tol)
+                or np.all(np.abs(pts_t[:, 1] - 0.0) <= tol)
+                or np.all(np.abs(pts_t[:, 1] - h_cav_m) <= tol)
+            ):
+                tris_list.append(tri)
+                tags_list.append(10)
+            elif (
+                np.all(np.abs(pts_t[:, 1] - y_sub_t) <= tol)
+                and np.all(pts_t[:, 0] >= x_l - tol)
+                and np.all(pts_t[:, 0] <= x_r + tol)
+                and (np.all(pts_t[:, 2] <= z_p0 + tol) or np.all(pts_t[:, 2] >= z_p1 - tol))
+            ):
+                key = tuple(sorted(tri))
+                if key not in seen_strip:
+                    seen_strip.add((key[0], key[1], key[2]))
+                    tris_list.append(tri)
+                    tags_list.append(13)
+
+    mesh = {
+        "vertices": verts,
+        "tets": tets,
+        "tet_tags": tet_tags,
+        "tris": np.asarray(tris_list, dtype=np.int64),
+        "tri_tags": np.asarray(tags_list, dtype=np.int64),
+    }
+    mats = {
+        1: MaterialSpec(eps_r=1.0, tan_delta=0.0),
+        2: MaterialSpec(eps_r=eps_r_sub, tan_delta=tan_delta_sub),
+    }
+    bcs = {
+        10: BoundarySpec(kind="pec"),
+        13: BoundarySpec(kind="pec"),
+        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
+        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+    }
+    sys_obj = build_general_3d_fem_from_tagged_mesh(
+        mesh,
+        mats,
+        bcs,
+        name="sisl_pixel_patch_3d",
+        mode_freq_hz=mode_freq_hz,
+        port_freq_range_hz=port_freq_range_hz,
+    )
+
+    # Identify tunable pixel-plane DOFs (y = y_sub_t, strictly inside z in (z_p0, z_p1))
+    edges, faces, _, _, _ = extract_tet_p2_dofs(tets)
+    n_edges = int(edges.shape[0])
+    free_map = {int(g): loc for loc, g in enumerate(sys_obj.free_dofs)}
+    # Group DOFs into coarse (ix, iz) pixel cells on the y = y_sub_t plane
+    cell_groups: dict[tuple[int, int], set[int]] = {}
+    x_step = w_cav_m / 4.0
+    z_step = patch_z_len_m / 4.0
+    for ei in range(n_edges):
+        u, v = int(edges[ei, 0]), int(edges[ei, 1])
+        pu, pv = verts[u], verts[v]
+        if abs(pu[1] - y_sub_t) > tol or abs(pv[1] - y_sub_t) > tol:
+            continue
+        mid = 0.5 * (pu + pv)
+        if mid[2] <= z_p0 + tol or mid[2] >= z_p1 - tol:
+            continue
+        if mid[0] <= tol or mid[0] >= w_cav_m - tol:
+            continue
+        if ei not in free_map:
+            continue
+        ix = int(np.clip(np.floor(mid[0] / x_step), 0, 3))
+        iz = int(np.clip(np.floor((mid[2] - z_p0) / z_step), 0, 3))
+        grp = cell_groups.setdefault((ix, iz), set())
+        grp.add(free_map[ei])
+        if (n_edges + ei) in free_map:
+            grp.add(free_map[n_edges + ei])
+    for fi in range(faces.shape[0]):
+        tri_v = verts[faces[fi]]
+        if not np.all(np.abs(tri_v[:, 1] - y_sub_t) <= tol):
+            continue
+        cen = tri_v.mean(axis=0)
+        if cen[2] <= z_p0 + tol or cen[2] >= z_p1 - tol:
+            continue
+        if cen[0] <= tol or cen[0] >= w_cav_m - tol:
+            continue
+        g0 = 2 * n_edges + 2 * fi
+        if g0 not in free_map:
+            continue
+        ix = int(np.clip(np.floor(cen[0] / x_step), 0, 3))
+        iz = int(np.clip(np.floor((cen[2] - z_p0) / z_step), 0, 3))
+        grp = cell_groups.setdefault((ix, iz), set())
+        grp.add(free_map[g0])
+        if (g0 + 1) in free_map:
+            grp.add(free_map[g0 + 1])
+
+    pixel_dof_groups = [np.array(sorted(s), dtype=np.int64) for _, s in sorted(cell_groups.items())]
+    return sys_obj, pixel_dof_groups
+
+
+def build_microstrip_3d_fem(
+    *,
+    w_trace_m: float = 0.001113,
+    sub_h_m: float = 0.000508,
+    length_m: float = 0.020,
+    eps_r_sub: float = 3.66,
+    tan_delta_sub: float = 0.0037,
+    x_half_m: float = 0.0065,
+    air_h_m: float = 0.0040,
+    nx_side: int = 3,
+    nx_trace: int = 4,
+    ny_sub: int = 2,
+    ny_air: int = 3,
+    nz: int = 12,
+    mode_freq_hz: float = 3.0e9,
+    port_freq_range_hz: tuple[float, float] = (1.0e9, 5.0e9),
+    side_top_bc: Literal["abc", "pec"] = "pec",
+    copper_thickness_m: float = 0.0,
+    sibc_sigma: float | None = None,
+) -> General3DPortSystem:
+    """Build clean-room 3D 50-Ohm RO4350B microstrip line using tagged mesh + 2D `p=2` waveports.
+
+    Uses a graded tetrahedral box centered at `x = 0` with PEC ground plane (`y = 0`),
+    signal trace (zero-thickness sheet or `copper_thickness_m > 0` solid copper), and wide
+    side/top enclosure (PEC walls or dielectric-consistent local-index `"abc"`).
+    """
+    x_l = -0.5 * w_trace_m
+    x_r = 0.5 * w_trace_m
+    t_cu = max(float(copper_thickness_m), 0.0)
+    y_cu_t = sub_h_m + t_cu
+    y_top = sub_h_m + air_h_m
+
+    d_side = x_half_m - 0.5 * w_trace_m
+    side_offs = d_side * (np.linspace(0.0, 1.0, nx_side + 1) ** 2.2)
+    x_left = x_l - side_offs[::-1]
+    x_right = x_r + side_offs
+    xs = np.concatenate(
+        [
+            x_left[:-1],
+            np.linspace(x_l, x_r, nx_trace + 1)[:-1],
+            x_right,
+        ]
+    )
+    if t_cu > 0.0 and y_cu_t < y_top:
+        y_air = y_cu_t + (y_top - y_cu_t) * (np.linspace(0.0, 1.0, ny_air + 1) ** 2.0)
+        ys = np.concatenate(
+            [
+                np.linspace(0.0, sub_h_m, ny_sub + 1)[:-1],
+                np.array([sub_h_m], dtype=np.float64),
+                y_air,
+            ]
+        )
+    else:
+        y_air = sub_h_m + air_h_m * (np.linspace(0.0, 1.0, ny_air + 1) ** 2.0)
+        ys = np.concatenate(
+            [
+                np.linspace(0.0, sub_h_m, ny_sub + 1)[:-1],
+                y_air,
+            ]
+        )
+    zs = np.linspace(0.0, length_m, nz + 1)
+    verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
+
+    yc = verts[tets, 1].mean(axis=1)
+    tet_tags = np.where(yc < sub_h_m, 2, 1).astype(np.int64)
+
+    tol = 1e-9
+    tris_list: list[list[int]] = []
+    tags_list: list[int] = []
+    seen_strip: set[tuple[int, int, int]] = set()
+    for e in range(tets.shape[0]):
+        nd = tets[e]
+        for a, b, c in LOCAL_FACES:
+            tri = [int(nd[a]), int(nd[b]), int(nd[c])]
+            pts_t = verts[tri]
+            if np.all(np.abs(pts_t[:, 2] - 0.0) <= tol):
+                tris_list.append(tri)
+                tags_list.append(11)
+            elif np.all(np.abs(pts_t[:, 2] - length_m) <= tol):
+                tris_list.append(tri)
+                tags_list.append(12)
+            elif np.all(np.abs(pts_t[:, 1] - 0.0) <= tol):
+                tris_list.append(tri)
+                tags_list.append(10)  # Ground PEC
+            elif (
+                np.all(np.abs(pts_t[:, 0] - (-x_half_m)) <= tol)
+                or np.all(np.abs(pts_t[:, 0] - x_half_m) <= tol)
+                or np.all(np.abs(pts_t[:, 1] - y_top) <= tol)
+            ):
+                tris_list.append(tri)
+                tags_list.append(14)  # Outer side/top walls
+            elif (
+                (
+                    np.all(np.abs(pts_t[:, 1] - sub_h_m) <= tol)
+                    or (t_cu > 0.0 and np.all(np.abs(pts_t[:, 1] - y_cu_t) <= tol))
+                )
+                and np.all(pts_t[:, 0] >= x_l - tol)
+                and np.all(pts_t[:, 0] <= x_r + tol)
+            ) or (
+                t_cu > 0.0
+                and np.all(pts_t[:, 1] >= sub_h_m - tol)
+                and np.all(pts_t[:, 1] <= y_cu_t + tol)
+                and (
+                    np.all(np.abs(pts_t[:, 0] - x_l) <= tol)
+                    or np.all(np.abs(pts_t[:, 0] - x_r) <= tol)
+                )
+            ):
+                key = tuple(sorted(tri))
+                if key not in seen_strip:
+                    seen_strip.add((key[0], key[1], key[2]))
+                    tris_list.append(tri)
+                    tags_list.append(13)  # Signal trace
+
+    mesh = {
+        "vertices": verts,
+        "tets": tets,
+        "tet_tags": tet_tags,
+        "tris": np.asarray(tris_list, dtype=np.int64),
+        "tri_tags": np.asarray(tags_list, dtype=np.int64),
+    }
+    mats = {
+        1: MaterialSpec(eps_r=1.0, tan_delta=0.0),
+        2: MaterialSpec(eps_r=eps_r_sub, tan_delta=tan_delta_sub),
+    }
+    strip_bc = (
+        BoundarySpec(kind="sibc", sigma_s_per_m=float(sibc_sigma))
+        if sibc_sigma is not None
+        else BoundarySpec(kind="pec")
+    )
+    bcs = {
+        10: BoundarySpec(kind="pec"),
+        13: strip_bc,
+        14: BoundarySpec(kind=side_top_bc),
+        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
+        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+    }
+    return build_general_3d_fem_from_tagged_mesh(
+        mesh,
+        mats,
+        bcs,
+        name="microstrip_ro4350b_3d",
+        mode_freq_hz=mode_freq_hz,
+        port_freq_range_hz=port_freq_range_hz,
+    )
+
+
+def read_tagged_gmsh_msh(path: str | Path) -> dict[str, Any]:
+    """Load a tagged Gmsh v4.1 ASCII `.msh` file using pure-Rust `read_gmsh_v41_tagged_mesh`."""
+    from rfauto_helm import _helm_core
+
+    return dict(_helm_core.read_gmsh_v41_tagged_mesh(str(path)))
+
+
+__all__ = [
+    "BoundarySpec",
+    "General3DPortSystem",
+    "MaterialSpec",
+    "PortDispersionSpec",
+    "build_general_3d_fem_from_tagged_mesh",
+    "build_microstrip_3d_fem",
+    "build_sisl_line_3d_fem",
+    "build_sisl_pixel_patch_3d_fem",
+    "read_tagged_gmsh_msh",
+]

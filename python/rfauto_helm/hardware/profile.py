@@ -1,0 +1,187 @@
+"""Portable cross-vendor hardware & accelerator capability detection (zero machine hardcoding)."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import platform
+import subprocess
+from dataclasses import asdict, dataclass
+from functools import lru_cache
+from typing import Any
+
+
+@dataclass(slots=True, frozen=True)
+class HardwareProfile:
+    """Detected host CPU, SIMD ISA, accelerator, and sparse-backend capability envelope."""
+
+    os_name: str
+    arch: str
+    cpu_vendor: str
+    cpu_brand: str
+    physical_cores: int
+    logical_cores: int
+    isa_tier: str
+    avx512f: bool
+    avx2: bool
+    neon: bool
+    nvidia_gpu: str | None
+    amd_rocm_gpu: bool
+    apple_silicon: bool
+    available_backends: tuple[str, ...]
+    recommended_backend: str
+    recommended_precision: str
+    recommended_subspace_workers: int
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["available_backends"] = list(self.available_backends)
+        return d
+
+
+def _detect_cpu_brand_and_vendor(os_name: str, arch: str) -> tuple[str, str]:
+    brand = platform.processor() or ""
+    if os_name == "Windows" and not brand:
+        with contextlib.suppress(Exception):
+            out = subprocess.check_output(
+                ["wmic", "cpu", "get", "name"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            )
+            lines = [ln.strip() for ln in out.splitlines() if ln.strip() and "Name" not in ln]
+            if lines:
+                brand = lines[0]
+    elif os_name == "Darwin":
+        with contextlib.suppress(Exception):
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            ).strip()
+    elif os_name == "Linux":
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.lower().startswith("model name"):
+                        brand = line.split(":", 1)[1].strip()
+                        break
+        except OSError:
+            pass
+
+    low = brand.lower()
+    if "amd" in low or "ryzen" in low or "epyc" in low:
+        vendor = "AMD"
+    elif "intel" in low or "xeon" in low or "core" in low:
+        vendor = "Intel"
+    elif "apple" in low or (os_name == "Darwin" and "arm" in arch.lower()):
+        vendor = "Apple"
+    elif "arm" in arch.lower() or "aarch64" in arch.lower():
+        vendor = "ARM"
+    else:
+        vendor = "Unknown"
+    return vendor, brand
+
+
+def _detect_nvidia_gpu() -> str | None:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+        ).strip()
+        if out:
+            return out.splitlines()[0].strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+@lru_cache(maxsize=1)
+def detect_hardware_profile() -> HardwareProfile:
+    """Probe CPU vendor, ISA tier, GPU accelerators, and available sparse backends once."""
+    os_name = platform.system()
+    arch = platform.machine()
+    vendor, brand = _detect_cpu_brand_and_vendor(os_name, arch)
+    logical = max(os.cpu_count() or 1, 1)
+    physical = max(logical // 2, 1) if vendor in ("AMD", "Intel") and logical >= 4 else logical
+
+    isa_tier = "scalar"
+    avx512f = False
+    avx2 = False
+    neon = False
+    has_rust_faer = False
+    try:
+        from rfauto_helm import _helm_core
+
+        if hasattr(_helm_core, "cpu_isa_info"):
+            info = _helm_core.cpu_isa_info()
+            isa_tier = str(info.get("active_tier", "scalar"))
+            avx512f = bool(info.get("avx512f", False))
+            avx2 = bool(info.get("avx2", False))
+            neon = bool(info.get("neon", False))
+        has_rust_faer = hasattr(_helm_core, "FaerSparseSymbolicPool")
+    except ImportError:
+        pass
+
+    nvidia_gpu = _detect_nvidia_gpu()
+    apple_silicon = bool(
+        os_name == "Darwin" and ("arm" in arch.lower() or "aarch64" in arch.lower())
+    )
+
+    from rfauto_helm.backends.cudss_backend import CuDSSBackend
+    from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
+    from rfauto_helm.backends.rocm_backend import ROCmBackend
+
+    avail: list[str] = []
+    if CuDSSBackend.is_available():
+        avail.append("cudss")
+    rocm_ok = ROCmBackend.is_available()
+    if rocm_ok:
+        avail.append("rocm")
+    if MKLPardisoBackend.is_available():
+        avail.append("mkl_pardiso")
+    if has_rust_faer:
+        avail.append("faer_sparse")
+    avail.append("scipy")
+
+    # Universal portable recommendation (zero hardcoded host assumptions)
+    if "cudss" in avail:
+        rec_backend = "cudss"
+        rec_prec = "complex64"
+    elif "mkl_pardiso" in avail:
+        rec_backend = "mkl_pardiso"
+        rec_prec = "complex128"
+    elif "faer_sparse" in avail:
+        rec_backend = "faer_sparse"
+        rec_prec = "complex128"
+    else:
+        rec_backend = "scipy"
+        rec_prec = "complex128"
+
+    rec_workers = min(max(physical // 2, 1), 4) if physical >= 4 else 1
+
+    return HardwareProfile(
+        os_name=os_name,
+        arch=arch,
+        cpu_vendor=vendor,
+        cpu_brand=brand,
+        physical_cores=physical,
+        logical_cores=logical,
+        isa_tier=isa_tier,
+        avx512f=avx512f,
+        avx2=avx2,
+        neon=neon,
+        nvidia_gpu=nvidia_gpu,
+        amd_rocm_gpu=rocm_ok,
+        apple_silicon=apple_silicon,
+        available_backends=tuple(avail),
+        recommended_backend=rec_backend,
+        recommended_precision=rec_prec,
+        recommended_subspace_workers=rec_workers,
+    )
+
+
+__all__ = ["HardwareProfile", "detect_hardware_profile"]

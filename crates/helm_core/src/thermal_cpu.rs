@@ -1,0 +1,184 @@
+//! Pure-Rust deterministic `rayon`-parallel 3D `P1` steady-state thermal conduction assembler.
+//!
+//! Assembles the exact symmetric stiffness matrix `K_th[i,j] = int k_th * grad(psi_i) . grad(psi_j) dV`
+//! and load vector `rhs[i] = int q_vol * psi_i dV` on the SAME tetrahedral mesh used by EM FEM.
+
+use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use pyo3::prelude::*;
+use pyo3::types::PyDict;
+use rayon::prelude::*;
+
+#[inline]
+fn det3(a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
+    a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0])
+}
+
+#[inline]
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn tet_grads_and_vol(v: [[f64; 3]; 4]) -> ([[f64; 3]; 4], f64) {
+    let e10 = [v[1][0] - v[0][0], v[1][1] - v[0][1], v[1][2] - v[0][2]];
+    let e20 = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
+    let e30 = [v[3][0] - v[0][0], v[3][1] - v[0][1], v[3][2] - v[0][2]];
+    let signed_6v = det3(e10, e20, e30);
+    let vol = signed_6v.abs() / 6.0;
+    let inv_6v = 1.0 / signed_6v;
+
+    let c23 = cross3(e20, e30);
+    let c31 = cross3(e30, e10);
+    let c12 = cross3(e10, e20);
+    let g1 = [c23[0] * inv_6v, c23[1] * inv_6v, c23[2] * inv_6v];
+    let g2 = [c31[0] * inv_6v, c31[1] * inv_6v, c31[2] * inv_6v];
+    let g3 = [c12[0] * inv_6v, c12[1] * inv_6v, c12[2] * inv_6v];
+    let g0 = [
+        -(g1[0] + g2[0] + g3[0]),
+        -(g1[1] + g2[1] + g3[1]),
+        -(g1[2] + g2[2] + g3[2]),
+    ];
+    ([g0, g1, g2, g3], vol)
+}
+
+#[pyfunction]
+pub fn assemble_thermal_tet_p1_csr<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    k_thermal: PyReadonlyArray1<'py, f64>,
+    q_vol: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_arr = vertices.as_array();
+    let t_arr = tets.as_array();
+    let k_arr = k_thermal.as_slice()?;
+    let q_arr = q_vol.as_slice()?;
+    let n_verts = v_arr.nrows();
+    let n_tets = t_arr.nrows();
+
+    if t_arr.ncols() != 4 || v_arr.ncols() != 3 || k_arr.len() != n_tets || q_arr.len() != n_tets {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch in assemble_thermal_tet_p1_csr",
+        ));
+    }
+
+    let verts: Vec<[f64; 3]> = (0..n_verts)
+        .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
+        .collect();
+    let tet_nodes: Vec<[usize; 4]> = (0..n_tets)
+        .map(|e| {
+            [
+                t_arr[[e, 0]] as usize,
+                t_arr[[e, 1]] as usize,
+                t_arr[[e, 2]] as usize,
+                t_arr[[e, 3]] as usize,
+            ]
+        })
+        .collect();
+
+    // Deterministic parallel element contributions
+    let elem_data: Vec<([f64; 16], f64)> = (0..n_tets)
+        .into_par_iter()
+        .map(|e| {
+            let nd = tet_nodes[e];
+            let v = [verts[nd[0]], verts[nd[1]], verts[nd[2]], verts[nd[3]]];
+            let (g, vol) = tet_grads_and_vol(v);
+            let ke = k_arr[e] * vol;
+            let mut kloc = [0.0f64; 16];
+            for i in 0..4 {
+                for j in 0..4 {
+                    kloc[4 * i + j] = ke * (g[i][0] * g[j][0] + g[i][1] * g[j][1] + g[i][2] * g[j][2]);
+                }
+            }
+            (kloc, 0.25 * q_arr[e] * vol)
+        })
+        .collect();
+
+    // Build deterministic row adjacency (zero atomics!)
+    let mut row_tets: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_verts];
+    for (e, nd) in tet_nodes.iter().enumerate() {
+        for (li, &gn) in nd.iter().enumerate() {
+            row_tets[gn].push((e, li));
+        }
+    }
+
+    let row_results: Vec<(Vec<i64>, Vec<f64>, f64)> = (0..n_verts)
+        .into_par_iter()
+        .map(|row| {
+            let mut entries: Vec<(usize, f64)> = Vec::new();
+            let mut r_val = 0.0f64;
+            for &(e, li) in &row_tets[row] {
+                let nd = tet_nodes[e];
+                let (kloc, ql) = &elem_data[e];
+                r_val += *ql;
+                for (lj, &col) in nd.iter().enumerate() {
+                    entries.push((col, kloc[4 * li + lj]));
+                }
+            }
+            entries.sort_unstable_by_key(|p| p.0);
+            let mut cols: Vec<i64> = Vec::with_capacity(entries.len());
+            let mut vals: Vec<f64> = Vec::with_capacity(entries.len());
+            for (c, v) in entries {
+                if let Some(&last_c) = cols.last() {
+                    if last_c == c as i64 {
+                        if let Some(last_v) = vals.last_mut() {
+                            *last_v += v;
+                        }
+                        continue;
+                    }
+                }
+                cols.push(c as i64);
+                vals.push(v);
+            }
+            (cols, vals, r_val)
+        })
+        .collect();
+
+    let mut indptr: Vec<i64> = Vec::with_capacity(n_verts + 1);
+    let mut indices: Vec<i64> = Vec::new();
+    let mut data: Vec<f64> = Vec::new();
+    let mut rhs: Vec<f64> = Vec::with_capacity(n_verts);
+    indptr.push(0);
+    for (cols, vals, rv) in row_results {
+        indices.extend(cols);
+        data.extend(vals);
+        rhs.push(rv);
+        indptr.push(indices.len() as i64);
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("indptr", PyArray1::from_vec(py, indptr))?;
+    out.set_item("indices", PyArray1::from_vec(py, indices))?;
+    out.set_item("data", PyArray1::from_vec(py, data))?;
+    out.set_item("rhs", PyArray1::from_vec(py, rhs))?;
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_thermal_unit_tet_row_sum_zero() {
+        let v = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let (g, vol) = tet_grads_and_vol(v);
+        assert!((vol - 1.0 / 6.0).abs() < 1e-15);
+        for i in 0..4 {
+            let mut s = 0.0;
+            for j in 0..4 {
+                s += g[i][0] * g[j][0] + g[i][1] * g[j][1] + g[i][2] * g[j][2];
+            }
+            assert!(s.abs() < 1e-14);
+        }
+    }
+}

@@ -1,0 +1,271 @@
+"""Neutral §10 interchange exporters: `gradients.json`, ParaView `.vtk`, and `.rfpack.zip`.
+
+Strictly preserves solved values without silent passivity enforcement and rejects unsafe
+archive member paths (zip-slip protection) and mismatched SHA-256 digests on load.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+import numpy as np
+
+from rfauto_helm.io.neutral_contract import write_touchstone
+from rfauto_helm.spi import SolveReceipt
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _validate_rel_member(name: str) -> str:
+    """Validate that a ZIP archive member name is a strict safe relative POSIX path."""
+    norm = name.replace("\\", "/")
+    if not norm or norm.startswith("/") or ":" in norm:
+        raise ValueError(f"Unsafe absolute or drive-prefixed rfpack path: {name!r}")
+    pp = PurePosixPath(norm)
+    if pp.is_absolute() or ".." in pp.parts:
+        raise ValueError(f"Unsafe traversal rfpack path: {name!r}")
+    return pp.as_posix()
+
+
+def export_gradients_json(
+    receipt: SolveReceipt,
+    path: str | Path,
+    *,
+    case: str = "",
+    mode: str | None = None,
+) -> Path:
+    """Write §10 ``gradients.json`` from a receipt carrying exact adjoint ``adjoint_dS_dp``.
+
+    Refuses to fabricate ``gradients.json`` from legacy ``dS/df`` proxies.
+    """
+    dS_map = receipt.artifacts.get("adjoint_dS_dp")
+    if not isinstance(dS_map, dict) or not dS_map:
+        raise ValueError(
+            "Receipt does not contain exact 'adjoint_dS_dp'; run solve(..., compute_adjoint=True) "
+            "on a supported case or operator with 'param_derivatives'."
+        )
+    adj_meta = receipt.convergence.get("adjoint", {})
+    eff_mode = str(mode if mode is not None else adj_meta.get("mode", "exact_adjoint"))
+    eff_case = str(case or adj_meta.get("case", ""))
+    freqs_hz = [float(f) for f in receipt.s_params.freqs_hz]
+
+    params_payload: dict[str, dict[str, Any]] = {}
+    for pname, dS_raw in dS_map.items():
+        arr = np.asarray(dS_raw, dtype=np.complex128)
+        n_ports = int(arr.shape[1]) if arr.ndim == 3 else 0
+        s11 = arr[:, 0, 0] if n_ports >= 1 else np.zeros(arr.shape[0], dtype=np.complex128)
+        s21 = arr[:, 1, 0] if n_ports >= 2 else np.zeros(arr.shape[0], dtype=np.complex128)
+        params_payload[str(pname)] = {
+            "max_abs_dS": float(np.max(np.abs(arr))),
+            "mean_abs_dS21": float(np.mean(np.abs(s21))),
+            "mean_abs_dS11": float(np.mean(np.abs(s11))),
+            "dS_real": np.asarray(arr.real, dtype=np.float64).tolist(),
+            "dS_imag": np.asarray(arr.imag, dtype=np.float64).tolist(),
+        }
+
+    payload: dict[str, Any] = {
+        "schema_version": "1.0",
+        "provenance": "exact_adjoint_helm",
+        "case": eff_case,
+        "mode": eff_mode,
+        "freqs_hz": freqs_hz,
+        "params": params_payload,
+    }
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+    return target
+
+
+def export_sensitivity_vtk(
+    path: str | Path,
+    nodes: np.ndarray,
+    tets: np.ndarray,
+    cell_sensitivities: np.ndarray,
+    *,
+    field_name: str = "sensitivity",
+) -> Path:
+    """Export tetrahedral cell sensitivities as ASCII Legacy VTK ``UNSTRUCTURED_GRID``."""
+    pts = np.asarray(nodes, dtype=np.float64)
+    cells = np.asarray(tets, dtype=np.int64)
+    vals = np.asarray(cell_sensitivities, dtype=np.float64).ravel()
+    if pts.ndim != 2 or pts.shape[1] != 3:
+        raise ValueError(f"nodes must have shape (N, 3), got {pts.shape}")
+    if cells.ndim != 2 or cells.shape[1] != 4:
+        raise ValueError(f"tets must have shape (M, 4), got {cells.shape}")
+    if vals.size != cells.shape[0]:
+        raise ValueError(
+            f"cell_sensitivities length {vals.size} does not match n_tets {cells.shape[0]}"
+        )
+    if not np.all(np.isfinite(vals)):
+        raise ValueError("cell_sensitivities contains non-finite values")
+
+    n_pts = int(pts.shape[0])
+    n_cells = int(cells.shape[0])
+    lines: list[str] = [
+        "# vtk DataFile Version 3.0",
+        "rfauto-helm adjoint sensitivity field",
+        "ASCII",
+        "DATASET UNSTRUCTURED_GRID",
+        f"POINTS {n_pts} double",
+    ]
+    for i in range(n_pts):
+        lines.append(f"{pts[i, 0]:.12g} {pts[i, 1]:.12g} {pts[i, 2]:.12g}")
+
+    lines.append(f"CELLS {n_cells} {n_cells * 5}")
+    for i in range(n_cells):
+        c0, c1, c2, c3 = cells[i]
+        lines.append(f"4 {c0} {c1} {c2} {c3}")
+
+    lines.append(f"CELL_TYPES {n_cells}")
+    lines.extend(["10"] * n_cells)  # VTK_TETRA = 10
+
+    safe_name = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in field_name)
+    lines.append(f"CELL_DATA {n_cells}")
+    lines.append(f"SCALARS {safe_name or 'sensitivity'} double 1")
+    lines.append("LOOKUP_TABLE default")
+    for i in range(n_cells):
+        lines.append(f"{vals[i]:.12e}")
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return target
+
+
+def export_rfpack(
+    out_zip: str | Path,
+    receipt: SolveReceipt,
+    *,
+    touchstone_path: str | Path | None = None,
+    gradients_path: str | Path | None = None,
+    corner_manifest_path: str | Path | None = None,
+    contract_mask_path: str | Path | None = None,
+    contract_report_path: str | Path | None = None,
+    kb_provenance_path: str | Path | None = None,
+    created_by: str = "rfauto-helm",
+) -> Path:
+    """Create a §10 ``RFAuto Portable Bundle v1`` (``.rfpack.zip``) with SHA-256 verification."""
+    target = Path(out_zip)
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    n_ports = int(receipt.s_params.s_matrix.shape[1]) if receipt.s_params.s_matrix.ndim == 3 else 2
+    if touchstone_path is not None:
+        ts_src = Path(touchstone_path)
+        ts_bytes = ts_src.read_bytes()
+        ts_member = _validate_rel_member(f"nominal{ts_src.suffix.lower()}")
+    else:
+        import tempfile
+
+        ts_member = f"nominal.s{n_ports}p"
+        with tempfile.TemporaryDirectory() as td:
+            tmp_ts = Path(td) / ts_member
+            write_touchstone(tmp_ts, receipt.s_params)
+            ts_bytes = tmp_ts.read_bytes()
+
+    ts_sha = _sha256_bytes(ts_bytes)
+    files_map: dict[str, str] = {}
+    extra_entries: list[tuple[str, bytes]] = []
+
+    cert = receipt.convergence.get("accuracy_certificate")
+    if isinstance(cert, dict):
+        cert_bytes = (json.dumps(cert, allow_nan=False, indent=2) + "\n").encode("utf-8")
+        files_map["accuracy_certificate"] = "accuracy_certificate.json"
+        extra_entries.append(("accuracy_certificate.json", cert_bytes))
+
+    optional_inputs: list[tuple[str, str, str | Path | None]] = [
+        ("gradients", "gradients.json", gradients_path),
+        ("corner_manifest", "corner_manifest.json", corner_manifest_path),
+        ("contract_mask", "contract_mask.json", contract_mask_path),
+        ("contract_report", "contract_report.json", contract_report_path),
+        ("kb_provenance", "kb_provenance.json", kb_provenance_path),
+    ]
+    for key, member_name, src_path in optional_inputs:
+        if src_path is not None:
+            safe_name = _validate_rel_member(member_name)
+            files_map[key] = safe_name
+            extra_entries.append((safe_name, Path(src_path).read_bytes()))
+
+    manifest: dict[str, Any] = {
+        "schema_version": "1.0",
+        "bundle_type": "rfauto_rfpack",
+        "created_by": str(created_by),
+        "created_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "touchstone": ts_member,
+        "touchstone_sha256": ts_sha,
+        "files": files_map,
+    }
+    manifest_bytes = (json.dumps(manifest, allow_nan=False, indent=2) + "\n").encode("utf-8")
+
+    with zipfile.ZipFile(target, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("manifest.json", manifest_bytes)
+        zf.writestr(ts_member, ts_bytes)
+        for member_name, payload_bytes in extra_entries:
+            zf.writestr(member_name, payload_bytes)
+    return target
+
+
+def load_rfpack(zip_path: str | Path) -> dict[str, Any]:
+    """Load and verify a §10 ``.rfpack.zip`` bundle (path-traversal & SHA-256 checks)."""
+    p = Path(zip_path)
+    with zipfile.ZipFile(p, mode="r") as zf:
+        for info in zf.infolist():
+            _validate_rel_member(info.filename)
+
+        if "manifest.json" not in zf.namelist():
+            raise ValueError(f"rfpack {p} is missing required 'manifest.json'")
+        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        if not isinstance(manifest, dict):
+            raise ValueError("manifest.json must be a JSON object")
+        if str(manifest.get("schema_version")) != "1.0":
+            raise ValueError(
+                f"Unsupported rfpack schema_version {manifest.get('schema_version')!r}"
+            )
+        if manifest.get("bundle_type") != "rfauto_rfpack":
+            raise ValueError(f"Invalid rfpack bundle_type {manifest.get('bundle_type')!r}")
+
+        ts_name = _validate_rel_member(str(manifest["touchstone"]))
+        if ts_name not in zf.namelist():
+            raise ValueError(f"rfpack {p} is missing declared touchstone {ts_name!r}")
+        ts_bytes = zf.read(ts_name)
+        expected_sha = str(manifest.get("touchstone_sha256", "")).lower()
+        actual_sha = _sha256_bytes(ts_bytes).lower()
+        if not expected_sha or actual_sha != expected_sha:
+            raise ValueError(
+                f"rfpack touchstone SHA-256 mismatch: expected {expected_sha}, got {actual_sha}"
+            )
+
+        parsed_files: dict[str, Any] = {}
+        files_map = manifest.get("files", {})
+        if isinstance(files_map, dict):
+            for key, member in files_map.items():
+                safe_m = _validate_rel_member(str(member))
+                if safe_m not in zf.namelist():
+                    raise ValueError(f"rfpack {p} is missing declared file {safe_m!r}")
+                raw = zf.read(safe_m)
+                if safe_m.lower().endswith(".json"):
+                    parsed_files[str(key)] = json.loads(raw.decode("utf-8"))
+                else:
+                    parsed_files[str(key)] = raw
+
+    return {
+        "manifest": manifest,
+        "touchstone_name": ts_name,
+        "touchstone_bytes": ts_bytes,
+        "files": parsed_files,
+    }
+
+
+__all__ = [
+    "export_gradients_json",
+    "export_rfpack",
+    "export_sensitivity_vtk",
+    "load_rfpack",
+]

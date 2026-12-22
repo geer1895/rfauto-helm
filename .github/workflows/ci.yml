@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+        exclude:
+          - os: ubuntu-24.04-arm
+            python-version: "3.11"
+          - os: ubuntu-24.04-arm
+            python-version: "3.13"
+          - os: macos-latest
+            python-version: "3.11"
+          - os: macos-latest
+            python-version: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Guard against machine-specific compiler flags
+        shell: bash
+        run: |
+          if grep -rn "target-cpu=native" pyproject.toml crates/ .cargo/ 2>/dev/null; then
+            echo "ERROR: target-cpu=native breaks portable binary distribution!"
+            exit 1
+          fi
+      - name: Install build & test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "maturin>=1.7,<2.0" numpy scipy pytest ruff mypy h5py
+          pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0"
+      - name: Rust lint & unit tests
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo test --workspace
+      - name: Build & install native extension
+        run: maturin develop --release
+      - name: Python lint & typecheck
+        run: |
+          ruff check python tests examples
+          mypy python
+      - name: Hardware probe & CLI self-test
+        run: |
+          rfauto-helm info --json
+          rfauto-helm self-test --json
+      - name: Full gate suite (T-01..T-29)
+        run: pytest -v
