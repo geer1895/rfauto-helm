@@ -37,7 +37,24 @@ Think of **`rfauto-helm`** as **a fast, license-free frequency-domain EM sweep e
 | `rfauto-contract` (`rf-contract`) | Verification | Checks physics limits, `.sNp` health, and spec rules | Yes (zero solver, zero LLM) |
 | **`rfauto-helm`** | **Compute** | **This Repo** — Fast open-source frequency-domain EM sweep engine | **Yes (zero LLM, zero GPL)** |
 
-> **Using an AI coding agent?** Point it to [AGENTS.md](AGENTS.md) (and [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md)) for commands, exit codes, and guardrails.
+> **Using an AI coding agent?** Point it to [AGENTS.md](AGENTS.md), [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md), and [llms.txt](llms.txt) for commands, exit codes, and guardrails.
+
+---
+
+## How It Works
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/helm-architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/helm-architecture-light.svg" />
+    <img alt="rfauto-helm internal architecture" src="assets/helm-architecture-light.svg" width="100%" />
+  </picture>
+</p>
+
+- **Semi-affine anchor reuse**: equilibrates and factorizes only ~5–15% anchor frequencies, extracting Hermite order-1/2 derivative snapshots at zero extra LU cost.
+- **High-Q honest gating**: strictly separates non-conjugate bilinear inner products (`bilin_dot`, $A^T = A$) from Hermitian Krylov norms, accepting skips only under Roussopoulos dual-absolute bounds.
+- **Portable Rust core (zero OpenMP)**: Hilbert ordering, zero-atomic Gather-by-DOF 3D `p=2` assembly, exact PEC/PMC mirror folding, and runtime dispatch (`cuDSS` → `MKL PARDISO` → pure-Rust `faer` → `SciPy`).
+- **Deep dive**: read the illustrated [Technical Overview](docs/TECHNICAL_OVERVIEW.md) (or [MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md) and [FIDELITY.md](docs/FIDELITY.md)).
 
 ---
 

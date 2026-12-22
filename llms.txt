@@ -1,0 +1,30 @@
+# rfauto-helm
+
+> Clean-room Apache-2.0 frequency-domain Maxwell/Helmholtz EM sweep acceleration engine (Python + Rust, zero LLM, zero GPL/AGPL, GitHub-only distribution — no PyPI).
+
+## Agent Entry Points
+- [AGENTS.md](AGENTS.md): Commands, exit codes, Python API, MCP server, and core numerical guardrails.
+- [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md): Concise agent skill card (mirrored at `.agents/skills/rfauto-helm/SKILL.md`).
+- [README.md](README.md): Benchmarks, plugin table, and quickstart (Chinese: [README_zh.md](README_zh.md)).
+
+## Technical Documentation
+- [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md): Illustrated high-level architecture and optimization overview (Chinese: [docs/TECHNICAL_OVERVIEW_zh.md](docs/TECHNICAL_OVERVIEW_zh.md)).
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module layout and progressive hardware stack.
+- [docs/MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md): Exact variational, Krylov, and adjoint derivations.
+- [docs/FIDELITY.md](docs/FIDELITY.md): Dual-ledger benchmark methodology and honest limitations.
+- [docs/BENCHMARKS_HARNESS_SPEC.md](docs/BENCHMARKS_HARNESS_SPEC.md): Out-of-process benchmark harness specification.
+
+## Key CLI Commands
+- `rfauto-helm info --json`
+- `rfauto-helm plugins --json`
+- `rfauto-helm self-test --json`
+- `rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --manifest run.json --json`
+- `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p --json`
+- `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json`
+- `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json`
+- `rfauto-helm audit-snp out.s2p --json`
+- `rfauto-helm mcp` (optional stdio MCP server, requires `.[mcp]`)
+
+## Installation (GitHub-Only, No PyPI)
+- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.0.0
+- Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

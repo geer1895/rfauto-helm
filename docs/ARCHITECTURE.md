@@ -1,4 +1,4 @@
-# `rfauto-helm` Architecture (v3.0.0)
+# `rfauto-helm` Architecture (v1.0.0)
 
 `rfauto-helm` is the **Compute & Physics Plane** of the RFAuto open-source ecosystem. It is 100% standalone (Apache-2.0, zero `import rfauto`, zero LLM runtime, zero GPL/AGPL dependencies).
 

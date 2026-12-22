@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.sparse.csgraph import shortest_path
 
+from rfauto_helm.backends import select_backend
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.config import SolverConfig
@@ -38,7 +39,7 @@ from rfauto_helm.solver.ddm_3d import SubdomainSchur3D
 
 
 def _direct_solve_fp64(A, B: np.ndarray) -> np.ndarray:
-    bk = MKLPardisoBackend()
+    bk = select_backend("mkl_pardiso" if MKLPardisoBackend.is_available() else "faer_sparse")
     try:
         bk.factorize(A.tocsr(), is_complex_symmetric=True, precision="complex128")
         return np.asarray(bk.solve(np.asfortranarray(B)), dtype=np.complex128)

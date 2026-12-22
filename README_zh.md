@@ -37,7 +37,24 @@
 | `rfauto-contract`（`rf-contract`） | 法典与验收层 | 算物理极限、做 `.sNp` 体检、验 YAML 契约 | 可以（零求解器、零大模型） |
 | **`rfauto-helm`** | **物理算力层** | **本仓库** — 开源频域麦克斯韦/亥姆霍兹电磁加速引擎 | **可以（零大模型、零 GPL）** |
 
-> **用 AI Coding Agent 操作本仓库？** 请先让 Agent 阅读仓库根目录的 [AGENTS.md](AGENTS.md)（以及 [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md)）以获取命令表、退出码和安全红线。
+> **用 AI Coding Agent 操作本仓库？** 请先让 Agent 阅读仓库根目录的 [AGENTS.md](AGENTS.md)、[skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md) 与 [llms.txt](llms.txt)，以获取命令表、退出码和安全红线。
+
+---
+
+## 核心架构与技术实现
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/helm-architecture-zh-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/helm-architecture-zh-light.svg" />
+    <img alt="rfauto-helm 内部架构与加速管线" src="assets/helm-architecture-zh-light.svg" width="100%" />
+  </picture>
+</p>
+
+- **半仿射锚点复用**：仅对约 5–15% 的关键锚点频点执行均衡稀疏分解，零额外分解成本提取 Hermite 1/2 阶导数快照构建降阶基。
+- **高 Q 诚实门控**：严格区分非共轭双线性内积（`bilin_dot`，$A^T = A$）与厄米 Krylov 范数，通过 Roussopoulos 双绝对门控同时防除零与漏谐振。
+- **可移植纯 Rust 核心（零 OpenMP）**：包含 Hilbert 重排、零原子加 3D `p=2` 组装、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `MKL PARDISO` → 纯 Rust `faer` → `SciPy`）。
+- **延伸阅读**：查看图文版 [核心架构与技术细节概览](docs/TECHNICAL_OVERVIEW_zh.md)（完整推导见 [MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md) 与 [FIDELITY.md](docs/FIDELITY.md)）。
 
 ---
 

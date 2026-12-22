@@ -27,6 +27,12 @@
   rec = rfauto_helm_solver.solve({"case": "cavity_2p5d", "freqs_hz": np.linspace(8.2e9, 12.4e9, 101)})
   ```
 - **技能卡**：详见 `skills/rfauto-helm/SKILL.md`（镜像 `.agents/skills/rfauto-helm/SKILL.md`）。
+- **渐进式参考索引（Progressive Reference Map）**：
+  - 面向 LLM/Agent 的仓库索引：[`llms.txt`](llms.txt)
+  - 图文版核心架构与技术细节概览：[`docs/TECHNICAL_OVERVIEW.md`](docs/TECHNICAL_OVERVIEW.md) · [`docs/TECHNICAL_OVERVIEW_zh.md`](docs/TECHNICAL_OVERVIEW_zh.md)
+  - 架构与数学规范：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MATHEMATICAL_SPEC.md`](docs/MATHEMATICAL_SPEC.md)
+  - 物理保真度与诚实边界：[`docs/FIDELITY.md`](docs/FIDELITY.md)
+  - 进程外基准沙盒规范：[`docs/BENCHMARKS_HARNESS_SPEC.md`](docs/BENCHMARKS_HARNESS_SPEC.md)
 
 ---
 

@@ -20,6 +20,7 @@ Combines every genuine high-leverage mechanism (zero dead normal-equation Gram c
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 import numpy as np
 from scipy import linalg, sparse
@@ -557,16 +558,10 @@ class SemiAffineReducedBasis:
         m_sk = self._srht_m
         R_sk = np.zeros((self._n_q, m_sk, self._r), dtype=np.complex128)
         b_sk = np.zeros((m_sk, B_exc.shape[1]), dtype=np.complex128)
-        np.add.at(
-            R_sk,
-            (slice(None), self._srht_idx, slice(None)),
-            R_f * self._srht_signs[None, :, None],
-        )
-        np.add.at(
-            b_sk,
-            (self._srht_idx, slice(None)),
-            self._B_qr_coords * self._srht_signs[:, None],
-        )
+        r_idx: Any = (slice(None), self._srht_idx, slice(None))
+        b_idx: Any = (self._srht_idx, slice(None))
+        np.add.at(R_sk, r_idx, R_f * self._srht_signs[None, :, None])
+        np.add.at(b_sk, b_idx, self._B_qr_coords * self._srht_signs[:, None])
         U_y = np.einsum("mq,qkr,mrp->mkp", C_mat, R_sk, Y_b, optimize=True)
         res_sk_sq = np.sum(np.abs(b_sk[None, :, :] - U_y) ** 2, axis=1)
         rel_sk = (
