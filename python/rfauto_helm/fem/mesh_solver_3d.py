@@ -949,8 +949,14 @@ def build_general_3d_fem_from_tagged_mesh(
     default_material: MaterialSpec | None = None,
     use_fast_sparse_port: bool = True,
     enable_affine_pod_ports: bool = False,
+    curved_geometry: bool = False,
 ) -> General3DPortSystem:
-    """Build a general 3D `p=2` Nedelec system from a tagged mesh dict + physics specs."""
+    """Build a general 3D `p=2` Nedelec system from a tagged mesh dict + physics specs.
+
+    Set `curved_geometry=True` (with optional `verts10`/`tets10` in `mesh`) to assemble
+    10-node isoparametric curved quadratic (`P2`) tetrahedra & curved boundary Jacobians
+    via Rust `_helm_core.assemble_curved_nedelec_p2_csr` / `assemble_curved_surface_mass_p2_rs`.
+    """
     from rfauto_helm import _helm_core
 
     verts = np.ascontiguousarray(mesh["vertices"], dtype=np.float64)
@@ -959,6 +965,20 @@ def build_general_3d_fem_from_tagged_mesh(
     tris = np.ascontiguousarray(mesh["tris"], dtype=np.int64)
     tri_tags = np.asarray(mesh["tri_tags"], dtype=np.int64)
     n_tets = int(tets.shape[0])
+
+    verts10: np.ndarray | None = None
+    tets10: np.ndarray | None = None
+    if curved_geometry:
+        from rfauto_helm.fem.curved_tet_p2 import (
+            assemble_curved_surface_mass_p2,
+            build_p2_curved_geometry_nodes,
+        )
+
+        if "verts10" in mesh and "tets10" in mesh:
+            verts10 = np.ascontiguousarray(mesh["verts10"], dtype=np.float64)
+            tets10 = np.ascontiguousarray(mesh["tets10"], dtype=np.int64)
+        else:
+            verts10, tets10 = build_p2_curved_geometry_nodes(verts, tets)
 
     def_mat = default_material if default_material is not None else MaterialSpec()
     eps_diag = np.empty((n_tets, 3), dtype=np.complex128)
@@ -985,44 +1005,55 @@ def build_general_3d_fem_from_tagged_mesh(
             imu_diag[e] = imd
 
     edges, faces, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(tets)
-    out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
-        verts,
-        tets,
-        np.ascontiguousarray(elem_dofs, dtype=np.int64),
-        np.ascontiguousarray(elem_signs, dtype=np.float64),
-        n_dofs,
-        np.ascontiguousarray(eps_diag.real, dtype=np.float64),
-        np.ascontiguousarray(eps_diag.imag, dtype=np.float64),
-        np.ascontiguousarray(imu_diag.real, dtype=np.float64),
-        np.ascontiguousarray(imu_diag.imag, dtype=np.float64),
-    )
-    K = sparse.csr_matrix(
-        (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]), shape=(n_dofs, n_dofs)
-    )
-    M = sparse.csr_matrix(
-        (out["m_re"] + 1j * out["m_im"], out["indices"], out["indptr"]), shape=(n_dofs, n_dofs)
-    )
+
+    def _assemble_vol_km(
+        ed_c: np.ndarray, im_c: np.ndarray
+    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        if curved_geometry and verts10 is not None and tets10 is not None:
+            o_c = _helm_core.assemble_curved_nedelec_p2_csr(
+                verts10,
+                tets10,
+                np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                np.ascontiguousarray(elem_signs, dtype=np.float64),
+                n_dofs,
+                np.ascontiguousarray(ed_c.real, dtype=np.float64),
+                np.ascontiguousarray(ed_c.imag, dtype=np.float64),
+                np.ascontiguousarray(im_c.real, dtype=np.float64),
+                np.ascontiguousarray(im_c.imag, dtype=np.float64),
+                True,
+            )
+        else:
+            o_c = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
+                verts,
+                tets,
+                np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                np.ascontiguousarray(elem_signs, dtype=np.float64),
+                n_dofs,
+                np.ascontiguousarray(ed_c.real, dtype=np.float64),
+                np.ascontiguousarray(ed_c.imag, dtype=np.float64),
+                np.ascontiguousarray(im_c.real, dtype=np.float64),
+                np.ascontiguousarray(im_c.imag, dtype=np.float64),
+            )
+        return (
+            sparse.csr_matrix(
+                (o_c["k_re"] + 1j * o_c["k_im"], o_c["indices"], o_c["indptr"]),
+                shape=(n_dofs, n_dofs),
+            ),
+            sparse.csr_matrix(
+                (o_c["m_re"] + 1j * o_c["m_im"], o_c["indices"], o_c["indptr"]),
+                shape=(n_dofs, n_dofs),
+            ),
+        )
+
+    K, M = _assemble_vol_km(eps_diag, imu_diag)
 
     # Assemble causal dispersive dielectric groups (B2 fix: Djordjevic-Sarkar / Debye in 3D!)
     disp_mats_full: list[tuple[Any, sparse.csr_matrix]] = []
     for dtag, dmodel in sorted(disp_tags.items()):
         mask_d = (tet_tags == dtag).astype(np.float64)
-        e_d = np.repeat(mask_d[:, np.newaxis], 3, axis=1)
+        e_d = np.repeat(mask_d[:, np.newaxis], 3, axis=1).astype(np.complex128)
         z_d = np.zeros_like(e_d)
-        od = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
-            verts,
-            tets,
-            np.ascontiguousarray(elem_dofs, dtype=np.int64),
-            np.ascontiguousarray(elem_signs, dtype=np.float64),
-            n_dofs,
-            e_d,
-            z_d,
-            z_d,
-            z_d,
-        )
-        M_d = sparse.csr_matrix(
-            (od["m_re"] + 1j * od["m_im"], od["indices"], od["indptr"]), shape=(n_dofs, n_dofs)
-        )
+        _, M_d = _assemble_vol_km(e_d, z_d)
         disp_mats_full.append((dmodel, M_d))
 
     # Assemble EIM-CFS-PML affine components (B1 fix: low-frequency CFS-PML reflection < -45 dB!)
@@ -1049,23 +1080,7 @@ def build_general_3d_fem_from_tagged_mesh(
             imd_q = np.zeros((n_tets, 3), dtype=np.complex128)
             imd_q[pml_idx] = mode_q[:, :3]
             ed_q[pml_idx] = mode_q[:, 3:]
-            op = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
-                verts,
-                tets,
-                np.ascontiguousarray(elem_dofs, dtype=np.int64),
-                np.ascontiguousarray(elem_signs, dtype=np.float64),
-                n_dofs,
-                np.ascontiguousarray(ed_q.real, dtype=np.float64),
-                np.ascontiguousarray(ed_q.imag, dtype=np.float64),
-                np.ascontiguousarray(imd_q.real, dtype=np.float64),
-                np.ascontiguousarray(imd_q.imag, dtype=np.float64),
-            )
-            K_q = sparse.csr_matrix(
-                (op["k_re"] + 1j * op["k_im"], op["indices"], op["indptr"]), shape=(n_dofs, n_dofs)
-            )
-            M_q = sparse.csr_matrix(
-                (op["m_re"] + 1j * op["m_im"], op["indices"], op["indptr"]), shape=(n_dofs, n_dofs)
-            )
+            K_q, M_q = _assemble_vol_km(ed_q, imd_q)
             def _make_k_coeff(_e: Any = eim_pml, _q: int = q_i) -> Any:
                 def _kc(f: float) -> complex:
                     return complex(_e.coeffs(f)[_q])
@@ -1297,9 +1312,16 @@ def build_general_3d_fem_from_tagged_mesh(
                     abc_w[ti] = float(np.sqrt(er_loc / mr_loc))
                 else:
                     abc_w[ti] = 1.0
-            Ma, _ = _assemble_surface_mass_on_tris(
-                verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel, tri_weights=abc_w
-            )
+            if curved_geometry and verts10 is not None and tets10 is not None:
+                Ma, _, _ = assemble_curved_surface_mass_p2(
+                    verts10, tets10, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel,
+                    tri_weights=abc_w,
+                )
+            else:
+                Ma, _ = _assemble_surface_mass_on_tris(
+                    verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel,
+                    tri_weights=abc_w,
+                )
             M_abc = (M_abc + Ma).tocsr()
         elif bspec.kind == "sibc":
             cond = CausalHurayConductor(
@@ -1310,9 +1332,14 @@ def build_general_3d_fem_from_tagged_mesh(
                 huray_tile_area_m2=float(bspec.huray_tile_area_m2),
                 double_sided=bool(bspec.double_sided),
             )
-            Ms, _ = _assemble_surface_mass_on_tris(
-                verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
-            )
+            if curved_geometry and verts10 is not None and tets10 is not None:
+                Ms, _, _ = assemble_curved_surface_mass_p2(
+                    verts10, tets10, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
+                )
+            else:
+                Ms, _ = _assemble_surface_mass_on_tris(
+                    verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
+                )
             sig_key = cond.signature()
             if sig_key in sibc_groups_raw:
                 prev_c, prev_m = sibc_groups_raw[sig_key]
@@ -1324,18 +1351,32 @@ def build_general_3d_fem_from_tagged_mesh(
         elif bspec.kind == "lumped_port":
             z_ref = 50.0 if bspec.z_ref_ohm is None else float(bspec.z_ref_ohm)
             wt = (ETA0_OHM / z_ref) * (bspec.lumped_height_m / max(bspec.lumped_width_m, 1e-12))
-            Mp, bp_lp = _assemble_surface_mass_on_tris(
-                verts,
-                tets,
-                elem_dofs,
-                elem_signs,
-                n_dofs,
-                tri_to_tet,
-                t_sel,
-                weight_scalar=wt,
-                pol_dir=bspec.port_axis_dir,
-                emit_lumped_rhs=True,
-            )
+            if curved_geometry and verts10 is not None and tets10 is not None:
+                Mp, bp_lp, _ = assemble_curved_surface_mass_p2(
+                    verts10,
+                    tets10,
+                    elem_dofs,
+                    elem_signs,
+                    n_dofs,
+                    tri_to_tet,
+                    t_sel,
+                    weight_scalar=wt,
+                    pol_dir=bspec.port_axis_dir,
+                    emit_lumped_rhs=True,
+                )
+            else:
+                Mp, bp_lp = _assemble_surface_mass_on_tris(
+                    verts,
+                    tets,
+                    elem_dofs,
+                    elem_signs,
+                    n_dofs,
+                    tri_to_tet,
+                    t_sel,
+                    weight_scalar=wt,
+                    pol_dir=bspec.port_axis_dir,
+                    emit_lumped_rhs=True,
+                )
             M_ports = (M_ports + Mp).tocsr()
             assert bp_lp is not None
             pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)

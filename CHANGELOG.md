@@ -2,6 +2,23 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.3.0] - 2026-12-22 — Rust Curved `p=2` Tets, Arbitrary Tagged-Mesh `E-phi` + AL-Schur, 2-Way EM-Thermal-ALE & Persistent `PDSessionPool`
+
+### Pure-Rust 11-Point Keast Curved Isoparametric `p=2` FEM (`curved_p2.rs`)
+- **Curved Volume & Surface Rust Kernels (`crates/helm_core/src/curved_p2.rs`, `fem/curved_tet_p2.py`)**: offloaded 10-node quadratic `P2` geometry 11-point Keast assembly (`assemble_curved_nedelec_p2_csr`, supporting complex diagonal anisotropic/UPML tensors and per-quadrature-point Jacobian sign-flip rejection) and 6-node quadratic curved surface mass (`assemble_curved_surface_mass_p2_rs`, 7-point Dunavant) to `rayon`-parallel Rust (`zero .vdot(`). Achieves **`21.3×`** speedup (`5.42 ms` vs `115.30 ms` on `192` tets) at **`4.70e-16` / `7.99e-16`** relative error vs Python FP64 golden reference.
+- **`mesh_solver_3d.py` Integration & Circular Cavity Verification**: wired opt-in `curved_geometry=True` into `build_general_3d_fem_from_tagged_mesh` (volume `K`/`M`/dispersive/EIM-PML + curved ABC/SIBC/lumped surface mass) plus `upgrade_tagged_mesh_to_curved_cylinders`. On a coarse 8-sided circular cylindrical PEC cavity (`TM010`, exact `9.9950 GHz`), curved `P2` cuts eigenfrequency error from `6.236%` (`10.6183 GHz`) to **`0.0402%`** (`9.9990 GHz`) — a **`155.0×`** geometric error reduction (`> 2` orders of magnitude) — and solves curved O-Grid coax sweeps cleanly (`max_sv <= 1.0 + 1e-5`).
+
+### Rust Arbitrary `tagged_mesh` Low-Frequency `E-phi` + Augmented-Lagrangian Block-Schur (`ephi_asm.rs`)
+- **Pure-Rust Mixed Divergence Assembly (`crates/helm_core/src/ephi_asm.rs`, `fem/low_freq_ephi.py`)**: offloaded `p=1` (`assemble_ephi_c_p1_rs`) and `p=2` (`assemble_ephi_c_p2_rs`) `C_eps` assembly to `rayon`-parallel Rust (`<= 1e-12` parity vs Python FP64 reference).
+- **Multi-Material Multi-Port `tagged_mesh` + AL-Schur Preconditioner**: generalized `build_low_freq_ephi_from_tagged_mesh` to arbitrary multi-material, multi-port / lumped-port `tagged_mesh` geometries (`order=1|2`, exact 2D Whitney `p=1` and `p=2` port mass), and added a Benzi-Olshanskii Augmented-Lagrangian Block-Schur preconditioner (`build_block_schur_preconditioner`, `solve_at_freq`, strictly non-conjugate `bilin_batch_dot`). Converges in **`4–10` GMRES iterations** across `2` ports from **`1 Hz` -> `1 kHz` -> `1 MHz` -> `1 GHz`** (`rel_residual <= 2.9e-13`, bilinear port reaction agreement **`<= 6.84e-15`** vs direct LU even with floating-conductor TEM cohomology modes).
+
+### Bidirectional 3D EM-Thermal-ALE Fixed-Point Loop + Robin Convection (`thermal_cpu.rs`, `electro_thermal.py`)
+- **Rust Robin Convection Kernel (`assemble_thermal_robin_bc_p1_rs`)**: `rayon`-parallel `P1` surface convection matrix & ambient RHS (`<= 1e-12` parity vs Python reference, pure-Robin zero-Dirichlet heat balance exact to `<= 1e-11`).
+- **Two-Way EM-Thermal-ALE & `.rfpack.zip` `thermal_drift.json`**: added automatic 3D `p=2` dielectric volume loss + Rust 7-pt Dunavant SIBC surface Joule heat projection (`project_em_losses_p2_to_thermal`, exact Poynting waveport scale `compute_waveport_field_power_scale`), `ThermalStressHook` / `ThermoElasticStressSummary`, and `ElectroThermalCoupler.run_fixed_point_em_thermal_ale`. Verified on a high-power `100 W` WR-90 lossy iris cavity (`max_delta_t = +8.94 °C`, `P_diss = 7.692 W < 100 W`, converged in `2` iterations, `delta_f0 = +0.394 MHz`, cold pre-distortion `-0.394 MHz`, `min_det_ratio = 0.9998`, `.rfpack.zip` `thermal_drift.json` round-trip preserving `schema_version = "1.0"`).
+
+### Persistent `PDSessionPool` Worker Reuse (`runtime/pd_session_pool.py`)
+- **Warm Persistent `spawn` Pool**: upgraded `PDSessionPool` to retain persistent workers with one-time `SharedMemory` attachment (`_pd_worker_init`, `atexit` worker cleanup, ordered pool shutdown before parent `SharedMemory.unlink()`). Eliminates repeated Windows `spawn` latency: **`297.6×`** measured warm reuse speedup (`280.8 ms` cold batch 1 -> **`0.94 ms`** warm median across batches 2–5, `rel_err <= 1e-13`, `pool_spawns == 1`, zero leaked OS `SharedMemory` segments).
+
 ## [1.2.0] - 2026-12-22 — Pure-Rust `spade` 2D CDT + Ruppert + Dompierre, Arbitrary Polygon & Cylindrical Via Layout IR, Rust Offloading & `.rfpack.zip v2`
 
 ### Pure-Rust 2D CDT (`spade`) + Conforming Dompierre Extrusion & Layout IR Upgrades

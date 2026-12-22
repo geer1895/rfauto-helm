@@ -9,6 +9,8 @@ pub mod assembly_cpu;
 pub mod assembly_p2;
 pub mod batch_r2;
 pub mod coloring;
+pub mod curved_p2;
+pub mod ephi_asm;
 pub mod error_est;
 pub mod hilbert;
 pub mod matrix_free;
@@ -97,8 +99,15 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(matrix_free::apply_fdfd_2p5d_stencil_soa, m)?)?;
     m.add_function(wrap_pyfunction!(matrix_free::apply_helmholtz_3d_mf_soa, m)?)?;
 
-    // Phase 4: same-mesh pure-Rust P1 steady-state thermal conduction assembler
+    // Phase 4 & W2: same-mesh pure-Rust P1 steady-state thermal conduction + Robin convection
     m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_tet_p1_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_robin_bc_p1_rs, m)?)?;
+
+    // v1.3 W2: curved 10-node isoparametric p=2 volume/surface & low-frequency E-phi divergence
+    m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_nedelec_p2_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_surface_mass_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p1_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p2_rs, m)?)?;
 
     // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
     m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;

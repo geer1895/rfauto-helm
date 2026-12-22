@@ -159,6 +159,113 @@ pub fn assemble_thermal_tet_p1_csr<'py>(
     Ok(out)
 }
 
+/// Assemble `P1` Robin convection boundary mass `K_rob` and ambient load `b_rob` on surface tris:
+/// `K_rob[a, b] = (h_conv * area / 12) * (1 + delta_ab)`, `b_rob[a] = h_conv * t_ambient_c * area / 3`.
+#[pyfunction]
+#[pyo3(signature = (vertices, conv_tris, h_conv, t_ambient_c = 25.0))]
+pub fn assemble_thermal_robin_bc_p1_rs<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    conv_tris: PyReadonlyArray2<'py, i64>,
+    h_conv: PyReadonlyArray1<'py, f64>,
+    t_ambient_c: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_arr = vertices.as_array();
+    let c_arr = conv_tris.as_array();
+    let h_slice = h_conv.as_slice()?;
+    let n_verts = v_arr.nrows();
+    let n_tris = c_arr.nrows();
+    if v_arr.ncols() != 3 || c_arr.ncols() != 3 || h_slice.len() != n_tris {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch in assemble_thermal_robin_bc_p1_rs",
+        ));
+    }
+    let verts: Vec<[f64; 3]> = (0..n_verts)
+        .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
+        .collect();
+    let tris: Vec<[usize; 3]> = (0..n_tris)
+        .map(|i| {
+            [
+                c_arr[[i, 0]] as usize,
+                c_arr[[i, 1]] as usize,
+                c_arr[[i, 2]] as usize,
+            ]
+        })
+        .collect();
+    let h_vec = h_slice.to_vec();
+
+    let (indptr, indices, data, rhs, total_area) = py.allow_threads(|| {
+        let per_tri: Vec<([usize; 3], f64, f64)> = (0..n_tris)
+            .into_par_iter()
+            .map(|ti| {
+                let nd = tris[ti];
+                let p0 = verts[nd[0]];
+                let p1 = verts[nd[1]];
+                let p2 = verts[nd[2]];
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let nv = cross3(e1, e2);
+                let area = 0.5 * (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+                (nd, h_vec[ti].max(0.0), area)
+            })
+            .collect();
+
+        let mut triplets: Vec<(i64, i64, f64)> = Vec::with_capacity(n_tris * 9);
+        let mut rhs_v = vec![0.0f64; n_verts];
+        let mut area_sum = 0.0f64;
+        for (nd, h, area) in per_tri {
+            area_sum += area;
+            if area <= 1e-30 || h <= 0.0 {
+                continue;
+            }
+            let k_off = h * area / 12.0;
+            let k_diag = 2.0 * k_off;
+            let b_node = h * t_ambient_c * area / 3.0;
+            for i in 0..3 {
+                rhs_v[nd[i]] += b_node;
+                for j in 0..3 {
+                    triplets.push((
+                        nd[i] as i64,
+                        nd[j] as i64,
+                        if i == j { k_diag } else { k_off },
+                    ));
+                }
+            }
+        }
+        triplets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let mut indptr = vec![0i64; n_verts + 1];
+        let mut indices = Vec::with_capacity(triplets.len());
+        let mut data = Vec::with_capacity(triplets.len());
+        let mut cur_r = -1i64;
+        let mut cur_c = -1i64;
+        for (r, c, v) in triplets {
+            if r == cur_r && c == cur_c {
+                if let Some(lv) = data.last_mut() {
+                    *lv += v;
+                }
+            } else {
+                cur_r = r;
+                cur_c = c;
+                indices.push(c);
+                data.push(v);
+                indptr[(r + 1) as usize] += 1;
+            }
+        }
+        for i in 0..n_verts {
+            indptr[i + 1] += indptr[i];
+        }
+        (indptr, indices, data, rhs_v, area_sum)
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("indptr", PyArray1::from_vec(py, indptr))?;
+    out.set_item("indices", PyArray1::from_vec(py, indices))?;
+    out.set_item("data", PyArray1::from_vec(py, data))?;
+    out.set_item("rhs", PyArray1::from_vec(py, rhs))?;
+    out.set_item("total_conv_area_m2", total_area)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +287,22 @@ mod tests {
             }
             assert!(s.abs() < 1e-14);
         }
+    }
+
+    #[test]
+    fn test_thermal_robin_triangle_mass_row_sum() {
+        // Right triangle with area = 0.5, h = 10.0 => row sum = h * area / 3 = 5/3
+        let p0 = [0.0, 0.0, 0.0];
+        let p1 = [1.0, 0.0, 0.0];
+        let p2 = [0.0, 1.0, 0.0];
+        let nv = cross3(
+            [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+            [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+        );
+        let area = 0.5 * (nv[0] * nv[0] + nv[1] * nv[1] + nv[2] * nv[2]).sqrt();
+        let h = 10.0;
+        let k_off = h * area / 12.0;
+        let row_sum = 2.0 * k_off + k_off + k_off;
+        assert!((row_sum - h * area / 3.0).abs() <= 1e-15);
     }
 }

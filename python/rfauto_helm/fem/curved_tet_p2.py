@@ -129,23 +129,73 @@ def assemble_curved_p2_nedelec_csr(
     *,
     eps_r: float | complex | np.ndarray = 1.0,
     inv_mu_r: float | complex | np.ndarray = 1.0,
+    strict_positive_det: bool = False,
+    use_rust: bool = True,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix, np.ndarray, np.ndarray, int]:
-    """Assemble exact isoparametric curved 10-node `p=2` Nedelec `(K, M)` via Piola mapping."""
+    """Assemble exact isoparametric curved 10-node `p=2` Nedelec `(K, M)` via Piola mapping.
+
+    Dispatches to `rayon`-parallel Rust `_helm_core.assemble_curved_nedelec_p2_csr` by default
+    (`<= 1e-13` parity vs the pure-Python 11-point Keast FP64 golden reference).
+    """
     v10 = np.asarray(verts10, dtype=np.float64)
     t10 = np.asarray(tets10, dtype=np.int64)
     n_t = int(t10.shape[0])
     _, _, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(t10[:, :4])
 
-    eps_v = (
-        np.full(n_t, eps_r, dtype=np.complex128)
+    eps_arr = (
+        np.full((n_t, 3), eps_r, dtype=np.complex128)
         if np.ndim(eps_r) == 0
-        else np.asarray(eps_r, dtype=np.complex128)
+        else (
+            np.broadcast_to(
+                np.asarray(eps_r, dtype=np.complex128)[:, np.newaxis], (n_t, 3)
+            ).copy()
+            if np.ndim(eps_r) == 1
+            else np.asarray(eps_r, dtype=np.complex128)
+        )
     )
-    imu_v = (
-        np.full(n_t, inv_mu_r, dtype=np.complex128)
+    imu_arr = (
+        np.full((n_t, 3), inv_mu_r, dtype=np.complex128)
         if np.ndim(inv_mu_r) == 0
-        else np.asarray(inv_mu_r, dtype=np.complex128)
+        else (
+            np.broadcast_to(
+                np.asarray(inv_mu_r, dtype=np.complex128)[:, np.newaxis], (n_t, 3)
+            ).copy()
+            if np.ndim(inv_mu_r) == 1
+            else np.asarray(inv_mu_r, dtype=np.complex128)
+        )
     )
+
+    if use_rust and n_t > 0:
+        try:
+            from rfauto_helm import _helm_core
+
+            rs_fn = getattr(_helm_core, "assemble_curved_nedelec_p2_csr", None)
+            if rs_fn is not None:
+                out = rs_fn(
+                    np.ascontiguousarray(v10, dtype=np.float64),
+                    np.ascontiguousarray(t10, dtype=np.int64),
+                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    int(n_dofs),
+                    np.ascontiguousarray(eps_arr.real, dtype=np.float64),
+                    np.ascontiguousarray(eps_arr.imag, dtype=np.float64),
+                    np.ascontiguousarray(imu_arr.real, dtype=np.float64),
+                    np.ascontiguousarray(imu_arr.imag, dtype=np.float64),
+                    bool(strict_positive_det),
+                )
+                K_rs = sparse.csr_matrix(
+                    (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                M_rs = sparse.csr_matrix(
+                    (out["m_re"] + 1j * out["m_im"], out["indices"], out["indptr"]),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                return K_rs, M_rs, elem_dofs, elem_signs, n_dofs
+        except ImportError:
+            pass
 
     dN = _p2_geom_grad_shape(_KEAST_11_PTS)  # (11, 10, 3)
     ii, jj = np.meshgrid(np.arange(20), np.arange(20), indexing="ij")
@@ -155,28 +205,35 @@ def assemble_curved_p2_nedelec_csr(
     for e in range(n_t):
         nd = t10[e]
         coords = v10[nd]  # (10, 3)
+        e1 = coords[1] - coords[0]
+        e2 = coords[2] - coords[0]
+        e3 = coords[3] - coords[0]
+        det_lin = float(np.dot(e1, np.cross(e2, e3)))
         phi_hat, curl_hat = _ref_p2_tet_basis_and_curl(_KEAST_11_PTS, nd[:4], elem_signs[e])
-        K_loc = np.zeros((20, 20), dtype=np.float64)
-        M_loc = np.zeros((20, 20), dtype=np.float64)
+        K_loc = np.zeros((20, 20), dtype=np.complex128)
+        M_loc = np.zeros((20, 20), dtype=np.complex128)
         for q in range(len(_KEAST_11_WTS)):
             # Jacobian J[phys_i, ref_j] = sum_k coords[k, i] * dN[q, k, j]
             J = coords.T @ dN[q]  # (3, 3)
             det_j = float(np.linalg.det(J))
             abs_det = abs(det_j)
-            if abs_det <= 1e-30:
+            if abs_det <= 1e-30 or det_j * det_lin <= 0.0:
                 raise ValueError(f"Inverted or degenerate curved tet {e} (det J={det_j})")
+            if strict_positive_det and det_j <= 0.0:
+                raise ValueError(f"Negative det J={det_j} in curved tet {e}")
             J_inv_T = np.linalg.inv(J).T
             wq = float(_KEAST_11_WTS[q]) * (abs_det / 6.0)
             phi_p = phi_hat[:, q, :] @ J_inv_T.T
             curl_p = (curl_hat[:, q, :] @ J.T) / det_j
-            K_loc += wq * (curl_p @ curl_p.T)
-            M_loc += wq * (phi_p @ phi_p.T)
+            # Strictly non-conjugate bilinear form (zero conjugation for lossy/PML tensors)
+            K_loc += wq * ((curl_p * imu_arr[e]) @ curl_p.T)
+            M_loc += wq * ((phi_p * eps_arr[e]) @ phi_p.T)
 
         gd = elem_dofs[e]
         k_rows.append(gd[ii_f])
         k_cols.append(gd[jj_f])
-        k_vals.append((imu_v[e] * K_loc).ravel())
-        m_vals.append((eps_v[e] * M_loc).ravel())
+        k_vals.append(K_loc.ravel())
+        m_vals.append(M_loc.ravel())
 
     K = sparse.csr_matrix(
         (np.concatenate(k_vals), (np.concatenate(k_rows), np.concatenate(k_cols))),
@@ -193,8 +250,236 @@ def assemble_curved_p2_nedelec_csr(
     return K, M, elem_dofs, elem_signs, n_dofs
 
 
+def assemble_curved_surface_mass_p2(
+    verts10: np.ndarray,
+    tets10: np.ndarray,
+    elem_dofs: np.ndarray,
+    elem_signs: np.ndarray,
+    n_dofs: int,
+    tri_to_tet: dict[tuple[int, int, int], int],
+    target_tris: np.ndarray,
+    *,
+    weight_scalar: float = 1.0,
+    tri_weights: np.ndarray | None = None,
+    pol_dir: tuple[float, float, float] | np.ndarray | None = None,
+    emit_lumped_rhs: bool = False,
+    use_rust: bool = True,
+) -> tuple[sparse.csr_matrix, np.ndarray | None, float]:
+    """Assemble tangential `p=2` surface mass `M_s` on curved 6-node quadratic boundary faces."""
+    from rfauto_helm.fem.waveport_2d_fem import _DUNAVANT_7_PTS, _DUNAVANT_7_WTS
+
+    n_tt = int(target_tris.shape[0])
+    if n_tt == 0:
+        b_empty = np.zeros(n_dofs, dtype=np.complex128) if emit_lumped_rhs else None
+        return sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128), b_empty, 0.0
+
+    owners = np.empty(n_tt, dtype=np.int64)
+    for ti in range(n_tt):
+        sg = sorted((int(target_tris[ti, 0]), int(target_tris[ti, 1]), int(target_tris[ti, 2])))
+        owners[ti] = tri_to_tet.get((sg[0], sg[1], sg[2]), -1)
+
+    pol_u: np.ndarray | None = None
+    if pol_dir is not None:
+        pv = np.asarray(pol_dir, dtype=np.float64).ravel()
+        pn = float(np.linalg.norm(pv))
+        if pn > 1e-18:
+            pol_u = pv / pn
+
+    if use_rust:
+        try:
+            from rfauto_helm import _helm_core
+
+            rs_fn = getattr(_helm_core, "assemble_curved_surface_mass_p2_rs", None)
+            if rs_fn is not None:
+                tw_rs = (
+                    np.ascontiguousarray(tri_weights, dtype=np.float64)
+                    if tri_weights is not None
+                    else None
+                )
+                pol_rs = (
+                    [float(pol_u[0]), float(pol_u[1]), float(pol_u[2])]
+                    if pol_u is not None
+                    else None
+                )
+                out = rs_fn(
+                    np.ascontiguousarray(verts10, dtype=np.float64),
+                    np.ascontiguousarray(tets10, dtype=np.int64),
+                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    int(n_dofs),
+                    np.ascontiguousarray(target_tris, dtype=np.int64),
+                    owners,
+                    float(weight_scalar),
+                    tw_rs,
+                    pol_rs,
+                    bool(emit_lumped_rhs),
+                )
+                M_rs = sparse.csr_matrix(
+                    (out["val_re"] + 1j * out["val_im"], out["indices"], out["indptr"]),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                b_rs = (
+                    np.asarray(out["b_re"], dtype=np.complex128)
+                    if emit_lumped_rhs
+                    else None
+                )
+                return M_rs, b_rs, float(out["total_curved_area"])
+        except ImportError:
+            pass
+
+    # Pure-Python 7-pt Dunavant curved surface Jacobian golden reference
+    face_edge_idx = ((0, 1, 3), (0, 2, 4), (1, 2, 5), (3, 4, 5))
+    pts = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
+    wts = np.asarray(_DUNAVANT_7_WTS, dtype=np.float64)
+
+    def _surf_jac(p6: np.ndarray, l_pt: np.ndarray) -> tuple[np.ndarray, float]:
+        l0, l1, l2 = float(l_pt[0]), float(l_pt[1]), float(l_pt[2])
+        du = np.array(
+            [-(4.0 * l0 - 1.0), 4.0 * l1 - 1.0, 0.0, 4.0 * (l0 - l1), -4.0 * l2, 4.0 * l2]
+        )
+        dv = np.array(
+            [-(4.0 * l0 - 1.0), 0.0, 4.0 * l2 - 1.0, -4.0 * l1, 4.0 * (l0 - l2), 4.0 * l1]
+        )
+        tu = du @ p6
+        tv = dv @ p6
+        nv = np.cross(tu, tv)
+        nl = float(np.linalg.norm(nv))
+        if nl <= 1e-24:
+            return np.array([0.0, 0.0, 1.0]), 0.0
+        return nv / nl, 0.5 * nl
+
+    total_area = 0.0
+    for ti in range(n_tt):
+        e = int(owners[ti])
+        if e < 0:
+            continue
+        nd = tets10[e]
+        gset = {int(target_tris[ti, 0]), int(target_tris[ti, 1]), int(target_tris[ti, 2])}
+        for fl, (fa, fb, fc) in enumerate(LOCAL_FACES):
+            if {int(nd[fa]), int(nd[fb]), int(nd[fc])} == gset:
+                fe = face_edge_idx[fl]
+                p6 = verts10[
+                    [nd[fa], nd[fb], nd[fc], nd[4 + fe[0]], nd[4 + fe[1]], nd[4 + fe[2]]]
+                ]
+                for q in range(7):
+                    _, dsh = _surf_jac(p6, pts[q])
+                    total_area += float(wts[q]) * dsh
+                break
+
+    b_scale = (
+        float(np.sqrt(max(float(weight_scalar), 1e-30) / total_area))
+        if emit_lumped_rhs and total_area > 1e-24
+        else 0.0
+    )
+    b_vec = np.zeros(n_dofs, dtype=np.complex128) if emit_lumped_rhs else None
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[complex] = []
+
+    for ti in range(n_tt):
+        e = int(owners[ti])
+        if e < 0:
+            continue
+        nd = tets10[e]
+        coords = verts10[nd]
+        gset = {int(target_tris[ti, 0]), int(target_tris[ti, 1]), int(target_tris[ti, 2])}
+        fl_found = -1
+        for fl, (fa, fb, fc) in enumerate(LOCAL_FACES):
+            if {int(nd[fa]), int(nd[fb]), int(nd[fc])} == gset:
+                fl_found = fl
+                break
+        if fl_found < 0:
+            continue
+        fa, fb, fc = LOCAL_FACES[fl_found]
+        fe = face_edge_idx[fl_found]
+        p6 = coords[[fa, fb, fc, 4 + fe[0], 4 + fe[1], 4 + fe[2]]]
+        bary = np.zeros((7, 4), dtype=np.float64)
+        bary[:, fa] = pts[:, 0]
+        bary[:, fb] = pts[:, 1]
+        bary[:, fc] = pts[:, 2]
+        dN_f = _p2_geom_grad_shape(bary)
+        phi_hat, _ = _ref_p2_tet_basis_and_curl(bary, nd[:4], elem_signs[e])
+        loc_map = [
+            fe[0],
+            fe[1],
+            fe[2],
+            6 + fe[0],
+            6 + fe[1],
+            6 + fe[2],
+            12 + 2 * fl_found,
+            12 + 2 * fl_found + 1,
+        ]
+        fdofs = elem_dofs[e, loc_map]
+        tw = float(tri_weights[ti]) if tri_weights is not None else 1.0
+        m8 = np.zeros((8, 8), dtype=np.float64)
+        for q in range(7):
+            nrm, dsh = _surf_jac(p6, pts[q])
+            if dsh <= 1e-24:
+                continue
+            J = coords.T @ dN_f[q]
+            if abs(float(np.linalg.det(J))) <= 1e-30:
+                continue
+            J_inv_T = np.linalg.inv(J).T
+            phi_p = phi_hat[loc_map, q, :] @ J_inv_T.T
+            phi_t = phi_p - (phi_p @ nrm)[:, np.newaxis] * nrm[np.newaxis, :]
+            w_area = float(wts[q]) * dsh
+            wq = w_area * float(weight_scalar) * tw
+            if pol_u is not None:
+                pt = pol_u - float(np.dot(pol_u, nrm)) * nrm
+                pn = float(np.linalg.norm(pt))
+                if pn > 1e-12:
+                    pt = pt / pn
+                ps = phi_t @ pt
+                m8 += wq * np.outer(ps, ps)
+                if b_vec is not None and b_scale > 0.0:
+                    b_vec[fdofs] += w_area * b_scale * ps
+            else:
+                m8 += wq * (phi_t @ phi_t.T)
+                if b_vec is not None and b_scale > 0.0:
+                    ref_d = (
+                        np.array([0.0, 1.0, 0.0])
+                        if abs(nrm[1]) < 0.9
+                        else np.array([1.0, 0.0, 0.0])
+                    )
+                    pt = ref_d - float(np.dot(ref_d, nrm)) * nrm
+                    pt = pt / max(float(np.linalg.norm(pt)), 1e-30)
+                    b_vec[fdofs] += w_area * b_scale * (phi_t @ pt)
+        for i in range(8):
+            for j in range(8):
+                if m8[i, j] != 0.0:
+                    rows.append(int(fdofs[i]))
+                    cols.append(int(fdofs[j]))
+                    vals.append(complex(m8[i, j]))
+    M_s = sparse.csr_matrix((vals, (rows, cols)), shape=(n_dofs, n_dofs), dtype=np.complex128)
+    M_s.sum_duplicates()
+    return M_s, b_vec, total_area
+
+
+def upgrade_tagged_mesh_to_curved_cylinders(
+    mesh: dict[str, object],
+    cylinders: list[tuple[tuple[float, float], float]],
+    *,
+    tol_rel: float = 0.08,
+) -> dict[str, object]:
+    """Return a shallow copy of `mesh` upgraded with curved `verts10`/`tets10` on cylinder walls."""
+    verts = np.asarray(mesh["vertices"], dtype=np.float64)
+    tets = np.asarray(mesh["tets"], dtype=np.int64)
+    v10, t10 = build_p2_curved_geometry_nodes(verts, tets)
+    total_moved = 0
+    for center_xy, rad in cylinders:
+        total_moved += curve_cylindrical_surface_nodes(v10, center_xy, rad, tol_rel=tol_rel)
+    out = dict(mesh)
+    out["verts10"] = v10
+    out["tets10"] = t10
+    out["n_curved_nodes_moved"] = total_moved
+    return out
+
+
 __all__ = [
     "assemble_curved_p2_nedelec_csr",
+    "assemble_curved_surface_mass_p2",
     "build_p2_curved_geometry_nodes",
     "curve_cylindrical_surface_nodes",
+    "upgrade_tagged_mesh_to_curved_cylinders",
 ]
