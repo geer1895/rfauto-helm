@@ -390,8 +390,37 @@ def compute_p2_hierarchical_energy_ratio(
     return float(min(e_hi / e_tot, 10.0))
 
 
+def assess_anisotropic_mesh_metric_p2(
+    report: MeshFidelityReport,
+    *,
+    field_dirs: np.ndarray | None = None,
+    h_min_clamp: float | None = None,
+    h_max_clamp: float | None = None,
+    max_anisotropy: float = 4.0,
+    learned_metric: object | None = None,
+) -> object:
+    """Compute a strictly SPD `3x3` anisotropic mesh metric field from `MeshFidelityReport`.
+
+    Supports optional experimental `LearnedAnisotropicMetricProtocol` predictors while enforcing
+    deterministic SPD eigenvalue and aspect-ratio clamps (`M(x) > 0`).
+    """
+    from rfauto_helm.solver.learned_caged_precond import compute_anisotropic_mesh_metric
+
+    return compute_anisotropic_mesh_metric(
+        report.centroids,
+        report.eta_tet,
+        report.h_max,
+        field_dirs=field_dirs,
+        h_min_clamp=h_min_clamp,
+        h_max_clamp=h_max_clamp,
+        max_anisotropy=max_anisotropy,
+        learned_metric=learned_metric,  # type: ignore[arg-type]
+    )
+
+
 __all__ = [
     "MeshFidelityReport",
+    "assess_anisotropic_mesh_metric_p2",
     "assess_mesh_fidelity_p2",
     "assess_mesh_fidelity_p2_dwr",
     "compute_hcurl_error_indicators_p2_ref",

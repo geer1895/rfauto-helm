@@ -228,6 +228,7 @@ def block_gcro_dr_solve(
     preconditioner: str = "custom",
     ams_context: dict[str, Any] | None = None,
     x0: np.ndarray | None = None,
+    warm_start_guard: bool = False,
     recycle: RecycleSubspace | None = None,
     tol: float = 1e-10,
     max_restart_m: int = 40,
@@ -318,6 +319,13 @@ def block_gcro_dr_solve(
 
     A_op = _CachedSoACsr(A)
     R = B_mat - A_op.matvec(X)
+    # Opt-in Blacklist #7 anti-phase warm-start guard: discard any x0 column that worsens ||r||
+    if warm_start_guard and x0 is not None:
+        r0_norms = np.linalg.norm(R, axis=0)
+        bad_cols = (~np.isfinite(r0_norms)) | (r0_norms >= b_norms)
+        if np.any(bad_cols):
+            X[:, bad_cols] = 0.0
+            R[:, bad_cols] = B_mat[:, bad_cols]
     # Apply incoming recycled subspace immediately against current matrix A
     cur_recycle: RecycleSubspace | None = None
     if recycle is not None and recycle_k > 0 and recycle.U.shape[1] > 0:

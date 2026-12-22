@@ -17,6 +17,7 @@ pub mod hilbert;
 pub mod matrix_free;
 pub mod mesh_io;
 pub mod mkl_bridge;
+pub mod nedelec_p3;
 pub mod oras_ddm;
 pub mod rf_mesher;
 pub mod roofline_fsm;
@@ -118,6 +119,9 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // v1.5 W4: full-vector tangential RWG EFIE/MFIE Wilton+Duffy & rayon octree ACA/H2 operator
     m.add_function(wrap_pyfunction!(febi_aca::assemble_rwg_efie_mfie_block_rs, m)?)?;
     m.add_class::<febi_aca::RwgFebiAcaOperatorRs>()?;
+
+    // v1.8 W5: rayon-parallel hierarchical p=3 Nedelec static condensation (38 skel + 6 bubbles)
+    m.add_function(wrap_pyfunction!(nedelec_p3::assemble_nedelec_p3_condensed_rs, m)?)?;
 
     // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
     m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;

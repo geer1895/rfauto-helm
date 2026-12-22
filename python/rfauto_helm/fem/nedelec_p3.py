@@ -83,8 +83,9 @@ class CondensedP3Operator:
     n_skeleton_dofs: int
     n_interior_bubbles_eliminated: int
     elem_skel_dofs: np.ndarray
-    bubble_inv: list[np.ndarray]
-    bubble_aie: list[np.ndarray]
+    bubble_inv: list[np.ndarray] | np.ndarray
+    bubble_aie: list[np.ndarray] | np.ndarray
+    backend: str = "python_ref"
 
     def recover_interior_bubbles(self, x_skeleton: np.ndarray) -> list[np.ndarray]:
         """Exact post-solve recovery `x_i = -A_ii^{-1} A_ie x_e` for each tetrahedron."""
@@ -236,7 +237,7 @@ def extract_tet_p3_skeleton_dofs(
     return edges_arr, faces_arr, elem_dofs, elem_signs, n_skel_total
 
 
-def assemble_nedelec_p3_condensed(
+def assemble_nedelec_p3_condensed_ref(
     vertices: np.ndarray,
     tets: np.ndarray,
     k0: float,
@@ -244,7 +245,7 @@ def assemble_nedelec_p3_condensed(
     eps_r: float | complex | np.ndarray = 1.0,
     inv_mu_r: float | complex | np.ndarray = 1.0,
 ) -> CondensedP3Operator:
-    """Assemble statically condensed 3D `p=3` H(curl) operator `K - k0^2 M`."""
+    """Pure-Python FP64 golden reference for statically condensed 3D `p=3` H(curl) operator."""
     verts = np.asarray(vertices, dtype=np.float64)
     tets_a = np.asarray(tets, dtype=np.int64)
     n_t = int(tets_a.shape[0])
@@ -314,11 +315,94 @@ def assemble_nedelec_p3_condensed(
         elem_skel_dofs=elem_dofs,
         bubble_inv=bub_inv,
         bubble_aie=bub_aie,
+        backend="python_ref",
+    )
+
+
+def assemble_nedelec_p3_condensed(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    k0: float,
+    *,
+    eps_r: float | complex | np.ndarray = 1.0,
+    inv_mu_r: float | complex | np.ndarray = 1.0,
+    use_rust: bool = True,
+) -> CondensedP3Operator:
+    """Assemble statically condensed 3D `p=3` H(curl) operator `K - k0^2 M`.
+
+    Delegates element quadrature and `6x6` interior-bubble Schur static condensation to
+    GIL-free `rayon`-parallel Rust (`_helm_core.assemble_nedelec_p3_condensed_rs`) when
+    available, matching `assemble_nedelec_p3_condensed_ref` to `<= 1e-12` (zero `.vdot(`).
+    """
+    verts = np.ascontiguousarray(vertices, dtype=np.float64)
+    tets_a = np.ascontiguousarray(tets, dtype=np.int64)
+    n_t = int(tets_a.shape[0])
+    if use_rust and n_t > 0:
+        try:
+            from rfauto_helm import _helm_core
+
+            rs_fn = getattr(_helm_core, "assemble_nedelec_p3_condensed_rs", None)
+            if rs_fn is not None:
+                _, _, elem_dofs, elem_signs, n_skel = extract_tet_p3_skeleton_dofs(tets_a)
+                eps_v = (
+                    np.full(n_t, eps_r, dtype=np.complex128)
+                    if np.ndim(eps_r) == 0
+                    else np.ascontiguousarray(eps_r, dtype=np.complex128).ravel()
+                )
+                imu_v = (
+                    np.full(n_t, inv_mu_r, dtype=np.complex128)
+                    if np.ndim(inv_mu_r) == 0
+                    else np.ascontiguousarray(inv_mu_r, dtype=np.complex128).ravel()
+                )
+                res_rs = rs_fn(
+                    verts,
+                    tets_a,
+                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    np.ascontiguousarray(eps_v.real, dtype=np.float64),
+                    np.ascontiguousarray(eps_v.imag, dtype=np.float64),
+                    np.ascontiguousarray(imu_v.real, dtype=np.float64),
+                    np.ascontiguousarray(imu_v.imag, dtype=np.float64),
+                    float(k0),
+                    int(n_skel),
+                )
+                A_glob = sparse.csr_matrix(
+                    (
+                        res_rs["val_re"] + 1j * res_rs["val_im"],
+                        res_rs["indices"],
+                        res_rs["indptr"],
+                    ),
+                    shape=(n_skel, n_skel),
+                    dtype=np.complex128,
+                )
+                bub_inv = np.asarray(
+                    res_rs["bubble_inv_re"] + 1j * res_rs["bubble_inv_im"],
+                    dtype=np.complex128,
+                )
+                bub_aie = np.asarray(
+                    res_rs["bubble_aie_re"] + 1j * res_rs["bubble_aie_im"],
+                    dtype=np.complex128,
+                )
+                return CondensedP3Operator(
+                    A_condensed=A_glob,
+                    n_skeleton_dofs=n_skel,
+                    n_interior_bubbles_eliminated=6 * n_t,
+                    elem_skel_dofs=elem_dofs,
+                    bubble_inv=bub_inv,
+                    bubble_aie=bub_aie,
+                    backend="rust_rayon",
+                )
+        except ImportError:
+            pass
+
+    return assemble_nedelec_p3_condensed_ref(
+        verts, tets_a, k0, eps_r=eps_r, inv_mu_r=inv_mu_r
     )
 
 
 __all__ = [
     "CondensedP3Operator",
     "assemble_nedelec_p3_condensed",
+    "assemble_nedelec_p3_condensed_ref",
     "extract_tet_p3_skeleton_dofs",
 ]

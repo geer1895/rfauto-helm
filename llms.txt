@@ -12,6 +12,7 @@
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module layout and progressive hardware stack.
 - [docs/MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md): Exact variational, Krylov, and adjoint derivations.
 - [docs/FIDELITY.md](docs/FIDELITY.md): Dual-ledger benchmark methodology and honest limitations.
+- [docs/LEARNED_PRECOND_BENCHMARK.md](docs/LEARNED_PRECOND_BENCHMARK.md): Honest end-to-end wall-clock & red-card benchmark of FP64-caged learned preconditioning.
 - [docs/BENCHMARKS_HARNESS_SPEC.md](docs/BENCHMARKS_HARNESS_SPEC.md): Out-of-process benchmark harness specification.
 
 ## Key CLI Commands
@@ -28,5 +29,5 @@
 - `rfauto-helm mcp` (optional stdio MCP server, requires `.[mcp]`)
 
 ## Installation (GitHub-Only, No PyPI)
-- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.5.0
+- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.8.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`
