@@ -103,6 +103,12 @@ class FaerSymbolicPool:
         out = np.asarray(xr + 1j * xi, dtype=np.complex128)
         return out[:, 0] if is_1d else np.asfortranarray(out)
 
+    def clear_slots(self) -> None:
+        """Drop factorized numerical slots while preserving the cached symbolic LU analysis."""
+        with self._lock:
+            if not self._closed:
+                self._pool.clear()
+
     def close(self) -> None:
         with self._lock:
             if not self._closed:

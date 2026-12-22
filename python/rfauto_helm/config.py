@@ -32,12 +32,43 @@ class RooflineConfig:
     passthrough_window: int = 3
 
 
+# Permanent numerical red-card bans enforced at runtime & in CI (see AGENTS.md & docs/FIDELITY.md)
+FORBIDDEN_NUMERICAL_ALGORITHMS: frozenset[str] = frozenset(
+    {
+        "fp8",
+        "mxfp8",
+        "int8",
+        "fp8_lu",
+        "int8_lu",
+        "mxfp8_lu",
+        "gauss_3m",
+        "gauss3m",
+        "alphaevolve_48m",
+        "alphaevolve_48_mult",
+        "laser_omega",
+        "strassen_sparse_fem",
+    }
+)
+
+
+def validate_numerical_redcard(token: str, *, context: str = "configuration") -> None:
+    """Reject permanently red-carded algorithms (FP8/INT8 LU, Gauss 3M, laser-omega/48m)."""
+    norm = str(token).strip().lower().replace("-", "_").replace(" ", "_")
+    if norm in FORBIDDEN_NUMERICAL_ALGORITHMS:
+        raise ValueError(
+            f"Red-card numerical violation in {context}: {token!r} is permanently banned "
+            "(lossy FP8/INT8 LU, Gauss 3M in outer FP64/high-Q, and laser-omega/AlphaEvolve "
+            "48-mult in sparse FEM loops are forbidden; use exact FP64 / Ozaki-II CRT emulation)."
+        )
+
+
 @dataclass(slots=True)
 class SolverConfig:
     """Top-level runtime solver configuration (Iron Rules 4 & 5)."""
 
     backend: Literal["auto", "cudss", "rocm", "mkl_pardiso", "faer_sparse", "scipy"] = "auto"
     anchor_precision: Literal["auto", "complex64", "complex128"] = "auto"
+    ozaki2_fp64_emulation: Literal["auto", "force_on", "off"] = "auto"
     outer_tol: float = 1e-10
     max_restart_m: int = 40  # Hard-capped <= 40 to bound FP64 Krylov VRAM
     recycle_k: int = 16  # Hard-capped <= 16
@@ -55,6 +86,18 @@ class SolverConfig:
     plugins: AccelerationFlags = field(default_factory=AccelerationFlags)
 
     def __post_init__(self) -> None:
+        validate_numerical_redcard(self.backend, context="SolverConfig.backend")
+        validate_numerical_redcard(self.anchor_precision, context="SolverConfig.anchor_precision")
+        if self.anchor_precision not in ("auto", "complex64", "complex128"):
+            raise ValueError(
+                f"Unsupported anchor_precision {self.anchor_precision!r}; "
+                "expected 'auto', 'complex64', or 'complex128'."
+            )
+        if self.ozaki2_fp64_emulation not in ("auto", "force_on", "off"):
+            raise ValueError(
+                f"Unsupported ozaki2_fp64_emulation {self.ozaki2_fp64_emulation!r}; "
+                "expected 'auto', 'force_on', or 'off'."
+            )
         if self.max_restart_m > 40 or self.max_restart_m < 2:
             raise ValueError("Iron Rule 5: max_restart_m must satisfy 2 <= m <= 40.")
         if self.recycle_k > 16 or self.recycle_k < 0:

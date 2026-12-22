@@ -5,6 +5,7 @@
 
 use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use rayon::prelude::*;
 
 /// Complex Hermitian inner product `sum_i conj(a[i]) * b[i]` on split real/imag slices.
@@ -475,6 +476,304 @@ pub fn sym_csr_upper_spmm_soa_complex128<'py>(
     ))
 }
 
+/// Non-conjugate bilinear complex inner product `sum_i a[i] * b[i]` (Iron Rule 1: NO conjugation!).
+#[inline]
+pub fn bilinear_dot_scalar(ar: &[f64], ai: &[f64], br: &[f64], bi: &[f64]) -> (f64, f64) {
+    let mut sre = 0.0f64;
+    let mut sim = 0.0f64;
+    for i in 0..ar.len() {
+        let a_r = ar[i];
+        let a_i = ai[i];
+        let b_r = br[i];
+        let b_i = bi[i];
+        sre += a_r * b_r - a_i * b_i;
+        sim += a_r * b_i + a_i * b_r;
+    }
+    (sre, sim)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn bilinear_dot_avx2(ar: &[f64], ai: &[f64], br: &[f64], bi: &[f64]) -> (f64, f64) {
+    use std::arch::x86_64::*;
+    let n = ar.len();
+    let mut v_re = _mm256_setzero_pd();
+    let mut v_im = _mm256_setzero_pd();
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let a_r = _mm256_loadu_pd(ar.as_ptr().add(i));
+        let a_i = _mm256_loadu_pd(ai.as_ptr().add(i));
+        let b_r = _mm256_loadu_pd(br.as_ptr().add(i));
+        let b_i = _mm256_loadu_pd(bi.as_ptr().add(i));
+        v_re = _mm256_fmadd_pd(a_r, b_r, v_re);
+        v_re = _mm256_fnmadd_pd(a_i, b_i, v_re);
+        v_im = _mm256_fmadd_pd(a_r, b_i, v_im);
+        v_im = _mm256_fmadd_pd(a_i, b_r, v_im);
+        i += 4;
+    }
+    let mut tmp_r = [0.0f64; 4];
+    let mut tmp_i = [0.0f64; 4];
+    _mm256_storeu_pd(tmp_r.as_mut_ptr(), v_re);
+    _mm256_storeu_pd(tmp_i.as_mut_ptr(), v_im);
+    let mut sre = tmp_r[0] + tmp_r[1] + tmp_r[2] + tmp_r[3];
+    let mut sim = tmp_i[0] + tmp_i[1] + tmp_i[2] + tmp_i[3];
+    while i < n {
+        sre += ar[i] * br[i] - ai[i] * bi[i];
+        sim += ar[i] * bi[i] + ai[i] * br[i];
+        i += 1;
+    }
+    (sre, sim)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn bilinear_dot_avx512(ar: &[f64], ai: &[f64], br: &[f64], bi: &[f64]) -> (f64, f64) {
+    use std::arch::x86_64::*;
+    let n = ar.len();
+    let mut v_re = _mm512_setzero_pd();
+    let mut v_im = _mm512_setzero_pd();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let a_r = _mm512_loadu_pd(ar.as_ptr().add(i));
+        let a_i = _mm512_loadu_pd(ai.as_ptr().add(i));
+        let b_r = _mm512_loadu_pd(br.as_ptr().add(i));
+        let b_i = _mm512_loadu_pd(bi.as_ptr().add(i));
+        v_re = _mm512_fmadd_pd(a_r, b_r, v_re);
+        v_re = _mm512_fnmadd_pd(a_i, b_i, v_re);
+        v_im = _mm512_fmadd_pd(a_r, b_i, v_im);
+        v_im = _mm512_fmadd_pd(a_i, b_r, v_im);
+        i += 8;
+    }
+    let mut sre = _mm512_reduce_add_pd(v_re);
+    let mut sim = _mm512_reduce_add_pd(v_im);
+    while i < n {
+        sre += ar[i] * br[i] - ai[i] * bi[i];
+        sim += ar[i] * bi[i] + ai[i] * br[i];
+        i += 1;
+    }
+    (sre, sim)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn bilinear_dot_neon(ar: &[f64], ai: &[f64], br: &[f64], bi: &[f64]) -> (f64, f64) {
+    use std::arch::aarch64::*;
+    let n = ar.len();
+    let mut v_re = vdupq_n_f64(0.0);
+    let mut v_im = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 2 <= n {
+        let a_r = vld1q_f64(ar.as_ptr().add(i));
+        let a_i = vld1q_f64(ai.as_ptr().add(i));
+        let b_r = vld1q_f64(br.as_ptr().add(i));
+        let b_i = vld1q_f64(bi.as_ptr().add(i));
+        v_re = vfmaq_f64(v_re, a_r, b_r);
+        v_re = vfmsq_f64(v_re, a_i, b_i);
+        v_im = vfmaq_f64(v_im, a_r, b_i);
+        v_im = vfmaq_f64(v_im, a_i, b_r);
+        i += 2;
+    }
+    let mut sre = vaddvq_f64(v_re);
+    let mut sim = vaddvq_f64(v_im);
+    while i < n {
+        sre += ar[i] * br[i] - ai[i] * bi[i];
+        sim += ar[i] * bi[i] + ai[i] * br[i];
+        i += 1;
+    }
+    (sre, sim)
+}
+
+/// Runtime-dispatched non-conjugate bilinear inner product `a^T b` (Iron Rule 1).
+#[inline]
+pub fn bilinear_dot_dispatch(
+    ar: &[f64],
+    ai: &[f64],
+    br: &[f64],
+    bi: &[f64],
+    force_scalar: bool,
+) -> (f64, f64) {
+    if !force_scalar {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("fma") {
+                return unsafe { bilinear_dot_avx512(ar, ai, br, bi) };
+            }
+            if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+                return unsafe { bilinear_dot_avx2(ar, ai, br, bi) };
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            return unsafe { bilinear_dot_neon(ar, ai, br, bi) };
+        }
+    }
+    bilinear_dot_scalar(ar, ai, br, bi)
+}
+
+/// Single-pass fused upper-SymCSR SpMM + residual + Dual-Absolute Gate kernel (Iron Rules 1 & 2).
+///
+/// Computes in a single pass over upper-triangular `A` (`A^T == A`):
+/// - `AX = A X`
+/// - `R = B - A X`
+/// - Hermitian field residual norms `||r_j||_2`, `||b_j||_2`, `||r_j||_2 / ||b_j||_2`
+/// - STRICTLY NON-CONJUGATE bilinear Roussopoulos correction matrix `V_{m, j} = y_m^T r_j`
+#[pyfunction]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn fused_sym_csr_spmm_residual_dualgate_soa<'py>(
+    py: Python<'py>,
+    indptr_u: PyReadonlyArray1<'py, i64>,
+    indices_u: PyReadonlyArray1<'py, i64>,
+    val_re_u: PyReadonlyArray1<'py, f64>,
+    val_im_u: PyReadonlyArray1<'py, f64>,
+    x_re: PyReadonlyArray2<'py, f64>,
+    x_im: PyReadonlyArray2<'py, f64>,
+    b_re: PyReadonlyArray2<'py, f64>,
+    b_im: PyReadonlyArray2<'py, f64>,
+    y_re: PyReadonlyArray2<'py, f64>,
+    y_im: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let ip = indptr_u.as_slice()?;
+    let ix = indices_u.as_slice()?;
+    let vr = val_re_u.as_slice()?;
+    let vi = val_im_u.as_slice()?;
+    let n = ip.len().saturating_sub(1);
+
+    let xr_arr = x_re.as_array();
+    let xi_arr = x_im.as_array();
+    let br_arr = b_re.as_array();
+    let bi_arr = b_im.as_array();
+    let yr_arr = y_re.as_array();
+    let yi_arr = y_im.as_array();
+    let nrhs = xr_arr.ncols();
+    let nobs = yr_arr.ncols();
+
+    if xr_arr.nrows() != n
+        || xi_arr.shape() != xr_arr.shape()
+        || br_arr.shape() != xr_arr.shape()
+        || bi_arr.shape() != xr_arr.shape()
+        || yr_arr.nrows() != n
+        || yi_arr.shape() != yr_arr.shape()
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch in fused_sym_csr_spmm_residual_dualgate_soa",
+        ));
+    }
+
+    let xr_flat: Vec<f64> = xr_arr.iter().copied().collect();
+    let xi_flat: Vec<f64> = xi_arr.iter().copied().collect();
+    let br_flat: Vec<f64> = br_arr.iter().copied().collect();
+    let bi_flat: Vec<f64> = bi_arr.iter().copied().collect();
+    let yr_flat: Vec<f64> = yr_arr.iter().copied().collect();
+    let yi_flat: Vec<f64> = yi_arr.iter().copied().collect();
+
+    let (ax_re, ax_im, r_re, r_im, res_norms, b_norms, rel_res_norms, var_re, var_im) =
+        py.allow_threads(|| {
+            // Single pass over upper-triangular SymCSR into thread-local buffers
+            let n_threads = rayon::current_num_threads().max(1);
+            let chunk_rows = n.div_ceil(n_threads).max(1);
+            let partials: Vec<(Vec<f64>, Vec<f64>)> = (0..n_threads)
+                .into_par_iter()
+                .map(|tid| {
+                    let r0 = tid * chunk_rows;
+                    let r1 = ((tid + 1) * chunk_rows).min(n);
+                    let mut loc_r = vec![0.0f64; n * nrhs];
+                    let mut loc_i = vec![0.0f64; n * nrhs];
+                    for r in r0..r1 {
+                        let start = ip[r] as usize;
+                        let end = ip[r + 1] as usize;
+                        let r_base = r * nrhs;
+                        for idx in start..end {
+                            let c = ix[idx] as usize;
+                            let ar = vr[idx];
+                            let ai = vi[idx];
+                            let c_base = c * nrhs;
+                            for k in 0..nrhs {
+                                let xr = xr_flat[c_base + k];
+                                let xi = xi_flat[c_base + k];
+                                loc_r[r_base + k] += ar * xr - ai * xi;
+                                loc_i[r_base + k] += ar * xi + ai * xr;
+                            }
+                            if c != r {
+                                for k in 0..nrhs {
+                                    let xr = xr_flat[r_base + k];
+                                    let xi = xi_flat[r_base + k];
+                                    loc_r[c_base + k] += ar * xr - ai * xi;
+                                    loc_i[c_base + k] += ar * xi + ai * xr;
+                                }
+                            }
+                        }
+                    }
+                    (loc_r, loc_i)
+                })
+                .collect();
+
+            // Fused reduction: compute AX, R = B - AX, ||r_j||_2, ||b_j||_2, and y_m^T r_j in ONE pass!
+            let mut ax_r = vec![0.0f64; n * nrhs];
+            let mut ax_i = vec![0.0f64; n * nrhs];
+            let mut res_r = vec![0.0f64; n * nrhs];
+            let mut res_i = vec![0.0f64; n * nrhs];
+            let mut r_sq = vec![0.0f64; nrhs];
+            let mut b_sq = vec![0.0f64; nrhs];
+            let mut v_re = vec![0.0f64; nobs * nrhs];
+            let mut v_im = vec![0.0f64; nobs * nrhs];
+
+            for i in 0..n {
+                let row_x = i * nrhs;
+                let row_y = i * nobs;
+                for k in 0..nrhs {
+                    let idx = row_x + k;
+                    let mut sr = 0.0f64;
+                    let mut si = 0.0f64;
+                    for (lr, li) in &partials {
+                        sr += lr[idx];
+                        si += li[idx];
+                    }
+                    ax_r[idx] = sr;
+                    ax_i[idx] = si;
+                    let br = br_flat[idx];
+                    let bi = bi_flat[idx];
+                    let rr = br - sr;
+                    let ri = bi - si;
+                    res_r[idx] = rr;
+                    res_i[idx] = ri;
+                    r_sq[k] += rr * rr + ri * ri;
+                    b_sq[k] += br * br + bi * bi;
+
+                    // STRICT non-conjugate bilinear y_m^T r_k (Iron Rule 1!)
+                    for m in 0..nobs {
+                        let yr = yr_flat[row_y + m];
+                        let yi = yi_flat[row_y + m];
+                        let vm = m * nrhs + k;
+                        v_re[vm] += yr * rr - yi * ri;
+                        v_im[vm] += yr * ri + yi * rr;
+                    }
+                }
+            }
+
+            let res_norms: Vec<f64> = r_sq.iter().map(|&v| v.sqrt()).collect();
+            let b_norms: Vec<f64> = b_sq.iter().map(|&v| v.sqrt()).collect();
+            let rel_res: Vec<f64> = res_norms
+                .iter()
+                .zip(b_norms.iter())
+                .map(|(&rn, &bn)| if bn > 0.0 { rn / bn } else { rn })
+                .collect();
+
+            (ax_r, ax_i, res_r, res_i, res_norms, b_norms, rel_res, v_re, v_im)
+        });
+
+    let out = PyDict::new(py);
+    out.set_item("ax_re", PyArray1::from_vec(py, ax_re).reshape([n, nrhs])?)?;
+    out.set_item("ax_im", PyArray1::from_vec(py, ax_im).reshape([n, nrhs])?)?;
+    out.set_item("r_re", PyArray1::from_vec(py, r_re).reshape([n, nrhs])?)?;
+    out.set_item("r_im", PyArray1::from_vec(py, r_im).reshape([n, nrhs])?)?;
+    out.set_item("res_norms", PyArray1::from_vec(py, res_norms))?;
+    out.set_item("b_norms", PyArray1::from_vec(py, b_norms))?;
+    out.set_item("rel_res_norms", PyArray1::from_vec(py, rel_res_norms))?;
+    out.set_item("var_re", PyArray1::from_vec(py, var_re).reshape([nobs, nrhs])?)?;
+    out.set_item("var_im", PyArray1::from_vec(py, var_im).reshape([nobs, nrhs])?)?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +800,12 @@ mod tests {
             assert!((xrs[i] - xrv[i]).abs() <= 1e-14);
             assert!((xis[i] - xiv[i]).abs() <= 1e-14);
         }
+
+        // Verify non-conjugate bilinear dot SIMD == scalar and != Hermitian dot
+        let (bsr, bsi) = bilinear_dot_dispatch(&ar, &ai, &br, &bi, true);
+        let (bvr, bvi) = bilinear_dot_dispatch(&ar, &ai, &br, &bi, false);
+        assert!((bsr - bvr).abs() <= 1e-12);
+        assert!((bsi - bvi).abs() <= 1e-12);
+        assert!((bsr - sr).abs() > 1.0, "bilinear must NOT conjugate");
     }
 }

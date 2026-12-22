@@ -52,6 +52,11 @@ def _cmd_info(args: argparse.Namespace) -> int:
             "signoff": ["trl_deembed", "open_short_deembed", "mixed_mode", "kramers_kronig_audit"],
             "interchange": [
                 "solve_mesh",
+                "mesh_gen",
+                "solve_geom",
+                "rf_mesher_v110",
+                "harmonic_ale_adjoint",
+                "febi_aca_blrm",
                 "contract_mask_v1",
                 "solver_hints_v1",
                 "gradients_v1",
@@ -716,6 +721,501 @@ def _cmd_deembed(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_geometry_target(
+    archetype: str | None, spec_path: str | None
+) -> tuple[str, Any, tuple[float, float], float]:
+    """Resolve CLI `(archetype, spec_or_ir, default_freq_range_hz, max_eps_r)`."""
+    from rfauto_helm.fem.mesh_gold_ref import design_rect_patch_cavity
+    from rfauto_helm.fem.rf_geometry import (
+        CoaxOGridSpec,
+        DielectricLayerSpec,
+        MultilayerMicrostripSpec,
+        RectPatchAntennaSpec,
+        RectWaveguideIrisSpec,
+    )
+    from rfauto_helm.io.layout_ir import LayoutDesignIR, StackupLayer, TraceRect
+
+    raw_cfg: dict[str, Any] = {}
+    if spec_path is not None:
+        raw_obj = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+        if not isinstance(raw_obj, dict):
+            raise ValueError("--spec JSON root must be an object")
+        raw_cfg = dict(raw_obj)
+
+    arch = archetype or str(raw_cfg.get("archetype", ""))
+    if not arch and "layers" in raw_cfg and "x_span_m" in raw_cfg:
+        arch = "layout_ir"
+    if not arch:
+        arch = "rect_waveguide_iris"
+
+    clean_cfg = {
+        k: v
+        for k, v in raw_cfg.items()
+        if k not in ("archetype", "resolved_feed_x_m", "analytic_z0_ohm")
+    }
+
+    if arch == "rect_waveguide_iris":
+        if "iris_positions_z_m" in clean_cfg and isinstance(clean_cfg["iris_positions_z_m"], list):
+            clean_cfg["iris_positions_z_m"] = tuple(
+                float(z) for z in clean_cfg["iris_positions_z_m"]
+            )
+        sp_wg = RectWaveguideIrisSpec(**clean_cfg)
+        return arch, sp_wg, (8.2e9, 12.4e9), float(sp_wg.eps_r)
+
+    if arch == "multilayer_microstrip":
+        if "extra_sub_layers" in clean_cfg and isinstance(clean_cfg["extra_sub_layers"], list):
+            clean_cfg["extra_sub_layers"] = tuple(
+                DielectricLayerSpec(**d) for d in clean_cfg["extra_sub_layers"]
+            )
+        sp_ms = MultilayerMicrostripSpec(**clean_cfg)
+        max_er = max([sp_ms.eps_r_sub] + [ly.eps_r for ly in sp_ms.extra_sub_layers])
+        return arch, sp_ms, (2.0e9, 8.0e9), float(max_er)
+
+    if arch == "coax_ogrid":
+        sp_cx = CoaxOGridSpec(**clean_cfg)
+        return arch, sp_cx, (5.0e9, 15.0e9), float(sp_cx.eps_r)
+
+    if arch in ("patch_antenna", "rect_patch_antenna"):
+        if not clean_cfg:
+            des = design_rect_patch_cavity(
+                10.0e9, eps_r=3.48, sub_height_m=0.000762, z_target_ohm=50.0
+            )
+            sp_pa = RectPatchAntennaSpec(
+                patch_length_m=des.patch_length_m,
+                patch_width_m=des.patch_width_m,
+                sub_h_m=0.000762,
+                eps_r=3.48,
+                tan_delta=0.0037,
+                sub_margin_m=0.0040,
+                air_margin_xy_m=0.0080,
+                air_top_m=0.0095,
+                air_bot_m=0.0040,
+                feed_inset_from_edge_m=0.28 * des.patch_length_m,
+                feed_width_m=0.0008,
+            )
+        else:
+            sp_pa = RectPatchAntennaSpec(**clean_cfg)
+        return "patch_antenna", sp_pa, (8.8e9, 10.8e9), float(sp_pa.eps_r)
+
+    if arch == "layout_ir":
+        if raw_cfg:
+            ir_clean = {
+                k: raw_cfg[k]
+                for k in ("name", "x_span_m", "z_span_m", "layers", "traces", "vias")
+                if k in raw_cfg
+            }
+            ir = LayoutDesignIR.from_json(json.dumps(ir_clean))
+        else:
+            ir = LayoutDesignIR(
+                name="default_microstrip_ir",
+                x_span_m=0.008,
+                z_span_m=0.012,
+                layers=[
+                    StackupLayer("substrate", 0.0, 0.000508, eps_r=3.66, tan_delta=0.0037, tag=2),
+                    StackupLayer("air", 0.000508, 0.003508, eps_r=1.0, tan_delta=0.0, tag=1),
+                ],
+                traces=[TraceRect("line", 0.00345, 0.00455, 0.0, 0.012, 0.000508)],
+            )
+        max_er = max((float(ly.eps_r) for ly in ir.layers), default=1.0)
+        return arch, ir, (2.0e9, 8.0e9), max_er
+
+    raise ValueError(
+        f"Unsupported archetype {arch!r}; expected one of "
+        "rect_waveguide_iris, multilayer_microstrip, coax_ogrid, patch_antenna, layout_ir"
+    )
+
+
+def _cmd_mesh_gen(args: argparse.Namespace) -> int:
+    from rfauto_helm.fem.rf_mesher import (
+        audit_tet_mesh_quality,
+        mesh_coax_ogrid,
+        mesh_multilayer_microstrip,
+        mesh_rect_patch_antenna,
+        mesh_rect_waveguide_iris,
+        write_tagged_gmsh_msh,
+    )
+    from rfauto_helm.io.layout_ir import LayoutDesignIR, extrude_layout_ir_to_3d_tagged_mesh
+
+    try:
+        arch, target, def_range, max_er = _load_geometry_target(args.archetype, args.spec)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error resolving geometry spec: {exc}", file=sys.stderr)
+        return 2
+
+    f_max = float(args.f_max) if args.f_max is not None else float(def_range[1])
+    if not math.isfinite(f_max) or f_max <= 0.0:
+        print("Error: --f-max must be finite and positive", file=sys.stderr)
+        return 2
+
+    try:
+        if arch == "rect_waveguide_iris":
+            mesh, _, _ = mesh_rect_waveguide_iris(target)
+        elif arch == "multilayer_microstrip":
+            mesh, _, _ = mesh_multilayer_microstrip(target)
+        elif arch == "coax_ogrid":
+            mesh, _, _ = mesh_coax_ogrid(target)
+        elif arch == "patch_antenna":
+            mesh, _, _ = mesh_rect_patch_antenna(target)
+        else:
+            assert isinstance(target, LayoutDesignIR)
+            mesh = extrude_layout_ir_to_3d_tagged_mesh(
+                target, copper_thickness_um=float(args.copper_thickness_um)
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error generating RF mesh: {exc}", file=sys.stderr)
+        return 2
+
+    qa = audit_tet_mesh_quality(mesh, f_max_hz=f_max, max_eps_r=max_er)
+    geom_spec = mesh.get("geometry_spec", {})
+
+    out_msh_str: str | None = None
+    if args.out:
+        out_msh_str = str(write_tagged_gmsh_msh(mesh, args.out))
+    if args.quality_out:
+        qp = Path(args.quality_out)
+        qp.parent.mkdir(parents=True, exist_ok=True)
+        qp.write_text(json.dumps(qa, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+    if args.spec_out:
+        sp = Path(args.spec_out)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        sp.write_text(json.dumps(geom_spec, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+
+    ok = bool(qa.get("passed", False))
+    payload: dict[str, Any] = {
+        "schema_version": "3.0",
+        "ok": ok,
+        "archetype": arch,
+        "n_vertices": int(mesh["vertices"].shape[0]),
+        "n_tets": int(mesh["tets"].shape[0]),
+        "n_tris": int(mesh["tris"].shape[0]),
+        "out_msh": out_msh_str,
+        "mesh_quality": qa,
+        "geometry_spec": geom_spec,
+    }
+    if args.json:
+        print(json.dumps(payload, allow_nan=False, indent=2))
+    else:
+        print(
+            f"Generated {arch}: {payload['n_vertices']} verts, {payload['n_tets']} tets, "
+            f"{payload['n_tris']} tris | passed={ok}"
+        )
+    return 0 if ok else 1
+
+
+def _cmd_solve_geom(args: argparse.Namespace) -> int:
+    from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+    from rfauto_helm.fem.harmonic_ale import HarmonicALEMorpher, ParametricMorphSession
+    from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
+    from rfauto_helm.io.layout_ir import LayoutDesignIR, build_layout_3d_system
+    from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
+    from rfauto_helm.radiation.huygens_ntff_3d import (
+        evaluate_huygens_farfield,
+        extract_huygens_currents_p2,
+    )
+    from rfauto_helm.spi import SolveReceipt
+
+    try:
+        arch, target, def_range, max_er = _load_geometry_target(args.archetype, args.spec)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error resolving geometry spec: {exc}", file=sys.stderr)
+        return 2
+
+    f_start = float(args.f_start) if args.f_start is not None else float(def_range[0])
+    f_stop = float(args.f_stop) if args.f_stop is not None else float(def_range[1])
+    n_freqs = int(args.n_freqs)
+    if n_freqs < 2 or not math.isfinite(f_start) or not math.isfinite(f_stop) or f_stop <= f_start:
+        print("Error: require --n-freqs >= 2 and finite --f-stop > --f-start", file=sys.stderr)
+        return 2
+
+    mode_freq = 0.5 * (f_start + f_stop)
+    try:
+        if arch == "layout_ir":
+            assert isinstance(target, LayoutDesignIR)
+            sys_em, mesh = build_layout_3d_system(
+                target,
+                copper_thickness_um=float(args.copper_thickness_um),
+                mode_freq_hz=mode_freq,
+                port_freq_range_hz=(f_start, f_stop),
+            )
+        else:
+            sys_em, mesh = build_rf_system_from_spec(
+                target, mode_freq_hz=mode_freq, port_freq_range_hz=(f_start, f_stop)
+            )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error building 3D FEM system for {arch}: {exc}", file=sys.stderr)
+        return 2
+
+    qa = audit_tet_mesh_quality(mesh, f_max_hz=f_stop, max_eps_r=max_er)
+    geom_spec = dict(mesh.get("geometry_spec", {}))
+    freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
+    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
+
+    rec, acc = run_frequency_sweep(
+        freqs,
+        sys_em.assemble,
+        sys_em.B,
+        config=cfg,
+        semi_affine_components=sys_em.semi_affine_components,
+        coeff_fn=sys_em.coeff_fn,
+        s_postprocess_fn=sys_em.s_postprocess,
+        s_error_scale_fn=sys_em.s_error_scale,
+        source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
+    )
+
+    new_conv = dict(rec.convergence)
+    new_artifacts = dict(rec.artifacts)
+    new_conv["mesh_quality"] = qa
+
+    # Optional exact non-conjugate bilinear 3D p=2 harmonic ALE geometric adjoint
+    adj_summary: dict[str, Any] | None = None
+    if args.adjoint:
+        verts = sys_em.vertices
+        tets = sys_em.tets
+        if arch == "patch_antenna":
+            rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, [10, 11, 14])
+            L_p = float(target.patch_length_m)
+            W_p = float(target.patch_width_m)
+            h_p = float(target.sub_h_m)
+            tol_p = 1e-6
+            driven_mask = (
+                (np.abs(verts[:, 0] - 0.5 * L_p) <= tol_p)
+                & (verts[:, 1] >= -0.5 * W_p - tol_p)
+                & (verts[:, 1] <= 0.5 * W_p + tol_p)
+                & (np.abs(verts[:, 2] - h_p) <= tol_p)
+                & (~rigid_mask)
+            )
+            mode_name = "patch_dL"
+            mode_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        else:
+            rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, [10, 11, 12, 14])
+            z_mid = 0.5 * (float(np.min(verts[:, 2])) + float(np.max(verts[:, 2])))
+            z_span = max(float(np.max(verts[:, 2]) - np.min(verts[:, 2])), 1e-6)
+            driven_mask = (np.abs(verts[:, 2] - z_mid) <= 0.12 * z_span) & (~rigid_mask)
+            if not bool(np.any(driven_mask)):
+                driven_mask = ~rigid_mask
+            mode_name = "interior_z_shift"
+            mode_vec = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+
+        if bool(np.any(driven_mask)):
+            morpher = HarmonicALEMorpher(verts, tets, rigid_mask=rigid_mask, min_det_ratio=0.25)
+            morpher.add_mode(mode_name, driven_mask, mode_vec)
+            # Evaluate exact adjoint at up to 5 evenly spaced frequencies (or all if <= 5)
+            idx_adj = (
+                np.arange(n_freqs, dtype=np.int64)
+                if n_freqs <= 5
+                else np.linspace(0, n_freqs - 1, 5, dtype=np.int64)
+            )
+            f_adj = freqs[idx_adj]
+            with ParametricMorphSession(sys_em, morpher, backend="faer_sparse") as sess:
+                ev = sess.evaluate(
+                    f_adj, {mode_name: 0.0}, compute_gradients=True, objective_grad_s="s11_l2"
+                )
+            dS_full: dict[str, np.ndarray] = {}
+            for pname, arr_sub in ev.dS_dtheta.items():
+                if f_adj.size == n_freqs:
+                    dS_full[pname] = arr_sub
+                else:
+                    # Keep evaluated frequencies exact; interpolate only for full array shape
+                    full_a = np.zeros(
+                        (n_freqs, sys_em.n_ports, sys_em.n_ports), dtype=np.complex128
+                    )
+                    for p_i in range(sys_em.n_ports):
+                        for p_j in range(sys_em.n_ports):
+                            full_a[:, p_i, p_j] = np.interp(
+                                freqs, f_adj, arr_sub[:, p_i, p_j].real
+                            ) + 1j * np.interp(freqs, f_adj, arr_sub[:, p_i, p_j].imag)
+                    dS_full[pname] = full_a
+            new_artifacts["gradients"] = ev.scalar_grads
+            new_artifacts["adjoint_dS_dp"] = dS_full
+            adj_summary = {
+                "mode": "harmonic_ale_exact_p2_adjoint",
+                "params": [mode_name],
+                "scalar_grads": ev.scalar_grads,
+                "symbolic_reuses": int(ev.accounting.get("symbolic_reuses", 0)),
+                "n_eval_freqs": int(f_adj.size),
+            }
+            new_conv["adjoint"] = adj_summary
+
+    rec_final = SolveReceipt(
+        engine_identity=rec.engine_identity,
+        ir_hash=rec.ir_hash,
+        s_params=rec.s_params,
+        measured_mask=rec.measured_mask,
+        convergence=new_conv,
+        artifacts=new_artifacts,
+        warnings=rec.warnings,
+    )
+
+    # Optional 7-pt Dunavant Huygens NTFF far-field report
+    ff_payload: dict[str, Any] | None = None
+    if args.farfield:
+        h_tris = mesh.get("huygens_tris")
+        if h_tris is None or int(np.asarray(h_tris).shape[0]) == 0:
+            print(
+                f"Error: --farfield requires an open Huygens box surface (not present on {arch!r})",
+                file=sys.stderr,
+            )
+            return 2
+        s11 = rec_final.s_params.s_matrix[:, 0, 0]
+        idx_res = int(np.argmin(np.abs(s11)))
+        f_res = float(freqs[idx_res])
+        bk = FaerSparseBackend()
+        bk.factorize(sys_em.assemble(f_res), is_complex_symmetric=True, precision="complex128")
+        x_free = np.asarray(bk.solve(sys_em.B[:, 0]), dtype=np.complex128)
+        bk.close()
+        sol_full = sys_em.expand_full_field(x_free)
+        pos, nrm, wts, e_t, h_t = extract_huygens_currents_p2(
+            sys_em.vertices,
+            sys_em.tets,
+            sys_em.elem_dofs,
+            sys_em.elem_signs,
+            sys_em.inv_mu_diag,
+            sol_full,
+            np.asarray(h_tris, dtype=np.int64),
+            f_res,
+            quadrature_order=7,
+            outward_center=mesh.get("huygens_box_center"),
+        )
+        th_cut = np.linspace(-0.5 * np.pi, 0.5 * np.pi, 91, dtype=np.float64)
+        th_abs = np.abs(th_cut)
+        ff_e = evaluate_huygens_farfield(
+            pos, nrm, wts, e_t, h_t, f_res, th_abs, np.where(th_cut >= 0.0, 0.0, np.pi)
+        )
+        ff_h = evaluate_huygens_farfield(
+            pos,
+            nrm,
+            wts,
+            e_t,
+            h_t,
+            f_res,
+            th_abs,
+            np.where(th_cut >= 0.0, 0.5 * np.pi, 1.5 * np.pi),
+        )
+        ff_payload = {
+            "schema_version": "3.0",
+            "freq_hz": f_res,
+            "s11_min_db": float(20.0 * np.log10(max(abs(s11[idx_res]), 1e-15))),
+            "max_directivity_dbi": float(max(ff_e.max_directivity_dbi, ff_h.max_directivity_dbi)),
+            "e_plane_peak_deg": float(np.degrees(th_cut[int(np.argmax(ff_e.directivity_dbi))])),
+            "h_plane_peak_deg": float(np.degrees(th_cut[int(np.argmax(ff_h.directivity_dbi))])),
+            "radiated_power_w": float(ff_e.radiated_power_w),
+            "theta_deg": np.degrees(th_cut).tolist(),
+            "e_plane_directivity_dbi": ff_e.directivity_dbi.tolist(),
+            "h_plane_directivity_dbi": ff_h.directivity_dbi.tolist(),
+        }
+        fp = Path(args.farfield)
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(json.dumps(ff_payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+
+    out_ts_str: str | None = None
+    if args.out:
+        out_ts_str = str(write_touchstone(args.out, rec_final.s_params))
+
+    grad_out_str: str | None = None
+    if args.gradients_out and "adjoint_dS_dp" in rec_final.artifacts:
+        grad_out_str = str(export_gradients_json(rec_final, args.gradients_out, case=arch))
+
+    if args.report:
+        write_sweep_report_html(
+            args.report, rec_final, acc, title=f"rfauto-helm solve-geom: {arch}"
+        )
+
+    rfpack_str: str | None = None
+    if args.rfpack:
+        tmp_grad: Path | None = None
+        if grad_out_str is not None:
+            grad_src: str | Path | None = grad_out_str
+        elif "adjoint_dS_dp" in rec_final.artifacts:
+            td_obj = tempfile.TemporaryDirectory()
+            tmp_grad = Path(td_obj.name) / "gradients.json"
+            export_gradients_json(rec_final, tmp_grad, case=arch)
+            grad_src = tmp_grad
+        else:
+            grad_src = None
+        try:
+            rfpack_str = str(
+                export_rfpack(
+                    args.rfpack,
+                    rec_final,
+                    touchstone_path=out_ts_str,
+                    gradients_path=grad_src,
+                    mesh_quality=qa,
+                    geometry_spec=geom_spec,
+                )
+            )
+        finally:
+            if tmp_grad is not None:
+                td_obj.cleanup()
+
+    if args.manifest:
+        mp = Path(args.manifest)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        mp.write_text(
+            json.dumps(
+                {
+                    "schema_version": "3.0",
+                    "engine_version": __version__,
+                    "archetype": arch,
+                    "n_tets": int(sys_em.n_tets),
+                    "n_free_dofs": int(sys_em.n_free_dofs),
+                    "n_ports": int(sys_em.n_ports),
+                    "n_freqs": int(freqs.size),
+                    "touchstone_path": out_ts_str,
+                    "rfpack_path": rfpack_str,
+                    "mesh_quality": qa,
+                    "geometry_spec": geom_spec,
+                    "accounting": acc.to_dict(),
+                    "accuracy_certificate": rec_final.convergence.get("accuracy_certificate", {}),
+                    "adjoint": adj_summary,
+                    "farfield_summary": (
+                        {
+                            "freq_hz": ff_payload["freq_hz"],
+                            "max_directivity_dbi": ff_payload["max_directivity_dbi"],
+                            "e_plane_peak_deg": ff_payload["e_plane_peak_deg"],
+                            "h_plane_peak_deg": ff_payload["h_plane_peak_deg"],
+                        }
+                        if ff_payload is not None
+                        else None
+                    ),
+                },
+                allow_nan=False,
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": "3.0",
+        "ok": True,
+        "archetype": arch,
+        "n_tets": int(sys_em.n_tets),
+        "n_free_dofs": int(sys_em.n_free_dofs),
+        "n_ports": int(sys_em.n_ports),
+        "n_freqs": int(freqs.size),
+        "out": out_ts_str,
+        "rfpack": rfpack_str,
+        "gradients_out": grad_out_str,
+        "mesh_quality_passed": bool(qa.get("passed", False)),
+        "accounting": acc.to_dict(),
+    }
+    if adj_summary is not None:
+        payload["adjoint"] = adj_summary
+    if ff_payload is not None:
+        payload["farfield"] = {
+            "freq_hz": ff_payload["freq_hz"],
+            "s11_min_db": ff_payload["s11_min_db"],
+            "max_directivity_dbi": ff_payload["max_directivity_dbi"],
+            "e_plane_peak_deg": ff_payload["e_plane_peak_deg"],
+            "h_plane_peak_deg": ff_payload["h_plane_peak_deg"],
+        }
+    if args.json:
+        print(json.dumps(payload, allow_nan=False, indent=2))
+    else:
+        print(f"Solved {arch}: {sys_em.n_free_dofs} DOFs ({freqs.size} freqs) -> {out_ts_str}")
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from rfauto_helm.mcp_server import run_stdio_server
 
@@ -835,6 +1335,56 @@ def build_parser() -> argparse.ArgumentParser:
     p_de.add_argument("--out", type=str, required=True)
     p_de.add_argument("--json", action="store_true")
 
+    p_mg = sub.add_parser(
+        "mesh-gen", help="Generate & audit clean-room 3D RF tetrahedral mesh (zero Gmsh/GPL)"
+    )
+    p_mg.add_argument(
+        "--archetype",
+        choices=(
+            "rect_waveguide_iris",
+            "multilayer_microstrip",
+            "coax_ogrid",
+            "patch_antenna",
+            "layout_ir",
+        ),
+        default=None,
+    )
+    p_mg.add_argument("--spec", type=str, default=None, help="Optional JSON spec or LayoutDesignIR")
+    p_mg.add_argument("--out", type=str, default=None, help="Optional output Gmsh v4.1 ASCII .msh")
+    p_mg.add_argument("--quality-out", type=str, default=None)
+    p_mg.add_argument("--spec-out", type=str, default=None)
+    p_mg.add_argument("--f-max", type=float, default=None)
+    p_mg.add_argument("--copper-thickness-um", type=float, default=17.0)
+    p_mg.add_argument("--json", action="store_true")
+
+    p_sg = sub.add_parser(
+        "solve-geom", help="Autonomous end-to-end 3D RF geometry -> mesh -> p=2 sweep -> S-params"
+    )
+    p_sg.add_argument(
+        "--archetype",
+        choices=(
+            "rect_waveguide_iris",
+            "multilayer_microstrip",
+            "coax_ogrid",
+            "patch_antenna",
+            "layout_ir",
+        ),
+        default=None,
+    )
+    p_sg.add_argument("--spec", type=str, default=None, help="Optional JSON spec or LayoutDesignIR")
+    p_sg.add_argument("--f-start", type=float, default=None)
+    p_sg.add_argument("--f-stop", type=float, default=None)
+    p_sg.add_argument("--n-freqs", type=int, default=21)
+    p_sg.add_argument("--copper-thickness-um", type=float, default=17.0)
+    p_sg.add_argument("--out", type=str, default=None)
+    p_sg.add_argument("--report", type=str, default=None)
+    p_sg.add_argument("--manifest", type=str, default=None)
+    p_sg.add_argument("--rfpack", type=str, default=None)
+    p_sg.add_argument("--adjoint", action="store_true")
+    p_sg.add_argument("--gradients-out", type=str, default=None)
+    p_sg.add_argument("--farfield", type=str, default=None)
+    p_sg.add_argument("--json", action="store_true")
+
     sub.add_parser("mcp", help="Run optional stdio MCP server (requires mcp>=1.2.0)")
     return p
 
@@ -858,6 +1408,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_corners(args)
     if args.command == "deembed":
         return _cmd_deembed(args)
+    if args.command == "mesh-gen":
+        return _cmd_mesh_gen(args)
+    if args.command == "solve-geom":
+        return _cmd_solve_geom(args)
     if args.command == "mcp":
         return _cmd_mcp(args)
     return 2

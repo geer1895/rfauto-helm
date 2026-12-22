@@ -78,9 +78,10 @@ class MultiAxisTensorALE3D:
         )
         K_f = _slice_csr_fast(K, self.sys.free_dofs)
         M_f = _slice_csr_fast(M, self.sys.free_dofs)
-        if self.sys.n_ports > 0:
-            K_f = _pad_csr_bottom_right(K_f, self.sys.n_ports)
-            M_f = _pad_csr_bottom_right(M_f, self.sys.n_ports)
+        n_aux = int(self.sys.n_free_dofs) - int(len(self.sys.free_dofs))
+        if n_aux > 0:
+            K_f = _pad_csr_bottom_right(K_f, n_aux)
+            M_f = _pad_csr_bottom_right(M_f, n_aux)
         return K_f, M_f
 
     def assemble_at_scales(

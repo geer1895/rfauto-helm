@@ -18,6 +18,8 @@
 - `rfauto-helm info --json`
 - `rfauto-helm plugins --json`
 - `rfauto-helm self-test --json`
+- `rfauto-helm mesh-gen --archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir} --out out.msh --quality-out qa.json --json`
+- `rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json`
 - `rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --manifest run.json --json`
 - `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p --json`
 - `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json`
@@ -26,5 +28,5 @@
 - `rfauto-helm mcp` (optional stdio MCP server, requires `.[mcp]`)
 
 ## Installation (GitHub-Only, No PyPI)
-- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.0.0
+- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.1.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

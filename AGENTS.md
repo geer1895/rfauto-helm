@@ -11,11 +11,13 @@
 | 运行数学与物理内置自检 | `rfauto-helm self-test --json` |
 | 审计 Touchstone `.sNp` 无源/互易/因果 | `rfauto-helm audit-snp out.s2p --json` |
 | 执行 2.5D PML / 器件扫频并导出报告、梯度、rfpack 与清单 | `rfauto-helm benchmark --case {cavity_2p5d,wr90_waveguide,combline_cavity,microstrip_filter,wr90_3d_fem,parallel_plate_3d} --n-freqs 101 --out out.s2p --report report.html --manifest run.json [--adjoint --gradients-out g.json --rfpack out.rfpack.zip --contract-mask mask.json --solver-hints hints.json] --json` |
+| 生成并质检净室 3D 射频四面体网格（4 类原型 / Layout IR） | `rfauto-helm mesh-gen --archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir} [--spec spec.json] --out model.msh --quality-out qa.json --json` |
+| 端到端参数化 3D 射频几何求解（含远场、调和 ALE 伴随与 rfpack） | `rfauto-helm solve-geom --archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir} [--spec spec.json] --n-freqs 21 --out out.s1p [--farfield ff.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip] --json` |
 | 求解外部标签化 Gmsh v4.1 网格 | `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p --json` |
 | 生成名义 + 高斯角点 `.s2p` 与 `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
 | 60 秒公开擂台基准 / 进程外沙盒模板 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v1.0.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0`；可选 `[mcp]`） |
+| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v1.1.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0`；可选 `[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。
@@ -47,11 +49,11 @@
 
 ---
 
-## 1. 永久拉黑清单（19 项红牌禁区：严禁以任何变体重新引入）
-以下 19 项机制已通过两轮红队数值反例证伪，**严禁编写或建议引入**：
+## 1. 永久拉黑清单（21 项红牌禁区：严禁以任何变体重新引入）
+以下 21 项机制已通过红队数值反例证伪（其中 #3/#20/#21 由 `config.validate_numerical_redcard` 与 CI 自动门控），**严禁编写或建议引入**：
 1. `Muon` / Newton-Schulz 复数 Krylov 正交化（破坏 Arnoldi 上三角旗形 62.1% 泄漏，高条件数发散）
 2. `MoD` 空间子域残差冻结（波动方程中形成人工 PEC 反射墙，残差卡死在 6.25e-3）
-3. `Blockwise MXFP8` / `INT8` 稀疏 LU/ILU 预条件（2–3 位尾数在不定矩阵上导致迭代暴增 25x–167x）
+3. `Blockwise MXFP8` / `FP8` / `INT8` 有损稀疏 LU/ILU 预条件（2–3 位尾数在不定矩阵上导致迭代暴增 25x–167x；区别于无损精确 CRT `ozaki2_fp64_emulation`）
 4. 分式 `Schwinger` 变分泛函（高 Q 传输零点触发分母除零崩溃）
 5. `Complex-Detour` 复频率绕道扫频（波端口截止分支点与查表色散致精度跌落 57–126 dB）
 6. `Pole-Tracking` 非线性特征值同伦主循环（EP 奇异点发散、避免交叉静默跳支、PML 伪模）
@@ -68,6 +70,8 @@
 17. `Walk-on-Spheres (WoS)` 端口/过孔提取（无法无偏处理多介质突变，远逊 2D 端口 FEM）
 18. `DAPO`/`RLVR` 训练物理编译器、节点级 `MCTS` 消元排序、`egg`/`egglog`、`Subspace-JEPA`
 19. `wp.Tape` 自动微分穿越稀疏求解器或 Warp Tile 核函数
+20. 稀疏 FEM 组装/Krylov 主循环内的 `laser-omega` / `AlphaEvolve 48-mult` 变体矩阵乘（破坏稀疏局部性且恶化小块数值稳定性）
+21. 外层 FP64 残差与高 Q 低损系统中的 `Gauss 3M` 复数乘法（实部/虚部数量级悬殊时产生灾难性相消，实测相对误差 > 50%）
 
 ---
 

@@ -2,6 +2,28 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.1.0] - 2026-12-22 — Kirby-Logg Contraction, Autonomous Clean-Room RF Mesher, Harmonic ALE Adjoint & ACA FE-BI
+
+### Low-Level Operator Revolution & Pre-Existing Fixes
+- **Kirby-Logg Reference-Tensor `p=2` Assembly (`crates/helm_core/src/assembly_p2.rs`)**: precomputed L1-resident reference tensors `T_mass` (`6×210`) and `T_curl` (`6×105`, exploiting zero curl on gradient edges) with stack arrays and inter-element runtime SIMD packing (`AVX-512`/`AVX2+FMA`/`NEON`/scalar, zero `target-cpu=native`), achieving **59.2×** speedup vs the Python 36-pt Duffy reference (`18.29 ms` MT / `36.73 ms` 1T vs `1082.19 ms` on `1,728` tets / `12,304` `p=2` DOFs, `<= 1e-13` rel err on isotropic, anisotropic, and complex UPML elements).
+- **Analytic 6-Scalar 3D `p=2` Shape Derivative Kernel (`assemble_nedelec_p2_shape_deriv_csr`)**: exact 3×3 Jacobian calculus reusing `T_mass`/`T_curl` to assemble exact `dK/dtheta` and `dM/dtheta` (`<= 1e-7` vs centered FD).
+- **Rust 3D Surface Mass & Single-Pass Fused Dual-Gate Kernel**: moved ABC/Huray SIBC/lumped-port 3D surface mass (`surface_asm.rs`) to affine reference-tensor contraction + `rayon` atomic-free assembly, and added `fused_sym_csr_spmm_residual_dualgate_soa` (`simd_kernels.rs`) computing `A X`, `R = B - A X`, Hermitian `||r_j||_2`, and strict non-conjugate bilinear `y^T r_j` in a single pass (`<= 1e-13`).
+- **Pre-Existing Fixes & Golden References**: fixed `MultiAxisTensorALE3D._assemble_km_free` auxiliary padding for lumped-port models (`multiaxis_ale.py`), upgraded `extract_huygens_currents_p2` (`huygens_ntff_3d.py`) to Rust `lookup_tri_owners_rs` + 7-point Dunavant surface quadrature, and added FP64 golden reference `mesh_gold_ref.py` (mesh audit + Balanis/Hammerstad cavity-model patch formulas).
+
+### Autonomous Clean-Room RF Mesher (`rf_mesher.rs`), 3D Patch Antenna & Layout `ViaCyl`
+- **Zero-GPL Pure-Rust Mesher (`crates/helm_core/src/rf_mesher.rs`, `fem/rf_geometry.py`, `fem/rf_mesher.py`)**: parity-alternating mirror-symmetric box mesher, Dompierre (1999) conforming prism-to-3-tet extruder for `17–35 µm` thin copper & `ViaCyl` walls, CFD butterfly O-Grid coax/via mesher, and fast quality pre-flight audit (`audit_tet_mesh_quality_rs`).
+- **Verified 3D Microstrip Patch Antenna & 4 Archetypes**:
+  - Canonical 10 GHz RO4350B (`er=3.48, h=0.762 mm`): coarse `60,706` DOFs (`1.32 s`, `41f`) `f0=9.45 GHz` (`-5.5%` vs Balanis), `min|S11|=-28.14 dB`, `max|S11|=0.91744` (strict passivity, zero clamping), 7-pt Dunavant Huygens `D0=7.16 dBi @ 0°` + 4×4 `ArrayTileBeamformer` steering; refined `72,686` DOFs (`1.62 s`) `f0=9.50 GHz` (`-5.0%`), `D0=7.17 dBi @ 0°`. RT/duroid 5880 (`er=2.20, h=0.787 mm`) converges monotonically `9.55 → 9.60 GHz` (`-4.5% → -4.0%`), `D0=7.89 → 7.90 dBi @ 0°`.
+  - 50 Ω PTFE O-Grid coax TEM (`10,434` DOFs): `max|S11|=-65.56 dB`, `min|S21|=1.000000`, 2-plane mirror symmetry.
+  - `17 µm` thin-copper Dompierre microstrip (`5,798` DOFs): `n_inverted=0`, `n_hanging=0`, `eps_eff=2.848`, `max|S11|=0.01173`, `min|S21|=0.99417`.
+  - Upgraded `io/layout_ir.py` & `io/layout_importers.py` with `rf_mesher` Dompierre extrusion + real `ViaCyl` metal wall meshing & tags (`tag=15`), verified end-to-end from GDSII and KiCad `.kicad_pcb` to `.s2p` + `.rfpack.zip`.
+
+### Harmonic PDE ALE Adjoint, ACA FE-BI, Ozaki-II Routing, CLI & `.rfpack.zip` `C-110-1`
+- **Harmonic PDE ALE & Exact Bilinear `p=2` Adjoint (`fem/harmonic_ale.py`)**: sparse inverse-volume-stiffened discrete Laplacian `L_harm u = 0` guarded by Rust ALE-CBF (`min_det_ratio >= 0.25`) and Iron Rule 8 canonical pullback invariance, persistent invariant-CSR/CSC symbolic LU reuse (`symbolic_reuses > 0`), and exact non-conjugate bilinear shape adjoint (`1.57e-8` rel err vs centered FD on lossy iris cavity; `< 1e-5` on 3D patch antenna).
+- **ACA Block Low-Rank FE-BI (`radiation/febi_aca.py`)**: spatial octree/AABB + partial-pivoting ACA (`tol <= 1e-6`) with QR-SVD recompression and exact complex symmetry (`Z^T = Z`), achieving `2.33×` (`57.1%` saved, `rel_err=2.53e-7`) on `1,200` tris and `2.57×` (`61.2%` saved, `rel_err=3.51e-7`) on `1,728` tris.
+- **Ozaki-II Exact FP64 GPU Routing & Red-Card Guards (`config.py`, `hardware/router.py`, `backends/cudss_backend.py`)**: added `ozaki2_fp64_emulation` (`"auto" | "force_on" | "off"`) policy recommending CRT exact FP64 Tensor Core emulation on low-FP64 RTX/Blackwell GPUs with clean CPU fallback, plus explicit runtime/CI bans on lossy FP8/INT8 LU, Gauss 3M in outer FP64/high-Q, and laser-omega/AlphaEvolve 48-mult in sparse FEM loops.
+- **New CLI Subcommands & `.rfpack.zip` `C-110-1`**: added `rfauto-helm mesh-gen` (with Gmsh v4.1 `.msh` round-trip export) and `rfauto-helm solve-geom` (`--adjoint`, `--farfield`, `--rfpack`, `--manifest`, `--json`, exit codes `0/1/2`), and added optional `mesh_quality.json` & `geometry_spec.json` keys to `.rfpack.zip` (`schema_version: "1.0"` backward compatible; `AccuracyCertificate` stays `schema_version: "3.0"`).
+
 ## [1.0.0] - 2026-12-22 — Initial Public Release
 
 First public release of **`rfauto-helm`**, a clean-room Apache-2.0 Python + Rust (`PyO3`/`rayon`/`faer`) frequency-domain Maxwell/Helmholtz electromagnetic sweep acceleration engine (100% standalone, zero LLM runtime, zero GPL/AGPL, zero OpenMP, zero `target-cpu=native`).

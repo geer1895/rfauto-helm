@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 1.0.0" src="https://img.shields.io/badge/Version-1.0.0-EA580C?style=flat-square" />
+  <img alt="Version: 1.1.0" src="https://img.shields.io/badge/Version-1.1.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,10 @@ Universal optimizations run by default for every device (mathematically lossless
 
 *Additional v2.3.0 plugin timings*: **Heaviside pixel continuation (`16 px`, `4/11` anc)**: `loss_cont=0.1318`, `loss_disc=0.2921` (vs `7.4458` without continuation); **Two-Tone HB (`max_order=3`)**: `8.47 ms` (`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`); **1,000-sample adjoint MC yield**: `2.10 ms`; **Floquet 3D (10 k-pts)**: `8.7 ms`; **Hybrid `p=1/p=2` (`63.0%` DOF cut)**: `18.4 ms`; **MultiAxisALE `dA/dsz`**: `113.5 ms`.
 
-## Key Capabilities in v1.0.0
+## Key Capabilities in v1.1.0
+- **Kirby-Logg Reference-Tensor `p=2` Contraction & Fused Rust Kernels (`assembly_p2.rs`, `surface_asm.rs`, `simd_kernels.rs`)**: L1-resident reference tensors (`T_mass` `6×210`, `T_curl` `6×105`), stack arrays, and runtime AVX-512/AVX2+FMA/NEON inter-element SIMD packing deliver **59.2×** speedup vs the Python 36-pt Duffy reference (`18.29 ms` MT vs `1082.19 ms` on `1,728` tets / `12,304` DOFs, `<= 1e-13`), paired with analytic 6-scalar 3D `p=2` shape derivatives, Rust 3D surface mass, and single-pass fused SymCSR dual-gate evaluation.
+- **Autonomous Clean-Room RF Mesher (`rf_mesher.rs`) & 3D Patch Antenna Validation**: zero-GPL Rust meshing for waveguides/irises (mirror-symmetric), `17–35 µm` thin-copper multilayer microstrip/SISL + real `ViaCyl` metal walls (Dompierre prism-to-3-tet, tag `15`), CFD butterfly O-Grid coax/vias (`max|S11|=-65.56 dB`, `min|S21|=1.000000`), and 3D rectangular microstrip patch antennas (`min|S11|=-28.14 dB`, `f0` within `4–5%` of Balanis with monotone refinement convergence, `max|S11|<=0.917`, 7-pt Dunavant Huygens `D0=7.16–7.90 dBi @ 0°` + 4×4 beam steering). Arbitrary complex 3D STEP CAD remains external via Gmsh v4.1 `.msh`.
+- **Harmonic PDE ALE Morphing, ACA FE-BI, Ozaki-II FP64 Routing & New CLIs**: inverse-volume-stiffened `L_harm u = 0` morphing with Rust ALE-CBF (`min_det >= 0.25`), invariant-pattern symbolic LU reuse (`symbolic_reuses > 0`), and exact non-conjugate bilinear `p=2` shape adjoint (`1.57e-8` rel err vs centered FD); spatial octree + ACA block low-rank FE-BI (`2.33×–2.57×` memory compression at `~2.5e-7` rel err); `ozaki2_fp64_emulation` CRT FP64 routing for RTX/Blackwell GPUs + explicit red-card guards; CLI `mesh-gen` & `solve-geom` and `.rfpack.zip` `C-110-1` (`mesh_quality.json` & `geometry_spec.json`, `schema_version: "1.0"`).
 - **Neutral Family Interchange (`v1.0`), Mesh/Corner/De-embed CLIs & Optional MCP**: added `solve-mesh` (external tagged Gmsh v4.1 `.msh` + `ports.json`), `corners` (`corner_manifest.json`), `deembed` (phase de-embedding `S' = D S D`, zero silent passivity enforcement), `solver/contract_mask.py` (`contract_mask.json`, shift-invariant FSI early-kill, advisory `solver_hints.json`), `io/rfpack.py` (`gradients.json`, ParaView `.vtk`, SHA-256 verified `.rfpack.zip`), zero-CDN SVG Parameter Sensitivity Ranking in `report_html.py`, lazy zero-LLM `mcp_server.py` (`5` tools + `rfauto-helm mcp`), `examples/public_arena_60s.py`, and 4-OS GitHub Release workflow with `manylinux_2_28` (no PyPI).
 - **v3.0.1 Family SPI, Cooperative Cancel/Progress & Real 3D Geometric Adjoint**: wired `cancel_token` (`SweepCancelledError`) and `progress_cb` across `run_frequency_sweep`; added `geometric_adjoint.py` (strict non-conjugate bilinear, zero `.vdot(`) with exact `wr90_3d_fem`/`parallel_plate_3d` Laurent z-scaling `dS/d(length_m)` & analytic `dS/d(eps_r)` (`10^-8`–`10^-10` vs centered FD), `cavity_2p5d` `dS/d(iris_eps)` & `dS/d(a_m)`, and general `exact_operator_adjoint`; honest unsupported-case metadata (never faking `dS/df` as parameter adjoint); tiny `n < k` `PradoveraMRI` reduced-QR guard; full 201-line Apache-2.0 `LICENSE` & PEP 639 metadata.
 - **v3.0.0 Accuracy, Conforming AMR, Signoff & Integration**: 17 accuracy fixes (Petrov-Galerkin dual-residual bound, 3D resolvent pole scan, Kurokawa real/complex renormalization, constant-RHS complex-symmetric Affine-POD waveports, EIM-CFS-PML, `DjordjevicSarkarMaterial`/`MultiPoleDebyeMaterial`/`CausalHurayConductor`, degenerate `TE10/TE01` tracking, guarded `complex64` IR auto-promotion), clean-room Bey (1995) conforming 3D Red-Green AMR (`amr_nvb.rs`) + HFSS-style `MaxDeltaS` loop, fused 7-pt Rust 2D port assembly (`surface_asm.rs`), `mkl_local_threads` governance, TRL/Open-Short/mixed-mode/Kramers-Kronig signoff (`rf_signoff.py`), and frozen `AccuracyCertificate` (`schema_version: "3.0"`) with CLI `audit-snp` and `benchmark --manifest`.
@@ -162,7 +165,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.0.0/rfauto_helm-1.0.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.1.0/rfauto_helm-1.1.0-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -170,15 +173,19 @@ maturin develop --release
 rfauto-helm info --json
 rfauto-helm self-test --json
 
-# 2. Run a 101-frequency high-Q sweep with .s2p, adjoint gradients, rfpack & HTML report
+# 2. Generate clean-room 3D RF mesh or solve a 10 GHz 3D patch antenna end-to-end
+rfauto-helm mesh-gen --archetype coax_ogrid --out coax.msh --quality-out qa.json --json
+rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json
+
+# 3. Run a 101-frequency high-Q sweep with .s2p, adjoint gradients, rfpack & HTML report
 rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json
 
-# 3. Solve an external Gmsh v4.1 mesh, generate corners, or phase de-embed
+# 4. Solve an external Gmsh v4.1 mesh, generate corners, or phase de-embed
 rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out mesh.s2p --json
 rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json
 rfauto-helm deembed out.s2p --delay-ps 12.5 --out out_deembed.s2p --json
 
-# 4. Run 60s public arena benchmark or out-of-process benchmark harness
+# 5. Run 60s public arena benchmark or out-of-process benchmark harness
 python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
@@ -195,4 +202,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## Release Notes
 
-Release Notes: Initial public release of `rfauto-helm` (`v1.0.0`) — clean-room Apache-2.0 Python + Rust (`PyO3`/`rayon`/`faer`) frequency-domain Maxwell/Helmholtz EM sweep engine with 3D `p=2` Nédélec FEM, 2D modal waveports, conforming Red-Green AMR, exact non-conjugate adjoint sensitivities, 33 plugins (6 universal default-ON / 27 specialized default-OFF), zero-CDN bilingual HTML reports, neutral `.rfpack.zip` v1.0 interchange, optional MCP server, and portable 4-OS GitHub Release wheels (`manylinux_2_28` / Windows / macOS, zero PyPI uploads). Current version: `v1.0.0`.
+Release Notes: `rfauto-helm v1.1.0` adds the Kirby-Logg reference-tensor `p=2` Rust contraction engine (59.2× vs Python Duffy reference), analytic 6-scalar 3D shape derivatives, Rust 3D surface mass, single-pass fused SymCSR dual-gate kernels, the autonomous clean-room `rf_mesher.rs` (4 RF archetypes including verified 10 GHz 3D patch antennas with 7-pt Dunavant Huygens NTFF, 50 Ω O-Grid coax, `17 µm` Dompierre thin-copper microstrip, and real `ViaCyl` metal wall meshing for GDSII/KiCad layouts), harmonic PDE ALE morphing with symbolic LU reuse and exact bilinear `p=2` adjoint (`1.57e-8` vs FD), ACA block low-rank FE-BI (`2.33×–2.57×` compression), Ozaki-II FP64 GPU routing & explicit red-card guards, CLI `mesh-gen` / `solve-geom`, and `.rfpack.zip` `C-110-1` (`mesh_quality.json` & `geometry_spec.json`, `schema_version: "1.0"`). Current version: `v1.1.0`.

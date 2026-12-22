@@ -697,6 +697,67 @@ def _assemble_surface_mass_on_tris(
         if pn > 1e-18:
             pol_u = pv / pn
 
+    # Fast Rust 3-scalar affine reference-tensor path (ABC / Huray SIBC / lumped ports)
+    if port_mode is None and target_tris.shape[0] > 0:
+        try:
+            from rfauto_helm import _helm_core
+
+            rs_fn = getattr(_helm_core, "assemble_surface_mass_p2_rs", None)
+            if rs_fn is not None:
+                n_tt = int(target_tris.shape[0])
+                owners_rs = np.empty(n_tt, dtype=np.int64)
+                for ti in range(n_tt):
+                    g0 = int(target_tris[ti, 0])
+                    g1 = int(target_tris[ti, 1])
+                    g2 = int(target_tris[ti, 2])
+                    if g0 > g1:
+                        g0, g1 = g1, g0
+                    if g1 > g2:
+                        g1, g2 = g2, g1
+                    if g0 > g1:
+                        g0, g1 = g1, g0
+                    owners_rs[ti] = tri_to_tet.get((g0, g1, g2), -1)
+                tw_rs = (
+                    np.ascontiguousarray(tri_weights, dtype=np.float64)
+                    if tri_weights is not None
+                    else None
+                )
+                pol_rs = (
+                    [float(pol_u[0]), float(pol_u[1]), float(pol_u[2])]
+                    if pol_u is not None
+                    else None
+                )
+                out_rs = rs_fn(
+                    np.ascontiguousarray(vertices, dtype=np.float64),
+                    np.ascontiguousarray(tets, dtype=np.int64),
+                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    int(n_dofs),
+                    np.ascontiguousarray(target_tris, dtype=np.int64),
+                    owners_rs,
+                    float(weight_scalar),
+                    tw_rs,
+                    pol_rs,
+                    bool(emit_lumped_rhs),
+                )
+                M_rs = sparse.csr_matrix(
+                    (
+                        out_rs["val_re"] + 1j * out_rs["val_im"],
+                        out_rs["indices"],
+                        out_rs["indptr"],
+                    ),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                b_rs = (
+                    np.asarray(out_rs["b_re"], dtype=np.complex128)
+                    if emit_lumped_rhs
+                    else None
+                )
+                return M_rs, b_rs
+        except ImportError:
+            pass
+
     # For uniform lumped port excitation, compute total area for normalization int |e_pol|^2 dS = 1
     total_lp_area = 0.0
     if emit_lumped_rhs:

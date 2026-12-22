@@ -10,7 +10,7 @@ import numpy as np
 from rfauto_helm.fem.analytical_gold import C0_M_PER_S
 from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES
 from rfauto_helm.fem.nedelec_ref import LOCAL_EDGES
-from rfauto_helm.fem.waveguide_3d_ports import ETA0_OHM
+from rfauto_helm.fem.waveguide_3d_ports import _DUNAVANT_7_PTS, _DUNAVANT_7_WTS, ETA0_OHM
 
 MU0 = 4.0e-7 * np.pi
 
@@ -102,6 +102,42 @@ def evaluate_huygens_farfield(
     )
 
 
+def _lookup_huygens_tri_owners(tets_a: np.ndarray, ht: np.ndarray) -> np.ndarray:
+    """Map Huygens surface triangles to owning tet indices via Rust `lookup_tri_owners_rs`."""
+    n_h = int(ht.shape[0])
+    if n_h == 0:
+        return np.empty(0, dtype=np.int64)
+    try:
+        from rfauto_helm import _helm_core
+
+        lookup_fn = getattr(_helm_core, "lookup_tri_owners_rs", None)
+        if lookup_fn is not None:
+            return np.asarray(
+                lookup_fn(
+                    np.ascontiguousarray(tets_a, dtype=np.int64),
+                    np.ascontiguousarray(ht, dtype=np.int64),
+                ),
+                dtype=np.int64,
+            )
+    except ImportError:
+        pass
+
+    tri_to_tet: dict[tuple[int, int, int], int] = {}
+    for e in range(tets_a.shape[0]):
+        nd = tets_a[e]
+        for a, b, c in LOCAL_FACES:
+            sf = sorted((int(nd[a]), int(nd[b]), int(nd[c])))
+            tri_to_tet[(sf[0], sf[1], sf[2])] = e
+    owners = np.full(n_h, -1, dtype=np.int64)
+    for ti in range(n_h):
+        tri = ht[ti]
+        sg = sorted((int(tri[0]), int(tri[1]), int(tri[2])))
+        e_own = tri_to_tet.get((sg[0], sg[1], sg[2]))
+        if e_own is not None:
+            owners[ti] = e_own
+    return owners
+
+
 def extract_huygens_currents_p2(
     vertices: np.ndarray,
     tets: np.ndarray,
@@ -111,36 +147,62 @@ def extract_huygens_currents_p2(
     sol_full: np.ndarray,
     huygens_tris: np.ndarray,
     freq_hz: float,
+    *,
+    quadrature_order: int = 7,
+    outward_center: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Extract centroid ``(positions, normals, areas, E_tan, H_tan)`` on a 3D `p=2` Huygens box."""
+    """Extract 7-point Dunavant surface-quadrature ``(positions, normals, weights, E_tan, H_tan)``.
+
+    Uses Rust ``_helm_core.lookup_tri_owners_rs`` (with pure-Python fallback) for O(N_h) owner
+    lookup and 7-point degree-5 Dunavant triangle quadrature by default (`quadrature_order=7`;
+    set `quadrature_order=1` for legacy centroid sampling).
+    """
     verts = np.asarray(vertices, dtype=np.float64)
     tets_a = np.asarray(tets, dtype=np.int64)
     sol_c = np.asarray(sol_full, dtype=np.complex128).ravel()
     ht = np.asarray(huygens_tris, dtype=np.int64)
+    imu_a = np.asarray(inv_mu_diag, dtype=np.complex128)
     omega = 2.0 * np.pi * float(freq_hz)
 
-    tri_to_tet: dict[tuple[int, int, int], int] = {}
-    for e in range(tets_a.shape[0]):
-        nd = tets_a[e]
-        for a, b, c in LOCAL_FACES:
-            sf = sorted((int(nd[a]), int(nd[b]), int(nd[c])))
-            tri_to_tet[(sf[0], sf[1], sf[2])] = e
+    if quadrature_order == 7:
+        q_pts = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
+        q_wts = np.asarray(_DUNAVANT_7_WTS, dtype=np.float64)
+    elif quadrature_order == 1:
+        q_pts = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
+        q_wts = np.array([1.0], dtype=np.float64)
+    else:
+        raise ValueError(f"quadrature_order must be 7 or 1, got {quadrature_order}")
+    n_q = int(q_wts.size)
 
+    owners = _lookup_huygens_tri_owners(tets_a, ht)
     n_h = int(ht.shape[0])
-    pos = np.zeros((n_h, 3), dtype=np.float64)
-    nrm = np.zeros((n_h, 3), dtype=np.float64)
-    areas = np.zeros(n_h, dtype=np.float64)
-    e_tan = np.zeros((n_h, 3), dtype=np.complex128)
-    h_tan = np.zeros((n_h, 3), dtype=np.complex128)
-    box_cen = verts[ht].mean(axis=(0, 1))
+    n_tot = n_h * n_q
+    pos = np.zeros((n_tot, 3), dtype=np.float64)
+    nrm = np.zeros((n_tot, 3), dtype=np.float64)
+    areas = np.zeros(n_tot, dtype=np.float64)
+    e_tan = np.zeros((n_tot, 3), dtype=np.complex128)
+    h_tan = np.zeros((n_tot, 3), dtype=np.complex128)
+    if n_h == 0:
+        return pos, nrm, areas, e_tan, h_tan
+
+    box_cen = (
+        np.asarray(outward_center, dtype=np.float64).ravel()
+        if outward_center is not None
+        else verts[ht].mean(axis=(0, 1))
+    )
 
     for ti in range(n_h):
-        tri = ht[ti]
-        sg = sorted((int(tri[0]), int(tri[1]), int(tri[2])))
-        e_own = tri_to_tet.get((sg[0], sg[1], sg[2]))
-        if e_own is None:
+        e_own = int(owners[ti])
+        if e_own < 0:
             continue
-        p0, p1, p2 = verts[tri[0]], verts[tri[1]], verts[tri[2]]
+        tri = ht[ti]
+        nd = tets_a[e_own]
+        vs = verts[nd]
+        gset = {int(tri[0]), int(tri[1]), int(tri[2])}
+        f_loc = [k for k in range(4) if int(nd[k]) in gset]
+        if len(f_loc) != 3:
+            continue
+        p0, p1, p2 = vs[f_loc[0]], vs[f_loc[1]], vs[f_loc[2]]
         cen = (p0 + p1 + p2) / 3.0
         nv = np.cross(p1 - p0, p2 - p0)
         nl = float(np.linalg.norm(nv))
@@ -149,38 +211,52 @@ def extract_huygens_currents_p2(
         unit_n = nv / nl
         if float(np.dot(unit_n, cen - box_cen)) < 0.0:
             unit_n = -unit_n
-        pos[ti] = cen
-        nrm[ti] = unit_n
-        areas[ti] = 0.5 * nl
+        tri_area = 0.5 * nl
 
-        nd = tets_a[e_own]
-        vs = verts[nd]
         mat = np.ones((4, 4), dtype=np.float64)
         mat[:, 1:] = vs
         grad_l = np.linalg.inv(mat)[1:, :].T
-        gset = {int(tri[0]), int(tri[1]), int(tri[2])}
-        bary = np.array([1.0 / 3.0 if int(nd[k]) in gset else 0.0 for k in range(4)])
+
+        bary = np.zeros((n_q, 4), dtype=np.float64)
+        bary[:, f_loc[0]] = q_pts[:, 0]
+        bary[:, f_loc[1]] = q_pts[:, 1]
+        bary[:, f_loc[2]] = q_pts[:, 2]
+
         w = sol_c[elem_dofs[e_own]]
-        ev = np.zeros(3, dtype=np.complex128)
-        cev = np.zeros(3, dtype=np.complex128)
+        ev = np.zeros((n_q, 3), dtype=np.complex128)
+        cev = np.zeros((n_q, 3), dtype=np.complex128)
         for loc, (a, b) in enumerate(LOCAL_EDGES):
             s = float(elem_signs[e_own, loc])
-            ev += w[loc] * s * (bary[a] * grad_l[b] - bary[b] * grad_l[a])
-            cev += w[loc] * s * 2.0 * np.cross(grad_l[a], grad_l[b])
+            ev += (w[loc] * s) * (
+                bary[:, a : a + 1] * grad_l[b] - bary[:, b : b + 1] * grad_l[a]
+            )
+            cev += (w[loc] * s * 2.0) * np.cross(grad_l[a], grad_l[b])[np.newaxis, :]
             i0, i1 = (a, b) if int(nd[a]) < int(nd[b]) else (b, a)
-            ev += w[6 + loc] * (bary[i0] * grad_l[i1] + bary[i1] * grad_l[i0])
+            ev += w[6 + loc] * (
+                bary[:, i0 : i0 + 1] * grad_l[i1] + bary[:, i1 : i1 + 1] * grad_l[i0]
+            )
         for fl, (a, b, c) in enumerate(LOCAL_FACES):
             i0, i1, i2 = sorted((a, b, c), key=lambda k: int(nd[k]))
-            l0, l1, l2 = bary[i0], bary[i1], bary[i2]
+            l0 = bary[:, i0 : i0 + 1]
+            l1 = bary[:, i1 : i1 + 1]
+            l2 = bary[:, i2 : i2 + 1]
             g0, g1, g2 = grad_l[i0], grad_l[i1], grad_l[i2]
             t1 = l1 * g2 - l2 * g1
             t2 = l2 * g0 - l0 * g2
             ev += w[12 + 2 * fl] * (l0 * t1) + w[12 + 2 * fl + 1] * (l1 * t2)
-            cev += w[12 + 2 * fl] * (np.cross(g0, t1) + 2.0 * l0 * np.cross(g1, g2))
-            cev += w[12 + 2 * fl + 1] * (np.cross(g1, t2) + 2.0 * l1 * np.cross(g2, g0))
-        hv = (-1.0 / (1j * omega * MU0)) * (inv_mu_diag[e_own] * cev)
-        e_tan[ti] = ev - np.dot(ev, unit_n) * unit_n
-        h_tan[ti] = hv - np.dot(hv, unit_n) * unit_n
+            g12 = np.cross(g1, g2)[np.newaxis, :]
+            g20 = np.cross(g2, g0)[np.newaxis, :]
+            cev += w[12 + 2 * fl] * (np.cross(g0, t1) + 2.0 * l0 * g12)
+            cev += w[12 + 2 * fl + 1] * (np.cross(g1, t2) + 2.0 * l1 * g20)
+
+        imu_e = imu_a[e_own]
+        hv = (-1.0 / (1j * omega * MU0)) * (cev * imu_e)
+        sl = slice(ti * n_q, (ti + 1) * n_q)
+        pos[sl] = q_pts[:, 0:1] * p0 + q_pts[:, 1:2] * p1 + q_pts[:, 2:3] * p2
+        nrm[sl] = unit_n[np.newaxis, :]
+        areas[sl] = q_wts * tri_area
+        e_tan[sl] = ev - (ev @ unit_n)[:, np.newaxis] * unit_n[np.newaxis, :]
+        h_tan[sl] = hv - (hv @ unit_n)[:, np.newaxis] * unit_n[np.newaxis, :]
 
     return pos, nrm, areas, e_tan, h_tan
 

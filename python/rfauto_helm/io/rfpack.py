@@ -150,9 +150,17 @@ def export_rfpack(
     contract_mask_path: str | Path | None = None,
     contract_report_path: str | Path | None = None,
     kb_provenance_path: str | Path | None = None,
+    mesh_quality_path: str | Path | None = None,
+    mesh_quality: dict[str, Any] | None = None,
+    geometry_spec_path: str | Path | None = None,
+    geometry_spec: dict[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
-    """Create a §10 ``RFAuto Portable Bundle v1`` (``.rfpack.zip``) with SHA-256 verification."""
+    """Create a §10 ``RFAuto Portable Bundle v1`` (``.rfpack.zip``) with SHA-256 verification.
+
+    Maintains `schema_version = "1.0"` backward compatibility while supporting optional v1.1.0
+    `mesh_quality.json` and `geometry_spec.json` attachments (contract `C-110-1`).
+    """
     target = Path(out_zip)
     target.parent.mkdir(parents=True, exist_ok=True)
 
@@ -186,12 +194,24 @@ def export_rfpack(
         ("contract_mask", "contract_mask.json", contract_mask_path),
         ("contract_report", "contract_report.json", contract_report_path),
         ("kb_provenance", "kb_provenance.json", kb_provenance_path),
+        ("mesh_quality", "mesh_quality.json", mesh_quality_path),
+        ("geometry_spec", "geometry_spec.json", geometry_spec_path),
     ]
     for key, member_name, src_path in optional_inputs:
         if src_path is not None:
             safe_name = _validate_rel_member(member_name)
             files_map[key] = safe_name
             extra_entries.append((safe_name, Path(src_path).read_bytes()))
+
+    if mesh_quality is not None and "mesh_quality" not in files_map:
+        mq_bytes = (json.dumps(mesh_quality, allow_nan=False, indent=2) + "\n").encode("utf-8")
+        files_map["mesh_quality"] = "mesh_quality.json"
+        extra_entries.append(("mesh_quality.json", mq_bytes))
+
+    if geometry_spec is not None and "geometry_spec" not in files_map:
+        gs_bytes = (json.dumps(geometry_spec, allow_nan=False, indent=2) + "\n").encode("utf-8")
+        files_map["geometry_spec"] = "geometry_spec.json"
+        extra_entries.append(("geometry_spec.json", gs_bytes))
 
     manifest: dict[str, Any] = {
         "schema_version": "1.0",

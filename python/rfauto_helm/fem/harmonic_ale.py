@@ -1,0 +1,790 @@
+"""Harmonic PDE differentiable mesh morphing, fixed-topology symbolic LU reuse, and exact
+non-conjugate bilinear 3D `p=2` geometric adjoint (`rfauto-helm v1.1.0`).
+
+Core capabilities:
+- `HarmonicALEMorpher`: assembles a sparse inverse-volume-stiffened discrete P1 Laplacian
+  `L_harm` on `(vertices, tets)` with rigid-boundary locking (ports, ABC/SIBC walls, thin
+  copper), solves `L_harm u = 0` to generate smooth linear vertex sensitivity modes
+  `V_k = dv / dtheta_k`, guards every morphed geometry with Rust `ale_cbf_morph_vertices`
+  (`min_det_ratio >= 0.25`), and honors Iron Rule 8 canonical Whitney 1-form pullback
+  invariance (`pullback_nedelec_dofs`).
+- `ParametricMorphSession`: reuses the invariant 3D `p=2` CSR/CSC sparsity pattern and
+  persistent `FaerSymbolicPool` / `MKLPardisoSymbolicPool` symbolic analysis across all
+  geometry steps (`symbolic_reuses > 0`), and evaluates exact non-conjugate bilinear shape
+  sensitivities `dS/dtheta = -Y^T (dA/dtheta) X` via M1's analytic 6-scalar Kirby-Logg
+  shape-derivative Rust kernel (`assemble_nedelec_p2_shape_deriv_csr`) + `bilin_batch_dot`.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from typing import Any, Literal
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse import linalg as spla
+
+from rfauto_helm.backends.faer_sparse_backend import FaerSymbolicPool
+from rfauto_helm.backends.mkl_pardiso_backend import (
+    MKLPardisoBackend,
+    MKLPardisoSymbolicPool,
+    _align_csr_values_to_pattern,
+    _prepare_upper_csr_with_explicit_diag,
+)
+from rfauto_helm.fem.ale_cbf import (
+    ale_cbf_morph_vertices,
+    compute_tet_jacobian_dets,
+    pullback_nedelec_dofs,
+)
+from rfauto_helm.fem.mesh_solver_3d import (
+    General3DPortSystem,
+    _pad_csr_bottom_right,
+    _slice_csr_fast,
+)
+from rfauto_helm.solver.bilin import bilin_batch_dot, check_complex_symmetry
+from rfauto_helm.solver.geometric_adjoint import _contract_wirtinger, _resolve_objective_grad_s
+
+# Reference P1 barycentric shape-function gradients on unit reference tet (4 x 3)
+_REF_GRAD_P1 = np.array(
+    [
+        [-1.0, -1.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ],
+    dtype=np.float64,
+)
+
+
+@dataclass(slots=True)
+class MorphResult:
+    """Result of one CBF-guarded harmonic mesh morph."""
+
+    vertices: np.ndarray
+    theta: dict[str, float]
+    applied_scale: float
+    min_det_ratio: float
+    cbf_clamped: bool
+
+
+@dataclass(slots=True)
+class MorphAccounting:
+    """End-to-end symbolic reuse and timing ledger for `ParametricMorphSession`."""
+
+    backend_name: str = ""
+    n_geom_steps: int = 0
+    n_freq_solves: int = 0
+    n_symbolic_analyses: int = 0
+    symbolic_reuses: int = 0
+    n_adjoint_evals: int = 0
+    n_cbf_clamps: int = 0
+    min_det_ratio_seen: float = 1.0
+    t_assemble_s: float = 0.0
+    t_factor_s: float = 0.0
+    t_solve_s: float = 0.0
+    t_adjoint_s: float = 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class MorphEvalResult:
+    """Output of one parametric geometry evaluation (S-parameters + optional exact adjoint)."""
+
+    freqs_hz: np.ndarray
+    theta: dict[str, float]
+    s_matrix: np.ndarray
+    morph: MorphResult
+    dS_dtheta: dict[str, np.ndarray] = field(default_factory=dict)
+    scalar_grads: dict[str, float] = field(default_factory=dict)
+    objective_value: float | None = None
+    objective_name: str | None = None
+    accounting: dict[str, Any] = field(default_factory=dict)
+
+
+def assemble_volume_weighted_laplacian(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    *,
+    stiffening_power: float = 1.0,
+) -> sparse.csr_matrix:
+    """Assemble sparse inverse-volume-weighted discrete P1 Laplacian `L_harm` on a tet mesh.
+
+    With `stiffening_power = 1.0` (classic Winslow/Baker-Cavallo Jacobian stiffening),
+    small/thin tetrahedra (such as 17-35 um copper layers or thin RF substrates) receive
+    proportionally larger stiffness weights `(V_med / V_K)^p`, absorbing deformation smoothly
+    into larger surrounding air/dielectric elements without sliver inversion.
+    """
+    verts = np.ascontiguousarray(vertices, dtype=np.float64)
+    t = np.ascontiguousarray(tets, dtype=np.int64)
+    n_v = int(verts.shape[0])
+    n_t = int(t.shape[0])
+    if n_t == 0:
+        raise ValueError("Cannot assemble harmonic Laplacian on empty tetrahedral mesh")
+
+    p0 = verts[t[:, 0]]
+    p1 = verts[t[:, 1]]
+    p2 = verts[t[:, 2]]
+    p3 = verts[t[:, 3]]
+    # J_K[:, :, c] = p_{c+1} - p_0 -> shape (n_t, 3, 3)
+    J = np.stack([p1 - p0, p2 - p0, p3 - p0], axis=2)
+    dets = np.linalg.det(J)
+    if bool(np.any(dets <= 0.0)):
+        raise ValueError("Harmonic Laplacian requires strictly positive det(J) > 0 on all tets")
+    vols = dets / 6.0
+    v_med = float(np.median(vols))
+    # Inverse-volume stiffening clamped to keep L_harm well-conditioned
+    ratio = np.clip(v_med / np.maximum(vols, 1e-36), 1e-2, 1e5)
+    weights = (ratio ** float(stiffening_power)) * vols
+
+    # grad_phi = J^{-T} @ _REF_GRAD_P1^T -> shape (n_t, 4, 3)
+    J_inv = np.linalg.inv(J)
+    # (n_t, 4, 3): grad[e, a, i] = sum_j _REF_GRAD_P1[a, j] * J_inv[e, j, i]
+    grad = np.einsum("aj,eji->eai", _REF_GRAD_P1, J_inv)
+    # Local 4x4 stiffness matrices: L_e[e, a, b] = weights[e] * sum_i grad[e, a, i] * grad[e, b, i]
+    L_loc = np.einsum("e,eai,ebi->eab", weights, grad, grad)
+
+    rows = np.repeat(t, 4, axis=1).ravel()
+    cols = np.tile(t, (1, 4)).ravel()
+    vals = L_loc.ravel()
+    L = sparse.coo_matrix((vals, (rows, cols)), shape=(n_v, n_v), dtype=np.float64).tocsr()
+    L.sum_duplicates()
+    L.sort_indices()
+    return L
+
+
+class HarmonicALEMorpher:
+    """Sparse volume-weighted harmonic PDE morpher guarded by Rust ALE-CBF & Iron Rule 8."""
+
+    def __init__(
+        self,
+        vertices: np.ndarray,
+        tets: np.ndarray,
+        *,
+        rigid_mask: np.ndarray | None = None,
+        stiffening_power: float = 1.0,
+        min_det_ratio: float = 0.25,
+    ) -> None:
+        self.vertices_ref = np.ascontiguousarray(vertices, dtype=np.float64)
+        self.tets = np.ascontiguousarray(tets, dtype=np.int64)
+        self.n_vertices = int(self.vertices_ref.shape[0])
+        self.min_det_ratio = float(min_det_ratio)
+        if not (0.0 < self.min_det_ratio < 1.0):
+            raise ValueError(f"min_det_ratio must lie in (0, 1), got {self.min_det_ratio}")
+
+        det0 = compute_tet_jacobian_dets(self.vertices_ref, self.tets)
+        if bool(np.any(det0 <= 0.0)):
+            raise ValueError("Reference mesh contains non-positive Jacobian tetrahedra")
+
+        if rigid_mask is None:
+            self.rigid_mask = np.zeros(self.n_vertices, dtype=bool)
+        else:
+            rm = np.asarray(rigid_mask, dtype=bool).ravel()
+            if rm.size != self.n_vertices:
+                raise ValueError(f"rigid_mask length {rm.size} != n_vertices {self.n_vertices}")
+            self.rigid_mask = rm.copy()
+
+        self.laplacian = assemble_volume_weighted_laplacian(
+            self.vertices_ref, self.tets, stiffening_power=stiffening_power
+        )
+        self._modes: dict[str, np.ndarray] = {}
+        self._mode_order: list[str] = []
+
+    @staticmethod
+    def build_rigid_mask_from_mesh(
+        mesh: Mapping[str, Any],
+        rigid_surface_tags: Sequence[int],
+    ) -> np.ndarray:
+        """Build a boolean vertex mask locking all vertices on specified surface triangle tags."""
+        verts = np.asarray(mesh["vertices"], dtype=np.float64)
+        mask = np.zeros(verts.shape[0], dtype=bool)
+        tris = np.asarray(mesh.get("tris", np.zeros((0, 3), dtype=np.int64)), dtype=np.int64)
+        tri_tags = np.asarray(
+            mesh.get("tri_tags", np.zeros((0,), dtype=np.int64)), dtype=np.int64
+        ).ravel()
+        tag_set = {int(tg) for tg in rigid_surface_tags}
+        if tris.shape[0] > 0 and tag_set:
+            sel = np.isin(tri_tags, list(tag_set))
+            if bool(np.any(sel)):
+                mask[tris[sel].ravel()] = True
+        return mask
+
+    @property
+    def mode_names(self) -> tuple[str, ...]:
+        return tuple(self._mode_order)
+
+    def get_mode(self, name: str) -> np.ndarray:
+        return self._modes[name]
+
+    def solve_harmonic_mode(
+        self,
+        driven_mask: np.ndarray,
+        driven_disp: np.ndarray,
+        *,
+        extra_rigid_mask: np.ndarray | None = None,
+        strict_rigid: bool = True,
+    ) -> np.ndarray:
+        """Solve `L_harm u = 0` for one smooth linear vertex sensitivity mode `V = dv/dtheta`."""
+        d_mask = np.asarray(driven_mask, dtype=bool).ravel()
+        d_disp = np.asarray(driven_disp, dtype=np.float64)
+        if d_mask.size != self.n_vertices:
+            raise ValueError(f"driven_mask length {d_mask.size} != n_vertices {self.n_vertices}")
+        if d_disp.shape == (3,):
+            disp_full = np.broadcast_to(d_disp[np.newaxis, :], (self.n_vertices, 3)).copy()
+        elif d_disp.shape == (self.n_vertices, 3):
+            disp_full = d_disp.copy()
+        else:
+            raise ValueError(
+                f"driven_disp must have shape (3,) or ({self.n_vertices}, 3), got {d_disp.shape}"
+            )
+
+        lock = self.rigid_mask.copy()
+        if extra_rigid_mask is not None:
+            em = np.asarray(extra_rigid_mask, dtype=bool).ravel()
+            if em.size != self.n_vertices:
+                raise ValueError(f"extra_rigid_mask length {em.size} != {self.n_vertices}")
+            lock |= em
+
+        overlap = d_mask & lock
+        if bool(np.any(overlap)):
+            if strict_rigid:
+                raise ValueError(
+                    f"Driven mask overlaps {int(np.sum(overlap))} rigid/locked vertices "
+                    "(ports/walls must remain fixed for invariant-port adjoint)."
+                )
+            d_mask = d_mask & (~lock)
+
+        bc_mask = lock | d_mask
+        u_all = np.zeros((self.n_vertices, 3), dtype=np.float64)
+        u_all[d_mask] = disp_full[d_mask]
+        u_all[lock] = 0.0
+
+        free_idx = np.flatnonzero(~bc_mask)
+        bc_idx = np.flatnonzero(bc_mask)
+        if free_idx.size > 0 and bc_idx.size > 0:
+            L_ff = self.laplacian[free_idx, :][:, free_idx].tocsc()
+            L_fb = self.laplacian[free_idx, :][:, bc_idx].tocsr()
+            # Guard any isolated vertex row (diag == 0)
+            diag = np.asarray(L_ff.diagonal(), dtype=np.float64)
+            zero_d = np.abs(diag) <= 1e-30
+            if bool(np.any(zero_d)):
+                L_ff = (
+                    L_ff + sparse.diags(zero_d.astype(np.float64), format="csc")
+                ).tocsc()
+            rhs = -(L_fb @ u_all[bc_idx])
+            sol = np.asarray(spla.spsolve(L_ff, rhs), dtype=np.float64)
+            if sol.ndim == 1:
+                sol = sol[:, np.newaxis]
+            u_all[free_idx] = sol
+        return np.ascontiguousarray(u_all, dtype=np.float64)
+
+    def add_mode(
+        self,
+        name: str,
+        driven_mask: np.ndarray,
+        driven_disp: np.ndarray,
+        *,
+        extra_rigid_mask: np.ndarray | None = None,
+        strict_rigid: bool = True,
+    ) -> np.ndarray:
+        """Compute and register a named harmonic morph sensitivity mode `V_k = dv / dtheta_k`."""
+        v_mode = self.solve_harmonic_mode(
+            driven_mask,
+            driven_disp,
+            extra_rigid_mask=extra_rigid_mask,
+            strict_rigid=strict_rigid,
+        )
+        if name not in self._modes:
+            self._mode_order.append(name)
+        self._modes[name] = v_mode
+        return v_mode
+
+    def _normalize_theta(self, theta: Mapping[str, float] | Sequence[float]) -> dict[str, float]:
+        if isinstance(theta, Mapping):
+            out = {name: 0.0 for name in self._mode_order}
+            for k, v in theta.items():
+                if k not in self._modes:
+                    raise KeyError(f"Unknown morph parameter {k!r}; known: {self._mode_order}")
+                out[k] = float(v)
+            return out
+        vals = [float(x) for x in theta]
+        if len(vals) != len(self._mode_order):
+            raise ValueError(
+                f"Expected {len(self._mode_order)} theta values ({self._mode_order}), "
+                f"got {len(vals)}"
+            )
+        return dict(zip(self._mode_order, vals, strict=True))
+
+    def morph(self, theta: Mapping[str, float] | Sequence[float]) -> MorphResult:
+        """Morph vertices smoothly with Rust ALE-CBF Jacobian positivity guard (`det >= r*det0`)."""
+        t_dict = self._normalize_theta(theta)
+        raw_disp = np.zeros_like(self.vertices_ref)
+        for name, val in t_dict.items():
+            if val != 0.0:
+                raw_disp += val * self._modes[name]
+
+        v_new, scale, achieved = ale_cbf_morph_vertices(
+            self.vertices_ref,
+            self.tets,
+            raw_disp,
+            rigid_mask=self.rigid_mask,
+            min_det_ratio=self.min_det_ratio,
+        )
+        return MorphResult(
+            vertices=v_new,
+            theta=t_dict,
+            applied_scale=float(scale),
+            min_det_ratio=float(achieved),
+            cbf_clamped=bool(scale < 1.0 - 1e-12),
+        )
+
+    @staticmethod
+    def pullback_dofs(
+        dofs: np.ndarray,
+        vertices_old: np.ndarray,
+        vertices_new: np.ndarray,
+        edges: np.ndarray,
+        *,
+        normalization: str = "canonical_line_integral",
+    ) -> np.ndarray:
+        """Iron Rule 8 canonical Whitney 1-form pullback invariance across fixed-topology morphs."""
+        return pullback_nedelec_dofs(
+            dofs,
+            vertices_old,
+            vertices_new,
+            edges,
+            normalization=normalization,
+        )
+
+
+def _align_csr_to_csc_positions(
+    mat: sparse.spmatrix,
+    col_ptr: np.ndarray,
+    row_idx: np.ndarray,
+    n: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(pos_in_csc, values)` mapping every nonzero of `mat` into fixed CSC pattern."""
+    m_csc = mat.tocsc()
+    m_csc.sum_duplicates()
+    m_csc.sort_indices()
+    nnz_pat = int(row_idx.size)
+    if m_csc.nnz == 0 or nnz_pat == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.complex128)
+    cols_pat = np.repeat(np.arange(n, dtype=np.int64), np.diff(col_ptr))
+    keys_pat = cols_pat * np.int64(n) + row_idx.astype(np.int64, copy=False)
+    cols_src = np.repeat(np.arange(n, dtype=np.int64), np.diff(m_csc.indptr))
+    keys_src = cols_src * np.int64(n) + m_csc.indices.astype(np.int64, copy=False)
+    pos = np.searchsorted(keys_pat, keys_src)
+    valid = (pos < nnz_pat) & (keys_pat[np.minimum(pos, nnz_pat - 1)] == keys_src)
+    if not bool(np.all(valid)):
+        raise RuntimeError("Matrix entry falls outside cached invariant sparsity pattern.")
+    return pos.astype(np.int64, copy=False), np.asarray(m_csc.data, dtype=np.complex128)
+
+
+class ParametricMorphSession:
+    """Fixed-topology 3D `p=2` parametric morphing session with persistent symbolic LU reuse
+    and exact non-conjugate bilinear shape adjoint sensitivities.
+    """
+
+    def __init__(
+        self,
+        sys_obj: General3DPortSystem,
+        morpher: HarmonicALEMorpher,
+        *,
+        backend: Literal["auto", "faer_sparse", "mkl_pardiso"] = "auto",
+        precision: Literal["complex128", "complex64"] = "complex128",
+        max_slots: int = 32,
+        symmetry_tol: float = 1e-12,
+    ) -> None:
+        if sys_obj.vertices.shape != morpher.vertices_ref.shape:
+            raise ValueError("sys_obj.vertices shape does not match morpher.vertices_ref")
+        if sys_obj.tets.shape != morpher.tets.shape:
+            raise ValueError("sys_obj.tets shape does not match morpher.tets")
+
+        self.sys = sys_obj
+        self.morpher = morpher
+        self._precision = precision
+        self._max_slots = max(4, int(max_slots))
+        self._symmetry_tol = float(symmetry_tol)
+        self._n = int(sys_obj.n_free_dofs)
+        self._n_aux = int(sys_obj.n_free_dofs) - int(len(sys_obj.free_dofs))
+        self._B_F = np.asfortranarray(sys_obj.B, dtype=np.complex128)
+        self._is_sym = all(
+            check_complex_symmetry(c, tol=self._symmetry_tol)[0]
+            for c in sys_obj.semi_affine_components
+        )
+        self._closed = False
+
+        # Build invariant union sparsity pattern across K, M, and all fixed boundary components
+        pat_csr = sparse.csr_matrix((self._n, self._n), dtype=np.float64)
+        for comp in sys_obj.semi_affine_components:
+            c_csr = comp.tocsr()
+            ones = sparse.csr_matrix(
+                (np.ones(c_csr.nnz, dtype=np.float64), c_csr.indices, c_csr.indptr),
+                shape=(self._n, self._n),
+            )
+            pat_csr = (pat_csr + ones).tocsr()
+        # Add explicit diagonal so pattern is strictly complete for both MKL & faer
+        pat_csr = (pat_csr + sparse.eye(self._n, format="csr", dtype=np.float64)).tocsr()
+        pat_csr.sum_duplicates()
+        pat_csr.sort_indices()
+
+        use_mkl = (
+            backend == "mkl_pardiso"
+            or (backend == "auto" and MKLPardisoBackend.is_available() and self._n >= 15_000)
+        )
+        self._use_mkl = bool(use_mkl and MKLPardisoBackend.is_available())
+        self._accounting = MorphAccounting(
+            backend_name="mkl_pardiso" if self._use_mkl else "faer_sparse",
+            n_symbolic_analyses=1,
+        )
+
+        # Precompute fixed component aligned value vectors & initialize persistent symbolic pool
+        self._fixed_comps = list(sys_obj.semi_affine_components[2:])
+        self._mkl_pool: MKLPardisoSymbolicPool | None = None
+        self._faer_pool: FaerSymbolicPool | None = None
+        self._faer_slots_used = 0
+        self._mkl_slots_used = 0
+
+        if self._use_mkl:
+            pat_u = _prepare_upper_csr_with_explicit_diag(pat_csr) if self._is_sym else pat_csr
+            self._ia = np.ascontiguousarray(pat_u.indptr, dtype=np.int32)
+            self._ja = np.ascontiguousarray(pat_u.indices, dtype=np.int32)
+            self._fixed_vals = [
+                _align_csr_values_to_pattern(c, self._ia, self._ja, upper_only=self._is_sym)
+                for c in self._fixed_comps
+            ]
+            self._mkl_pool = MKLPardisoSymbolicPool(
+                self._n,
+                self._ia,
+                self._ja,
+                is_complex_symmetric=self._is_sym,
+                precision=precision,
+                maxfct=self._max_slots,
+            )
+        else:
+            pat_csc = pat_csr.tocsc()
+            pat_csc.sum_duplicates()
+            pat_csc.sort_indices()
+            self._col_ptr = np.ascontiguousarray(pat_csc.indptr, dtype=np.int64)
+            self._row_idx = np.ascontiguousarray(pat_csc.indices, dtype=np.int64)
+            self._nnz_u = int(self._row_idx.size)
+            self._fixed_vals = []
+            for c in self._fixed_comps:
+                pos, vals = _align_csr_to_csc_positions(c, self._col_ptr, self._row_idx, self._n)
+                buf = np.zeros(self._nnz_u, dtype=np.complex128)
+                buf[pos] = vals
+                self._fixed_vals.append(buf)
+            self._faer_pool = FaerSymbolicPool(
+                self._n,
+                self._n,
+                self._col_ptr,
+                self._row_idx,
+                precision=precision,
+            )
+
+        # Cache fast K/M CSC scatter positions (recomputed only if indptr/indices ever change)
+        self._km_cached_indptr: np.ndarray | None = None
+        self._km_cached_indices: np.ndarray | None = None
+        self._km_cached_pos: np.ndarray | None = None
+        self._total_factorizations = 0
+
+    @property
+    def accounting(self) -> MorphAccounting:
+        return self._accounting
+
+    def _assemble_km_at_vertices(
+        self, vertices: np.ndarray
+    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        from rfauto_helm import _helm_core
+
+        out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
+            np.ascontiguousarray(vertices, dtype=np.float64),
+            np.ascontiguousarray(self.sys.tets, dtype=np.int64),
+            np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
+            np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
+            int(self.sys.n_total_dofs),
+            np.ascontiguousarray(self.sys.eps_diag.real, dtype=np.float64),
+            np.ascontiguousarray(self.sys.eps_diag.imag, dtype=np.float64),
+            np.ascontiguousarray(self.sys.inv_mu_diag.real, dtype=np.float64),
+            np.ascontiguousarray(self.sys.inv_mu_diag.imag, dtype=np.float64),
+        )
+        n_tot = int(self.sys.n_total_dofs)
+        K = sparse.csr_matrix(
+            (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]), shape=(n_tot, n_tot)
+        )
+        M = sparse.csr_matrix(
+            (out["m_re"] + 1j * out["m_im"], out["indices"], out["indptr"]), shape=(n_tot, n_tot)
+        )
+        K_f = _slice_csr_fast(K, self.sys.free_dofs)
+        M_f = _slice_csr_fast(M, self.sys.free_dofs)
+        if self._n_aux > 0:
+            K_f = _pad_csr_bottom_right(K_f, self._n_aux)
+            M_f = _pad_csr_bottom_right(M_f, self._n_aux)
+        return K_f, M_f
+
+    def _assemble_dkm_at_vertices(
+        self, vertices: np.ndarray, d_vertices: np.ndarray
+    ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        from rfauto_helm import _helm_core
+
+        out = _helm_core.assemble_nedelec_p2_shape_deriv_csr(
+            np.ascontiguousarray(vertices, dtype=np.float64),
+            np.ascontiguousarray(d_vertices, dtype=np.float64),
+            np.ascontiguousarray(self.sys.tets, dtype=np.int64),
+            np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
+            np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
+            int(self.sys.n_total_dofs),
+            np.ascontiguousarray(self.sys.eps_diag.real, dtype=np.float64),
+            np.ascontiguousarray(self.sys.eps_diag.imag, dtype=np.float64),
+            np.ascontiguousarray(self.sys.inv_mu_diag.real, dtype=np.float64),
+            np.ascontiguousarray(self.sys.inv_mu_diag.imag, dtype=np.float64),
+        )
+        n_tot = int(self.sys.n_total_dofs)
+        dK = sparse.csr_matrix(
+            (out["dk_re"] + 1j * out["dk_im"], out["indices"], out["indptr"]), shape=(n_tot, n_tot)
+        )
+        dM = sparse.csr_matrix(
+            (out["dm_re"] + 1j * out["dm_im"], out["indices"], out["indptr"]), shape=(n_tot, n_tot)
+        )
+        dK_f = _slice_csr_fast(dK, self.sys.free_dofs)
+        dM_f = _slice_csr_fast(dM, self.sys.free_dofs)
+        if self._n_aux > 0:
+            dK_f = _pad_csr_bottom_right(dK_f, self._n_aux)
+            dM_f = _pad_csr_bottom_right(dM_f, self._n_aux)
+        return dK_f, dM_f
+
+    def _align_km_to_pattern(
+        self, K_f: sparse.csr_matrix, M_f: sparse.csr_matrix
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if self._use_mkl:
+            kv = _align_csr_values_to_pattern(K_f, self._ia, self._ja, upper_only=self._is_sym)
+            mv = _align_csr_values_to_pattern(M_f, self._ia, self._ja, upper_only=self._is_sym)
+            return kv, mv
+
+        K_csc = K_f.tocsc()
+        K_csc.sum_duplicates()
+        K_csc.sort_indices()
+        M_csc = M_f.tocsc()
+        M_csc.sum_duplicates()
+        M_csc.sort_indices()
+
+        if (
+            self._km_cached_pos is not None
+            and self._km_cached_indptr is not None
+            and self._km_cached_indices is not None
+            and np.array_equal(K_csc.indptr, self._km_cached_indptr)
+            and np.array_equal(K_csc.indices, self._km_cached_indices)
+            and np.array_equal(M_csc.indptr, self._km_cached_indptr)
+            and np.array_equal(M_csc.indices, self._km_cached_indices)
+        ):
+            pos = self._km_cached_pos
+            kv = np.zeros(self._nnz_u, dtype=np.complex128)
+            mv = np.zeros(self._nnz_u, dtype=np.complex128)
+            kv[pos] = K_csc.data
+            mv[pos] = M_csc.data
+            return kv, mv
+
+        pos_k, val_k = _align_csr_to_csc_positions(K_csc, self._col_ptr, self._row_idx, self._n)
+        pos_m, val_m = _align_csr_to_csc_positions(M_csc, self._col_ptr, self._row_idx, self._n)
+        if np.array_equal(K_csc.indptr, M_csc.indptr) and np.array_equal(
+            K_csc.indices, M_csc.indices
+        ):
+            self._km_cached_indptr = K_csc.indptr.copy()
+            self._km_cached_indices = K_csc.indices.copy()
+            self._km_cached_pos = pos_k
+        kv = np.zeros(self._nnz_u, dtype=np.complex128)
+        mv = np.zeros(self._nnz_u, dtype=np.complex128)
+        kv[pos_k] = val_k
+        mv[pos_m] = val_m
+        return kv, mv
+
+    def _factorize_on_pool(self, a_vals: np.ndarray) -> Any:
+        t_f0 = time.perf_counter()
+        slot: Any
+        if self._use_mkl:
+            assert self._mkl_pool is not None
+            if not self._mkl_pool.has_capacity():
+                self._mkl_pool.close()
+                self._mkl_pool = MKLPardisoSymbolicPool(
+                    self._n,
+                    self._ia,
+                    self._ja,
+                    is_complex_symmetric=self._is_sym,
+                    precision=self._precision,
+                    maxfct=self._max_slots,
+                )
+                self._accounting.n_symbolic_analyses += 1
+                self._mkl_slots_used = 0
+            slot = self._mkl_pool.factorize_values(a_vals)
+            self._mkl_slots_used += 1
+        else:
+            assert self._faer_pool is not None
+            if self._faer_slots_used >= self._max_slots:
+                self._faer_pool.clear_slots()
+                self._faer_slots_used = 0
+            slot = self._faer_pool.factorize_values(a_vals)
+            self._faer_slots_used += 1
+
+        self._total_factorizations += 1
+        self._accounting.symbolic_reuses = max(
+            0, self._total_factorizations - self._accounting.n_symbolic_analyses
+        )
+        self._accounting.t_factor_s += time.perf_counter() - t_f0
+        return slot
+
+    def _postprocess_derivative(
+        self, freq_hz: float, s_raw: np.ndarray, dS_raw: np.ndarray
+    ) -> np.ndarray:
+        """Apply exact derivative of `sys.s_postprocess(freq_hz, s_raw)` along `dS_raw`."""
+        has_renorm = len(self.sys.port_renorm_enabled) == self.sys.n_ports and any(
+            self.sys.port_renorm_enabled
+        )
+        if not has_renorm:
+            # Strictly affine postprocess -> finite increment of 1.0 is exact to machine precision!
+            return np.asarray(
+                self.sys.s_postprocess(freq_hz, s_raw + dS_raw)
+                - self.sys.s_postprocess(freq_hz, s_raw),
+                dtype=np.complex128,
+            )
+        ds_norm = float(np.linalg.norm(dS_raw))
+        if ds_norm <= 0.0:
+            return np.zeros_like(dS_raw)
+        step = 1e-7 / max(ds_norm, 1.0)
+        sp = np.asarray(self.sys.s_postprocess(freq_hz, s_raw + step * dS_raw), dtype=np.complex128)
+        sm = np.asarray(self.sys.s_postprocess(freq_hz, s_raw - step * dS_raw), dtype=np.complex128)
+        return (sp - sm) / (2.0 * step)
+
+    def evaluate(
+        self,
+        freqs_hz: np.ndarray | Sequence[float],
+        theta: Mapping[str, float] | Sequence[float],
+        *,
+        compute_gradients: bool = True,
+        params: Sequence[str] | None = None,
+        objective_grad_s: str | Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None,
+    ) -> MorphEvalResult:
+        """Evaluate 3D `p=2` S-parameters and exact non-conjugate bilinear shape sensitivities."""
+        if self._closed:
+            raise RuntimeError("ParametricMorphSession is closed.")
+        freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
+        if freqs.size == 0:
+            raise ValueError("freqs_hz must be non-empty")
+
+        morph_res = self.morpher.morph(theta)
+        self._accounting.n_geom_steps += 1
+        self._accounting.min_det_ratio_seen = min(
+            self._accounting.min_det_ratio_seen, morph_res.min_det_ratio
+        )
+        if morph_res.cbf_clamped:
+            self._accounting.n_cbf_clamps += 1
+
+        # Assemble K_f(theta), M_f(theta) ONCE for this geometry using M1 Kirby-Logg kernel
+        t_a0 = time.perf_counter()
+        K_f, M_f = self._assemble_km_at_vertices(morph_res.vertices)
+        k_vals, m_vals = self._align_km_to_pattern(K_f, M_f)
+        self._accounting.t_assemble_s += time.perf_counter() - t_a0
+
+        param_list = list(self.morpher.mode_names) if params is None else [str(p) for p in params]
+        dkm_by_param: dict[str, tuple[sparse.csr_matrix, sparse.csr_matrix]] = {}
+        if compute_gradients and param_list:
+            t_g0 = time.perf_counter()
+            for pname in param_list:
+                V_k = self.morpher.get_mode(pname)
+                dkm_by_param[pname] = self._assemble_dkm_at_vertices(morph_res.vertices, V_k)
+            self._accounting.t_adjoint_s += time.perf_counter() - t_g0
+
+        n_freqs = int(freqs.size)
+        n_ports = int(self.sys.n_ports)
+        S_phys = np.zeros((n_freqs, n_ports, n_ports), dtype=np.complex128)
+        dS_dtheta: dict[str, np.ndarray] = (
+            {p: np.zeros((n_freqs, n_ports, n_ports), dtype=np.complex128) for p in param_list}
+            if compute_gradients
+            else {}
+        )
+
+        for fi, f_raw in enumerate(freqs):
+            f_hz = float(f_raw)
+            coeffs = self.sys.coeff_fn(f_hz)
+            a_vals = complex(coeffs[0]) * k_vals + complex(coeffs[1]) * m_vals
+            for c_val, f_buf in zip(coeffs[2:], self._fixed_vals, strict=True):
+                a_vals = a_vals + complex(c_val) * f_buf
+
+            slot = self._factorize_on_pool(a_vals)
+            t_s0 = time.perf_counter()
+            X = np.asarray(slot.solve(self._B_F, transpose=False), dtype=np.complex128)
+            if self._is_sym:
+                Y = X
+            else:
+                # Strict non-conjugate transpose A^T Y = B (Iron Rule 1!)
+                Y = np.asarray(slot.solve(self._B_F, transpose=True), dtype=np.complex128)
+            self._accounting.t_solve_s += time.perf_counter() - t_s0
+            self._accounting.n_freq_solves += 1
+
+            # Strict non-conjugate bilinear port reaction B^T X
+            s_raw = bilin_batch_dot(self._B_F, X)
+            S_phys[fi] = np.asarray(self.sys.s_postprocess(f_hz, s_raw), dtype=np.complex128)
+
+            if compute_gradients and param_list:
+                t_adj0 = time.perf_counter()
+                c0 = complex(coeffs[0])
+                c1 = complex(coeffs[1])
+                for pname in param_list:
+                    dK_p, dM_p = dkm_by_param[pname]
+                    dA_X = c0 * (dK_p @ X) + c1 * (dM_p @ X)
+                    # Exact non-conjugate bilinear adjoint: dS_raw/dtheta = -Y^T (dA/dtheta) X
+                    dS_raw = -bilin_batch_dot(Y, dA_X)
+                    dS_dtheta[pname][fi] = self._postprocess_derivative(f_hz, s_raw, dS_raw)
+                self._accounting.n_adjoint_evals += len(param_list)
+                self._accounting.t_adjoint_s += time.perf_counter() - t_adj0
+
+        scalar_grads: dict[str, float] = {}
+        obj_val: float | None = None
+        obj_name: str | None = None
+        if compute_gradients and param_list:
+            g_arr, obj_name, obj_val = _resolve_objective_grad_s(freqs, S_phys, objective_grad_s)
+            scalar_grads = {
+                pname: _contract_wirtinger(g_arr, dS_dtheta[pname]) for pname in param_list
+            }
+
+        return MorphEvalResult(
+            freqs_hz=freqs,
+            theta=morph_res.theta,
+            s_matrix=S_phys,
+            morph=morph_res,
+            dS_dtheta=dS_dtheta,
+            scalar_grads=scalar_grads,
+            objective_value=obj_val,
+            objective_name=obj_name,
+            accounting=self._accounting.to_dict(),
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        if self._faer_pool is not None:
+            self._faer_pool.close()
+            self._faer_pool = None
+        if self._mkl_pool is not None:
+            self._mkl_pool.close()
+            self._mkl_pool = None
+        self._closed = True
+
+    def __enter__(self) -> ParametricMorphSession:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+
+__all__ = [
+    "HarmonicALEMorpher",
+    "MorphAccounting",
+    "MorphEvalResult",
+    "MorphResult",
+    "ParametricMorphSession",
+    "assemble_volume_weighted_laplacian",
+]

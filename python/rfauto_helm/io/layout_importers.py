@@ -82,6 +82,7 @@ def import_gdsii_to_layout_ir(
     *,
     name: str = "gdsii_import",
     default_dbu_m: float = 1e-9,
+    margin_x_m: float = 0.0,
 ) -> LayoutDesignIR:
     """Parse binary GDSII `BOUNDARY` records into a clean-room `LayoutDesignIR`."""
     raw = Path(gds_path).read_bytes()
@@ -139,9 +140,10 @@ def import_gdsii_to_layout_ir(
         elif rec_type == 0x11:
             in_boundary = False
 
-    x_span = max(xs) - min(xs) if xs else 0.01
+    mx = max(float(margin_x_m), 0.0)
+    x_span = (max(xs) - min(xs) + 2.0 * mx) if xs else 0.01
     z_span = max(zs) - min(zs) if zs else 0.01
-    x_off = min(xs) if xs else 0.0
+    x_off = (min(xs) - mx) if xs else 0.0
     z_off = min(zs) if zs else 0.0
     for tr in traces:
         tr.x_min_m -= x_off
@@ -177,6 +179,8 @@ def import_kicad_pcb_to_layout_ir(
     layers: list[StackupLayer],
     *,
     name: str = "kicad_import",
+    margin_x_m: float = 0.0,
+    via_y_span: tuple[float, float] | None = None,
 ) -> LayoutDesignIR:
     """Parse KiCad `.kicad_pcb` `(segment ...)` and `(via ...)` into `LayoutDesignIR`."""
     text = Path(pcb_path).read_text(encoding="utf-8")
@@ -187,6 +191,8 @@ def import_kicad_pcb_to_layout_ir(
 
     y_lo = min(ly.y_bot_m for ly in layers)
     y_hi = max(ly.y_top_m for ly in layers)
+    via_y0 = float(via_y_span[0]) if via_y_span is not None else y_lo
+    via_y1 = float(via_y_span[1]) if via_y_span is not None else y_hi
 
     for m in _SEG_RE.finditer(text):
         x0, z0, x1, z1, width = (float(m.group(i)) * 1e-3 for i in range(1, 6))
@@ -217,17 +223,18 @@ def import_kicad_pcb_to_layout_ir(
                 name=f"via_{len(vias)}",
                 x_m=xv,
                 z_m=zv,
-                y_bot_m=y_lo,
-                y_top_m=y_hi,
+                y_bot_m=via_y0,
+                y_top_m=via_y1,
                 radius_m=rad,
             )
         )
         xs.extend([xv - rad, xv + rad])
         zs.extend([zv - rad, zv + rad])
 
-    x_off = min(xs) if xs else 0.0
+    mx = max(float(margin_x_m), 0.0)
+    x_off = (min(xs) - mx) if xs else 0.0
     z_off = min(zs) if zs else 0.0
-    x_span = (max(xs) - x_off) if xs else 0.01
+    x_span = (max(xs) - min(xs) + 2.0 * mx) if xs else 0.01
     z_span = (max(zs) - z_off) if zs else 0.01
     for tr in traces:
         tr.x_min_m -= x_off

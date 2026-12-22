@@ -14,6 +14,7 @@ pub mod hilbert;
 pub mod matrix_free;
 pub mod mesh_io;
 pub mod mkl_bridge;
+pub mod rf_mesher;
 pub mod roofline_fsm;
 pub mod simd_kernels;
 pub mod small_dense;
@@ -61,9 +62,13 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m
     )?)?;
 
-    // Runtime-dispatched SIMD fusion & SymCSR upper-only SpMM
+    // Runtime-dispatched SIMD fusion & SymCSR upper-only SpMM / fused Dual-Gate
     m.add_function(wrap_pyfunction!(simd_kernels::fused_cgs2_project_subtract_soa, m)?)?;
     m.add_function(wrap_pyfunction!(simd_kernels::sym_csr_upper_spmm_soa_complex128, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        simd_kernels::fused_sym_csr_spmm_residual_dualgate_soa,
+        m
+    )?)?;
 
     // GIL-free batched O(r^2) QR-stabilized Roussopoulos evaluator
     m.add_function(wrap_pyfunction!(batch_r2::batch_roussopoulos_r2_qr_complex128, m)?)?;
@@ -72,16 +77,18 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mkl_bridge::RustMklSymbolicPool>()?;
     m.add_function(wrap_pyfunction!(mkl_bridge::set_mkl_threads_local, m)?)?;
 
-    // v3.0 fused Rust 2D p=2 waveport assembler
+    // v3.0 fused Rust 2D p=2 waveport & v1.1 3D p=2 surface mass assemblers
     m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_asm::assemble_surface_mass_p2_rs, m)?)?;
 
     // Pure-Rust MIT faer sparse LU symbolic pool & runtime CPU ISA probe
     m.add_function(wrap_pyfunction!(sparse_lu_faer::cpu_isa_info, m)?)?;
     m.add_class::<sparse_lu_faer::FaerSparseSymbolicPool>()?;
 
-    // Phase 3: 3D p=2 Nedelec assembly, ALE-CBF morphing guard, and matrix-free operators
+    // Phase 3 & v1.1: 3D p=2 Nedelec Kirby-Logg assembly, shape deriv, ALE-CBF, matrix-free
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_csr, m)?)?;
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_aniso_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_shape_deriv_csr, m)?)?;
     m.add_function(wrap_pyfunction!(error_est::compute_hcurl_error_indicators_p2, m)?)?;
     m.add_function(wrap_pyfunction!(ale_cbf::ale_cbf_morph_and_check, m)?)?;
     m.add_function(wrap_pyfunction!(matrix_free::apply_fdfd_2p5d_stencil_soa, m)?)?;
@@ -102,5 +109,11 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // v3.0 conforming 3D Red-Green tetrahedral mesh refinement (AMR)
     m.add_function(wrap_pyfunction!(amr_nvb::refine_tet_mesh_nvb_rs, m)?)?;
+
+    // v1.1 autonomous clean-room RF mesher & quality audit
+    m.add_function(wrap_pyfunction!(rf_mesher::generate_graded_box_tet_mesh_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(rf_mesher::extrude_tri_mesh_dompierre_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(rf_mesher::generate_coax_ogrid_tet_mesh_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(rf_mesher::audit_tet_mesh_quality_rs, m)?)?;
     Ok(())
 }

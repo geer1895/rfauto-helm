@@ -10,12 +10,14 @@ Enforces:
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy import sparse
 
 from rfauto_helm.backends.base import assert_fortran_rhs
+from rfauto_helm.config import validate_numerical_redcard
+from rfauto_helm.hardware.router import is_low_fp64_tensor_gpu
 from rfauto_helm.solver.equilibration import symmetric_diagonal_equilibrate
 
 
@@ -29,16 +31,30 @@ class CuDSSBackend:
         spot_check_tol: float = 1e-3,
         hybrid_memory: bool = False,
         batched: bool = False,
+        ozaki2_fp64_emulation: Literal["auto", "force_on", "off"] = "auto",
+        gpu_name: str | None = None,
     ) -> None:
         if hybrid_memory and batched:
             raise ValueError(
                 "Iron Rule 4 violation: never combine cuDSS hybrid host-device memory "
                 "with batched solve."
             )
+        if ozaki2_fp64_emulation not in ("auto", "force_on", "off"):
+            raise ValueError(
+                f"Unsupported ozaki2_fp64_emulation {ozaki2_fp64_emulation!r}; "
+                "expected 'auto', 'force_on', or 'off'."
+            )
         self._solver_factory = solver_factory
         self._spot_check_tol = float(spot_check_tol)
         self._hybrid_memory = bool(hybrid_memory)
         self._batched = bool(batched)
+        self._ozaki2_policy: Literal["auto", "force_on", "off"] = ozaki2_fp64_emulation
+        self._gpu_name = gpu_name
+        self.ozaki2_active: bool = (
+            True
+            if ozaki2_fp64_emulation == "force_on"
+            else (False if ozaki2_fp64_emulation == "off" else is_low_fp64_tensor_gpu(gpu_name))
+        )
         self._solver: Any = None
         self._d: np.ndarray | None = None
         self._dtype: np.dtype[Any] = np.dtype(np.complex64)
@@ -46,6 +62,7 @@ class CuDSSBackend:
         self.fallback_triggered: bool = False
         self.last_spot_check_rel_res: float = 0.0
         self.active_matching_algorithm: str = "default"
+        self.last_options: dict[str, Any] = {}
 
     @staticmethod
     def is_available() -> bool:
@@ -65,12 +82,17 @@ class CuDSSBackend:
         matching_algorithm: str,
     ) -> Any:
         matrix_type = "SYMMETRIC" if is_complex_symmetric else "GENERAL"
+        validate_numerical_redcard(precision, context="CuDSSBackend.precision")
         options: dict[str, Any] = {
             "matrix_type": matrix_type,
             "hybrid_memory_mode": self._hybrid_memory,
             "matching_algorithm": matching_algorithm,
             "precision": precision,
+            "ozaki2_fp64_emulation": self.ozaki2_active,
         }
+        if self.ozaki2_active:
+            options["cublas_emulation_mode"] = "ozaki2_crt_fp64"
+        self.last_options = dict(options)
         if self._solver_factory is not None:
             return self._solver_factory(A_eq, options=options)
 

@@ -37,13 +37,15 @@
 
 核心算力模块采用净室 Rust（`PyO3` + `rayon` + `faer`）编写，**严禁 C/C++ OpenMP**（杜绝 Windows 上 `libiomp5md.dll` 冲突），也**不绑定 `-C target-cpu=native`**（兼容 Intel、AMD、ARM64 与 Apple Silicon）：
 
-- **Hilbert 重排与零原子加 Gather-by-DOF 组装**：加速 3D `p=1` 与 20 自由度分层 `p=2` Nédélec 四面体有限元及匹配的 2D `H(curl) × H^1` 模态波端口。
+- **Kirby-Logg 参考张量收缩与零原子加组装（`v1.1.0`）**：L1 常驻参考张量 `T_mass`（`6×210`）与 `T_curl`（`6×105`，利用 6 个梯度边基函数零旋度特性），每单元仅与 6 个对称度量标量收缩并结合跨单元 SIMD 打包（运行期 AVX-512/AVX2+FMA/NEON 分发），相对 Python 36 点 Duffy 黄金参考实测提速 **59.2×**（误差 `<= 1e-13`）；同核复用于解析 6 标量 3D `p=2` 形状导数、Rust 3D 表面质量矩阵（`surface_asm.rs`）及单遍融合 SymCSR 双门控核（`simd_kernels.rs`）。
+- **自主净室射频网格器（`rf_mesher.rs`，零 GPL）**：内置奇偶交替镜面对称盒网格、Dompierre (1999) 协调三棱柱拆 3 四面体挤出器（无退化片处理 `17–35 µm` 薄铜与 `ViaCyl` 金属过孔壁）、CFD 蝶形 O-Grid 同轴/过孔网格器及 3D 开放空气盒矩形微带贴片天线 + 7 点 Dunavant 惠更斯远场（`rfauto-helm mesh-gen` / `solve-geom`）。任意复杂 3D STEP CAD 装配仍保持外部 Gmsh v4.1 `.msh` 接口。
 - **PEC/PMC 奇偶模自动对称折叠**：即使端口激励完全非对称，只要几何与材料满足 1/2/3 个镜面对称面，即可拆成解耦子问题并行求解再精确叠加。
-- **运行期后端自动路由**：自动探测并按 `cuDSS`（可选 GPU）→ `MKL PARDISO`（可选 CPU Pro）→ 纯 Rust `faer_sparse` → `SciPy SuperLU` 顺序调度。
+- **运行期后端与 Ozaki-II FP64 自动路由**：自动按 `cuDSS`（可选 GPU，低原生 FP64/高 Tensor Core 的 RTX/Blackwell 卡支持 `ozaki2_fp64_emulation` CRT 精确 FP64 仿真）→ `MKL PARDISO`（可选 CPU Pro）→ 纯 Rust `faer_sparse` → `SciPy SuperLU` 调度，并在运行期/CI 显式拉黑有损 FP8/INT8 LU、高 Q/外层 FP64 中的 Gauss 3M 复乘及稀疏 FEM 循环内的 laser-omega / AlphaEvolve 48-mult。
 
-## 5. 精确伴随灵敏度与 33 项插件分层
+## 5. 调和 ALE 精确伴随、ACA FE-BI 与 33 项插件分层
 
-- **精确参数伴随灵敏度（`geometric_adjoint.py`）**：基于非共轭双线性方程一次求得几何/材料参数导数（对照中心有限差分相对误差 $10^{-8}$–$10^{-10}$）；未支持的算例诚实标注，绝不拿频导 `dS/df` 冒充参数导数。
+- **调和 PDE ALE 与精确 `p=2` 形状伴随（`harmonic_ale.py`、`geometric_adjoint.py`）**：基于反体积刚化离散拉普拉斯方程 `L_harm u = 0` 生成平滑线性形变模态 `V_k = dv/dtheta_k`，由 Rust ALE-CBF（`min_det_ratio >= 0.25`）与铁律 8 规范拉回不变性守护，跨几何步复用不变 CSR/CSC 符号 LU（`symbolic_reuses > 0`），结合解析 6 标量 Rust 导数以非共轭双线性公式计算 `dS/dtheta = -Y^T (dA/dtheta) X`（有损膜片腔相对有限差分误差 `1.57e-8`）。未支持算例诚实标注，绝不以 `dS/df` 冒充参数导数。
+- **ACA 分块低秩 FE-BI（`febi_aca.py`）**：空间八叉树/AABB + 部分主元自适应交叉近似（`tol <= 1e-6`）与 QR-SVD 重压缩，严格保持复对称性（$Z^T = Z$），在 `~2.5e-7` 相对误差下将稠密 $N^2$ 辐射算子内存压缩 `57%–61%+`。
 - **6 通用默认开 + 27 专属按需开**：6 项无损/带兜底的通用加速默认开启；27 项特定场景扩展（协调 3D Red-Green AMR、`p=3` 静凝聚、曲面 10 节点四面体、ORAS/BLR 区域分解、FE-BI 辐射截断、低频混合 `E-phi` 等）默认严格关闭，按需开启。
 
 ## 6. 设计边界与诚实性承诺
