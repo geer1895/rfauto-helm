@@ -2,6 +2,21 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.2.0] - 2026-12-22 — Pure-Rust `spade` 2D CDT + Ruppert + Dompierre, Arbitrary Polygon & Cylindrical Via Layout IR, Rust Offloading & `.rfpack.zip v2`
+
+### Pure-Rust 2D CDT (`spade`) + Conforming Dompierre Extrusion & Layout IR Upgrades
+- **Pure-Rust 2D CDT + Ruppert Quality Refinement (`crates/helm_core/src/rf_mesher.rs`)**: integrated `spade = "2.15"` (`MIT OR Apache-2.0`, using Shewchuk adaptive exact predicates via `robust`) with scale-normalized `[0, 1]^2` coordinates, automatic intersecting-segment splitting (`add_constraint_and_split`), boundary snapping, and direct Dompierre (1999) prism-to-3-tet extrusion (`triangulate_pslg_2d_rs`, `extrude_pslg_dompierre_3d_rs`) — zero GPL/AGPL, zero Gmsh runtime dependency.
+- **Arbitrary Polygon Traces, Circular Antipads & True Cylindrical Vias (`io/layout_ir.py`, `io/layout_importers.py`)**:
+  - Added `TracePoly` (45° mitered bends/diagonals and interior `cutouts_xz_m`) and `CircularAntipad` (`n_sides >= 12`), and upgraded `ViaCyl` (`n_sides >= 12`, default `16`) to retire the square-prism via approximation while keeping `tag = 15` (`"via_metal"`) and full backward compatibility with `TraceRect` and legacy JSON.
+  - Upgraded `import_gdsii_to_layout_ir` (plus new `write_gdsii_polygons`) and `import_kicad_pcb_to_layout_ir` to preserve arbitrary/45° angled traces as `TracePoly` and circular `(via ...)` as 16-sided cylindrical `ViaCyl`.
+  - Verified zero-Gmsh 3D `p=2` solve of a 45° mitered diagonal microstrip + 16-sided circular antipad + 16-sided cylindrical shunt via (`2,574` tets, `13,932` DOFs, `n_inverted=0`, `n_hanging=0`, `min_2d_angle=20.31°`, lateral wall area exact to `<= 1e-10` vs 16-gon and `< 1%` of true circle, through `mean|S21|=0.9922`, shunt via `mean|S11|=0.9888`, strict passivity `max_sv <= 0.9983`, zero clamping).
+
+### `rayon`-Parallel Rust Offloading Kernels (`surface_asm.rs`) & `.rfpack.zip v2` (`C-120-1`)
+- **2D Waveport Modal RHS Rust Kernel (`assemble_waveport_rhs_p2_rs`)**: wired into `mesh_solver_3d.py::_assemble_surface_mass_on_tris` using strictly non-conjugate bilinear `phi_t . g_t` (7-pt Dunavant, zero `.vdot(`), achieving **`57.2×`** speedup (`1.20 ms` vs `68.54 ms` on `192` port tris) at **`2.81e-16`** relative error vs Python FP64 reference.
+- **7-Point Dunavant Huygens Current Extraction Rust Kernel (`extract_huygens_currents_p2_rs`)**: wired into `radiation/huygens_ntff_3d.py::extract_huygens_currents_p2` (supporting `quadrature_order` in `{7, 1}`), achieving **`168.2×`** speedup (`4.26 ms` vs `716.04 ms` on `1,616` Huygens tris) at **`1.77e-15`** relative error.
+- **4-Point Keast Electric EPR Rust Kernel (`compute_epr_p2_rs`)**: wired into `radiation/huygens_ntff_3d.py::compute_epr_and_dielectric_q`, achieving **`3,103.5×`** speedup (`0.95 ms` vs `2,951.10 ms` on `10,260` tets) at **`3.04e-16`** relative error.
+- **`.rfpack.zip v2` Optional Payload Keys (`io/rfpack.py`, `cli.py`, Contract `C-120-1`)**: added optional `farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, and `causal_receipt` JSON payloads (both `*_path` and dict forms, wired `solve-geom --farfield --rfpack`), preserving `manifest.schema_version = "1.0"`, strict POSIX zip-slip checks, `allow_nan=False`, and `AccuracyCertificate` `schema_version = "3.0"`.
+
 ## [1.1.0] - 2026-12-22 — Kirby-Logg Contraction, Autonomous Clean-Room RF Mesher, Harmonic ALE Adjoint & ACA FE-BI
 
 ### Low-Level Operator Revolution & Pre-Existing Fixes

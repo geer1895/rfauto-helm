@@ -54,13 +54,14 @@ def _cmd_info(args: argparse.Namespace) -> int:
                 "solve_mesh",
                 "mesh_gen",
                 "solve_geom",
-                "rf_mesher_v110",
+                "rf_mesher_v120_spade_cdt",
                 "harmonic_ale_adjoint",
                 "febi_aca_blrm",
                 "contract_mask_v1",
                 "solver_hints_v1",
                 "gradients_v1",
                 "rfpack_v1",
+                "rfpack_v2_optional_keys",
                 "corners_v1",
                 "deembed_phase",
                 "mcp_optional",
@@ -801,7 +802,16 @@ def _load_geometry_target(
         if raw_cfg:
             ir_clean = {
                 k: raw_cfg[k]
-                for k in ("name", "x_span_m", "z_span_m", "layers", "traces", "vias")
+                for k in (
+                    "name",
+                    "x_span_m",
+                    "z_span_m",
+                    "layers",
+                    "traces",
+                    "vias",
+                    "trace_polys",
+                    "antipads",
+                )
                 if k in raw_cfg
             }
             ir = LayoutDesignIR.from_json(json.dumps(ir_clean))
@@ -1141,6 +1151,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                     gradients_path=grad_src,
                     mesh_quality=qa,
                     geometry_spec=geom_spec,
+                    farfield=ff_payload,
                 )
             )
         finally:

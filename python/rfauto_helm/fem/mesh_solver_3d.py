@@ -677,6 +677,7 @@ def _assemble_surface_mass_on_tris(
     tri_weights: np.ndarray | None = None,
     pol_dir: tuple[float, float, float] | np.ndarray | None = None,
     emit_lumped_rhs: bool = False,
+    use_rust: bool = True,
 ) -> tuple[sparse.csr_matrix, np.ndarray | None]:
     """Assemble tangential boundary mass `M_s` (and optional modal/lumped RHS `b_s`)."""
     pts = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
@@ -697,13 +698,14 @@ def _assemble_surface_mass_on_tris(
         if pn > 1e-18:
             pol_u = pv / pn
 
-    # Fast Rust 3-scalar affine reference-tensor path (ABC / Huray SIBC / lumped ports)
-    if port_mode is None and target_tris.shape[0] > 0:
+    # Fast Rust 3-scalar affine reference-tensor path (ABC / Huray SIBC / lumped & 2D waveports)
+    if use_rust and target_tris.shape[0] > 0:
         try:
             from rfauto_helm import _helm_core
 
             rs_fn = getattr(_helm_core, "assemble_surface_mass_p2_rs", None)
-            if rs_fn is not None:
+            rs_wp = getattr(_helm_core, "assemble_waveport_rhs_p2_rs", None)
+            if rs_fn is not None and (port_mode is None or rs_wp is not None):
                 n_tt = int(target_tris.shape[0])
                 owners_rs = np.empty(n_tt, dtype=np.int64)
                 for ti in range(n_tt):
@@ -717,6 +719,11 @@ def _assemble_surface_mass_on_tris(
                     if g0 > g1:
                         g0, g1 = g1, g0
                     owners_rs[ti] = tri_to_tet.get((g0, g1, g2), -1)
+                verts_c = np.ascontiguousarray(vertices, dtype=np.float64)
+                tets_c = np.ascontiguousarray(tets, dtype=np.int64)
+                edofs_c = np.ascontiguousarray(elem_dofs, dtype=np.int64)
+                esigns_c = np.ascontiguousarray(elem_signs, dtype=np.float64)
+                ttris_c = np.ascontiguousarray(target_tris, dtype=np.int64)
                 tw_rs = (
                     np.ascontiguousarray(tri_weights, dtype=np.float64)
                     if tri_weights is not None
@@ -728,12 +735,12 @@ def _assemble_surface_mass_on_tris(
                     else None
                 )
                 out_rs = rs_fn(
-                    np.ascontiguousarray(vertices, dtype=np.float64),
-                    np.ascontiguousarray(tets, dtype=np.int64),
-                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
-                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    verts_c,
+                    tets_c,
+                    edofs_c,
+                    esigns_c,
                     int(n_dofs),
-                    np.ascontiguousarray(target_tris, dtype=np.int64),
+                    ttris_c,
                     owners_rs,
                     float(weight_scalar),
                     tw_rs,
@@ -749,11 +756,42 @@ def _assemble_surface_mass_on_tris(
                     shape=(n_dofs, n_dofs),
                     dtype=np.complex128,
                 )
-                b_rs = (
+                b_rs: np.ndarray | None = (
                     np.asarray(out_rs["b_re"], dtype=np.complex128)
                     if emit_lumped_rhs
                     else None
                 )
+                if port_mode is not None and rs_wp is not None:
+                    mode, l2g = port_mode
+                    out_wp = rs_wp(
+                        verts_c,
+                        tets_c,
+                        edofs_c,
+                        esigns_c,
+                        int(n_dofs),
+                        ttris_c,
+                        owners_rs,
+                        np.ascontiguousarray(mode.local_verts_2d, dtype=np.float64),
+                        np.ascontiguousarray(mode.local_tris, dtype=np.int64),
+                        np.ascontiguousarray(l2g, dtype=np.int64),
+                        np.ascontiguousarray(mode.tri_vec_dofs, dtype=np.int64),
+                        np.ascontiguousarray(mode.tri_edge_signs, dtype=np.float64),
+                        np.ascontiguousarray(mode.tri_sca_dofs, dtype=np.int64),
+                        np.ascontiguousarray(mode.tri_inv_mu_r.real, dtype=np.float64),
+                        np.ascontiguousarray(mode.tri_inv_mu_r.imag, dtype=np.float64),
+                        np.ascontiguousarray(mode.e_t_full.real, dtype=np.float64),
+                        np.ascontiguousarray(mode.e_t_full.imag, dtype=np.float64),
+                        np.ascontiguousarray(mode.e_z_full.real, dtype=np.float64),
+                        np.ascontiguousarray(mode.e_z_full.imag, dtype=np.float64),
+                        [float(mode.u_hat[0]), float(mode.u_hat[1]), float(mode.u_hat[2])],
+                        [float(mode.v_hat[0]), float(mode.v_hat[1]), float(mode.v_hat[2])],
+                        float(weight_scalar),
+                        tw_rs,
+                    )
+                    b_wp = np.asarray(out_wp["b_re"], dtype=np.float64) + 1j * np.asarray(
+                        out_wp["b_im"], dtype=np.float64
+                    )
+                    b_rs = b_wp if b_rs is None else (b_rs + b_wp)
                 return M_rs, b_rs
         except ImportError:
             pass

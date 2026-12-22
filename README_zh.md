@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 1.1.0" src="https://img.shields.io/badge/Version-1.1.0-EA580C?style=flat-square" />
+  <img alt="Version: 1.2.0" src="https://img.shields.io/badge/Version-1.2.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -147,6 +147,7 @@
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
 ## v1.1.0 核心能力
+- **纯 Rust `spade` 2D CDT + Ruppert + Dompierre、任意多边形/圆柱过孔 Layout IR、Rust 卸载核与 `.rfpack.zip v2`（`v1.2.0`）**：引入零 GPL 的 `spade = "2.15"`（`MIT OR Apache-2.0`，Shewchuk 精确谓词）2D 约束 Delaunay 三角剖分 + Ruppert 质量加密并与 Dompierre 3D 挤出融通（`triangulate_pslg_2d_rs`、`extrude_pslg_dompierre_3d_rs`），原生支持 45° 斜切多边形走线 `TracePoly`、圆形反焊盘 `CircularAntipad` 与真实 16 边形圆柱 `ViaCyl`（零 Gmsh，`n_inverted=0`、`n_hanging=0`、`min_2d_angle=20.31°`，同步升级 GDSII/KiCad 斜向走线导入）；新增 `surface_asm.rs` 三项 `rayon` 并行 Rust 卸载核——2D 波端口模态右端项（**57.2×**，`2.81e-16`）、7 点 Dunavant 惠更斯电流提取（**168.2×**，`1.77e-15`）与 4 点 Keast EPR 能量参与比（**3,103.5×**，`3.04e-16`）；扩展 `.rfpack.zip v2` 可选载荷键（`farfield`、`budget_context`、`thermal_drift`、`calibration_profile`、`causal_receipt`，保持 `schema_version: "1.0"` 向后兼容）。
 - **Kirby-Logg 参考张量 `p=2` 收缩与融合 Rust 核（`assembly_p2.rs`、`surface_asm.rs`、`simd_kernels.rs`）**：L1 常驻参考张量（`T_mass` `6×210`、`T_curl` `6×105`）、栈数组零堆分配与运行期 AVX-512/AVX2+FMA/NEON 跨单元 SIMD 打包，在 `1,728` 四面体 / `12,304` DOFs 上实测相对 Python 36 点 Duffy 黄金参考提速 **59.2×**（`18.29 ms` MT vs `1082.19 ms`，误差 `<= 1e-13`）；同步落地解析 6 标量 3D `p=2` 形状导数、Rust 3D 表面质量矩阵与单遍融合 SymCSR 双门控核。
 - **自主净室射频网格器（`rf_mesher.rs`）与 3D 微带贴片天线验真**：零 GPL 纯 Rust 网格覆盖 4 类典型射频结构——镜面对称波导/膜片腔、`17–35 µm` 薄铜多层微带/SISL + 真实 `ViaCyl` 金属过孔壁（Dompierre 三棱柱拆 3 四面体，`tag=15`）、CFD 蝶形 O-Grid 同轴/过孔（`max|S11|=-65.56 dB`, `min|S21|=1.000000`）与 10 GHz 3D 矩形微带贴片天线（`min|S11|=-28.14 dB`、`f0` 与 Balanis 偏差 `4–5%` 且网格加密单调收敛、`max|S11|<=0.917` 严格无源零钳位、7 点 Dunavant 惠更斯远场 `D0=7.16–7.90 dBi @ 0°` + 4×4 相控阵波束扫描）。任意复杂 3D STEP CAD 装配仍通过外部 Gmsh v4.1 `.msh` 接口接入。
 - **调和 PDE ALE 伴随、ACA FE-BI、Ozaki-II 路由与新 CLI**：反体积刚化 `L_harm u = 0` 形变由 Rust ALE-CBF（`min_det >= 0.25`）与铁律 8 守护，跨几何步复用不变稀疏模式符号 LU（`symbolic_reuses > 0`），精确非共轭双线性 `p=2` 形状伴随误差达 `1.57e-8`；空间八叉树 + ACA 分块低秩 FE-BI 内存压缩 `2.33×–2.57×`（相对误差 `~2.5e-7`）；新增 `ozaki2_fp64_emulation` RTX/Blackwell 精确 CRT FP64 路由与显式红牌守卫、CLI `mesh-gen` / `solve-geom` 及 `.rfpack.zip` `C-110-1`（可选 `mesh_quality.json` 与 `geometry_spec.json`，`schema_version: "1.0"`）。
@@ -165,7 +166,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.1.0/rfauto_helm-1.1.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.2.0/rfauto_helm-1.2.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -190,7 +191,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.8.0"
 ```
 
 ## 文档索引
@@ -202,4 +203,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了自主净室 Rust 射频四面体网格器（`rf_mesher.rs`，覆盖 4 类射频原型与 10 GHz 3D 微带贴片天线全波验真）、解析 6 标量 3D `p=2` 形状导数、调和 PDE ALE 伴随会话（`harmonic_ale.py`）、ACA 分块低秩 FE-BI（`febi_aca.py`）、Ozaki-II CRT FP64 GPU 路由与红牌守卫、Layout `ViaCyl` 金属过孔壁网格及 `mesh-gen` / `solve-geom` CLI 子命令；优化了 3D `p=2` 组装（Kirby-Logg 参考张量收缩 + 运行期跨单元 SIMD 打包，相对 Python 参考提速 59.2×）、3D 表面质量矩阵 Rust 化、单遍融合 SymCSR 双门控核、7 点 Dunavant 惠更斯远场积分及跨几何步符号 LU 复用；以及对于 `MultiAxisTensorALE3D` 集总端口维度填充、`.rfpack.zip` 可选 `mesh_quality.json` / `geometry_spec.json` 扩展（保持 `schema_version="1.0"` 向后兼容）及外部复杂 3D CAD 边界说明实现了更改。目前版本 v1.1.0。
+更新日志：本次更新了纯 Rust `spade`（`MIT OR Apache-2.0`）2D 约束 Delaunay 三角剖分与 Ruppert 质量加密（`triangulate_pslg_2d_rs`、`extrude_pslg_dompierre_3d_rs`）、任意 45°/斜切多边形走线 `TracePoly`、圆形反焊盘 `CircularAntipad`、真实 16 边形圆柱 `ViaCyl` 网格与 GDSII/KiCad 斜向多边形导入（`write_gdsii_polygons`）；优化了 2D 波端口模态右端项投影（`assemble_waveport_rhs_p2_rs`，57.2×，误差 `2.81e-16`）、7 点 Dunavant 惠更斯电流提取（`extract_huygens_currents_p2_rs`，168.2×，误差 `1.77e-15`）与 4 点 Keast 介电 EPR 能量参与比（`compute_epr_p2_rs`，3,103.5×，误差 `3.04e-16`）；以及对于 `ViaCyl` 退役等面积方柱近似、`.rfpack.zip v2` 五项可选载荷键（`farfield`、`budget_context`、`thermal_drift`、`calibration_profile`、`causal_receipt`，保持 `schema_version="1.0"`）及 `solve-geom --farfield --rfpack` 贯通实现了更改。目前版本 v1.2.0。

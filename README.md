@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 1.1.0" src="https://img.shields.io/badge/Version-1.1.0-EA580C?style=flat-square" />
+  <img alt="Version: 1.2.0" src="https://img.shields.io/badge/Version-1.2.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -147,6 +147,7 @@ Universal optimizations run by default for every device (mathematically lossless
 *Additional v2.3.0 plugin timings*: **Heaviside pixel continuation (`16 px`, `4/11` anc)**: `loss_cont=0.1318`, `loss_disc=0.2921` (vs `7.4458` without continuation); **Two-Tone HB (`max_order=3`)**: `8.47 ms` (`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`); **1,000-sample adjoint MC yield**: `2.10 ms`; **Floquet 3D (10 k-pts)**: `8.7 ms`; **Hybrid `p=1/p=2` (`63.0%` DOF cut)**: `18.4 ms`; **MultiAxisALE `dA/dsz`**: `113.5 ms`.
 
 ## Key Capabilities in v1.1.0
+- **Pure-Rust `spade` 2D CDT + Ruppert + Dompierre, Polygon/Cylindrical Via Layout IR, Rust Offloading & `.rfpack.zip v2` (`v1.2.0`)**: integrated zero-GPL `spade = "2.15"` (`MIT OR Apache-2.0`, Shewchuk exact predicates) 2D CDT + Ruppert refinement fused with Dompierre 3D extrusion (`triangulate_pslg_2d_rs`, `extrude_pslg_dompierre_3d_rs`) supporting arbitrary 45°/mitered `TracePoly`, `CircularAntipad`, and true `>=12`-sided cylindrical `ViaCyl` (`n_inverted=0`, `n_hanging=0`, `min_2d_angle=20.31°`, zero Gmsh, GDSII/KiCad angled trace import); added `rayon`-parallel Rust offloading in `surface_asm.rs` for 2D waveport modal RHS (**57.2×**, `2.81e-16`), 7-pt Dunavant Huygens extraction (**168.2×**, `1.77e-15`), and 4-pt Keast EPR (**3,103.5×**, `3.04e-16`); and extended `.rfpack.zip` with optional `v2` payloads (`farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, `causal_receipt`, preserving `schema_version: "1.0"`).
 - **Kirby-Logg Reference-Tensor `p=2` Contraction & Fused Rust Kernels (`assembly_p2.rs`, `surface_asm.rs`, `simd_kernels.rs`)**: L1-resident reference tensors (`T_mass` `6×210`, `T_curl` `6×105`), stack arrays, and runtime AVX-512/AVX2+FMA/NEON inter-element SIMD packing deliver **59.2×** speedup vs the Python 36-pt Duffy reference (`18.29 ms` MT vs `1082.19 ms` on `1,728` tets / `12,304` DOFs, `<= 1e-13`), paired with analytic 6-scalar 3D `p=2` shape derivatives, Rust 3D surface mass, and single-pass fused SymCSR dual-gate evaluation.
 - **Autonomous Clean-Room RF Mesher (`rf_mesher.rs`) & 3D Patch Antenna Validation**: zero-GPL Rust meshing for waveguides/irises (mirror-symmetric), `17–35 µm` thin-copper multilayer microstrip/SISL + real `ViaCyl` metal walls (Dompierre prism-to-3-tet, tag `15`), CFD butterfly O-Grid coax/vias (`max|S11|=-65.56 dB`, `min|S21|=1.000000`), and 3D rectangular microstrip patch antennas (`min|S11|=-28.14 dB`, `f0` within `4–5%` of Balanis with monotone refinement convergence, `max|S11|<=0.917`, 7-pt Dunavant Huygens `D0=7.16–7.90 dBi @ 0°` + 4×4 beam steering). Arbitrary complex 3D STEP CAD remains external via Gmsh v4.1 `.msh`.
 - **Harmonic PDE ALE Morphing, ACA FE-BI, Ozaki-II FP64 Routing & New CLIs**: inverse-volume-stiffened `L_harm u = 0` morphing with Rust ALE-CBF (`min_det >= 0.25`), invariant-pattern symbolic LU reuse (`symbolic_reuses > 0`), and exact non-conjugate bilinear `p=2` shape adjoint (`1.57e-8` rel err vs centered FD); spatial octree + ACA block low-rank FE-BI (`2.33×–2.57×` memory compression at `~2.5e-7` rel err); `ozaki2_fp64_emulation` CRT FP64 routing for RTX/Blackwell GPUs + explicit red-card guards; CLI `mesh-gen` & `solve-geom` and `.rfpack.zip` `C-110-1` (`mesh_quality.json` & `geometry_spec.json`, `schema_version: "1.0"`).
@@ -165,7 +166,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.1.0/rfauto_helm-1.1.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.2.0/rfauto_helm-1.2.0-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -190,7 +191,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.6.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.8.0"
 ```
 
 ## Documentation
@@ -202,4 +203,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v1.1.0` adds the Kirby-Logg reference-tensor `p=2` Rust contraction engine (59.2× vs Python Duffy reference), analytic 6-scalar 3D shape derivatives, Rust 3D surface mass, single-pass fused SymCSR dual-gate kernels, the autonomous clean-room `rf_mesher.rs` (4 RF archetypes including verified 10 GHz 3D patch antennas with 7-pt Dunavant Huygens NTFF, 50 Ω O-Grid coax, `17 µm` Dompierre thin-copper microstrip, and real `ViaCyl` metal wall meshing for GDSII/KiCad layouts), harmonic PDE ALE morphing with symbolic LU reuse and exact bilinear `p=2` adjoint (`1.57e-8` vs FD), ACA block low-rank FE-BI (`2.33×–2.57×` compression), Ozaki-II FP64 GPU routing & explicit red-card guards, CLI `mesh-gen` / `solve-geom`, and `.rfpack.zip` `C-110-1` (`mesh_quality.json` & `geometry_spec.json`, `schema_version: "1.0"`). Current version: `v1.1.0`.
+Release Notes: `rfauto-helm v1.2.0` adds pure-Rust `spade` (`MIT OR Apache-2.0`) 2D Constrained Delaunay Triangulation + Ruppert quality refinement fused with Dompierre 3D extrusion (`triangulate_pslg_2d_rs`, `extrude_pslg_dompierre_3d_rs`), arbitrary 45°/mitered polygon traces (`TracePoly`), `CircularAntipad`, true `>=12`-sided cylindrical `ViaCyl` meshing (retiring square-prism vias), angled GDSII/KiCad polygon import (`write_gdsii_polygons`), `rayon`-parallel Rust offloading for 2D waveport modal RHS (`57.2×`, `2.81e-16`), 7-pt Dunavant Huygens currents (`168.2×`, `1.77e-15`), and 4-pt Keast EPR (`3,103.5×`, `3.04e-16`), plus `.rfpack.zip v2` optional payload keys (`farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, `causal_receipt`, preserving `schema_version: "1.0"`). Current version: `v1.2.0`.

@@ -77,9 +77,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mkl_bridge::RustMklSymbolicPool>()?;
     m.add_function(wrap_pyfunction!(mkl_bridge::set_mkl_threads_local, m)?)?;
 
-    // v3.0 fused Rust 2D p=2 waveport & v1.1 3D p=2 surface mass assemblers
+    // v3.0 fused Rust 2D p=2 waveport, v1.1 3D p=2 surface mass, v1.2 RHS/Huygens/EPR offloading
     m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::assemble_surface_mass_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_asm::assemble_waveport_rhs_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_asm::extract_huygens_currents_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_asm::compute_epr_p2_rs, m)?)?;
 
     // Pure-Rust MIT faer sparse LU symbolic pool & runtime CPU ISA probe
     m.add_function(wrap_pyfunction!(sparse_lu_faer::cpu_isa_info, m)?)?;
@@ -110,7 +113,9 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // v3.0 conforming 3D Red-Green tetrahedral mesh refinement (AMR)
     m.add_function(wrap_pyfunction!(amr_nvb::refine_tet_mesh_nvb_rs, m)?)?;
 
-    // v1.1 autonomous clean-room RF mesher & quality audit
+    // v1.1-v1.2 autonomous clean-room RF mesher (spade 2D CDT + Dompierre + O-Grid) & quality audit
+    m.add_function(wrap_pyfunction!(rf_mesher::triangulate_pslg_2d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(rf_mesher::extrude_pslg_dompierre_3d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::generate_graded_box_tet_mesh_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::extrude_tri_mesh_dompierre_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::generate_coax_ogrid_tet_mesh_rs, m)?)?;

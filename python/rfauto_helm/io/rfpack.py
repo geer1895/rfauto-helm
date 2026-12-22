@@ -154,12 +154,23 @@ def export_rfpack(
     mesh_quality: dict[str, Any] | None = None,
     geometry_spec_path: str | Path | None = None,
     geometry_spec: dict[str, Any] | None = None,
+    farfield_path: str | Path | None = None,
+    farfield: dict[str, Any] | None = None,
+    budget_context_path: str | Path | None = None,
+    budget_context: dict[str, Any] | None = None,
+    thermal_drift_path: str | Path | None = None,
+    thermal_drift: dict[str, Any] | None = None,
+    calibration_profile_path: str | Path | None = None,
+    calibration_profile: dict[str, Any] | None = None,
+    causal_receipt_path: str | Path | None = None,
+    causal_receipt: dict[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
-    """Create a §10 ``RFAuto Portable Bundle v1`` (``.rfpack.zip``) with SHA-256 verification.
+    """Create a §10 ``RFAuto Portable Bundle`` (``.rfpack.zip``) with SHA-256 verification.
 
     Maintains `schema_version = "1.0"` backward compatibility while supporting optional v1.1.0
-    `mesh_quality.json` and `geometry_spec.json` attachments (contract `C-110-1`).
+    (`mesh_quality`, `geometry_spec`) and v1.2.0 (`farfield`, `budget_context`, `thermal_drift`,
+    `calibration_profile`, `causal_receipt`) JSON payloads (contract `C-120-1`).
     """
     target = Path(out_zip)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -196,6 +207,11 @@ def export_rfpack(
         ("kb_provenance", "kb_provenance.json", kb_provenance_path),
         ("mesh_quality", "mesh_quality.json", mesh_quality_path),
         ("geometry_spec", "geometry_spec.json", geometry_spec_path),
+        ("farfield", "farfield.json", farfield_path),
+        ("budget_context", "budget_context.json", budget_context_path),
+        ("thermal_drift", "thermal_drift.json", thermal_drift_path),
+        ("calibration_profile", "calibration_profile.json", calibration_profile_path),
+        ("causal_receipt", "causal_receipt.json", causal_receipt_path),
     ]
     for key, member_name, src_path in optional_inputs:
         if src_path is not None:
@@ -203,15 +219,23 @@ def export_rfpack(
             files_map[key] = safe_name
             extra_entries.append((safe_name, Path(src_path).read_bytes()))
 
-    if mesh_quality is not None and "mesh_quality" not in files_map:
-        mq_bytes = (json.dumps(mesh_quality, allow_nan=False, indent=2) + "\n").encode("utf-8")
-        files_map["mesh_quality"] = "mesh_quality.json"
-        extra_entries.append(("mesh_quality.json", mq_bytes))
-
-    if geometry_spec is not None and "geometry_spec" not in files_map:
-        gs_bytes = (json.dumps(geometry_spec, allow_nan=False, indent=2) + "\n").encode("utf-8")
-        files_map["geometry_spec"] = "geometry_spec.json"
-        extra_entries.append(("geometry_spec.json", gs_bytes))
+    optional_dicts: list[tuple[str, str, dict[str, Any] | None]] = [
+        ("mesh_quality", "mesh_quality.json", mesh_quality),
+        ("geometry_spec", "geometry_spec.json", geometry_spec),
+        ("farfield", "farfield.json", farfield),
+        ("budget_context", "budget_context.json", budget_context),
+        ("thermal_drift", "thermal_drift.json", thermal_drift),
+        ("calibration_profile", "calibration_profile.json", calibration_profile),
+        ("causal_receipt", "causal_receipt.json", causal_receipt),
+    ]
+    for key, member_name, payload_dict in optional_dicts:
+        if payload_dict is not None and key not in files_map:
+            safe_name = _validate_rel_member(member_name)
+            payload_bytes = (json.dumps(payload_dict, allow_nan=False, indent=2) + "\n").encode(
+                "utf-8"
+            )
+            files_map[key] = safe_name
+            extra_entries.append((safe_name, payload_bytes))
 
     manifest: dict[str, Any] = {
         "schema_version": "1.0",

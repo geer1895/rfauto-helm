@@ -17,6 +17,8 @@ use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+use spade::handles::{FixedFaceHandle, FixedVertexHandle, InnerTag};
+use spade::{AngleLimit, ConstrainedDelaunayTriangulation, Point2, RefinementParameters, Triangulation};
 use std::collections::{HashMap, HashSet};
 
 const C0_M_PER_S: f64 = 299_792_458.0;
@@ -94,6 +96,326 @@ fn sort3(a: i64, b: i64, c: i64) -> (i64, i64, i64) {
 
 type BoxMeshRaw = (Vec<[f64; 3]>, Vec<[i64; 4]>);
 type ExtrudedMeshRaw = (Vec<[f64; 3]>, Vec<[i64; 4]>, Vec<i64>);
+type Cdt2dRaw = (Vec<[f64; 2]>, Vec<[i64; 3]>, bool, f64, f64);
+
+/// Pure-Rust 2D Constrained Delaunay Triangulation + Ruppert quality refinement (`spade`).
+///
+/// Uses Shewchuk adaptive exact predicates (`robust`) via `spade` (MIT OR Apache-2.0) on
+/// scale-normalized coordinates `[0, 1]^2` so mm/um PCB & package geometries are invariant.
+/// Automatically splits intersecting constraint segments (`add_constraint_and_split`) and snaps
+/// outer boundary vertices back to exact input bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn triangulate_pslg_2d_core(
+    points: &[[f64; 2]],
+    segments: &[[i64; 2]],
+    min_angle_deg: f64,
+    max_area: Option<f64>,
+    min_area: Option<f64>,
+    max_additional_vertices: usize,
+    exclude_outer_faces: bool,
+) -> Result<Cdt2dRaw, String> {
+    let n_pts = points.len();
+    if n_pts < 3 {
+        return Err("PSLG requires at least 3 input 2D points".into());
+    }
+    if segments.len() < 3 {
+        return Err("PSLG requires at least 3 constraint segments".into());
+    }
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for &[u, v] in points {
+        if !u.is_finite() || !v.is_finite() {
+            return Err("PSLG input contains non-finite coordinates".into());
+        }
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    let u_span = (u_max - u_min).max(1e-12);
+    let v_span = (v_max - v_min).max(1e-12);
+    let scale = u_span.max(v_span);
+    let inv_scale = 1.0 / scale;
+    let inv_area_scale = inv_scale * inv_scale;
+
+    // Deduplicate near-coincident points in normalized coordinates before inserting into spade
+    let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> =
+        ConstrainedDelaunayTriangulation::new();
+    let mut pt_map: HashMap<(i64, i64), FixedVertexHandle> = HashMap::with_capacity(n_pts);
+    let mut pt_handles: Vec<FixedVertexHandle> = Vec::with_capacity(n_pts);
+    let q_scale = 1e10_f64;
+    for &[u, v] in points {
+        let nu = (u - u_min) * inv_scale;
+        let nv = (v - v_min) * inv_scale;
+        let key = ((nu * q_scale).round() as i64, (nv * q_scale).round() as i64);
+        let h = if let Some(&existing) = pt_map.get(&key) {
+            existing
+        } else {
+            let inserted = cdt
+                .insert(Point2::new(nu, nv))
+                .map_err(|e| format!("spade CDT vertex insertion failed: {e:?}"))?;
+            pt_map.insert(key, inserted);
+            inserted
+        };
+        pt_handles.push(h);
+    }
+
+    // Add all unique non-degenerate constraint segments, auto-splitting any intersections
+    let mut seen_segs: HashSet<(usize, usize)> = HashSet::with_capacity(segments.len());
+    for &[a, b] in segments {
+        if a < 0 || b < 0 || (a as usize) >= n_pts || (b as usize) >= n_pts {
+            return Err(format!("PSLG segment index [{a}, {b}] out of range 0..{n_pts}"));
+        }
+        let ha = pt_handles[a as usize];
+        let hb = pt_handles[b as usize];
+        if ha == hb {
+            continue;
+        }
+        let (k0, k1) = if ha.index() < hb.index() {
+            (ha.index(), hb.index())
+        } else {
+            (hb.index(), ha.index())
+        };
+        if seen_segs.insert((k0, k1)) {
+            let _ = cdt.add_constraint_and_split(ha, hb, |p| p);
+        }
+    }
+
+    // Ruppert Delaunay quality refinement in normalized coordinates
+    let clamped_angle = min_angle_deg.clamp(0.0, 30.0);
+    let mut params = RefinementParameters::<f64>::new()
+        .with_angle_limit(AngleLimit::from_deg(clamped_angle))
+        .with_max_additional_vertices(max_additional_vertices)
+        .exclude_outer_faces(exclude_outer_faces);
+    if let Some(ma) = max_area {
+        if ma.is_finite() && ma > 0.0 {
+            params = params.with_max_allowed_area(ma * inv_area_scale);
+        }
+    }
+    let norm_min_area = match min_area {
+        Some(mina) if mina.is_finite() && mina > 0.0 => mina * inv_area_scale,
+        _ => 1e-10,
+    };
+    params = params.with_min_required_area(norm_min_area);
+
+    let refine_res = cdt.refine(params);
+    let excluded: HashSet<FixedFaceHandle<InnerTag>> =
+        refine_res.excluded_faces.into_iter().collect();
+
+    // Collect kept triangles & compact referenced vertices
+    let mut v_remap: HashMap<usize, i64> = HashMap::with_capacity(cdt.num_vertices());
+    let mut out_verts: Vec<[f64; 2]> = Vec::with_capacity(cdt.num_vertices());
+    let mut out_tris: Vec<[i64; 3]> = Vec::with_capacity(cdt.num_inner_faces());
+
+    let snap_tol_u = 1e-11 * scale;
+    let snap_tol_v = 1e-11 * scale;
+    let unscale_snap = |p: Point2<f64>| -> [f64; 2] {
+        let mut u = u_min + p.x * scale;
+        let mut v = v_min + p.y * scale;
+        if (u - u_min).abs() <= snap_tol_u {
+            u = u_min;
+        } else if (u - u_max).abs() <= snap_tol_u {
+            u = u_max;
+        }
+        if (v - v_min).abs() <= snap_tol_v {
+            v = v_min;
+        } else if (v - v_max).abs() <= snap_tol_v {
+            v = v_max;
+        }
+        [u, v]
+    };
+
+    let mut min_tri_angle_deg = 180.0f64;
+    let mut max_tri_area = 0.0f64;
+    let min_area_eps = 1e-24 * scale * scale;
+
+    for face in cdt.inner_faces() {
+        if exclude_outer_faces && excluded.contains(&face.fix()) {
+            continue;
+        }
+        let vs = face.vertices();
+        let mut ids = [0i64; 3];
+        for (k, vh) in vs.iter().enumerate() {
+            let raw_idx = vh.fix().index();
+            let new_id = *v_remap.entry(raw_idx).or_insert_with(|| {
+                let id = out_verts.len() as i64;
+                out_verts.push(unscale_snap(vh.position()));
+                id
+            });
+            ids[k] = new_id;
+        }
+        let p0 = out_verts[ids[0] as usize];
+        let p1 = out_verts[ids[1] as usize];
+        let p2 = out_verts[ids[2] as usize];
+        let area2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
+        if area2.abs() <= min_area_eps {
+            continue;
+        }
+        if area2 < 0.0 {
+            ids.swap(1, 2);
+        }
+        let area = 0.5 * area2.abs();
+        if area > max_tri_area {
+            max_tri_area = area;
+        }
+        let d01 = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
+        let d12 = ((p2[0] - p1[0]).powi(2) + (p2[1] - p1[1]).powi(2)).sqrt();
+        let d20 = ((p0[0] - p2[0]).powi(2) + (p0[1] - p2[1]).powi(2)).sqrt();
+        if d01 > 1e-30 && d12 > 1e-30 && d20 > 1e-30 {
+            let c0 = ((d01 * d01 + d20 * d20 - d12 * d12) / (2.0 * d01 * d20)).clamp(-1.0, 1.0);
+            let c1 = ((d01 * d01 + d12 * d12 - d20 * d20) / (2.0 * d01 * d12)).clamp(-1.0, 1.0);
+            let c2 = ((d12 * d12 + d20 * d20 - d01 * d01) / (2.0 * d12 * d20)).clamp(-1.0, 1.0);
+            let a_min = c0.acos().min(c1.acos()).min(c2.acos()).to_degrees();
+            if a_min < min_tri_angle_deg {
+                min_tri_angle_deg = a_min;
+            }
+        }
+        out_tris.push(ids);
+    }
+
+    if out_tris.is_empty() {
+        return Err(
+            "spade CDT produced zero triangles; ensure outer boundary segments form a closed loop"
+                .into(),
+        );
+    }
+    Ok((
+        out_verts,
+        out_tris,
+        refine_res.refinement_complete,
+        min_tri_angle_deg,
+        max_tri_area,
+    ))
+}
+
+/// Generate a quality-refined 2D Constrained Delaunay Triangulation (CDT) of a planar straight-line
+/// graph (PSLG) using pure-Rust `spade` + Ruppert refinement.
+///
+/// Note: `exclude_outer_faces` defaults to `false` so internal closed feature loops (traces,
+/// vias, antipads) inside a convex rectangular enclosure are meshed and refined on both sides
+/// rather than excluded by even-odd parity.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (points, segments, min_angle_deg = 22.0, max_area = None, min_area = None, max_additional_vertices = 8000, exclude_outer_faces = false))]
+pub fn triangulate_pslg_2d_rs<'py>(
+    py: Python<'py>,
+    points: PyReadonlyArray2<'py, f64>,
+    segments: PyReadonlyArray2<'py, i64>,
+    min_angle_deg: f64,
+    max_area: Option<f64>,
+    min_area: Option<f64>,
+    max_additional_vertices: usize,
+    exclude_outer_faces: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let p_a = points.as_array();
+    let s_a = segments.as_array();
+    if p_a.ncols() != 2 || s_a.ncols() != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "points must be (N, 2) and segments must be (M, 2)",
+        ));
+    }
+    let pts_v: Vec<[f64; 2]> = (0..p_a.nrows()).map(|i| [p_a[[i, 0]], p_a[[i, 1]]]).collect();
+    let segs_v: Vec<[i64; 2]> = (0..s_a.nrows()).map(|i| [s_a[[i, 0]], s_a[[i, 1]]]).collect();
+
+    let (uv_verts, tris, complete, min_ang, max_ar) = py
+        .allow_threads(|| {
+            triangulate_pslg_2d_core(
+                &pts_v,
+                &segs_v,
+                min_angle_deg,
+                max_area,
+                min_area,
+                max_additional_vertices,
+                exclude_outer_faces,
+            )
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let n_v = uv_verts.len();
+    let n_t = tris.len();
+    let uv_flat: Vec<f64> = uv_verts.into_iter().flatten().collect();
+    let t_flat: Vec<i64> = tris.into_iter().flatten().collect();
+
+    let out = PyDict::new(py);
+    out.set_item("uv_verts", PyArray1::from_vec(py, uv_flat).reshape([n_v, 2])?)?;
+    out.set_item("tris", PyArray1::from_vec(py, t_flat).reshape([n_t, 3])?)?;
+    out.set_item("refinement_complete", complete)?;
+    out.set_item("min_tri_angle_deg", min_ang)?;
+    out.set_item("max_tri_area", max_ar)?;
+    Ok(out)
+}
+
+/// End-to-end 2D PSLG CDT (`spade` + Ruppert) fused with Dompierre (1999) conforming 3D extrusion.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (points, segments, z_levels, layer_tags = None, extrude_axis = 2, min_angle_deg = 22.0, max_area = None, min_area = None, max_additional_vertices = 8000, exclude_outer_faces = false))]
+pub fn extrude_pslg_dompierre_3d_rs<'py>(
+    py: Python<'py>,
+    points: PyReadonlyArray2<'py, f64>,
+    segments: PyReadonlyArray2<'py, i64>,
+    z_levels: PyReadonlyArray1<'py, f64>,
+    layer_tags: Option<PyReadonlyArray1<'py, i64>>,
+    extrude_axis: usize,
+    min_angle_deg: f64,
+    max_area: Option<f64>,
+    min_area: Option<f64>,
+    max_additional_vertices: usize,
+    exclude_outer_faces: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let p_a = points.as_array();
+    let s_a = segments.as_array();
+    if p_a.ncols() != 2 || s_a.ncols() != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "points must be (N, 2) and segments must be (M, 2)",
+        ));
+    }
+    let pts_v: Vec<[f64; 2]> = (0..p_a.nrows()).map(|i| [p_a[[i, 0]], p_a[[i, 1]]]).collect();
+    let segs_v: Vec<[i64; 2]> = (0..s_a.nrows()).map(|i| [s_a[[i, 0]], s_a[[i, 1]]]).collect();
+    let zl_v = z_levels.as_slice()?.to_vec();
+    let lt_v = match layer_tags {
+        Some(arr) => Some(arr.as_slice()?.to_vec()),
+        None => None,
+    };
+
+    let (uv_verts, base_tris, complete, min_ang, max_ar, verts, tets, tet_tags) = py
+        .allow_threads(|| {
+            let (uv, bt, comp, ang, ar) = triangulate_pslg_2d_core(
+                &pts_v,
+                &segs_v,
+                min_angle_deg,
+                max_area,
+                min_area,
+                max_additional_vertices,
+                exclude_outer_faces,
+            )?;
+            let (v3, t3, tg3) =
+                extrude_tri_mesh_dompierre_core(&uv, &bt, &zl_v, lt_v.as_deref(), extrude_axis)?;
+            Ok::<_, String>((uv, bt, comp, ang, ar, v3, t3, tg3))
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let n_uv = uv_verts.len();
+    let n_bt = base_tris.len();
+    let n_v = verts.len();
+    let n_t = tets.len();
+    let uv_flat: Vec<f64> = uv_verts.into_iter().flatten().collect();
+    let bt_flat: Vec<i64> = base_tris.into_iter().flatten().collect();
+    let v_flat: Vec<f64> = verts.into_iter().flatten().collect();
+    let t_flat: Vec<i64> = tets.into_iter().flatten().collect();
+
+    let out = PyDict::new(py);
+    out.set_item("uv_verts", PyArray1::from_vec(py, uv_flat).reshape([n_uv, 2])?)?;
+    out.set_item("base_tris", PyArray1::from_vec(py, bt_flat).reshape([n_bt, 3])?)?;
+    out.set_item("vertices", PyArray1::from_vec(py, v_flat).reshape([n_v, 3])?)?;
+    out.set_item("tets", PyArray1::from_vec(py, t_flat).reshape([n_t, 4])?)?;
+    out.set_item("tet_tags", PyArray1::from_vec(py, tet_tags))?;
+    out.set_item("refinement_complete", complete)?;
+    out.set_item("min_tri_angle_deg", min_ang)?;
+    out.set_item("max_tri_area", max_ar)?;
+    Ok(out)
+}
 
 /// Core pure-Rust graded rectilinear box mesher (parity-alternating 6-tet Kuhn).
 pub fn generate_graded_box_core(
@@ -1228,5 +1550,100 @@ mod tests {
             assert!(n_in > 0 && n_out > 0);
             assert_eq!(tris.len(), ttags.len());
         }
+    }
+
+    #[test]
+    fn test_spade_cdt_45deg_trace_and_cylindrical_via_dompierre() {
+        // 10mm x 10mm domain containing a 45-deg diagonal trace polygon and a 16-sided circular via
+        let mut pts: Vec<[f64; 2]> = vec![
+            [-0.005, 0.0],
+            [0.005, 0.0],
+            [0.005, 0.010],
+            [-0.005, 0.010],
+            [-0.0025, 0.0025],
+            [-0.0015, 0.0015],
+            [0.0025, 0.0055],
+            [0.0015, 0.0065],
+        ];
+        let mut segs: Vec<[i64; 2]> = vec![
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+        ];
+        // Add a 16-sided circular via centered at (0.0, 0.004) with radius 0.35mm inside the trace
+        let n_sides = 16usize;
+        let r_via = 0.00035;
+        let base_via = pts.len() as i64;
+        for k in 0..n_sides {
+            let th = 2.0 * std::f64::consts::PI * (k as f64) / (n_sides as f64);
+            pts.push([r_via * th.cos(), 0.004 + r_via * th.sin()]);
+            let next_k = ((k + 1) % n_sides) as i64;
+            segs.push([base_via + k as i64, base_via + next_k]);
+        }
+
+        let (uv, tris, _complete, min_ang, _max_ar) =
+            triangulate_pslg_2d_core(&pts, &segs, 20.0, Some(1.5e-6), None, 4000, false).unwrap();
+        assert!(tris.len() > 40);
+        assert!(min_ang > 10.0, "Unexpected sliver triangle: min_ang={min_ang}");
+
+        // Verify 2D area conservation & circular via interior area accuracy
+        let mut tot_2d_area = 0.0;
+        let mut via_2d_area = 0.0;
+        for &[a, b, c] in &tris {
+            let p0 = uv[a as usize];
+            let p1 = uv[b as usize];
+            let p2 = uv[c as usize];
+            let area =
+                0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]));
+            assert!(area > 0.0);
+            tot_2d_area += area;
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cz = (p0[1] + p1[1] + p2[1]) / 3.0 - 0.004;
+            if cx * cx + cz * cz < r_via * r_via {
+                via_2d_area += area;
+            }
+        }
+        let exp_tot_2d = 0.010 * 0.010;
+        assert!((tot_2d_area - exp_tot_2d).abs() / exp_tot_2d <= 1e-12);
+        let exp_via_poly = 0.5
+            * (n_sides as f64)
+            * r_via
+            * r_via
+            * (2.0 * std::f64::consts::PI / (n_sides as f64)).sin();
+        assert!(
+            (via_2d_area - exp_via_poly).abs() / exp_via_poly <= 1e-11,
+            "Cylindrical via 2D area mismatch: got {via_2d_area}, exp {exp_via_poly}"
+        );
+
+        // Extrude via Dompierre through substrate + 17um Cu + air (Y-axis)
+        let y_levels = [0.0, 0.000508, 0.000508 + 17e-6, 0.003];
+        let (verts, tets, _tags) =
+            extrude_tri_mesh_dompierre_core(&uv, &tris, &y_levels, Some(&[2, 3, 1]), 1).unwrap();
+        let mut vol = 0.0;
+        let mut fcnt: HashMap<(i64, i64, i64), usize> = HashMap::new();
+        for &nd in &tets {
+            let d = tet_signed_det(
+                verts[nd[0] as usize],
+                verts[nd[1] as usize],
+                verts[nd[2] as usize],
+                verts[nd[3] as usize],
+            );
+            assert!(d > 0.0, "Inverted tet in spade CDT + Dompierre!");
+            vol += d / 6.0;
+            for &(a, b, c) in &LOCAL_FACES {
+                *fcnt.entry(sort3(nd[a], nd[b], nd[c])).or_insert(0) += 1;
+            }
+        }
+        let exp_vol = exp_tot_2d * 0.003;
+        assert!((vol - exp_vol).abs() / exp_vol <= 1e-12);
+        assert!(
+            fcnt.values().all(|&c| c <= 2),
+            "Non-manifold face in spade+Dompierre!"
+        );
     }
 }

@@ -37,8 +37,8 @@
 
 核心算力模块采用净室 Rust（`PyO3` + `rayon` + `faer`）编写，**严禁 C/C++ OpenMP**（杜绝 Windows 上 `libiomp5md.dll` 冲突），也**不绑定 `-C target-cpu=native`**（兼容 Intel、AMD、ARM64 与 Apple Silicon）：
 
-- **Kirby-Logg 参考张量收缩与零原子加组装（`v1.1.0`）**：L1 常驻参考张量 `T_mass`（`6×210`）与 `T_curl`（`6×105`，利用 6 个梯度边基函数零旋度特性），每单元仅与 6 个对称度量标量收缩并结合跨单元 SIMD 打包（运行期 AVX-512/AVX2+FMA/NEON 分发），相对 Python 36 点 Duffy 黄金参考实测提速 **59.2×**（误差 `<= 1e-13`）；同核复用于解析 6 标量 3D `p=2` 形状导数、Rust 3D 表面质量矩阵（`surface_asm.rs`）及单遍融合 SymCSR 双门控核（`simd_kernels.rs`）。
-- **自主净室射频网格器（`rf_mesher.rs`，零 GPL）**：内置奇偶交替镜面对称盒网格、Dompierre (1999) 协调三棱柱拆 3 四面体挤出器（无退化片处理 `17–35 µm` 薄铜与 `ViaCyl` 金属过孔壁）、CFD 蝶形 O-Grid 同轴/过孔网格器及 3D 开放空气盒矩形微带贴片天线 + 7 点 Dunavant 惠更斯远场（`rfauto-helm mesh-gen` / `solve-geom`）。任意复杂 3D STEP CAD 装配仍保持外部 Gmsh v4.1 `.msh` 接口。
+- **Kirby-Logg 参考张量收缩与 `rayon` 纯 Rust 卸载核（`v1.1.0–v1.2.0`）**：L1 常驻参考张量 `T_mass`（`6×210`）与 `T_curl`（`6×105`，利用 6 个梯度边基函数零旋度特性），每单元仅与 6 个对称度量标量收缩并结合跨单元 SIMD 打包（运行期 AVX-512/AVX2+FMA/NEON 分发），相对 Python 36 点 Duffy 黄金参考实测提速 **59.2×**（误差 `<= 1e-13`）；同步落地解析 6 标量 3D `p=2` 形状导数、单遍融合 SymCSR 双门控核（`simd_kernels.rs`），以及 `surface_asm.rs` 中的 3D 表面质量矩阵、2D 波端口模态右端项（**57.2×**，`2.81e-16`）、7 点 Dunavant 惠更斯电流提取（**168.2×**，`1.77e-15`）与 4 点 Keast 介电 EPR 能量参与比（**3,103.5×**，`3.04e-16`）。
+- **自主净室射频网格器（`rf_mesher.rs`，零 GPL）**：内置纯 Rust `spade` 2D 约束 Delaunay 三角剖分 + Ruppert 质量加密（`MIT OR Apache-2.0`，Shewchuk 精确谓词）与 Dompierre (1999) 协调三棱柱拆 3 四面体挤出器，支持任意 45°/斜切多边形 `TracePoly`、圆形反焊盘 `CircularAntipad`、真实 16 边形圆柱 `ViaCyl` 金属过孔壁与 `17–35 µm` 薄铜，并配合奇偶交替镜面对称盒网格、CFD 蝶形 O-Grid 同轴/过孔网格及 3D 开放空气盒矩形微带贴片天线（`rfauto-helm mesh-gen` / `solve-geom`）。任意复杂 3D STEP CAD 装配仍保持外部 Gmsh v4.1 `.msh` 接口。
 - **PEC/PMC 奇偶模自动对称折叠**：即使端口激励完全非对称，只要几何与材料满足 1/2/3 个镜面对称面，即可拆成解耦子问题并行求解再精确叠加。
 - **运行期后端与 Ozaki-II FP64 自动路由**：自动按 `cuDSS`（可选 GPU，低原生 FP64/高 Tensor Core 的 RTX/Blackwell 卡支持 `ozaki2_fp64_emulation` CRT 精确 FP64 仿真）→ `MKL PARDISO`（可选 CPU Pro）→ 纯 Rust `faer_sparse` → `SciPy SuperLU` 调度，并在运行期/CI 显式拉黑有损 FP8/INT8 LU、高 Q/外层 FP64 中的 Gauss 3M 复乘及稀疏 FEM 循环内的 laser-omega / AlphaEvolve 48-mult。
 

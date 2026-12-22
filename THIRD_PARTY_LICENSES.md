@@ -11,6 +11,9 @@
 - **rayon**: MIT / Apache-2.0
 - **num-complex**: MIT / Apache-2.0
 - **faer**: MIT
+- **libloading**: ISC
+- **spade** (`2.15`, 2D Constrained Delaunay Triangulation + Ruppert refinement): MIT OR Apache-2.0
+- **robust** (Shewchuk adaptive exact geometric predicates, transitive dep of `spade`): MIT OR Apache-2.0
 
 ## Optional Extras (Installed Only on Request)
 - **Intel oneMKL** (`mkl`, `[cpu-mkl]`): Intel Simplified Software License (loaded dynamically at runtime via `ctypes`, never statically linked).

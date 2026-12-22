@@ -5,14 +5,15 @@
 //! Strictly zero OpenMP and zero atomics: element matrices are computed in parallel then merged
 //! deterministically into sorted CSR.
 
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
+const MU0_H_PER_M: f64 = 4.0 * std::f64::consts::PI * 1e-7;
 const LOCAL_EDGES_2D: [(usize, usize); 3] = [(0, 1), (1, 2), (2, 0)];
-#[cfg(test)]
 const LOCAL_EDGES_TET: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
 const LOCAL_FACES_TET: [(usize, usize, usize); 4] = [(0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)];
 /// Mapping from each of the 4 tet faces (sorted local verts `a<b<c`) to its 3 local edge indices
@@ -143,6 +144,46 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 #[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn sort3(a: i64, b: i64, c: i64) -> (i64, i64, i64) {
+    let (mut x, mut y, mut z) = (a, b, c);
+    if x > y {
+        std::mem::swap(&mut x, &mut y);
+    }
+    if y > z {
+        std::mem::swap(&mut y, &mut z);
+    }
+    if x > y {
+        std::mem::swap(&mut x, &mut y);
+    }
+    (x, y, z)
+}
+
+/// Compute signed tet determinant `6*vol` and the 4 barycentric gradients `grad(lambda_k)`.
+#[inline]
+fn tet_grad_l_and_det(vs: [[f64; 3]; 4]) -> (f64, [[f64; 3]; 4]) {
+    let e1 = [vs[1][0] - vs[0][0], vs[1][1] - vs[0][1], vs[1][2] - vs[0][2]];
+    let e2 = [vs[2][0] - vs[0][0], vs[2][1] - vs[0][1], vs[2][2] - vs[0][2]];
+    let e3 = [vs[3][0] - vs[0][0], vs[3][1] - vs[0][1], vs[3][2] - vs[0][2]];
+    let c23 = cross3(e2, e3);
+    let det = dot3(e1, c23);
+    if det.abs() <= 1e-40 {
+        return (det, [[0.0; 3]; 4]);
+    }
+    let inv_det = 1.0 / det;
+    let c31 = cross3(e3, e1);
+    let c12 = cross3(e1, e2);
+    let g1 = [c23[0] * inv_det, c23[1] * inv_det, c23[2] * inv_det];
+    let g2 = [c31[0] * inv_det, c31[1] * inv_det, c31[2] * inv_det];
+    let g3 = [c12[0] * inv_det, c12[1] * inv_det, c12[2] * inv_det];
+    let g0 = [
+        -(g1[0] + g2[0] + g3[0]),
+        -(g1[1] + g2[1] + g3[1]),
+        -(g1[2] + g2[2] + g3[2]),
+    ];
+    (det, [g0, g1, g2, g3])
 }
 
 fn coo_to_csr(
@@ -738,6 +779,946 @@ pub fn assemble_port_2d_p2_rs<'py>(
     pack(&out, "B_tz", btz)?;
     pack(&out, "S_zz", szz)?;
     pack(&out, "T_zz", tzz)?;
+    Ok(out)
+}
+
+/// Assemble 3D `p=2` waveport modal RHS vector `b_s` in `rayon`-parallel Rust using strictly
+/// non-conjugate bilinear projection `int_Gamma phi_t . g_t dS` (7-pt Dunavant, `<= 1e-13` parity).
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    vertices,
+    tets,
+    elem_dofs,
+    elem_signs,
+    n_dofs,
+    target_tris,
+    tri_owners,
+    local_verts_2d,
+    local_tris,
+    local_to_global,
+    tri_vec_dofs,
+    tri_edge_signs,
+    tri_sca_dofs,
+    tri_inv_mu_re,
+    tri_inv_mu_im,
+    e_t_re,
+    e_t_im,
+    e_z_re,
+    e_z_im,
+    u_hat,
+    v_hat,
+    weight_scalar = 1.0,
+    tri_weights = None
+))]
+pub fn assemble_waveport_rhs_p2_rs<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    n_dofs: usize,
+    target_tris: PyReadonlyArray2<'py, i64>,
+    tri_owners: PyReadonlyArray1<'py, i64>,
+    local_verts_2d: PyReadonlyArray2<'py, f64>,
+    local_tris: PyReadonlyArray2<'py, i64>,
+    local_to_global: PyReadonlyArray1<'py, i64>,
+    tri_vec_dofs: PyReadonlyArray2<'py, i64>,
+    tri_edge_signs: PyReadonlyArray2<'py, f64>,
+    tri_sca_dofs: PyReadonlyArray2<'py, i64>,
+    tri_inv_mu_re: PyReadonlyArray1<'py, f64>,
+    tri_inv_mu_im: PyReadonlyArray1<'py, f64>,
+    e_t_re: PyReadonlyArray1<'py, f64>,
+    e_t_im: PyReadonlyArray1<'py, f64>,
+    e_z_re: PyReadonlyArray1<'py, f64>,
+    e_z_im: PyReadonlyArray1<'py, f64>,
+    u_hat: [f64; 3],
+    v_hat: [f64; 3],
+    weight_scalar: f64,
+    tri_weights: Option<PyReadonlyArray1<'py, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_a = vertices.as_array();
+    let t_a = tets.as_array();
+    let d_a = elem_dofs.as_array();
+    let s_a = elem_signs.as_array();
+    let tt_a = target_tris.as_array();
+    let own_v = tri_owners.as_slice()?.to_vec();
+    let n_tri = tt_a.nrows();
+    if own_v.len() != n_tri {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "tri_owners length must match target_tris nrows",
+        ));
+    }
+    let tw_vec: Option<Vec<f64>> = match tri_weights {
+        Some(arr) => Some(arr.as_slice()?.to_vec()),
+        None => None,
+    };
+
+    let verts_vec: Vec<[f64; 3]> = (0..v_a.nrows())
+        .map(|i| [v_a[[i, 0]], v_a[[i, 1]], v_a[[i, 2]]])
+        .collect();
+    let tets_vec: Vec<[i64; 4]> = (0..t_a.nrows())
+        .map(|e| [t_a[[e, 0]], t_a[[e, 1]], t_a[[e, 2]], t_a[[e, 3]]])
+        .collect();
+    let edofs_vec: Vec<[i64; 20]> = (0..d_a.nrows())
+        .map(|e| {
+            let mut r = [0i64; 20];
+            for k in 0..20 {
+                r[k] = d_a[[e, k]];
+            }
+            r
+        })
+        .collect();
+    let esigns_vec: Vec<[f64; 6]> = (0..s_a.nrows())
+        .map(|e| {
+            [
+                s_a[[e, 0]],
+                s_a[[e, 1]],
+                s_a[[e, 2]],
+                s_a[[e, 3]],
+                s_a[[e, 4]],
+                s_a[[e, 5]],
+            ]
+        })
+        .collect();
+    let tris_vec: Vec<[i64; 3]> = (0..n_tri)
+        .map(|i| [tt_a[[i, 0]], tt_a[[i, 1]], tt_a[[i, 2]]])
+        .collect();
+
+    let lv_a = local_verts_2d.as_array();
+    let lt_a = local_tris.as_array();
+    let l2g = local_to_global.as_slice()?.to_vec();
+    let vd_a = tri_vec_dofs.as_array();
+    let es2_a = tri_edge_signs.as_array();
+    let sd_a = tri_sca_dofs.as_array();
+    let n_pt = lt_a.nrows();
+    let uvs: Vec<[f64; 2]> = (0..lv_a.nrows()).map(|i| [lv_a[[i, 0]], lv_a[[i, 1]]]).collect();
+    let lts: Vec<[i64; 3]> = (0..n_pt)
+        .map(|i| [lt_a[[i, 0]], lt_a[[i, 1]], lt_a[[i, 2]]])
+        .collect();
+    let vds: Vec<[i64; 8]> = (0..n_pt)
+        .map(|i| {
+            let mut r = [0i64; 8];
+            for k in 0..8 {
+                r[k] = vd_a[[i, k]];
+            }
+            r
+        })
+        .collect();
+    let ess: Vec<[f64; 3]> = (0..n_pt)
+        .map(|i| [es2_a[[i, 0]], es2_a[[i, 1]], es2_a[[i, 2]]])
+        .collect();
+    let sds: Vec<[i64; 6]> = (0..n_pt)
+        .map(|i| {
+            let mut r = [0i64; 6];
+            for k in 0..6 {
+                r[k] = sd_a[[i, k]];
+            }
+            r
+        })
+        .collect();
+    let imur = tri_inv_mu_re.as_slice()?.to_vec();
+    let imui = tri_inv_mu_im.as_slice()?.to_vec();
+    let etr = e_t_re.as_slice()?.to_vec();
+    let eti = e_t_im.as_slice()?.to_vec();
+    let ezr = e_z_re.as_slice()?.to_vec();
+    let ezi = e_z_im.as_slice()?.to_vec();
+
+    let (b_re, b_im) = py.allow_threads(|| {
+        let mut tri_lookup: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(n_pt * 2);
+        for (lti, lt) in lts.iter().enumerate() {
+            let key = sort3(
+                l2g[lt[0] as usize],
+                l2g[lt[1] as usize],
+                l2g[lt[2] as usize],
+            );
+            tri_lookup.insert(key, lti);
+        }
+
+        let locals: Vec<([i64; 8], [f64; 8], [f64; 8])> = (0..n_tri)
+            .into_par_iter()
+            .filter_map(|ti| {
+                let e_raw = own_v[ti];
+                if e_raw < 0 {
+                    return None;
+                }
+                let e = e_raw as usize;
+                let gt = tris_vec[ti];
+                let nd = tets_vec[e];
+                let mut fl_found: Option<usize> = None;
+                for (fl, &(a, b, c)) in LOCAL_FACES_TET.iter().enumerate() {
+                    let (na, nb, nc) = (nd[a], nd[b], nd[c]);
+                    if (na == gt[0] || na == gt[1] || na == gt[2])
+                        && (nb == gt[0] || nb == gt[1] || nb == gt[2])
+                        && (nc == gt[0] || nc == gt[1] || nc == gt[2])
+                    {
+                        fl_found = Some(fl);
+                        break;
+                    }
+                }
+                let fl = fl_found?;
+                let (fa, fb, fc) = LOCAL_FACES_TET[fl];
+                let face_g = [nd[fa], nd[fb], nd[fc]];
+                let lti = *tri_lookup.get(&sort3(face_g[0], face_g[1], face_g[2]))?;
+
+                let vs = [
+                    verts_vec[nd[0] as usize],
+                    verts_vec[nd[1] as usize],
+                    verts_vec[nd[2] as usize],
+                    verts_vec[nd[3] as usize],
+                ];
+                let p0 = vs[fa];
+                let p1 = vs[fb];
+                let p2 = vs[fc];
+                let nvec = cross3(
+                    [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                    [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                );
+                let nlen = dot3(nvec, nvec).sqrt();
+                let area = 0.5 * nlen;
+                if area <= 1e-24 {
+                    return None;
+                }
+                let nrm = [nvec[0] / nlen, nvec[1] / nlen, nvec[2] / nlen];
+                let (_det, grad_l) = tet_grad_l_and_det(vs);
+
+                let ln = lts[lti];
+                let mut cols = [0usize; 3];
+                for k in 0..3 {
+                    let gv = l2g[ln[k] as usize];
+                    cols[k] = if gv == face_g[0] {
+                        0
+                    } else if gv == face_g[1] {
+                        1
+                    } else {
+                        2
+                    };
+                }
+                let q0 = uvs[ln[0] as usize];
+                let q1 = uvs[ln[1] as usize];
+                let q2 = uvs[ln[2] as usize];
+                let e1_2 = [q1[0] - q0[0], q1[1] - q0[1]];
+                let e2_2 = [q2[0] - q0[0], q2[1] - q0[1]];
+                let det2 = cross2(e1_2, e2_2);
+                if det2.abs() <= 1e-36 {
+                    return None;
+                }
+                let inv_det2 = 1.0 / det2;
+                let g1_2 = [e2_2[1] * inv_det2, -e2_2[0] * inv_det2];
+                let g2_2 = [-e1_2[1] * inv_det2, e1_2[0] * inv_det2];
+                let g0_2 = [-(g1_2[0] + g2_2[0]), -(g1_2[1] + g2_2[1])];
+                let grad_l2 = [g0_2, g1_2, g2_2];
+
+                let mut trip2 = [0usize, 1usize, 2usize];
+                trip2.sort_by_key(|&k| ln[k]);
+                let (j0, j1, j2) = (trip2[0], trip2[1], trip2[2]);
+
+                let mut trip3 = [fa, fb, fc];
+                trip3.sort_by_key(|&k| nd[k]);
+                let (k0, k1, k2) = (trip3[0], trip3[1], trip3[2]);
+
+                let fe = FACE_EDGE_IDX[fl];
+                let ed = edofs_vec[e];
+                let fdofs = [
+                    ed[fe[0]],
+                    ed[fe[1]],
+                    ed[fe[2]],
+                    ed[6 + fe[0]],
+                    ed[6 + fe[1]],
+                    ed[6 + fe[2]],
+                    ed[12 + 2 * fl],
+                    ed[12 + 2 * fl + 1],
+                ];
+                let vd = vds[lti];
+                let sd = sds[lti];
+                let (im_r, im_i) = (imur[lti], imui[lti]);
+                let tw = tw_vec.as_ref().map_or(1.0, |v| v[ti]);
+                let w_pref = area * weight_scalar * tw;
+
+                let mut b_loc_re = [0.0f64; 8];
+                let mut b_loc_im = [0.0f64; 8];
+
+                for q in 0..7 {
+                    let pt = DUNAVANT_7_PTS[q];
+                    let wq = DUNAVANT_7_WTS[q] * w_pref;
+
+                    let bl = [pt[cols[0]], pt[cols[1]], pt[cols[2]]];
+                    let mut et2_re = [0.0f64; 2];
+                    let mut et2_im = [0.0f64; 2];
+                    let mut gz2_re = [0.0f64; 2];
+                    let mut gz2_im = [0.0f64; 2];
+
+                    for (loc, &(ea, eb)) in LOCAL_EDGES_2D.iter().enumerate() {
+                        let sgn = ess[lti][loc];
+                        let px = bl[ea] * grad_l2[eb][0] - bl[eb] * grad_l2[ea][0];
+                        let py_v = bl[ea] * grad_l2[eb][1] - bl[eb] * grad_l2[ea][1];
+                        let idx0 = vd[loc] as usize;
+                        et2_re[0] += etr[idx0] * sgn * px;
+                        et2_im[0] += eti[idx0] * sgn * px;
+                        et2_re[1] += etr[idx0] * sgn * py_v;
+                        et2_im[1] += eti[idx0] * sgn * py_v;
+
+                        let (oa, ob) = if sgn > 0.0 { (ea, eb) } else { (eb, ea) };
+                        let gx = bl[oa] * grad_l2[ob][0] + bl[ob] * grad_l2[oa][0];
+                        let gy = bl[oa] * grad_l2[ob][1] + bl[ob] * grad_l2[oa][1];
+                        let idx1 = vd[3 + loc] as usize;
+                        et2_re[0] += etr[idx1] * gx;
+                        et2_im[0] += eti[idx1] * gx;
+                        et2_re[1] += etr[idx1] * gy;
+                        et2_im[1] += eti[idx1] * gy;
+                    }
+                    let (l0, l1, l2) = (bl[j0], bl[j1], bl[j2]);
+                    let f6 = [
+                        l0 * (l1 * grad_l2[j2][0] - l2 * grad_l2[j1][0]),
+                        l0 * (l1 * grad_l2[j2][1] - l2 * grad_l2[j1][1]),
+                    ];
+                    let f7 = [
+                        l1 * (l2 * grad_l2[j0][0] - l0 * grad_l2[j2][0]),
+                        l1 * (l2 * grad_l2[j0][1] - l0 * grad_l2[j2][1]),
+                    ];
+                    let idx6 = vd[6] as usize;
+                    let idx7 = vd[7] as usize;
+                    et2_re[0] += etr[idx6] * f6[0] + etr[idx7] * f7[0];
+                    et2_im[0] += eti[idx6] * f6[0] + eti[idx7] * f7[0];
+                    et2_re[1] += etr[idx6] * f6[1] + etr[idx7] * f7[1];
+                    et2_im[1] += eti[idx6] * f6[1] + eti[idx7] * f7[1];
+
+                    for k in 0..3 {
+                        let fac = 4.0 * bl[k] - 1.0;
+                        let sidx = sd[k] as usize;
+                        gz2_re[0] += ezr[sidx] * fac * grad_l2[k][0];
+                        gz2_im[0] += ezi[sidx] * fac * grad_l2[k][0];
+                        gz2_re[1] += ezr[sidx] * fac * grad_l2[k][1];
+                        gz2_im[1] += ezi[sidx] * fac * grad_l2[k][1];
+                    }
+                    for (loc, &(ea, eb)) in LOCAL_EDGES_2D.iter().enumerate() {
+                        let gx = 4.0 * (bl[eb] * grad_l2[ea][0] + bl[ea] * grad_l2[eb][0]);
+                        let gy = 4.0 * (bl[eb] * grad_l2[ea][1] + bl[ea] * grad_l2[eb][1]);
+                        let sidx = sd[3 + loc] as usize;
+                        gz2_re[0] += ezr[sidx] * gx;
+                        gz2_im[0] += ezi[sidx] * gx;
+                        gz2_re[1] += ezr[sidx] * gy;
+                        gz2_im[1] += ezi[sidx] * gy;
+                    }
+
+                    let sum_re = [et2_re[0] + gz2_re[0], et2_re[1] + gz2_re[1]];
+                    let sum_im = [et2_im[0] + gz2_im[0], et2_im[1] + gz2_im[1]];
+                    let gt2_re = [
+                        im_r * sum_re[0] - im_i * sum_im[0],
+                        im_r * sum_re[1] - im_i * sum_im[1],
+                    ];
+                    let gt2_im = [
+                        im_r * sum_im[0] + im_i * sum_re[0],
+                        im_r * sum_im[1] + im_i * sum_re[1],
+                    ];
+                    let gt3_re = [
+                        gt2_re[0] * u_hat[0] + gt2_re[1] * v_hat[0],
+                        gt2_re[0] * u_hat[1] + gt2_re[1] * v_hat[1],
+                        gt2_re[0] * u_hat[2] + gt2_re[1] * v_hat[2],
+                    ];
+                    let gt3_im = [
+                        gt2_im[0] * u_hat[0] + gt2_im[1] * v_hat[0],
+                        gt2_im[0] * u_hat[1] + gt2_im[1] * v_hat[1],
+                        gt2_im[0] * u_hat[2] + gt2_im[1] * v_hat[2],
+                    ];
+
+                    let mut bt = [0.0f64; 4];
+                    bt[fa] = pt[0];
+                    bt[fb] = pt[1];
+                    bt[fc] = pt[2];
+
+                    let mut phi8 = [[0.0f64; 3]; 8];
+                    for loc in 0..3 {
+                        let eidx = fe[loc];
+                        let (a, b) = LOCAL_EDGES_TET[eidx];
+                        let sgn = esigns_vec[e][eidx];
+                        for c in 0..3 {
+                            phi8[loc][c] = sgn * (bt[a] * grad_l[b][c] - bt[b] * grad_l[a][c]);
+                        }
+                        let (oa, ob) = if nd[a] < nd[b] { (a, b) } else { (b, a) };
+                        for c in 0..3 {
+                            phi8[3 + loc][c] = bt[oa] * grad_l[ob][c] + bt[ob] * grad_l[oa][c];
+                        }
+                    }
+                    let (b0, b1, b2) = (bt[k0], bt[k1], bt[k2]);
+                    for c in 0..3 {
+                        phi8[6][c] = b0 * (b1 * grad_l[k2][c] - b2 * grad_l[k1][c]);
+                        phi8[7][c] = b1 * (b2 * grad_l[k0][c] - b0 * grad_l[k2][c]);
+                    }
+
+                    // Strictly non-conjugate bilinear contraction phi_t . g_t
+                    for i in 0..8 {
+                        let dn = dot3(phi8[i], nrm);
+                        let pt3 = [
+                            phi8[i][0] - dn * nrm[0],
+                            phi8[i][1] - dn * nrm[1],
+                            phi8[i][2] - dn * nrm[2],
+                        ];
+                        b_loc_re[i] += wq * dot3(pt3, gt3_re);
+                        b_loc_im[i] += wq * dot3(pt3, gt3_im);
+                    }
+                }
+                Some((fdofs, b_loc_re, b_loc_im))
+            })
+            .collect();
+
+        let mut b_re = vec![0.0f64; n_dofs];
+        let mut b_im = vec![0.0f64; n_dofs];
+        for (fdofs, br, bi) in locals {
+            for i in 0..8 {
+                let d = fdofs[i] as usize;
+                b_re[d] += br[i];
+                b_im[d] += bi[i];
+            }
+        }
+        (b_re, b_im)
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("b_re", PyArray1::from_vec(py, b_re))?;
+    out.set_item("b_im", PyArray1::from_vec(py, b_im))?;
+    Ok(out)
+}
+
+/// Extract 7-point Dunavant (or 1-point centroid) tangential Huygens surface fields
+/// `(positions, normals, weights, E_tan, H_tan)` in `rayon`-parallel Rust (`<= 1e-13` parity).
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    vertices,
+    tets,
+    elem_dofs,
+    elem_signs,
+    inv_mu_re,
+    inv_mu_im,
+    sol_re,
+    sol_im,
+    huygens_tris,
+    tri_owners,
+    freq_hz,
+    quadrature_order = 7,
+    outward_center = None
+))]
+pub fn extract_huygens_currents_p2_rs<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    inv_mu_re: PyReadonlyArray2<'py, f64>,
+    inv_mu_im: PyReadonlyArray2<'py, f64>,
+    sol_re: PyReadonlyArray1<'py, f64>,
+    sol_im: PyReadonlyArray1<'py, f64>,
+    huygens_tris: PyReadonlyArray2<'py, i64>,
+    tri_owners: PyReadonlyArray1<'py, i64>,
+    freq_hz: f64,
+    quadrature_order: usize,
+    outward_center: Option<[f64; 3]>,
+) -> PyResult<Bound<'py, PyDict>> {
+    if quadrature_order != 7 && quadrature_order != 1 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "quadrature_order must be 7 or 1, got {quadrature_order}"
+        )));
+    }
+    let v_a = vertices.as_array();
+    let t_a = tets.as_array();
+    let d_a = elem_dofs.as_array();
+    let s_a = elem_signs.as_array();
+    let imr_a = inv_mu_re.as_array();
+    let imi_a = inv_mu_im.as_array();
+    let ht_a = huygens_tris.as_array();
+    let own_v = tri_owners.as_slice()?.to_vec();
+    let sr = sol_re.as_slice()?.to_vec();
+    let si = sol_im.as_slice()?.to_vec();
+
+    let n_h = ht_a.nrows();
+    if own_v.len() != n_h {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "tri_owners length must match huygens_tris nrows",
+        ));
+    }
+    if imr_a.ncols() != 3 || imi_a.ncols() != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "inv_mu_re and inv_mu_im must have shape (N_tets, 3)",
+        ));
+    }
+
+    let verts_vec: Vec<[f64; 3]> = (0..v_a.nrows())
+        .map(|i| [v_a[[i, 0]], v_a[[i, 1]], v_a[[i, 2]]])
+        .collect();
+    let tets_vec: Vec<[i64; 4]> = (0..t_a.nrows())
+        .map(|e| [t_a[[e, 0]], t_a[[e, 1]], t_a[[e, 2]], t_a[[e, 3]]])
+        .collect();
+    let edofs_vec: Vec<[i64; 20]> = (0..d_a.nrows())
+        .map(|e| {
+            let mut r = [0i64; 20];
+            for k in 0..20 {
+                r[k] = d_a[[e, k]];
+            }
+            r
+        })
+        .collect();
+    let esigns_vec: Vec<[f64; 6]> = (0..s_a.nrows())
+        .map(|e| {
+            [
+                s_a[[e, 0]],
+                s_a[[e, 1]],
+                s_a[[e, 2]],
+                s_a[[e, 3]],
+                s_a[[e, 4]],
+                s_a[[e, 5]],
+            ]
+        })
+        .collect();
+    let imr_vec: Vec<[f64; 3]> = (0..imr_a.nrows())
+        .map(|e| [imr_a[[e, 0]], imr_a[[e, 1]], imr_a[[e, 2]]])
+        .collect();
+    let imi_vec: Vec<[f64; 3]> = (0..imi_a.nrows())
+        .map(|e| [imi_a[[e, 0]], imi_a[[e, 1]], imi_a[[e, 2]]])
+        .collect();
+    let ht_vec: Vec<[i64; 3]> = (0..n_h)
+        .map(|i| [ht_a[[i, 0]], ht_a[[i, 1]], ht_a[[i, 2]]])
+        .collect();
+
+    let n_q = quadrature_order;
+    let n_tot = n_h * n_q;
+
+    let (pos, nrm, areas, e_re, e_im, h_re, h_im) = py.allow_threads(|| {
+        if n_h == 0 {
+            return (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+        let box_cen = outward_center.unwrap_or_else(|| {
+            let mut acc = [0.0f64; 3];
+            for tri in &ht_vec {
+                for &vid in tri {
+                    let p = verts_vec[vid as usize];
+                    acc[0] += p[0];
+                    acc[1] += p[1];
+                    acc[2] += p[2];
+                }
+            }
+            let denom = (n_h * 3) as f64;
+            [acc[0] / denom, acc[1] / denom, acc[2] / denom]
+        });
+
+        let inv_omega_mu0 = 1.0 / (2.0 * std::f64::consts::PI * freq_hz * MU0_H_PER_M);
+        let q_pts_1: [[f64; 3]; 1] = [[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]];
+        let q_wts_1: [f64; 1] = [1.0];
+        let q_pts: &[[f64; 3]] = if n_q == 7 { &DUNAVANT_7_PTS } else { &q_pts_1 };
+        let q_wts: &[f64] = if n_q == 7 { &DUNAVANT_7_WTS } else { &q_wts_1 };
+
+        #[allow(clippy::type_complexity)]
+        let per_tri: Vec<Vec<([f64; 3], [f64; 3], f64, [f64; 3], [f64; 3], [f64; 3], [f64; 3])>> =
+            (0..n_h)
+                .into_par_iter()
+                .map(|ti| {
+                    let mut rows = vec![
+                        ([0.0; 3], [0.0; 3], 0.0, [0.0; 3], [0.0; 3], [0.0; 3], [0.0; 3]);
+                        n_q
+                    ];
+                    let e_raw = own_v[ti];
+                    if e_raw < 0 {
+                        return rows;
+                    }
+                    let e = e_raw as usize;
+                    let tri = ht_vec[ti];
+                    let nd = tets_vec[e];
+                    let mut fl_found: Option<usize> = None;
+                    for (fl, &(a, b, c)) in LOCAL_FACES_TET.iter().enumerate() {
+                        let (na, nb, nc) = (nd[a], nd[b], nd[c]);
+                        if (na == tri[0] || na == tri[1] || na == tri[2])
+                            && (nb == tri[0] || nb == tri[1] || nb == tri[2])
+                            && (nc == tri[0] || nc == tri[1] || nc == tri[2])
+                        {
+                            fl_found = Some(fl);
+                            break;
+                        }
+                    }
+                    let Some(fl) = fl_found else {
+                        return rows;
+                    };
+                    let (fa, fb, fc) = LOCAL_FACES_TET[fl];
+                    let vs = [
+                        verts_vec[nd[0] as usize],
+                        verts_vec[nd[1] as usize],
+                        verts_vec[nd[2] as usize],
+                        verts_vec[nd[3] as usize],
+                    ];
+                    let p0 = vs[fa];
+                    let p1 = vs[fb];
+                    let p2 = vs[fc];
+                    let cen = [
+                        (p0[0] + p1[0] + p2[0]) / 3.0,
+                        (p0[1] + p1[1] + p2[1]) / 3.0,
+                        (p0[2] + p1[2] + p2[2]) / 3.0,
+                    ];
+                    let nv = cross3(
+                        [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]],
+                        [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]],
+                    );
+                    let nl = dot3(nv, nv).sqrt();
+                    if nl <= 1e-24 {
+                        return rows;
+                    }
+                    let mut unit_n = [nv[0] / nl, nv[1] / nl, nv[2] / nl];
+                    let diff_c = [
+                        cen[0] - box_cen[0],
+                        cen[1] - box_cen[1],
+                        cen[2] - box_cen[2],
+                    ];
+                    if dot3(unit_n, diff_c) < 0.0 {
+                        unit_n = [-unit_n[0], -unit_n[1], -unit_n[2]];
+                    }
+                    let tri_area = 0.5 * nl;
+                    let (_det, grad_l) = tet_grad_l_and_det(vs);
+
+                    let ed = edofs_vec[e];
+                    let mut w_re = [0.0f64; 20];
+                    let mut w_im = [0.0f64; 20];
+                    for k in 0..20 {
+                        let d = ed[k] as usize;
+                        w_re[k] = sr[d];
+                        w_im[k] = si[d];
+                    }
+                    let imr_e = imr_vec[e];
+                    let imi_e = imi_vec[e];
+
+                    let mut c_edge = [[0.0f64; 3]; 6];
+                    for (loc, &(a, b)) in LOCAL_EDGES_TET.iter().enumerate() {
+                        c_edge[loc] = cross3(grad_l[a], grad_l[b]);
+                    }
+                    let mut f_sorted = [(0usize, 0usize, 0usize); 4];
+                    let mut f_g12 = [[0.0f64; 3]; 4];
+                    let mut f_g20 = [[0.0f64; 3]; 4];
+                    for (fl_i, &(a, b, c)) in LOCAL_FACES_TET.iter().enumerate() {
+                        let mut trip = [a, b, c];
+                        trip.sort_by_key(|&k| nd[k]);
+                        f_sorted[fl_i] = (trip[0], trip[1], trip[2]);
+                        f_g12[fl_i] = cross3(grad_l[trip[1]], grad_l[trip[2]]);
+                        f_g20[fl_i] = cross3(grad_l[trip[2]], grad_l[trip[0]]);
+                    }
+
+                    for q in 0..n_q {
+                        let qp = q_pts[q];
+                        let mut bt = [0.0f64; 4];
+                        bt[fa] = qp[0];
+                        bt[fb] = qp[1];
+                        bt[fc] = qp[2];
+
+                        let mut ev_re = [0.0f64; 3];
+                        let mut ev_im = [0.0f64; 3];
+                        let mut cev_re = [0.0f64; 3];
+                        let mut cev_im = [0.0f64; 3];
+
+                        for (loc, &(a, b)) in LOCAL_EDGES_TET.iter().enumerate() {
+                            let s = esigns_vec[e][loc];
+                            let wr = w_re[loc] * s;
+                            let wi = w_im[loc] * s;
+                            for c in 0..3 {
+                                let phi_e = bt[a] * grad_l[b][c] - bt[b] * grad_l[a][c];
+                                ev_re[c] += wr * phi_e;
+                                ev_im[c] += wi * phi_e;
+                                cev_re[c] += 2.0 * wr * c_edge[loc][c];
+                                cev_im[c] += 2.0 * wi * c_edge[loc][c];
+                            }
+                            let (oa, ob) = if nd[a] < nd[b] { (a, b) } else { (b, a) };
+                            let gr = w_re[6 + loc];
+                            let gi = w_im[6 + loc];
+                            for c in 0..3 {
+                                let phi_g = bt[oa] * grad_l[ob][c] + bt[ob] * grad_l[oa][c];
+                                ev_re[c] += gr * phi_g;
+                                ev_im[c] += gi * phi_g;
+                            }
+                        }
+
+                        for fl_i in 0..4 {
+                            let (i0, i1, i2) = f_sorted[fl_i];
+                            let (l0, l1, l2) = (bt[i0], bt[i1], bt[i2]);
+                            let g0 = grad_l[i0];
+                            let g1 = grad_l[i1];
+                            let g2 = grad_l[i2];
+                            let t1 = [
+                                l1 * g2[0] - l2 * g1[0],
+                                l1 * g2[1] - l2 * g1[1],
+                                l1 * g2[2] - l2 * g1[2],
+                            ];
+                            let t2 = [
+                                l2 * g0[0] - l0 * g2[0],
+                                l2 * g0[1] - l0 * g2[1],
+                                l2 * g0[2] - l0 * g2[2],
+                            ];
+                            let c0t1 = cross3(g0, t1);
+                            let c1t2 = cross3(g1, t2);
+                            let wr0 = w_re[12 + 2 * fl_i];
+                            let wi0 = w_im[12 + 2 * fl_i];
+                            let wr1 = w_re[12 + 2 * fl_i + 1];
+                            let wi1 = w_im[12 + 2 * fl_i + 1];
+                            for c in 0..3 {
+                                let p_f0 = l0 * t1[c];
+                                let p_f1 = l1 * t2[c];
+                                ev_re[c] += wr0 * p_f0 + wr1 * p_f1;
+                                ev_im[c] += wi0 * p_f0 + wi1 * p_f1;
+                                let cf0 = c0t1[c] + 2.0 * l0 * f_g12[fl_i][c];
+                                let cf1 = c1t2[c] + 2.0 * l1 * f_g20[fl_i][c];
+                                cev_re[c] += wr0 * cf0 + wr1 * cf1;
+                                cev_im[c] += wi0 * cf0 + wi1 * cf1;
+                            }
+                        }
+
+                        let mut hv_re = [0.0f64; 3];
+                        let mut hv_im = [0.0f64; 3];
+                        for c in 0..3 {
+                            let zr = cev_re[c] * imr_e[c] - cev_im[c] * imi_e[c];
+                            let zi = cev_re[c] * imi_e[c] + cev_im[c] * imr_e[c];
+                            hv_re[c] = -zi * inv_omega_mu0;
+                            hv_im[c] = zr * inv_omega_mu0;
+                        }
+
+                        let dot_er = dot3(ev_re, unit_n);
+                        let dot_ei = dot3(ev_im, unit_n);
+                        let dot_hr = dot3(hv_re, unit_n);
+                        let dot_hi = dot3(hv_im, unit_n);
+                        let et_r = [
+                            ev_re[0] - dot_er * unit_n[0],
+                            ev_re[1] - dot_er * unit_n[1],
+                            ev_re[2] - dot_er * unit_n[2],
+                        ];
+                        let et_i = [
+                            ev_im[0] - dot_ei * unit_n[0],
+                            ev_im[1] - dot_ei * unit_n[1],
+                            ev_im[2] - dot_ei * unit_n[2],
+                        ];
+                        let ht_r = [
+                            hv_re[0] - dot_hr * unit_n[0],
+                            hv_re[1] - dot_hr * unit_n[1],
+                            hv_re[2] - dot_hr * unit_n[2],
+                        ];
+                        let ht_i = [
+                            hv_im[0] - dot_hi * unit_n[0],
+                            hv_im[1] - dot_hi * unit_n[1],
+                            hv_im[2] - dot_hi * unit_n[2],
+                        ];
+                        let pos_q = [
+                            qp[0] * p0[0] + qp[1] * p1[0] + qp[2] * p2[0],
+                            qp[0] * p0[1] + qp[1] * p1[1] + qp[2] * p2[1],
+                            qp[0] * p0[2] + qp[1] * p1[2] + qp[2] * p2[2],
+                        ];
+                        rows[q] = (pos_q, unit_n, q_wts[q] * tri_area, et_r, et_i, ht_r, ht_i);
+                    }
+                    rows
+                })
+                .collect();
+
+        let mut pos_f = Vec::with_capacity(n_tot * 3);
+        let mut nrm_f = Vec::with_capacity(n_tot * 3);
+        let mut area_f = Vec::with_capacity(n_tot);
+        let mut er_f = Vec::with_capacity(n_tot * 3);
+        let mut ei_f = Vec::with_capacity(n_tot * 3);
+        let mut hr_f = Vec::with_capacity(n_tot * 3);
+        let mut hi_f = Vec::with_capacity(n_tot * 3);
+        for tri_rows in per_tri {
+            for (pq, uq, aq, erq, eiq, hrq, hiq) in tri_rows {
+                pos_f.extend_from_slice(&pq);
+                nrm_f.extend_from_slice(&uq);
+                area_f.push(aq);
+                er_f.extend_from_slice(&erq);
+                ei_f.extend_from_slice(&eiq);
+                hr_f.extend_from_slice(&hrq);
+                hi_f.extend_from_slice(&hiq);
+            }
+        }
+        (pos_f, nrm_f, area_f, er_f, ei_f, hr_f, hi_f)
+    });
+
+    let out = PyDict::new(py);
+    out.set_item("positions", PyArray1::from_vec(py, pos).reshape([n_tot, 3])?)?;
+    out.set_item("normals", PyArray1::from_vec(py, nrm).reshape([n_tot, 3])?)?;
+    out.set_item("weights", PyArray1::from_vec(py, areas))?;
+    out.set_item("e_tan_re", PyArray1::from_vec(py, e_re).reshape([n_tot, 3])?)?;
+    out.set_item("e_tan_im", PyArray1::from_vec(py, e_im).reshape([n_tot, 3])?)?;
+    out.set_item("h_tan_re", PyArray1::from_vec(py, h_re).reshape([n_tot, 3])?)?;
+    out.set_item("h_tan_im", PyArray1::from_vec(py, h_im).reshape([n_tot, 3])?)?;
+    Ok(out)
+}
+
+/// Compute AWS Palace-style 4-point Keast electric Energy Participation Ratios (EPR) by tet tag
+/// in `rayon`-parallel Rust (`<= 1e-13` parity vs NumPy/SciPy reference).
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+pub fn compute_epr_p2_rs<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    tet_tags: PyReadonlyArray1<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    eps_re: PyReadonlyArray2<'py, f64>,
+    sol_re: PyReadonlyArray1<'py, f64>,
+    sol_im: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_a = vertices.as_array();
+    let t_a = tets.as_array();
+    let d_a = elem_dofs.as_array();
+    let s_a = elem_signs.as_array();
+    let ep_a = eps_re.as_array();
+    let tags_v = tet_tags.as_slice()?.to_vec();
+    let sr = sol_re.as_slice()?.to_vec();
+    let si = sol_im.as_slice()?.to_vec();
+
+    let n_t = t_a.nrows();
+    if tags_v.len() != n_t || ep_a.nrows() != n_t || ep_a.ncols() != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "tet_tags must have length N_tets and eps_re must have shape (N_tets, 3)",
+        ));
+    }
+
+    let verts_vec: Vec<[f64; 3]> = (0..v_a.nrows())
+        .map(|i| [v_a[[i, 0]], v_a[[i, 1]], v_a[[i, 2]]])
+        .collect();
+    let tets_vec: Vec<[i64; 4]> = (0..n_t)
+        .map(|e| [t_a[[e, 0]], t_a[[e, 1]], t_a[[e, 2]], t_a[[e, 3]]])
+        .collect();
+    let edofs_vec: Vec<[i64; 20]> = (0..n_t)
+        .map(|e| {
+            let mut r = [0i64; 20];
+            for k in 0..20 {
+                r[k] = d_a[[e, k]];
+            }
+            r
+        })
+        .collect();
+    let esigns_vec: Vec<[f64; 6]> = (0..n_t)
+        .map(|e| {
+            [
+                s_a[[e, 0]],
+                s_a[[e, 1]],
+                s_a[[e, 2]],
+                s_a[[e, 3]],
+                s_a[[e, 4]],
+                s_a[[e, 5]],
+            ]
+        })
+        .collect();
+    let eps_vec: Vec<[f64; 3]> = (0..n_t)
+        .map(|e| {
+            [
+                ep_a[[e, 0]].max(0.0),
+                ep_a[[e, 1]].max(0.0),
+                ep_a[[e, 2]].max(0.0),
+            ]
+        })
+        .collect();
+
+    let (tot_e, e_by_tag) = py.allow_threads(|| {
+        let s5 = 5.0_f64.sqrt();
+        let a_k = (5.0 + 3.0 * s5) / 20.0;
+        let b_k = (5.0 - s5) / 20.0;
+        let keast_pts: [[f64; 4]; 4] = [
+            [a_k, b_k, b_k, b_k],
+            [b_k, a_k, b_k, b_k],
+            [b_k, b_k, a_k, b_k],
+            [b_k, b_k, b_k, a_k],
+        ];
+
+        let per_tet: Vec<(i64, f64)> = (0..n_t)
+            .into_par_iter()
+            .map(|e| {
+                let nd = tets_vec[e];
+                let vs = [
+                    verts_vec[nd[0] as usize],
+                    verts_vec[nd[1] as usize],
+                    verts_vec[nd[2] as usize],
+                    verts_vec[nd[3] as usize],
+                ];
+                let (det, grad_l) = tet_grad_l_and_det(vs);
+                let vol = det.abs() / 6.0;
+                if vol <= 1e-40 {
+                    return (tags_v[e], 0.0);
+                }
+                let ed = edofs_vec[e];
+                let mut w_re = [0.0f64; 20];
+                let mut w_im = [0.0f64; 20];
+                for k in 0..20 {
+                    let d = ed[k] as usize;
+                    w_re[k] = sr[d];
+                    w_im[k] = si[d];
+                }
+                let mut f_sorted = [(0usize, 0usize, 0usize); 4];
+                for (fl_i, &(a, b, c)) in LOCAL_FACES_TET.iter().enumerate() {
+                    let mut trip = [a, b, c];
+                    trip.sort_by_key(|&k| nd[k]);
+                    f_sorted[fl_i] = (trip[0], trip[1], trip[2]);
+                }
+                let ep_e = eps_vec[e];
+                let mut en_e = 0.0f64;
+                for bary in &keast_pts {
+                    let mut ev_re = [0.0f64; 3];
+                    let mut ev_im = [0.0f64; 3];
+                    for (loc, &(a, b)) in LOCAL_EDGES_TET.iter().enumerate() {
+                        let s = esigns_vec[e][loc];
+                        let wr = w_re[loc] * s;
+                        let wi = w_im[loc] * s;
+                        for c in 0..3 {
+                            let pe = bary[a] * grad_l[b][c] - bary[b] * grad_l[a][c];
+                            ev_re[c] += wr * pe;
+                            ev_im[c] += wi * pe;
+                        }
+                        let (oa, ob) = if nd[a] < nd[b] { (a, b) } else { (b, a) };
+                        let gr = w_re[6 + loc];
+                        let gi = w_im[6 + loc];
+                        for c in 0..3 {
+                            let pg = bary[oa] * grad_l[ob][c] + bary[ob] * grad_l[oa][c];
+                            ev_re[c] += gr * pg;
+                            ev_im[c] += gi * pg;
+                        }
+                    }
+                    for fl_i in 0..4 {
+                        let (i0, i1, i2) = f_sorted[fl_i];
+                        let (l0, l1, l2) = (bary[i0], bary[i1], bary[i2]);
+                        let wr0 = w_re[12 + 2 * fl_i];
+                        let wi0 = w_im[12 + 2 * fl_i];
+                        let wr1 = w_re[12 + 2 * fl_i + 1];
+                        let wi1 = w_im[12 + 2 * fl_i + 1];
+                        for c in 0..3 {
+                            let p0 = l0 * (l1 * grad_l[i2][c] - l2 * grad_l[i1][c]);
+                            let p1 = l1 * (l2 * grad_l[i0][c] - l0 * grad_l[i2][c]);
+                            ev_re[c] += wr0 * p0 + wr1 * p1;
+                            ev_im[c] += wi0 * p0 + wi1 * p1;
+                        }
+                    }
+                    let density = ep_e[0] * (ev_re[0] * ev_re[0] + ev_im[0] * ev_im[0])
+                        + ep_e[1] * (ev_re[1] * ev_re[1] + ev_im[1] * ev_im[1])
+                        + ep_e[2] * (ev_re[2] * ev_re[2] + ev_im[2] * ev_im[2]);
+                    en_e += 0.25 * vol * density;
+                }
+                (tags_v[e], en_e)
+            })
+            .collect();
+
+        let mut by_tag: BTreeMap<i64, f64> = BTreeMap::new();
+        let mut tot = 0.0f64;
+        for (tg, en) in per_tet {
+            *by_tag.entry(tg).or_insert(0.0) += en;
+            tot += en;
+        }
+        (tot, by_tag)
+    });
+
+    let tag_dict = PyDict::new(py);
+    for (tg, en) in e_by_tag {
+        tag_dict.set_item(tg, en)?;
+    }
+    let out = PyDict::new(py);
+    out.set_item("total_electric_energy", tot_e)?;
+    out.set_item("energy_by_tag", tag_dict)?;
     Ok(out)
 }
 
