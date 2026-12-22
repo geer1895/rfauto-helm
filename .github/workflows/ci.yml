@@ -47,7 +47,10 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test --workspace
       - name: Build & install native extension
-        run: maturin develop --release
+        shell: bash
+        run: |
+          maturin build --release --out dist_ci
+          pip install --no-deps --force-reinstall dist_ci/*.whl
       - name: Python lint & typecheck
         run: |
           ruff check python tests examples
