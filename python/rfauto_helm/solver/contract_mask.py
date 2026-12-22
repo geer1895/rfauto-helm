@@ -8,13 +8,15 @@ Maxwell/Helmholtz solves with FP64 residual verification.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-from rfauto_helm.config import SolverConfig
+from rfauto_helm.config import GateConfig, SolverConfig
 from rfauto_helm.plugins_registry import PLUGIN_REGISTRY
 
 
@@ -33,6 +35,8 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
         raise ValueError(f"Unsupported contract_mask schema_version {schema!r}; expected '1.0'")
 
     bands_raw = raw.get("bands")
+    if bands_raw is None and "refine_windows_hz" in raw:
+        bands_raw = []
     if not isinstance(bands_raw, list):
         raise ValueError("contract_mask must contain a 'bands' list")
 
@@ -75,10 +79,40 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
         if fsi_win < 0.0:
             raise ValueError("contract_mask.fsi_window_hz must be non-negative or null")
 
+    refine_raw = raw.get("refine_windows_hz", [])
+    if refine_raw is None:
+        refine_raw = []
+    if not isinstance(refine_raw, list):
+        raise ValueError("contract_mask.refine_windows_hz must be a list")
+    validated_refine_windows: list[list[float]] = []
+    for idx, win in enumerate(refine_raw):
+        if isinstance(win, Mapping):
+            f_lo = float(win["f_min_hz"])
+            f_hi = float(win["f_max_hz"])
+            w_val = float(win.get("weight", 1.0))
+        elif isinstance(win, (list, tuple)) and len(win) in (2, 3):
+            f_lo = float(win[0])
+            f_hi = float(win[1])
+            w_val = float(win[2]) if len(win) == 3 else 1.0
+        else:
+            raise ValueError(
+                f"contract_mask.refine_windows_hz[{idx}] must be [f_lo, f_hi, weight]"
+            )
+        if not (math.isfinite(f_lo) and math.isfinite(f_hi) and math.isfinite(w_val)):
+            raise ValueError(f"contract_mask.refine_windows_hz[{idx}] values must be finite")
+        if f_hi < f_lo:
+            raise ValueError(f"contract_mask.refine_windows_hz[{idx}] has f_hi < f_lo")
+        if w_val < 0.0:
+            raise ValueError(
+                f"contract_mask.refine_windows_hz[{idx}] weight must be non-negative"
+            )
+        validated_refine_windows.append([f_lo, f_hi, w_val])
+
     return {
         "schema_version": "1.0",
         "source": str(raw.get("source", "rfauto-contract")),
         "bands": validated_bands,
+        "refine_windows_hz": validated_refine_windows,
         "fsi_window_hz": fsi_win,
     }
 
@@ -88,7 +122,7 @@ def compute_band_tau_abs(
     mask: Mapping[str, Any],
     default_tau_abs: float = 1e-3,
 ) -> np.ndarray:
-    """Compute per-frequency ``tau_abs`` tightened inside contract specification bands."""
+    """Compute per-frequency ``tau_abs`` tightened inside spec bands and refinement windows."""
     freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
     base = max(float(default_tau_abs), 1e-12)
     tau = np.full(freqs.size, base, dtype=np.float64)
@@ -102,6 +136,21 @@ def compute_band_tau_abs(
         if bool(np.any(in_band)):
             tightened = max(base / (1.0 + weight), 1e-12)
             tau[in_band] = np.minimum(tau[in_band], tightened)
+    for win in mask.get("refine_windows_hz", []):
+        if isinstance(win, Mapping):
+            f_lo = float(win["f_min_hz"])
+            f_hi = float(win["f_max_hz"])
+            weight = max(float(win.get("weight", 1.0)), 0.0)
+        else:
+            f_lo = float(win[0])
+            f_hi = float(win[1])
+            weight = max(float(win[2]) if len(win) >= 3 else 1.0, 0.0)
+        if weight <= 0.0:
+            continue
+        in_win = (freqs >= f_lo) & (freqs <= f_hi)
+        if bool(np.any(in_win)):
+            tightened = max(base / (1.0 + weight), 1e-12)
+            tau[in_win] = np.minimum(tau[in_win], tightened)
     return tau
 
 
@@ -220,13 +269,43 @@ def load_solver_hints(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str, 
         raw = json.loads(p.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             raise ValueError(f"solver_hints at {p} must be a JSON object")
+    merged_anchors: list[float] = []
+    seen_anchors: set[float] = set()
+    for key in ("seed_anchors_hz", "priority_anchor_freqs_hz"):
+        for x in raw.get(key, []) or []:
+            f_val = float(x)
+            if math.isfinite(f_val) and f_val not in seen_anchors:
+                seen_anchors.add(f_val)
+                merged_anchors.append(f_val)
+
+    refinement_bands: list[list[float]] = []
+    for band in raw.get("refinement_bands_hz", []) or []:
+        if isinstance(band, Mapping):
+            f_lo = float(band["f_min_hz"])
+            f_hi = float(band["f_max_hz"])
+            if "weight" in band:
+                refinement_bands.append([f_lo, f_hi, float(band["weight"])])
+            else:
+                refinement_bands.append([f_lo, f_hi])
+        elif isinstance(band, (list, tuple)) and len(band) >= 2:
+            refinement_bands.append([float(v) for v in band])
+
+    suggested_tol_rel_raw = raw.get("suggested_tol_rel")
+    suggested_tol_rel: float | None = None
+    if suggested_tol_rel_raw is not None:
+        tol_val = float(suggested_tol_rel_raw)
+        if math.isfinite(tol_val) and tol_val > 0.0:
+            suggested_tol_rel = tol_val
+
     return {
         "schema_version": str(raw.get("schema_version", "1.0")),
         "derived": bool(raw.get("derived", True)),
         "not_a_solver_result": bool(raw.get("not_a_solver_result", True)),
         "template": str(raw.get("template", "")),
         "recommended_plugins": [str(x) for x in raw.get("recommended_plugins", [])],
-        "seed_anchors_hz": [float(x) for x in raw.get("seed_anchors_hz", [])],
+        "seed_anchors_hz": merged_anchors,
+        "refinement_bands_hz": refinement_bands,
+        "suggested_tol_rel": suggested_tol_rel,
         "source_asset_ids": [str(x) for x in raw.get("source_asset_ids", [])],
     }
 
@@ -261,27 +340,26 @@ def apply_solver_hints(
         else:
             ignored_plugins.append(pname)
 
-    if valid_plugins:
-        new_flags = config.plugins.with_enabled(*valid_plugins)
-        new_cfg = SolverConfig(
-            backend=config.backend,
-            anchor_precision=config.anchor_precision,
-            outer_tol=config.outer_tol,
-            max_restart_m=config.max_restart_m,
-            recycle_k=config.recycle_k,
-            enable_symmetry_folding=config.enable_symmetry_folding,
-            enable_parallel_subspaces=config.enable_parallel_subspaces,
-            enable_reduced_basis=config.enable_reduced_basis,
-            enable_mla_latent=config.enable_mla_latent,
-            enable_srht_prescreen=config.enable_srht_prescreen,
-            hermite_order=config.hermite_order,
-            speculative_k=config.speculative_k,
-            max_reduced_basis=config.max_reduced_basis,
-            max_anchors=config.max_anchors,
-            gate=config.gate,
-            roofline=config.roofline,
-            plugins=new_flags,
-        )
+    suggested_tol_rel: float | None = hints.get("suggested_tol_rel")
+    new_gate = config.gate
+    gate_changed = False
+    if (
+        suggested_tol_rel is not None
+        and math.isfinite(float(suggested_tol_rel))
+        and float(suggested_tol_rel) > 0.0
+    ):
+        tightened_tau = min(float(config.gate.tau_abs), float(suggested_tol_rel))
+        if tightened_tau < float(config.gate.tau_abs):
+            new_gate = GateConfig(
+                tau_abs=tightened_tau,
+                tau_res=config.gate.tau_res,
+                symmetry_tol=config.gate.symmetry_tol,
+            )
+            gate_changed = True
+
+    if valid_plugins or gate_changed:
+        new_flags = config.plugins.with_enabled(*valid_plugins) if valid_plugins else config.plugins
+        new_cfg = replace(config, gate=new_gate, plugins=new_flags)
     else:
         new_cfg = config
 
@@ -292,6 +370,8 @@ def apply_solver_hints(
         "template": hints["template"],
         "seed_anchor_indices": seed_indices,
         "seed_anchors_hz": [float(freqs[i]) for i in seed_indices],
+        "refinement_bands_hz": hints["refinement_bands_hz"],
+        "suggested_tol_rel": suggested_tol_rel,
         "enabled_plugins": valid_plugins,
         "ignored_plugins": ignored_plugins,
         "source_asset_ids": hints["source_asset_ids"],

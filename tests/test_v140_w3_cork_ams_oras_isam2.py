@@ -467,3 +467,64 @@ def test_harmonic_ale_faer_mkl_and_iterative_morph_session() -> None:
         # Iterative mode needed ONLY 3 anchor factorizations (vs 9 in direct mode!)
         assert sess_it._total_factorizations == 3 and sess_dir._total_factorizations == 9
     morpher.close()
+
+
+def test_adaptive_solver_hints_and_refine_windows_contract_seam() -> None:
+    """Verify adaptive rfauto-contract 0.9.5 solver_hints & refine_windows_hz seam."""
+    from rfauto_helm.config import SolverConfig
+    from rfauto_helm.solver.contract_mask import (
+        apply_solver_hints,
+        compute_band_tau_abs,
+        load_contract_mask,
+        load_solver_hints,
+    )
+
+    freqs = np.linspace(8.2e9, 12.4e9, 22, dtype=np.float64)
+
+    # 1. Adaptive solver_hints payload with priority_anchor_freqs_hz, refinement_bands_hz,
+    #    and suggested_tol_rel (plus overlapping seed_anchors_hz for deduplication check)
+    raw_hints = {
+        "schema_version": "1.0",
+        "derived": True,
+        "not_a_solver_result": True,
+        "seed_anchors_hz": [9.0e9],
+        "priority_anchor_freqs_hz": [9.0e9, 10.2e9, 11.4e9],
+        "refinement_bands_hz": [[9.8e9, 10.6e9]],
+        "suggested_tol_rel": 2.5e-4,
+    }
+    loaded_hints = load_solver_hints(raw_hints)
+    assert loaded_hints["seed_anchors_hz"] == [9.0e9, 10.2e9, 11.4e9]
+    assert loaded_hints["refinement_bands_hz"] == [[9.8e9, 10.6e9]]
+    assert loaded_hints["suggested_tol_rel"] == pytest.approx(2.5e-4)
+
+    base_cfg = SolverConfig()
+    assert base_cfg.gate.tau_abs == pytest.approx(1e-3)
+    seed_ids, new_cfg, meta = apply_solver_hints(raw_hints, freqs, base_cfg)
+    assert seed_ids is not None and len(seed_ids) == 3
+    assert new_cfg.gate.tau_abs == pytest.approx(2.5e-4)
+    assert base_cfg.gate.tau_abs == pytest.approx(1e-3)  # caller config not mutated
+    assert meta["suggested_tol_rel"] == pytest.approx(2.5e-4)
+    assert meta["refinement_bands_hz"] == [[9.8e9, 10.6e9]]
+
+    # Looser suggested_tol_rel never relaxes gate.tau_abs
+    _, looser_cfg, _ = apply_solver_hints(
+        {"priority_anchor_freqs_hz": [10.0e9], "suggested_tol_rel": 5e-3},
+        freqs,
+        base_cfg,
+    )
+    assert looser_cfg.gate.tau_abs == pytest.approx(1e-3)
+
+    # 2. Adaptive contract_mask with refine_windows_hz ([f_lo, f_hi, weight])
+    raw_mask = {
+        "schema_version": "1.0",
+        "bands": [],
+        "refine_windows_hz": [[9.6e9, 10.4e9, 4.0]],
+    }
+    loaded_mask = load_contract_mask(raw_mask)
+    assert loaded_mask["refine_windows_hz"] == [[9.6e9, 10.4e9, 4.0]]
+    tau = compute_band_tau_abs(freqs, loaded_mask, default_tau_abs=1e-3)
+    in_win = (freqs >= 9.6e9) & (freqs <= 10.4e9)
+    assert bool(np.any(in_win))
+    assert np.allclose(tau[in_win], 1e-3 / 5.0)
+    assert np.allclose(tau[~in_win], 1e-3)
+
