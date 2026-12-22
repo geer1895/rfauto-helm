@@ -12,6 +12,7 @@ pub mod coloring;
 pub mod curved_p2;
 pub mod ephi_asm;
 pub mod error_est;
+pub mod febi_aca;
 pub mod hilbert;
 pub mod matrix_free;
 pub mod mesh_io;
@@ -113,6 +114,10 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // v1.4 W3: rayon-parallel ORAS subdomain pool & complex128 symmetric Gauss-Seidel smoother
     m.add_class::<oras_ddm::OrasSubdomainPool>()?;
     m.add_function(wrap_pyfunction!(oras_ddm::symmetric_gs_sweep_csr_soa, m)?)?;
+
+    // v1.5 W4: full-vector tangential RWG EFIE/MFIE Wilton+Duffy & rayon octree ACA/H2 operator
+    m.add_function(wrap_pyfunction!(febi_aca::assemble_rwg_efie_mfie_block_rs, m)?)?;
+    m.add_class::<febi_aca::RwgFebiAcaOperatorRs>()?;
 
     // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
     m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;

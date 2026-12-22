@@ -617,8 +617,10 @@ class RfAutoHelmSolverPlugin:
             sys_em.B,
             excited_ports=spec.get("excited_ports"),
             config=cfg,
-            semi_affine_components=sys_em.semi_affine_components,
-            coeff_fn=sys_em.coeff_fn,
+            semi_affine_components=(
+                None if getattr(sys_em, "has_febi", False) else sys_em.semi_affine_components
+            ),
+            coeff_fn=(None if getattr(sys_em, "has_febi", False) else sys_em.coeff_fn),
             tau_abs_per_freq=tau_abs_per_freq,
             s_postprocess_fn=sys_em.s_postprocess,
             s_error_scale_fn=sys_em.s_error_scale,

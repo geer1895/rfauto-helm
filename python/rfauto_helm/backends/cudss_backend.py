@@ -5,10 +5,16 @@ Enforces:
 2. Symmetric diagonal equilibration before factorization + post-factorize residual spot-check.
 3. Complex-symmetric `SYMMETRIC` (A^T = A) mode for reciprocal Maxwell systems.
 4. Never combines cuDSS hybrid host-device memory with batched solve.
+5. Real option passthrough (`ozaki2_fp64_emulation`, `hybrid_memory_mode`, `matching_algorithm`,
+   `precision`) guarded by `validate_numerical_redcard` (Blacklist #3: lossless CRT Ozaki-II
+   allowed; lossy FP8/INT8 LU strictly forbidden) + persistent LRU `CuDSSSymbolicPool`.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Literal
 
@@ -19,6 +25,99 @@ from rfauto_helm.backends.base import assert_fortran_rhs
 from rfauto_helm.config import validate_numerical_redcard
 from rfauto_helm.hardware.router import is_low_fp64_tensor_gpu
 from rfauto_helm.solver.equilibration import symmetric_diagonal_equilibrate
+
+
+def _csr_structure_fingerprint(mat: sparse.csr_matrix) -> tuple[int, int, int, str, str]:
+    """Return deterministic structural sparsity fingerprint for a CSR matrix."""
+    c = mat.tocsr()
+    h_indptr = hashlib.sha256(np.ascontiguousarray(c.indptr, dtype=np.int64).tobytes()).hexdigest()
+    h_indices = hashlib.sha256(
+        np.ascontiguousarray(c.indices, dtype=np.int64).tobytes()
+    ).hexdigest()
+    return (int(c.shape[0]), int(c.shape[1]), int(c.nnz), h_indptr, h_indices)
+
+
+def _release_solver_handle(solver: Any) -> None:
+    """Best-effort deterministic cleanup of a cuDSS / nvmath DirectSolver handle."""
+    if solver is None:
+        return
+    for method_name in ("free", "close"):
+        fn = getattr(solver, method_name, None)
+        if callable(fn):
+            with contextlib.suppress(Exception):
+                fn()
+            return
+
+
+class CuDSSSymbolicPool:
+    """Persistent LRU pool reusing analyzed cuDSS / nvmath symbolic plans across sweeps & morphs."""
+
+    def __init__(self, max_entries: int = 8) -> None:
+        if int(max_entries) < 1:
+            raise ValueError(f"max_entries must be >= 1, got {max_entries}")
+        self.max_entries = int(max_entries)
+        self._entries: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self.symbolic_hits: int = 0
+        self.symbolic_misses: int = 0
+        self.evictions: int = 0
+
+    @property
+    def active_entries(self) -> int:
+        return len(self._entries)
+
+    def acquire_or_build(
+        self,
+        key: tuple[Any, ...],
+        A_fac: sparse.csr_matrix,
+        builder_fn: Callable[[], Any],
+    ) -> tuple[Any, bool]:
+        """Return `(solver, cache_hit)` reusing analyzed symbolic handle when pattern matches."""
+        cached = self._entries.get(key)
+        if cached is not None:
+            reset_fn = getattr(cached, "reset_operands", None)
+            fac_fn = getattr(cached, "factorize", None)
+            if callable(reset_fn) and callable(fac_fn):
+                try:
+                    reset_fn(a=A_fac)
+                    fac_fn()
+                    self._entries.move_to_end(key)
+                    self.symbolic_hits += 1
+                    return cached, True
+                except Exception:  # noqa: BLE001
+                    _release_solver_handle(self._entries.pop(key, None))
+            else:
+                # Mock or handle without reset_operands: evict stale entry and rebuild cleanly
+                _release_solver_handle(self._entries.pop(key, None))
+
+        solver = builder_fn()
+        self.symbolic_misses += 1
+        self._entries[key] = solver
+        self._entries.move_to_end(key)
+        while len(self._entries) > self.max_entries:
+            _, evicted = self._entries.popitem(last=False)
+            _release_solver_handle(evicted)
+            self.evictions += 1
+        return solver, False
+
+    def stats(self) -> dict[str, int]:
+        return {
+            "active_entries": self.active_entries,
+            "max_entries": self.max_entries,
+            "symbolic_hits": self.symbolic_hits,
+            "symbolic_misses": self.symbolic_misses,
+            "evictions": self.evictions,
+        }
+
+    def close(self) -> None:
+        while self._entries:
+            _, solver = self._entries.popitem(last=False)
+            _release_solver_handle(solver)
+
+    def __enter__(self) -> CuDSSSymbolicPool:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 class CuDSSBackend:
@@ -33,6 +132,7 @@ class CuDSSBackend:
         batched: bool = False,
         ozaki2_fp64_emulation: Literal["auto", "force_on", "off"] = "auto",
         gpu_name: str | None = None,
+        symbolic_pool: CuDSSSymbolicPool | None = None,
     ) -> None:
         if hybrid_memory and batched:
             raise ValueError(
@@ -55,6 +155,7 @@ class CuDSSBackend:
             if ozaki2_fp64_emulation == "force_on"
             else (False if ozaki2_fp64_emulation == "off" else is_low_fp64_tensor_gpu(gpu_name))
         )
+        self._symbolic_pool = symbolic_pool
         self._solver: Any = None
         self._d: np.ndarray | None = None
         self._dtype: np.dtype[Any] = np.dtype(np.complex64)
@@ -63,6 +164,8 @@ class CuDSSBackend:
         self.last_spot_check_rel_res: float = 0.0
         self.active_matching_algorithm: str = "default"
         self.last_options: dict[str, Any] = {}
+        self.applied_options: dict[str, Any] = {}
+        self.last_symbolic_cache_hit: bool = False
 
     @staticmethod
     def is_available() -> bool:
@@ -72,6 +175,38 @@ class CuDSSBackend:
             return True
         except (ImportError, OSError, RuntimeError):
             return False
+
+    def _instantiate_nvmath_solver(
+        self,
+        sp_adv: Any,
+        A_eq: sparse.csr_matrix,
+        nvmath_options: dict[str, Any],
+    ) -> tuple[Any, dict[str, Any]]:
+        """Pass full options to `nvmath.sparse.advanced.DirectSolver` with version negotiation."""
+        try:
+            solver = sp_adv.DirectSolver(A_eq, options=dict(nvmath_options))
+            return solver, dict(nvmath_options)
+        except (TypeError, ValueError):
+            # Progressive negotiation for older nvmath releases that accept a subset of keys
+            negotiated = dict(nvmath_options)
+            for opt_key in (
+                "cublas_emulation_mode",
+                "ozaki2_fp64_emulation",
+                "precision",
+                "matching_algorithm",
+                "hybrid_memory_mode",
+            ):
+                if opt_key not in negotiated:
+                    continue
+                negotiated.pop(opt_key)
+                try:
+                    solver = sp_adv.DirectSolver(A_eq, options=dict(negotiated))
+                    return solver, dict(negotiated)
+                except (TypeError, ValueError):
+                    continue
+            minimal = {"sparse_system_type": nvmath_options["sparse_system_type"]}
+            solver = sp_adv.DirectSolver(A_eq, options=minimal)
+            return solver, minimal
 
     def _build_solver(
         self,
@@ -83,8 +218,12 @@ class CuDSSBackend:
     ) -> Any:
         matrix_type = "SYMMETRIC" if is_complex_symmetric else "GENERAL"
         validate_numerical_redcard(precision, context="CuDSSBackend.precision")
+        validate_numerical_redcard(
+            matching_algorithm, context="CuDSSBackend.matching_algorithm"
+        )
         options: dict[str, Any] = {
             "matrix_type": matrix_type,
+            "sparse_system_type": matrix_type,
             "hybrid_memory_mode": self._hybrid_memory,
             "matching_algorithm": matching_algorithm,
             "precision": precision,
@@ -93,18 +232,38 @@ class CuDSSBackend:
         if self.ozaki2_active:
             options["cublas_emulation_mode"] = "ozaki2_crt_fp64"
         self.last_options = dict(options)
-        if self._solver_factory is not None:
-            return self._solver_factory(A_eq, options=options)
 
-        import nvmath.sparse.advanced as sp_adv
+        def _create_fresh() -> Any:
+            if self._solver_factory is not None:
+                self.applied_options = dict(options)
+                return self._solver_factory(A_eq, options=dict(options))
 
-        solver = sp_adv.DirectSolver(
-            A_eq,
-            options={"sparse_system_type": matrix_type},
-        )
-        solver.plan()
-        solver.factorize()
-        return solver
+            import nvmath.sparse.advanced as sp_adv
+
+            nvmath_opts = {k: v for k, v in options.items() if k != "matrix_type"}
+            solver, accepted = self._instantiate_nvmath_solver(sp_adv, A_eq, nvmath_opts)
+            self.applied_options = accepted
+            solver.plan()
+            solver.factorize()
+            return solver
+
+        if self._symbolic_pool is not None:
+            pool_key = (
+                _csr_structure_fingerprint(A_eq),
+                matrix_type,
+                precision,
+                self._hybrid_memory,
+                self.ozaki2_active,
+                matching_algorithm,
+            )
+            solver, hit = self._symbolic_pool.acquire_or_build(pool_key, A_eq, _create_fresh)
+            self.last_symbolic_cache_hit = hit
+            if hit:
+                self.applied_options = dict(options)
+            return solver
+
+        self.last_symbolic_cache_hit = False
+        return _create_fresh()
 
     def _call_raw_solve(self, solver: Any, rhs: np.ndarray, *, transpose: bool) -> np.ndarray:
         try:
@@ -124,6 +283,7 @@ class CuDSSBackend:
                 "Iron Rule 4 violation: never combine cuDSS hybrid host-device memory "
                 "with batched solve."
             )
+        validate_numerical_redcard(precision, context="CuDSSBackend.precision")
         self._dtype = np.dtype(np.complex64 if precision == "complex64" else np.complex128)
         self._is_complex_symmetric = bool(is_complex_symmetric)
 
@@ -186,3 +346,18 @@ class CuDSSBackend:
         if not is_1d:
             return np.asfortranarray(self._d[:, np.newaxis] * x_eq, dtype=np.complex128)
         return np.asarray(self._d * x_eq, dtype=np.complex128)
+
+    def close(self) -> None:
+        if self._symbolic_pool is None:
+            _release_solver_handle(self._solver)
+        self._solver = None
+        self._d = None
+
+    def __enter__(self) -> CuDSSBackend:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+__all__ = ["CuDSSBackend", "CuDSSSymbolicPool"]

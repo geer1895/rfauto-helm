@@ -599,7 +599,7 @@ def mesh_rect_patch_antenna(
             x_anchors.append(x_p1 - d_fringe_x)
         if x_p1 + d_fringe_x < x_s1 - 1e-6:
             x_anchors.append(x_p1 + d_fringe_x)
-    if not is_cavity:
+    if not is_cavity and spec.enclosure_kind != "febi":
         x_anchors.extend([x_a0, x_a1])
     x_anchors_sorted = sorted({round(v, 11): v for v in x_anchors}.values())
     # Cluster cells near radiating edges x_p0 and x_p1
@@ -608,7 +608,7 @@ def mesh_rect_patch_antenna(
         for idx, xv in enumerate(x_anchors_sorted)
         if abs(xv - x_p0) <= 1e-9 or abs(xv - x_p1) <= 1e-9
     }
-    xs = compute_rf_graded_coords(
+    xs_core = compute_rf_graded_coords(
         x_anchors_sorted,
         h_max_m=max(
             L / max(spec.n_patch_x, 2), float(spec.air_margin_xy_m) / max(spec.n_air_xy, 2)
@@ -618,17 +618,30 @@ def mesh_rect_patch_antenna(
         min_cells_per_span=1,
         cluster_indices=x_edge_idx,
     )
+    if spec.enclosure_kind == "febi":
+        n_ax = max(int(spec.n_air_xy), 1)
+        xs = np.unique(
+            np.concatenate(
+                [
+                    np.linspace(x_a0, x_s0, n_ax + 1)[:-1],
+                    xs_core,
+                    np.linspace(x_s1, x_a1, n_ax + 1)[1:],
+                ]
+            )
+        )
+    else:
+        xs = xs_core
 
     # Y grid: strictly symmetric about `y = 0` with fringing clustering at +/-W/2!
     d_fringe_y = min(0.8 * h, 0.12 * W, 0.35 * float(spec.sub_margin_m))
     y_pos_anchors: list[float] = [0.0, y_f1, y_p1, y_s1]
     if d_fringe_y > 1e-6 and y_p1 + d_fringe_y < y_s1 - 1e-6:
         y_pos_anchors.append(y_p1 + d_fringe_y)
-    if not is_cavity:
+    if not is_cavity and spec.enclosure_kind != "febi":
         y_pos_anchors.append(y_a1)
     y_pos_sorted = sorted({round(v, 11): v for v in y_pos_anchors}.values())
     y_edge_idx = {idx for idx, yv in enumerate(y_pos_sorted) if abs(yv - y_p1) <= 1e-9}
-    y_pos = compute_rf_graded_coords(
+    y_pos_core = compute_rf_graded_coords(
         y_pos_sorted,
         h_max_m=max(
             W / max(spec.n_patch_y, 2), float(spec.air_margin_xy_m) / max(spec.n_air_xy, 2)
@@ -638,6 +651,11 @@ def mesh_rect_patch_antenna(
         min_cells_per_span=1,
         cluster_indices=y_edge_idx,
     )
+    if spec.enclosure_kind == "febi":
+        n_ay = max(int(spec.n_air_xy), 1)
+        y_pos = np.unique(np.concatenate([y_pos_core, np.linspace(y_s1, y_a1, n_ay + 1)[1:]]))
+    else:
+        y_pos = y_pos_core
     ys = np.unique(np.concatenate([-y_pos[:0:-1], y_pos]))
 
     # Z grid: optional air below finite ground, substrate, optional thin copper,
@@ -649,17 +667,27 @@ def mesh_rect_patch_antenna(
     z_parts.append(np.linspace(z_gnd, z_sub, max(spec.n_sub_z, 1) + 1)[:-1])
     if t_cu > 0.0:
         z_parts.append(np.array([z_sub], dtype=np.float64))
-    n_at = max(spec.n_air_top, 3)
-    d_fringe_z = min(0.7 * h, 0.2 * float(spec.air_top_m))
-    z_air_anchors = [z_cu, z_cu + d_fringe_z, z_top] if d_fringe_z > 1e-6 else [z_cu, z_top]
-    z_air_up = compute_rf_graded_coords(
-        z_air_anchors,
-        h_max_m=float(spec.air_top_m) / float(max(n_at - 1, 2)),
-        h_edge_m=max(d_fringe_z, 1e-4),
-        grading_ratio=1.8,
-        min_cells_per_span=1,
-        cluster_indices={0},
-    )
+    if spec.enclosure_kind == "febi":
+        n_at_fb = max(int(spec.n_air_top), 1)
+        d_fringe_z = min(0.7 * h, 0.35 * float(spec.air_top_m))
+        if n_at_fb == 1:
+            z_air_up = np.array([z_cu, z_top], dtype=np.float64)
+        elif n_at_fb == 2 and d_fringe_z > 1e-6:
+            z_air_up = np.array([z_cu, z_cu + d_fringe_z, z_top], dtype=np.float64)
+        else:
+            z_air_up = np.linspace(z_cu, z_top, n_at_fb + 1, dtype=np.float64)
+    else:
+        n_at = max(spec.n_air_top, 3)
+        d_fringe_z = min(0.7 * h, 0.2 * float(spec.air_top_m))
+        z_air_anchors = [z_cu, z_cu + d_fringe_z, z_top] if d_fringe_z > 1e-6 else [z_cu, z_top]
+        z_air_up = compute_rf_graded_coords(
+            z_air_anchors,
+            h_max_m=float(spec.air_top_m) / float(max(n_at - 1, 2)),
+            h_edge_m=max(d_fringe_z, 1e-4),
+            grading_ratio=1.8,
+            min_cells_per_span=1,
+            cluster_indices={0},
+        )
     z_parts.append(z_air_up)
     zs = np.unique(np.concatenate(z_parts))
 
@@ -909,7 +937,7 @@ def mesh_rect_patch_antenna(
         ),
     }
     if not is_cavity:
-        bcs[14] = BoundarySpec(kind="abc")
+        bcs[14] = BoundarySpec(kind="febi" if spec.enclosure_kind == "febi" else "abc")
     return mesh, mats, bcs
 
 
@@ -941,6 +969,116 @@ def build_rf_system_from_spec(
         port_freq_range_hz=port_freq_range_hz,
     )
     return sys_em, mesh
+
+
+def mesh_sdf_csg_domain(
+    sdf: Any,
+    bbox_min: tuple[float, float, float] | np.ndarray,
+    bbox_max: tuple[float, float, float] | np.ndarray,
+    *,
+    h_min: float,
+    h_max: float,
+    min_det_ratio: float = 0.25,
+    max_cells_per_axis: int = 24,
+    hilbert_order: bool = True,
+    name: str = "sdf_csg_domain",
+) -> dict[str, Any]:
+    """Generate a curvature-adapted conforming 3D tet mesh from any differentiable `SDFNode`.
+
+    Snaps boundary vertices onto the exact `phi(x) == 0` iso-surface guarded by Rust
+    `ale_cbf_morph_and_check` (`min_det_ratio >= 0.25`), strictly guaranteeing `n_inverted == 0`.
+    """
+    from rfauto_helm.fem.sdf_csg import compute_sdf_adapted_coords, project_points_to_sdf
+
+    bmin_seq = [float(x) for x in np.asarray(bbox_min, dtype=np.float64).ravel()]
+    bmax_seq = [float(x) for x in np.asarray(bbox_max, dtype=np.float64).ravel()]
+    xs, ys, zs = compute_sdf_adapted_coords(
+        sdf,
+        bmin_seq,
+        bmax_seq,
+        h_min=h_min,
+        h_max=h_max,
+        max_cells_per_axis=max_cells_per_axis,
+    )
+    bg_verts, bg_tets = _generate_graded_box_fast(xs, ys, zs, mirror_symmetric=False)
+
+    # Select all tetrahedra whose centroids lie inside `phi < 0`
+    cens = bg_verts[bg_tets].mean(axis=1)
+    phi_c = np.asarray(sdf.eval(cens), dtype=np.float64)
+    kept_mask = phi_c < 0.0
+    if not bool(np.any(kept_mask)):
+        raise ValueError(f"SDF domain {name!r} has zero interior tetrahedra inside bounding box")
+    kept_tets_raw = bg_tets[kept_mask]
+
+    # Compact vertex numbering to kept domain
+    used_v, inv_idx = np.unique(kept_tets_raw.ravel(), return_inverse=True)
+    verts = np.ascontiguousarray(bg_verts[used_v], dtype=np.float64)
+    tets = np.ascontiguousarray(inv_idx.reshape(-1, 4), dtype=np.int64)
+
+    # Extract exterior boundary surface triangles (shared by exactly 1 kept tet)
+    face_map: dict[tuple[int, int, int], list[list[int]]] = defaultdict(list)
+    for e in range(tets.shape[0]):
+        nd = tets[e]
+        for ia, ib, ic in LOCAL_FACES:
+            tri = [int(nd[ia]), int(nd[ib]), int(nd[ic])]
+            sk = sorted(tri)
+            face_map[(sk[0], sk[1], sk[2])].append(tri)
+    b_tris = [fl[0] for fl in face_map.values() if len(fl) == 1]
+    b_tris_arr = np.asarray(b_tris, dtype=np.int64) if b_tris else np.zeros((0, 3), dtype=np.int64)
+    b_verts = np.unique(b_tris_arr.ravel()) if b_tris_arr.size > 0 else np.empty(0, dtype=np.int64)
+
+    # Smooth boundary projection onto phi(x) == 0 guarded by Rust ALE-CBF anti-inversion!
+    n_v = int(verts.shape[0])
+    disp = np.zeros((n_v, 3), dtype=np.float64)
+    if b_verts.size > 0:
+        max_snap = 0.45 * float(h_max)
+        proj = project_points_to_sdf(sdf, verts[b_verts], n_iters=6, max_step=max_snap)
+        disp[b_verts] = proj - verts[b_verts]
+        # 2-pass interior neighbor relaxation so adjacent interior nodes follow smoothly
+        b_mask = np.zeros(n_v, dtype=bool)
+        b_mask[b_verts] = True
+        nbrs: list[set[int]] = [set() for _ in range(n_v)]
+        for row in tets:
+            r0, r1, r2, r3 = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+            for u, v in ((r0, r1), (r0, r2), (r0, r3), (r1, r2), (r1, r3), (r2, r3)):
+                nbrs[u].add(v)
+                nbrs[v].add(u)
+        for _ in range(2):
+            new_d = disp.copy()
+            for vi in range(n_v):
+                if b_mask[vi] or not nbrs[vi]:
+                    continue
+                nb = list(nbrs[vi])
+                new_d[vi] = np.mean(disp[nb], axis=0)
+            disp = new_d
+
+        # Guard displacement with Rust ALE-CBF barrier (`min_det_ratio >= 0.25`): zero inversions!
+        from rfauto_helm.fem.ale_cbf import ale_cbf_morph_vertices
+
+        verts_new, _cbf_scale, _cbf_det = ale_cbf_morph_vertices(
+            verts, tets, disp, min_det_ratio=float(min_det_ratio), max_bisect=16
+        )
+        verts = np.ascontiguousarray(verts_new, dtype=np.float64)
+
+    max_surf_phi = float(np.max(np.abs(sdf.eval(verts[b_verts])))) if b_verts.size > 0 else 0.0
+    mesh: dict[str, Any] = {
+        "vertices": verts,
+        "tets": tets,
+        "tet_tags": np.ones(tets.shape[0], dtype=np.int64),
+        "tris": b_tris_arr,
+        "tri_tags": np.full(b_tris_arr.shape[0], 10, dtype=np.int64),
+        "volume_names": {1: name},
+        "surface_names": {10: f"{name}_boundary"},
+        "sdf_projection_stats": {
+            "max_abs_phi_boundary": max_surf_phi,
+            "n_boundary_verts": int(b_verts.size),
+            "h_min": float(h_min),
+            "h_max": float(h_max),
+        },
+    }
+    if hilbert_order:
+        mesh = apply_hilbert_tet_order(mesh)
+    return mesh
 
 
 def write_tagged_gmsh_msh(mesh: dict[str, Any], out_path: str | Path) -> Path:
@@ -1053,5 +1191,6 @@ __all__ = [
     "mesh_multilayer_microstrip",
     "mesh_rect_patch_antenna",
     "mesh_rect_waveguide_iris",
+    "mesh_sdf_csg_domain",
     "write_tagged_gmsh_msh",
 ]

@@ -108,7 +108,7 @@ class MaterialSpec:
 class BoundarySpec:
     """Boundary condition assigned by physical surface tag."""
 
-    kind: Literal["pec", "pmc", "waveport", "lumped_port", "abc", "sibc"]
+    kind: Literal["pec", "pmc", "waveport", "lumped_port", "abc", "sibc", "febi"]
     port_index: int | None = None
     z_ref_ohm: float | None = None
     sigma_s_per_m: float = 5.8e7
@@ -123,6 +123,10 @@ class BoundarySpec:
     huray_n_spheres: float = 0.0
     huray_tile_area_m2: float = 1.0
     double_sided: bool = False
+    # Optional full-vector RWG FE-BI ACA/H2 parameters (`kind == "febi"`)
+    febi_tol: float = 1e-5
+    febi_eta: float = 0.8
+    febi_leaf_size: int = 24
 
 
 @dataclass(slots=True)
@@ -424,10 +428,15 @@ class General3DPortSystem:
     pml_eim_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
     affine_pod_ports: bool = False
     affine_pod_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
+    febi_coupler: Any | None = None
     _has_abc: bool = field(init=False)
     _has_sibc: bool = field(init=False)
     _has_lumped_ports: bool = field(init=False)
     _sym_inv_cache: list[sparse.csr_matrix] | None = field(default=None, init=False, repr=False)
+
+    @property
+    def has_febi(self) -> bool:
+        return self.febi_coupler is not None
 
     def __post_init__(self) -> None:
         if self.n_field_free_dofs <= 0:
@@ -545,13 +554,148 @@ class General3DPortSystem:
                 comps.append(mat_p)
         return tuple(comps)
 
-    def assemble(self, freq_hz: float) -> sparse.csr_matrix:
+    def assemble_volume_only(self, freq_hz: float) -> sparse.csr_matrix:
+        """Assemble the sparse interior/port/SIBC/ABC components (excluding non-local FE-BI)."""
         comps = self.semi_affine_components
         coeffs = self.coeff_fn(freq_hz)
         acc = coeffs[0] * comps[0]
         for c, mat in zip(coeffs[1:], comps[1:], strict=True):
             acc = acc + c * mat
         return acc.tocsr()
+
+    def assemble(self, freq_hz: float) -> sparse.csr_matrix:
+        acc = self.assemble_volume_only(freq_hz)
+        if self.febi_coupler is not None:
+            acc = (acc + self.febi_coupler.assemble_boundary_csr(freq_hz)).tocsr()
+        return acc
+
+    def solve_febi_at_freq(
+        self,
+        freq_hz: float,
+        *,
+        tol: float = 1e-10,
+        maxiter: int = 80,
+    ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+        """Solve coupled 3D FE-BI system at `freq_hz` via sparse-ABC-preconditioned GMRES.
+
+        Avoids assembling a dense boundary block into the 3D volume LU by preconditioning
+        ``A_vol + Y_FEBI`` with the sparse local ABC matrix ``A_vol + j k0 M_ABC`` factored
+        by pure-Rust `FaerSparseBackend` (or `MklPardisoBackend`), while applying exact
+        full-vector RWG FE-BI action via Rust `rayon` ACA/H2 matvecs.
+        Returns ``(X_free, S_phys, info)``.
+        """
+        from scipy.sparse.linalg import LinearOperator, gmres
+
+        from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+        from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
+
+        def _make_sparse_bk() -> Any:
+            if MKLPardisoBackend.is_available():
+                return MKLPardisoBackend()
+            return FaerSparseBackend()
+
+        f = float(freq_hz)
+        A_vol = self.assemble_volume_only(f)
+        if self.febi_coupler is None:
+            bk_plain = _make_sparse_bk()
+            bk_plain.factorize(A_vol, is_complex_symmetric=True, precision="complex128")
+            X_sol = np.asfortranarray(
+                bk_plain.solve(np.asfortranarray(self.B)), dtype=np.complex128
+            )
+            if hasattr(bk_plain, "close"):
+                bk_plain.close()
+            s_raw = self.B.T @ X_sol
+            return X_sol, self.s_postprocess(f, s_raw), {"gmres_iters": [0], "febi": False}
+
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
+        A_prec = (A_vol + (1j * k0) * self.febi_coupler.M_abc_equiv).tocsr()
+        bk = _make_sparse_bk()
+        bk.factorize(A_prec, is_complex_symmetric=True, precision="complex128")
+
+        n = self.n_free_dofs
+        coupler = self.febi_coupler
+
+        def _matvec(v: np.ndarray) -> np.ndarray:
+            return np.asarray(A_vol @ v, dtype=np.complex128) + coupler.apply_boundary_matvec(f, v)
+
+        def _precond(v: np.ndarray) -> np.ndarray:
+            return np.asarray(bk.solve(np.asarray(v, dtype=np.complex128)), dtype=np.complex128)
+
+        A_op = LinearOperator((n, n), matvec=_matvec, dtype=np.complex128)
+        M_op = LinearOperator((n, n), matvec=_precond, dtype=np.complex128)
+
+        X_sol = np.empty((n, self.n_ports), dtype=np.complex128, order="F")
+        iters_per_port: list[int] = []
+        rel_res_max = 0.0
+        for p in range(self.n_ports):
+            rhs = np.asarray(self.B[:, p], dtype=np.complex128)
+            x0 = _precond(rhs)
+            it_cnt = [0]
+
+            def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
+                _c[0] += 1
+
+            sol_p, _ = gmres(
+                A_op,
+                rhs,
+                x0=x0,
+                M=M_op,
+                rtol=float(tol),
+                atol=0.0,
+                restart=min(100, max(20, n)),
+                maxiter=int(maxiter),
+                callback=_cb,
+                callback_type="pr_norm",
+            )
+            X_sol[:, p] = sol_p
+            iters_per_port.append(it_cnt[0])
+            res_p = float(
+                np.linalg.norm(rhs - _matvec(sol_p)) / max(float(np.linalg.norm(rhs)), 1e-30)
+            )
+            rel_res_max = max(rel_res_max, res_p)
+        bk.close()
+
+        # Strictly non-conjugate bilinear port reaction B^T @ X (Iron Rule 1!)
+        s_raw = self.B.T @ X_sol
+        s_phys = self.s_postprocess(f, s_raw)
+        return (
+            X_sol,
+            s_phys,
+            {
+                "febi": True,
+                "gmres_iters": iters_per_port,
+                "max_rel_res": rel_res_max,
+                "aca_stats": dict(coupler.last_aca_stats),
+            },
+        )
+
+    def sweep_febi(
+        self,
+        freqs_hz: np.ndarray,
+        *,
+        tol: float = 1e-10,
+        maxiter: int = 80,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Run wideband full-vector FE-BI frequency sweep via sparse-ABC-preconditioned GMRES."""
+        freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
+        s_all = np.empty((freqs.size, self.n_ports, self.n_ports), dtype=np.complex128)
+        total_iters = 0
+        max_res = 0.0
+        last_aca: dict[str, Any] = {}
+        for fi, fh in enumerate(freqs):
+            _, s_f, info_f = self.solve_febi_at_freq(float(fh), tol=tol, maxiter=maxiter)
+            s_all[fi] = s_f
+            total_iters += int(sum(info_f.get("gmres_iters", [])))
+            max_res = max(max_res, float(info_f.get("max_rel_res", 0.0)))
+            if info_f.get("aca_stats"):
+                last_aca = dict(info_f["aca_stats"])
+        return s_all, {
+            "n_freqs": int(freqs.size),
+            "total_gmres_iters": total_iters,
+            "mean_gmres_iters": total_iters / max(int(freqs.size) * max(self.n_ports, 1), 1),
+            "max_rel_res": max_res,
+            "aca_stats": last_aca,
+        }
 
     def s_error_scale(self, freq_hz: float) -> float:
         betas = self._port_betas_at(freq_hz)
@@ -1158,7 +1302,7 @@ def build_general_3d_fem_from_tagged_mesh(
     # Also include edges/vertices of SIBC boundaries in 2D port conductor masks (B2 fix!)
     port_cond_edge_set = set(pec_edge_set)
     port_cond_vert_mask = pec_vert_mask.copy()
-    has_abc_bc = any(bs.kind == "abc" for bs in boundaries_by_tag.values())
+    has_abc_bc = any(bs.kind in ("abc", "febi") for bs in boundaries_by_tag.values())
     for tag, bspec in boundaries_by_tag.items():
         if bspec.kind != "sibc":
             continue
@@ -1169,9 +1313,12 @@ def build_general_3d_fem_from_tagged_mesh(
             for a, b in ((v0, v1), (v1, v2), (v2, v0)):
                 port_cond_edge_set.add((a, b) if a < b else (b, a))
 
-    # Assemble ports, ABC, and multi-metal SIBC
+    # Assemble ports, ABC, FE-BI, and multi-metal SIBC
     M_ports = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
     M_abc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
+    M_febi_surf = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
+    febi_tris_parts: list[np.ndarray] = []
+    febi_params: tuple[float, float, int] = (1e-5, 0.8, 24)
     M_sibc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
     sibc_groups_raw: dict[tuple[object, ...], tuple[CausalHurayConductor, sparse.csr_matrix]] = {}
     sibc_sigma = 5.8e7
@@ -1323,6 +1470,22 @@ def build_general_3d_fem_from_tagged_mesh(
                     tri_weights=abc_w,
                 )
             M_abc = (M_abc + Ma).tocsr()
+        elif bspec.kind == "febi":
+            febi_tris_parts.append(t_sel)
+            febi_params = (
+                float(bspec.febi_tol),
+                float(bspec.febi_eta),
+                int(bspec.febi_leaf_size),
+            )
+            if curved_geometry and verts10 is not None and tets10 is not None:
+                Mf, _, _ = assemble_curved_surface_mass_p2(
+                    verts10, tets10, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
+                )
+            else:
+                Mf, _ = _assemble_surface_mass_on_tris(
+                    verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
+                )
+            M_febi_surf = (M_febi_surf + Mf).tocsr()
         elif bspec.kind == "sibc":
             cond = CausalHurayConductor(
                 sigma_s_per_m=float(bspec.sigma_s_per_m),
@@ -1405,6 +1568,7 @@ def build_general_3d_fem_from_tagged_mesh(
     M_f = _slice_csr_fast(M, free_dofs)
     Mp_f = _slice_csr_fast(M_ports, free_dofs)
     Ma_f = _slice_csr_fast(M_abc, free_dofs) if M_abc.nnz > 0 else None
+    Mfb_f = _slice_csr_fast(M_febi_surf, free_dofs) if M_febi_surf.nnz > 0 else None
     Ms_f = _slice_csr_fast(M_sibc, free_dofs) if M_sibc.nnz > 0 else None
     sibc_groups_f = [
         (cond, _slice_csr_fast(mat_s, free_dofs))
@@ -1472,6 +1636,8 @@ def build_general_3d_fem_from_tagged_mesh(
         Mp_f = _pad_csr_bottom_right(Mp_f, n_aux)
         if Ma_f is not None:
             Ma_f = _pad_csr_bottom_right(Ma_f, n_aux)
+        if Mfb_f is not None:
+            Mfb_f = _pad_csr_bottom_right(Mfb_f, n_aux)
         if Ms_f is not None:
             Ms_f = _pad_csr_bottom_right(Ms_f, n_aux)
         sibc_groups_f = [(c, _pad_csr_bottom_right(m, n_aux)) for c, m in sibc_groups_f]
@@ -1567,6 +1733,35 @@ def build_general_3d_fem_from_tagged_mesh(
     else:
         B_aug = B_field
 
+    # Build full-vector tangential RWG FE-BI coupler when `kind == "febi"` surfaces exist
+    febi_coupler: Any | None = None
+    if febi_tris_parts and Mfb_f is not None and Mfb_f.nnz > 0:
+        from rfauto_helm.radiation.febi_aca import FEBIBoundaryCoupler, extract_rwg_topology
+
+        febi_tris_all = np.ascontiguousarray(np.vstack(febi_tris_parts), dtype=np.int64)
+        rwg_topo = extract_rwg_topology(verts, febi_tris_all, interior_only=True)
+        free_lookup = {int(gd): idx for idx, gd in enumerate(free_dofs.tolist())}
+        act_rwg: list[int] = []
+        b_p1_free: list[int] = []
+        for m_e in range(rwg_topo.n_edges):
+            ekey = (int(rwg_topo.edges[m_e, 0]), int(rwg_topo.edges[m_e, 1]))
+            eid = edge_lookup.get(ekey)
+            if eid is not None and eid in free_lookup:
+                act_rwg.append(m_e)
+                b_p1_free.append(free_lookup[eid])
+        if act_rwg:
+            febi_coupler = FEBIBoundaryCoupler(
+                rwg_topo,
+                np.asarray(act_rwg, dtype=np.int64),
+                np.asarray(b_p1_free, dtype=np.int64),
+                Mfb_f,
+                n_aug,
+                tol=febi_params[0],
+                eta=febi_params[1],
+                leaf_size=febi_params[2],
+                enable_h2=True,
+            )
+
     return General3DPortSystem(
         name=name,
         order=2,
@@ -1604,6 +1799,7 @@ def build_general_3d_fem_from_tagged_mesh(
         pml_eim_components=tuple(pml_eim_f),
         affine_pod_ports=use_affine_pod,
         affine_pod_components=tuple(affine_pod_comps),
+        febi_coupler=febi_coupler,
     )
 
 

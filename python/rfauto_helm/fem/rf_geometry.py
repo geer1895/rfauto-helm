@@ -240,7 +240,7 @@ class RectPatchAntennaSpec:
     z_ref_ohm: float = 50.0
     copper_thickness_m: float = 0.0
     sibc_sigma: float | None = None
-    enclosure_kind: Literal["abc", "upml", "cavity"] = "abc"
+    enclosure_kind: Literal["abc", "upml", "cavity", "febi"] = "abc"
     n_patch_x: int = 4
     n_patch_y: int = 4
     n_sub_z: int = 1
