@@ -461,3 +461,102 @@ def test_v120_gdsii_kicad_diagonal_import_and_rfpack_v2_optional_keys(tmp_path: 
         assert key in loaded["files"], f"Failed to load v2 rfpack payload {key}"
     assert loaded["files"]["farfield"]["max_directivity_dbi"] == 6.4
     assert loaded["files"]["causal_receipt"]["fdr_passed"] is True
+
+
+def test_v120_plugin_solve_archetype_and_neutral_si_layout_dict() -> None:
+    """`rfauto_helm_solver.solve` accepts neutral `archetype` and SI layout dicts."""
+    from rfauto_helm.plugin import rfauto_helm_solver
+
+    caps = rfauto_helm_solver.capabilities()
+    assert caps["supports_ir_v2"] is True
+    assert caps["supports_layout_ir"] is True
+
+    # 1. Neutral archetype='coax_ogrid' with um metadata + dielectric layer
+    rec_cx = rfauto_helm_solver.solve(
+        {
+            "archetype": "coax_ogrid",
+            "freqs_hz": np.linspace(5.0e9, 12.0e9, 5, dtype=np.float64),
+            "layers": [{"name": "ptfe", "kind": "dielectric", "er": 2.1, "tan_d": 0.0002}],
+            "metadata": {"r_inner_um": 500.0, "r_outer_um": 1675.0, "length_um": 8000.0},
+            "ir_hash": "neutral-coax-001",
+        }
+    )
+    S_cx = rec_cx.s_params.s_matrix
+    assert S_cx.shape == (5, 2, 2)
+    assert float(np.max(np.linalg.svd(S_cx, compute_uv=False))) <= 1.0 + 1e-5
+    assert float(np.min(np.abs(S_cx[:, 1, 0]))) > 0.98
+    assert rec_cx.artifacts["mesh_quality"]["passed"] is True
+    assert rec_cx.artifacts["geometry_spec"]["archetype"] == "coax_ogrid"
+
+    # 2. Neutral SI layout dict (x_min_m/z_min_m offset, z_bottom_m/thickness_m layers,
+    #    GroundPlane exclusion, 45-deg TracePoly, and 16-sided cylindrical ViaCyl)
+    rec_ly = rfauto_helm_solver.solve(
+        {
+            "name": "neutral_ir_v2_diag_via",
+            "freqs_hz": np.linspace(3.0e9, 7.0e9, 3, dtype=np.float64),
+            "x_min_m": -0.0045,
+            "x_span_m": 0.0090,
+            "z_min_m": -0.0050,
+            "z_span_m": 0.0100,
+            "layers": [
+                {
+                    "name": "ro4350b",
+                    "kind": "dielectric",
+                    "z_bottom_m": 0.0,
+                    "thickness_m": 0.000508,
+                    "er": 3.48,
+                    "tan_d": 0.0037,
+                }
+            ],
+            "traces": [
+                # Full-span GroundPlane box must be auto-excluded (already outer PEC)
+                {
+                    "name": "GroundPlane",
+                    "role": "ground",
+                    "x_min_m": -0.0045,
+                    "x_max_m": 0.0045,
+                    "z_min_m": -0.0050,
+                    "z_max_m": 0.0050,
+                    "y_m": 0.0,
+                }
+            ],
+            "trace_polys": [
+                {
+                    "name": "diag_sig",
+                    "y_m": 0.000508,
+                    "vertices_xz_m": [
+                        (-0.00255, -0.0050),
+                        (-0.00145, -0.0050),
+                        (-0.00145, -0.0028),
+                        (0.00255, 0.0012),
+                        (0.00255, 0.0050),
+                        (0.00145, 0.0050),
+                        (0.00145, 0.0018),
+                        (-0.00255, -0.0022),
+                    ],
+                }
+            ],
+            "vias": [
+                {
+                    "name": "shunt_v",
+                    "x_m": 0.0,
+                    "z_m": -0.0005,
+                    "y_bottom_m": 0.0,
+                    "y_top_m": 0.000508,
+                    "radius_m": 0.00028,
+                    "n_sides": 16,
+                }
+            ],
+            "copper_thickness_um": 17.0,
+            "ir_hash": "neutral-layout-002",
+        }
+    )
+    S_ly = rec_ly.s_params.s_matrix
+    assert S_ly.shape == (3, 2, 2)
+    assert float(np.max(np.linalg.svd(S_ly, compute_uv=False))) <= 1.0 + 1e-5
+    assert float(np.mean(np.abs(S_ly[:, 0, 0]))) > 0.50
+    assert rec_ly.artifacts["mesh_quality"]["passed"] is True
+    assert rec_ly.artifacts["mesh_quality"]["n_inverted"] == 0
+    assert rec_ly.artifacts["geometry_spec"]["archetype"] == "layout_ir"
+    assert rec_ly.artifacts["geometry_spec"]["mesher_backend"] == "spade_cdt_dompierre"
+

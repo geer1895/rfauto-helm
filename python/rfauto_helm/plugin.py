@@ -94,6 +94,8 @@ class RfAutoHelmSolverPlugin:
             "supports_deembed": True,
             "supports_corners": True,
             "supports_mcp": True,
+            "supports_ir_v2": True,
+            "supports_layout_ir": True,
             "zero_silent_passivity_enforcement": True,
             "adjoint_supported_cases": [
                 "wr90_3d_fem",
@@ -510,7 +512,583 @@ class RfAutoHelmSolverPlugin:
                 )
             return receipt
 
-        raise ValueError("spec must contain 's_matrix', 'case', or ('assemble_fn', 'rhs')")
+        arch_raw = spec.get("archetype")
+        arch_supported = {
+            "coax_ogrid",
+            "rect_waveguide_iris",
+            "multilayer_microstrip",
+            "patch_antenna",
+            "rect_patch_antenna",
+        }
+        has_layout_ir = "layout_ir" in spec or (
+            "layers" in spec and ("traces" in spec or "trace_polys" in spec)
+        )
+        if (isinstance(arch_raw, str) and arch_raw in arch_supported) or has_layout_ir:
+            return self._solve_archetype_or_layout_ir(
+                spec,
+                eff_compute_adjoint=eff_compute_adjoint,
+                progress_cb=progress_cb,
+                cancel_token=cancel_token,
+                ir_hash=str(spec.get("ir_hash", kwargs.get("ir_hash", ""))),
+            )
+
+        raise ValueError(
+            "spec must contain 's_matrix', 'case', ('assemble_fn', 'rhs'), "
+            "'archetype', or 'layout_ir'"
+        )
+
+    def _solve_archetype_or_layout_ir(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        eff_compute_adjoint: bool,
+        progress_cb: Callable[[Mapping[str, Any]], Any] | None,
+        cancel_token: Any | None,
+        ir_hash: str,
+    ) -> SolveReceipt:
+        """Solve a neutral SI RF archetype dict or `LayoutDesignIR` / neutral layout dict."""
+        from rfauto_helm.config import SolverConfig
+        from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
+        from rfauto_helm.io.layout_ir import build_layout_3d_system
+        from rfauto_helm.solver.sweep_engine import run_frequency_sweep
+
+        freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
+        if freqs_hz.ndim != 1 or freqs_hz.size == 0:
+            raise ValueError("freqs_hz must be a non-empty 1D array")
+        f_lo = float(np.min(freqs_hz))
+        f_hi = float(np.max(freqs_hz))
+        mode_freq = float(spec.get("mode_freq_hz", 0.5 * (f_lo + f_hi)))
+        port_range = (f_lo, f_hi) if f_hi > f_lo else None
+
+        arch_raw = spec.get("archetype")
+        arch_supported = {
+            "coax_ogrid",
+            "rect_waveguide_iris",
+            "multilayer_microstrip",
+            "patch_antenna",
+            "rect_patch_antenna",
+        }
+        if isinstance(arch_raw, str) and arch_raw in arch_supported:
+            geom_obj, max_er, label = _build_archetype_spec_from_mapping(arch_raw, spec, mode_freq)
+            sys_em, mesh = build_rf_system_from_spec(
+                geom_obj,
+                mode_freq_hz=mode_freq,
+                port_freq_range_hz=port_range,
+            )
+        else:
+            ir, max_er, cu_um = _build_layout_ir_from_mapping(spec)
+            label = f"layout_ir:{ir.name}"
+            sys_em, mesh = build_layout_3d_system(
+                ir,
+                copper_thickness_um=cu_um,
+                nx=int(spec.get("nx", 3)),
+                nz=int(spec.get("nz", 4)),
+                ny_per_layer=int(spec.get("ny_per_layer", 1)),
+                mode_freq_hz=mode_freq,
+                port_freq_range_hz=port_range,
+                sibc_sigma=spec.get("sibc_sigma"),
+            )
+
+        qa = audit_tet_mesh_quality(mesh, f_max_hz=f_hi, max_eps_r=max_er)
+        geom_spec = dict(mesh.get("geometry_spec", {}))
+
+        cfg = spec.get("config") or SolverConfig()
+        tau_abs_per_freq: np.ndarray | None = None
+        loaded_mask: dict[str, Any] | None = None
+        hints_meta: dict[str, Any] | None = None
+        seed_anchor_indices: list[int] | None = None
+        if spec.get("contract_mask") is not None:
+            from rfauto_helm.solver.contract_mask import compute_band_tau_abs, load_contract_mask
+
+            loaded_mask = load_contract_mask(spec["contract_mask"])
+            tau_abs_per_freq = compute_band_tau_abs(
+                freqs_hz, loaded_mask, default_tau_abs=cfg.gate.tau_abs
+            )
+        if spec.get("solver_hints") is not None:
+            from rfauto_helm.solver.contract_mask import apply_solver_hints
+
+            seed_anchor_indices, cfg, hints_meta = apply_solver_hints(
+                spec["solver_hints"], freqs_hz, cfg
+            )
+
+        receipt, _ = run_frequency_sweep(
+            freqs_hz,
+            sys_em.assemble,
+            sys_em.B,
+            excited_ports=spec.get("excited_ports"),
+            config=cfg,
+            semi_affine_components=sys_em.semi_affine_components,
+            coeff_fn=sys_em.coeff_fn,
+            tau_abs_per_freq=tau_abs_per_freq,
+            s_postprocess_fn=sys_em.s_postprocess,
+            s_error_scale_fn=sys_em.s_error_scale,
+            source=str(spec.get("source", f"{self.name}:{self.version}:{label}")),
+            ir_hash=ir_hash,
+            progress_cb=progress_cb,
+            cancel_token=cancel_token,
+            seed_anchor_indices=seed_anchor_indices,
+        )
+
+        new_artifacts = dict(receipt.artifacts)
+        new_conv = dict(receipt.convergence)
+        new_warnings = list(receipt.warnings)
+        new_artifacts["mesh_quality"] = qa
+        new_artifacts["geometry_spec"] = geom_spec
+        new_conv["mesh_quality"] = qa
+        if loaded_mask is not None:
+            from rfauto_helm.solver.contract_mask import evaluate_fsi_early_kill
+
+            new_conv["contract_mask_applied"] = True
+            new_conv["fsi_early_kill"] = evaluate_fsi_early_kill(
+                freqs_hz, receipt.s_params.s_matrix, loaded_mask
+            )
+        if hints_meta is not None:
+            new_conv["solver_hints_applied"] = hints_meta
+        if eff_compute_adjoint:
+            new_conv["adjoint"] = {
+                "mode": "use_harmonic_ale_session",
+                "supported": False,
+                "case": label,
+            }
+            new_warnings.append(
+                f"Direct compute_adjoint on plugin {label!r} requires HarmonicALEMorpher; "
+                "refusing to substitute dS/df frequency derivative."
+            )
+
+        return SolveReceipt(
+            engine_identity=receipt.engine_identity,
+            ir_hash=receipt.ir_hash,
+            s_params=receipt.s_params,
+            measured_mask=receipt.measured_mask,
+            convergence=new_conv,
+            artifacts=new_artifacts,
+            warnings=new_warnings,
+        )
+
+
+def _extract_dielectric_er_tand(
+    spec: Mapping[str, Any], *, default_er: float = 1.0
+) -> tuple[float, float]:
+    """Extract primary dielectric `(eps_r, tan_delta)` from neutral SI `layers` or top-level."""
+    layers = spec.get("layers")
+    if isinstance(layers, list):
+        for ly in layers:
+            if not isinstance(ly, Mapping):
+                continue
+            kind = str(ly.get("kind", ly.get("role", ly.get("type", "")))).lower()
+            name = str(ly.get("name", "")).lower()
+            if kind in {"conductor", "metal", "pec", "copper"}:
+                continue
+            if (
+                any(tok in name for tok in ("metal", "copper", "cu_", "_cu", "gnd", "ground"))
+                and "er" not in ly
+                and "eps_r" not in ly
+            ):
+                continue
+            er_raw = ly.get("eps_r", ly.get("er"))
+            if er_raw is not None and float(er_raw) > 1.05:
+                td_raw = ly.get("tan_delta", ly.get("tan_d", 0.0))
+                return float(er_raw), float(td_raw)
+    er = float(spec.get("eps_r", spec.get("er", default_er)))
+    td = float(spec.get("tan_delta", spec.get("tan_d", 0.0)))
+    return er, td
+
+
+def _get_si_m(
+    spec: Mapping[str, Any],
+    meta: Mapping[str, Any],
+    direct_keys: tuple[str, ...],
+    um_keys: tuple[str, ...],
+    default: float,
+) -> float:
+    for k in direct_keys:
+        if k in spec and spec[k] is not None:
+            return float(spec[k])
+        if k in meta and meta[k] is not None:
+            return float(meta[k])
+    for k in um_keys:
+        if k in spec and spec[k] is not None:
+            return float(spec[k]) * 1e-6
+        if k in meta and meta[k] is not None:
+            return float(meta[k]) * 1e-6
+    return float(default)
+
+
+def _build_archetype_spec_from_mapping(
+    arch: str, spec: Mapping[str, Any], mode_freq_hz: float
+) -> tuple[Any, float, str]:
+    """Build a canonical `rf_geometry` spec from a neutral SI mapping."""
+    from rfauto_helm.fem.mesh_gold_ref import design_rect_patch_cavity
+    from rfauto_helm.fem.rf_geometry import (
+        CoaxOGridSpec,
+        MultilayerMicrostripSpec,
+        RectPatchAntennaSpec,
+        RectWaveguideIrisSpec,
+    )
+
+    meta_raw = spec.get("metadata")
+    meta: Mapping[str, Any] = meta_raw if isinstance(meta_raw, Mapping) else {}
+
+    if arch == "coax_ogrid":
+        er, td = _extract_dielectric_er_tand(spec, default_er=2.1)
+        r_in = _get_si_m(spec, meta, ("r_inner_m",), ("r_inner_um",), 0.0005)
+        r_out = _get_si_m(spec, meta, ("r_outer_m",), ("r_outer_um",), 0.001675)
+        length = _get_si_m(spec, meta, ("length_m", "z_span_m"), ("length_um",), 0.010)
+        sp_cx = CoaxOGridSpec(
+            r_inner_m=r_in,
+            r_outer_m=max(r_out, r_in * 1.1),
+            length_m=max(length, 1e-4),
+            eps_r=er,
+            tan_delta=td,
+            n_radial=int(spec.get("n_radial", 3)),
+            n_theta_per_quad=int(spec.get("n_theta_per_quad", 4)),
+            n_z=int(spec.get("n_z", 4)),
+            name=str(spec.get("name", "coax_ogrid")),
+        )
+        return sp_cx, er, "coax_ogrid"
+
+    if arch == "rect_waveguide_iris":
+        er, td = _extract_dielectric_er_tand(spec, default_er=1.0)
+        a_m = _get_si_m(spec, meta, ("a_m", "x_span_m"), ("a_um",), 0.02286)
+        b_m = _get_si_m(spec, meta, ("b_m", "y_span_m"), ("b_um",), 0.01016)
+        length = _get_si_m(spec, meta, ("length_m", "z_span_m"), ("length_um",), 0.030)
+        iris_pos_raw = spec.get("iris_positions_z_m", ())
+        iris_pos = (
+            tuple(float(z) for z in iris_pos_raw)
+            if isinstance(iris_pos_raw, (list, tuple))
+            else ()
+        )
+        sp_wg = RectWaveguideIrisSpec(
+            a_m=a_m,
+            b_m=b_m,
+            length_m=length,
+            eps_r=er,
+            tan_delta=td,
+            iris_positions_z_m=iris_pos,
+            iris_gap_m=float(spec.get("iris_gap_m", spec.get("iris_aperture_m", 0.5 * a_m))),
+            nx=int(spec.get("nx", 4)),
+            ny=int(spec.get("ny", 2)),
+            nz=int(spec.get("nz", 6)),
+            name=str(spec.get("name", "rect_waveguide_iris")),
+        )
+        return sp_wg, er, "rect_waveguide_iris"
+
+    if arch == "multilayer_microstrip":
+        er, td = _extract_dielectric_er_tand(spec, default_er=3.66)
+        w_tr = _get_si_m(spec, meta, ("w_trace_m", "w_m"), ("w_trace_um", "w_um"), 0.001113)
+        sub_h = _get_si_m(spec, meta, ("sub_h_m", "h_m"), ("sub_h_um", "h_um"), 0.000508)
+        length = _get_si_m(spec, meta, ("length_m", "z_span_m"), ("length_um",), 0.012)
+        t_cu = _get_si_m(spec, meta, ("copper_thickness_m",), ("copper_thickness_um",), 17.0e-6)
+        sp_ms = MultilayerMicrostripSpec(
+            w_trace_m=w_tr,
+            sub_h_m=sub_h,
+            length_m=length,
+            copper_thickness_m=t_cu,
+            eps_r_sub=er,
+            tan_delta_sub=td,
+            nx_side=int(spec.get("nx_side", 2)),
+            nx_trace=int(spec.get("nx_trace", 3)),
+            ny_sub=int(spec.get("ny_sub", 1)),
+            ny_air_top=int(spec.get("ny_air_top", 2)),
+            nz=int(spec.get("nz", 5)),
+            name=str(spec.get("name", "multilayer_microstrip")),
+        )
+        return sp_ms, er, "multilayer_microstrip"
+
+    # patch_antenna / rect_patch_antenna
+    er, td = _extract_dielectric_er_tand(spec, default_er=3.48)
+    sub_h = _get_si_m(spec, meta, ("sub_h_m", "h_m"), ("sub_h_um", "h_um"), 0.000762)
+    des = design_rect_patch_cavity(
+        max(mode_freq_hz, 1.0e8), eps_r=er, sub_height_m=sub_h, z_target_ohm=50.0
+    )
+    p_len = _get_si_m(
+        spec, meta, ("patch_length_m", "L_m"), ("patch_length_um", "L_um"), des.patch_length_m
+    )
+    p_wid = _get_si_m(
+        spec, meta, ("patch_width_m", "W_m"), ("patch_width_um", "W_um"), des.patch_width_m
+    )
+    feed_inset = _get_si_m(
+        spec,
+        meta,
+        ("feed_inset_from_edge_m",),
+        ("feed_inset_from_edge_um",),
+        0.28 * p_len,
+    )
+    sp_pa = RectPatchAntennaSpec(
+        patch_length_m=p_len,
+        patch_width_m=p_wid,
+        sub_h_m=sub_h,
+        eps_r=er,
+        tan_delta=td,
+        sub_margin_m=float(spec.get("sub_margin_m", 0.004)),
+        air_margin_xy_m=float(spec.get("air_margin_xy_m", 0.007)),
+        air_top_m=float(spec.get("air_top_m", 0.0085)),
+        air_bot_m=float(spec.get("air_bot_m", 0.0035)),
+        feed_inset_from_edge_m=feed_inset,
+        feed_width_m=float(spec.get("feed_width_m", 0.0008)),
+        n_patch_x=int(spec.get("n_patch_x", 4)),
+        n_patch_y=int(spec.get("n_patch_y", 4)),
+        n_sub_z=int(spec.get("n_sub_z", 1)),
+        n_air_xy=int(spec.get("n_air_xy", 2)),
+        n_air_top=int(spec.get("n_air_top", 2)),
+        n_air_bot=int(spec.get("n_air_bot", 1)),
+        name=str(spec.get("name", "patch_antenna")),
+    )
+    return sp_pa, er, "patch_antenna"
+
+
+def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, float]:
+    """Accept `LayoutDesignIR` or translate a neutral SI layout dict into `LayoutDesignIR`."""
+    from rfauto_helm.io.layout_ir import (
+        CircularAntipad,
+        LayoutDesignIR,
+        StackupLayer,
+        TracePoly,
+        TraceRect,
+        ViaCyl,
+    )
+
+    cu_um = float(spec.get("copper_thickness_um", float(spec.get("copper_thickness_m", 0.0)) * 1e6))
+    raw_ir = spec.get("layout_ir")
+    if isinstance(raw_ir, LayoutDesignIR):
+        max_er = max((float(ly.eps_r) for ly in raw_ir.layers), default=1.0)
+        return raw_ir, max_er, cu_um
+
+    raw: Mapping[str, Any] = raw_ir if isinstance(raw_ir, Mapping) else spec
+    name = str(raw.get("name", spec.get("name", "neutral_layout_ir")))
+
+    # 1. Translate dielectric/air stackup layers (y_bot_m/y_top_m or z_bottom_m/thickness_m)
+    stack_layers: list[StackupLayer] = []
+    used_tags: set[int] = set()
+    next_diel_tag = 2
+    for idx, ly in enumerate(raw.get("layers", []), start=1):
+        if not isinstance(ly, Mapping):
+            continue
+        kind = str(ly.get("kind", ly.get("role", ly.get("type", "")))).lower()
+        lname = str(ly.get("name", f"layer_{idx}"))
+        if kind in {"conductor", "metal", "pec", "copper"}:
+            continue
+        if any(tok in lname.lower() for tok in ("ground", "gnd", "copper", "metal")) and (
+            "er" not in ly and "eps_r" not in ly
+        ):
+            continue
+        if "y_bot_m" in ly and "y_top_m" in ly:
+            yb = float(ly["y_bot_m"])
+            yt = float(ly["y_top_m"])
+        else:
+            yb = float(ly.get("y_bottom_m", ly.get("z_bottom_m", 0.0)))
+            if "y_top_m" in ly:
+                yt = float(ly["y_top_m"])
+            elif "z_top_m" in ly:
+                yt = float(ly["z_top_m"])
+            else:
+                yt = yb + float(ly.get("thickness_m", 0.0))
+        if yt <= yb + 1e-12:
+            continue
+        er = float(ly.get("eps_r", ly.get("er", 1.0)))
+        td = float(ly.get("tan_delta", ly.get("tan_d", 0.0)))
+        raw_tag = ly.get("tag")
+        if raw_tag is not None and int(raw_tag) not in used_tags:
+            tag = int(raw_tag)
+        elif er <= 1.05 and 1 not in used_tags:
+            tag = 1
+        else:
+            while next_diel_tag in used_tags:
+                next_diel_tag += 1
+            tag = next_diel_tag
+            next_diel_tag += 1
+        used_tags.add(tag)
+        stack_layers.append(
+            StackupLayer(name=lname, y_bot_m=yb, y_top_m=yt, eps_r=er, tan_delta=td, tag=tag)
+        )
+
+    if not stack_layers:
+        stack_layers = [
+            StackupLayer("substrate", 0.0, 0.000508, eps_r=3.48, tan_delta=0.0037, tag=2),
+            StackupLayer("air", 0.000508, 0.003508, eps_r=1.0, tan_delta=0.0, tag=1),
+        ]
+    else:
+        stack_layers.sort(key=lambda s: s.y_bot_m)
+        # Ensure an air layer sits above the top dielectric substrate if none was provided
+        if stack_layers[-1].eps_r > 1.05:
+            y_top_sub = stack_layers[-1].y_top_m
+            sub_h_tot = max(y_top_sub - stack_layers[0].y_bot_m, 1e-4)
+            air_h = max(5.0 * sub_h_tot, 0.003)
+            air_tag = 1 if 1 not in used_tags else (max(used_tags) + 1)
+            stack_layers.append(
+                StackupLayer(
+                    name="air",
+                    y_bot_m=y_top_sub,
+                    y_top_m=y_top_sub + air_h,
+                    eps_r=1.0,
+                    tan_delta=0.0,
+                    tag=air_tag,
+                )
+            )
+
+    y_lo = stack_layers[0].y_bot_m
+    y_hi = stack_layers[-1].y_top_m
+    default_sig_y = stack_layers[0].y_top_m
+
+    # 2. Collect raw coordinates to compute shift to [0, x_span_m] x [0, z_span_m]
+    xs_all: list[float] = []
+    zs_all: list[float] = []
+    for tr in raw.get("traces", []):
+        if isinstance(tr, Mapping) and "x_min_m" in tr and "x_max_m" in tr:
+            xs_all.extend([float(tr["x_min_m"]), float(tr["x_max_m"])])
+            zs_all.extend([float(tr["z_min_m"]), float(tr["z_max_m"])])
+    for tp in raw.get("trace_polys", []):
+        if isinstance(tp, Mapping):
+            verts = tp.get("vertices_xz_m", tp.get("vertices_m", tp.get("points_xz_m", [])))
+            for pt in verts:
+                xs_all.append(float(pt[0]))
+                zs_all.append(float(pt[1]))
+    for vv in raw.get("vias", []):
+        if isinstance(vv, Mapping):
+            rad = float(vv.get("radius_m", 0.0))
+            xs_all.extend([float(vv["x_m"]) - rad, float(vv["x_m"]) + rad])
+            zs_all.extend([float(vv["z_m"]) - rad, float(vv["z_m"]) + rad])
+
+    if "x_min_m" in raw:
+        x_off = float(raw["x_min_m"])
+    elif xs_all and min(xs_all) < -1e-12:
+        x_off = min(xs_all)
+    else:
+        x_off = 0.0
+
+    if "z_min_m" in raw:
+        z_off = float(raw["z_min_m"])
+    elif zs_all and min(zs_all) < -1e-12:
+        z_off = min(zs_all)
+    else:
+        z_off = 0.0
+
+    if "x_span_m" in raw and float(raw["x_span_m"]) > 0.0:
+        x_span = float(raw["x_span_m"])
+    elif "x_max_m" in raw:
+        x_span = max(float(raw["x_max_m"]) - x_off, 1e-6)
+    elif xs_all:
+        x_span = max(max(xs_all) - x_off, 1e-6)
+    else:
+        x_span = 0.010
+
+    if "z_span_m" in raw and float(raw["z_span_m"]) > 0.0:
+        z_span = float(raw["z_span_m"])
+    elif "z_max_m" in raw:
+        z_span = max(float(raw["z_max_m"]) - z_off, 1e-6)
+    elif zs_all:
+        z_span = max(max(zs_all) - z_off, 1e-6)
+    else:
+        z_span = 0.010
+
+    def _is_excluded_box(
+        obj: Mapping[str, Any], y_m: float, x0: float, x1: float, z0: float, z1: float
+    ) -> bool:
+        nm = str(obj.get("name", "")).lower()
+        role = str(obj.get("role", obj.get("kind", ""))).lower()
+        if role in {"ground", "ground_plane", "substrate", "dielectric", "air", "enclosure"}:
+            return True
+        if any(tok in nm for tok in ("groundplane", "ground_plane", "substrate", "airbox")):
+            return True
+        full_x = (x1 - x0) >= 0.98 * x_span
+        full_z = (z1 - z0) >= 0.98 * z_span
+        return bool(full_x and full_z and (abs(y_m - y_lo) <= 1e-9 or abs(y_m - y_hi) <= 1e-9))
+
+    # 3. Translate traces, trace_polys, antipads, and cylindrical vias
+    traces: list[TraceRect] = []
+    for idx, tr in enumerate(raw.get("traces", [])):
+        if not isinstance(tr, Mapping):
+            continue
+        x0 = float(tr["x_min_m"]) - x_off
+        x1 = float(tr["x_max_m"]) - x_off
+        z0 = float(tr["z_min_m"]) - z_off
+        z1 = float(tr["z_max_m"]) - z_off
+        ym = float(tr.get("y_m", tr.get("y_bottom_m", default_sig_y)))
+        if _is_excluded_box(tr, ym, x0, x1, z0, z1):
+            continue
+        if x1 > x0 + 1e-12 and z1 > z0 + 1e-12:
+            traces.append(
+                TraceRect(
+                    name=str(tr.get("name", f"tr_{idx}")),
+                    x_min_m=x0,
+                    x_max_m=x1,
+                    z_min_m=z0,
+                    z_max_m=z1,
+                    y_m=ym,
+                )
+            )
+
+    trace_polys: list[TracePoly] = []
+    for idx, tp in enumerate(raw.get("trace_polys", [])):
+        if not isinstance(tp, Mapping):
+            continue
+        raw_verts = tp.get("vertices_xz_m", tp.get("vertices_m", tp.get("points_xz_m", [])))
+        verts_xz = [(float(p[0]) - x_off, float(p[1]) - z_off) for p in raw_verts]
+        if len(verts_xz) < 3:
+            continue
+        ym = float(tp.get("y_m", tp.get("y_bottom_m", default_sig_y)))
+        xs_p = [p[0] for p in verts_xz]
+        zs_p = [p[1] for p in verts_xz]
+        if _is_excluded_box(tp, ym, min(xs_p), max(xs_p), min(zs_p), max(zs_p)):
+            continue
+        cutouts_xz = [
+            [(float(p[0]) - x_off, float(p[1]) - z_off) for p in hole]
+            for hole in tp.get("cutouts_xz_m", [])
+        ]
+        trace_polys.append(
+            TracePoly(
+                name=str(tp.get("name", f"poly_{idx}")),
+                vertices_xz_m=verts_xz,
+                y_m=ym,
+                cutouts_xz_m=cutouts_xz,
+            )
+        )
+
+    antipads: list[CircularAntipad] = []
+    for idx, ap in enumerate(raw.get("antipads", [])):
+        if not isinstance(ap, Mapping):
+            continue
+        antipads.append(
+            CircularAntipad(
+                name=str(ap.get("name", f"antipad_{idx}")),
+                x_m=float(ap["x_m"]) - x_off,
+                z_m=float(ap["z_m"]) - z_off,
+                y_m=float(ap.get("y_m", ap.get("y_bottom_m", y_lo))),
+                radius_m=float(ap["radius_m"]),
+                n_sides=max(int(ap.get("n_sides", 16)), 12),
+            )
+        )
+
+    vias: list[ViaCyl] = []
+    for idx, vv in enumerate(raw.get("vias", [])):
+        if not isinstance(vv, Mapping):
+            continue
+        vy0 = float(vv.get("y_bot_m", vv.get("y_bottom_m", vv.get("z_bottom_m", y_lo))))
+        vy1 = float(vv.get("y_top_m", vv.get("z_top_m", default_sig_y)))
+        vias.append(
+            ViaCyl(
+                name=str(vv.get("name", f"via_{idx}")),
+                x_m=float(vv["x_m"]) - x_off,
+                z_m=float(vv["z_m"]) - z_off,
+                y_bot_m=vy0,
+                y_top_m=vy1,
+                radius_m=float(vv["radius_m"]),
+                n_sides=max(int(vv.get("n_sides", 16)), 12),
+            )
+        )
+
+    ir = LayoutDesignIR(
+        name=name,
+        x_span_m=x_span,
+        z_span_m=z_span,
+        layers=stack_layers,
+        traces=traces,
+        vias=vias,
+        trace_polys=trace_polys,
+        antipads=antipads,
+    )
+    max_er = max((float(ly.eps_r) for ly in stack_layers), default=1.0)
+    return ir, max_er, cu_um
 
 
 rfauto_helm_solver = RfAutoHelmSolverPlugin()
