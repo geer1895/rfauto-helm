@@ -2,6 +2,13 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.0.0-rc.1] / Python `2.0.0rc1` - 2026-12-23 — `v2.0` Convergence Lock, Refreshed Ecosystem/Architecture SVGs & Full W1–W5 Audit
+
+### Convergence Lock (`C-200-1`)
+- **PEP 440 ↔ Cargo SemVer Pre-Release Alignment**: bumped Python package (`pyproject.toml`, `rfauto_helm/__init__.py`) to **`2.0.0rc1`** and Rust crate (`crates/helm_core/Cargo.toml`) to **`2.0.0-rc.1`**, and upgraded `rfauto-helm self-test --json` (`cli.py::_normalize_version_pep440`) to verify Python/Rust version equivalence cleanly under pre-release normalization (`2.0.0-rc.1 == 2.0.0rc1`).
+- **Refreshed Dual-Theme Bilingual SVGs & Packaging**: updated all 8 zero-external-link SVGs in `assets/` (4 ecosystem SVGs byte-identical across public RFAuto family repos + 4 `helm-architecture` SVGs reflecting full W1–W5 capabilities) and updated `[tool.maturin].include` in `pyproject.toml` to bundle all 8 SVGs and `llms.txt` in sdist archives.
+- **Full Agent Toolkit & Technical Documentation Sync**: synchronized `AGENTS.md`, byte-identical `skills/rfauto-helm/SKILL.md` ↔ `.agents/skills/rfauto-helm/SKILL.md`, `llms.txt`, `docs/TECHNICAL_OVERVIEW{,_zh}.md`, `docs/FIDELITY.md`, `README{,_zh}.md`, and added convergence regression suite `tests/test_v200_w6_convergence.py` while preserving `AccuracyCertificate` (`schema_version = "3.0"`) and `.rfpack.zip v2` (`manifest.schema_version = "1.0"`).
+
 ## [1.8.0] - 2026-12-23 — Rust `p=3` Static Condensation, Conformal `hp`, 2D `p=3` Waveport, Analytic Conversion-Matrix HB, Hamiltonian Foster RLGC & Honest FP64-Caged Learned Preconditioner
 
 ### Rust `rayon` `p=3` Static Condensation, Conformal `hp` (`p=1/2/3`) & 2D `p=3` Waveport (`nedelec_p3.rs`, `hybrid_p_fem.py`, `waveport_2d_fem.py`)

@@ -17,7 +17,7 @@
 | 生成名义 + 高斯角点 `.s2p` 与 `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
 | 60 秒公开擂台基准 / 进程外沙盒模板 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v1.8.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.1.0`；可选 `[mcp]`） |
+| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.0.0-rc.1"`（Python `2.0.0rc1` / Cargo `2.0.0-rc.1`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.2.0`；可选 `[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。
@@ -34,6 +34,7 @@
   - 图文版核心架构与技术细节概览：[`docs/TECHNICAL_OVERVIEW.md`](docs/TECHNICAL_OVERVIEW.md) · [`docs/TECHNICAL_OVERVIEW_zh.md`](docs/TECHNICAL_OVERVIEW_zh.md)
   - 架构与数学规范：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MATHEMATICAL_SPEC.md`](docs/MATHEMATICAL_SPEC.md)
   - 物理保真度与诚实边界：[`docs/FIDELITY.md`](docs/FIDELITY.md)
+  - 试验性 FP64 笼中可学习预条件诚实基准：[`docs/LEARNED_PRECOND_BENCHMARK.md`](docs/LEARNED_PRECOND_BENCHMARK.md)
   - 进程外基准沙盒规范：[`docs/BENCHMARKS_HARNESS_SPEC.md`](docs/BENCHMARKS_HARNESS_SPEC.md)
 
 ---

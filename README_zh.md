@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 1.8.0" src="https://img.shields.io/badge/Version-1.8.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.0.0rc1" src="https://img.shields.io/badge/Version-2.0.0rc1-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -80,7 +80,7 @@
 | 24×16 35 µm 实体铜像素 SISL BPF（`10–30 GHz`, `41f`） | **`rfauto-helm` v3.0.0（`67,662` DOFs, `5/41` 锚点）** | **`1.41 + 5.28 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.849 dB`（`max=1.702 dB`） | `passive=True`, `KK=0.999` |
 | | **`rfauto-helm` v3.0.0（`105,762` DOFs, `5/41` 锚点）** | **`16.11 + 9.91 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.815 dB`（`max=1.665 dB`） | `recip=5.66e-13`, `KK=0.999` |
 
-*其他 v1.8.0 专项实测亮点*：
+*其他 v2.0.0rc1 专项实测亮点*：
 - **50 组 3D 像素化 SISL 重构扫频（`LocalPatchSchur3D`，`2,384` DOFs, `16` 像素, `21f`）**：预计算 `693.4 ms` + **50 组完整 21 频点全波扫频总计 `882.8 ms`（`17.66 ms/设计`）**，与单体 3D FEM 精确误差 **`2.563e-15`**。
 - **外部 `Gmsh` 闭环 AMR（WR-90 膜片滤波器）**：严格单调加密 `1,814 → 2,020 → 2,802 → 4,052` 四面体（`rel_eta: 0.216 → 0.169`，`max|dS vs HFSS|: 0.273 → 0.237`，每轮均仅 `3` 锚点）。
 - **3D `SubdomainSchur3D`（`9,932` DOFs, `gamma=1,693`）**：初始化精确误差 `2.941e-14`，单子域局部修改精确误差 `5.363e-15`。
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v1.8.0 核心能力
+## v2.0.0rc1 核心能力
+- **`v2.0` 候选版总收敛封板（`v2.0.0-rc.1` / Python `2.0.0rc1`）**：将 W1–W5 全系列求解、多物理场、全矢量 FE-BI、高阶 `p=3`/`hp`、场-路解析 HB 与 SI/PI 宏模型能力统一收敛至 Python PEP 440（`2.0.0rc1`）↔ Cargo SemVer（`2.0.0-rc.1`）版本锁，在 `self-test --json` 中通过 PEP 440 归一化自动核验双端版本一致性，刷新全部 8 张零外链双语双主题生态/架构 SVG（4 张生态图与家族公开仓逐字节一致，且 8 张均收录入 sdist），持续保持 `AccuracyCertificate`（`schema_version: "3.0"`）与 `.rfpack.zip v2`（`schema_version: "1.0"`）向后兼容，并同步完善 Agent 工具包（`AGENTS.md`、逐字节双镜像 `SKILL.md`、`llms.txt`）。
 - **Rust `p=3` 静态凝聚、共形 `hp`、2D `p=3` 波端口、解析转换矩阵 HB、哈密顿 Foster RLGC 与诚实 FP64 笼中可学习预条件试验（`v1.8.0`）**：将 44 自由度分层 `p=3` 四面体组装与逐单元 `6×6` 内部气泡静凝聚下沉至无 GIL Rust `rayon`（`nedelec_p3.rs`，提速 **`11.6×`**、相对 FP64 黄金参考误差 **`6.61e-16`**、复对称 `1.53e-18`），同步扩展共形 `hp`（`p=1/2/3`，零悬空节点、削减 `-60.6%` DOFs）与 2D `p=3` 矢量波端口（4 三角 WR-90 `TE10` 精度较 `p=2` 提升 **`27.6×`**）；在 `circuit_cosim.py` 落地联立 3D 内部端口的多端口解析转换矩阵谐波平衡 `MultiPortHarmonicBalanceSolver`（淘汰稠密有限差分雅可比，解析雅可比误差 `1.13e-10`，`7` 步二次收敛至 `2.82e-16`）；在 `macromodel_tdr.py` 落地带内 Gramian 加权 Grivet-Talocia 哈密顿特征值微扰无源化（清除全部纯虚轴特征值，带内失真较全局缩放降低 **`9.67×`**，严守互易性）与纯二端 Foster RLGC SPICE `.subckt` 综合（MNA 频响误差 `1.61e-10`，**严格仅限 opt-in `.subckt` 导出，绝不篡改 `.sNp`**）；并新增纯 NumPy 试验性 FP64 笼中可学习热启/预条件器与 SPD 各向异性网格度量接口（默认禁用 `DEFAULT_LEARNED_PRECOND_ENABLED=False`，强制外层 `<= 1e-11` FP64 残差与黑名单 #7 防线，完整诚实红牌基准见 [docs/LEARNED_PRECOND_BENCHMARK.md](docs/LEARNED_PRECOND_BENCHMARK.md)）。
 - **全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、GPU 生产闭环、可微 SDF/CSG 与 `±15 µm` 刻蚀鲁棒拓扑优化（`v1.5.0`）**：将 `febi_aca.py` 与新增 Rust `febi_aca.rs` 升级为含 Wilton (1984)/Duffy 奇异积分与 `rayon` 八叉树 ACA/$\mathcal{H}^2$ 压缩的全矢量切向 RWG/Nédélec EFIE/CFIE（对照 FP64 黄金参考误差 `8.82e-16` / `3.18e-16`，复对称性 `<= 4.53e-16`），以 `bc_kind="febi"` 耦合进 3D `p=2` FEM，使 10 GHz RO4350B 贴片天线空气盒四面体砍掉 **`63.4%`**、总自由度降低 **`56.9%`**（`60,706 -> 26,174`，ACA 压缩 `2.38×`，`f0=9.400 GHz`、`min|S11|=-22.80 dB`、`max|S11|=0.8827 <= 1.0`、7 点 Dunavant 远场 `D0=6.36 dBi @ 0°`）；补齐 GPU 生产闭环——`cuDSS 1.0` 真实参数透传（`ozaki2_fp64_emulation`、`hybrid_memory_mode`、`matching_algorithm`、黑名单 #3 拦截）与 `CuDSSSymbolicPool`、`ROCm` 缓存 GPU CSR 拓扑与因子复用、NVIDIA Warp `p=2` Kirby-Logg `STRICT` SoA GPU 核 + CUDA Graph（透明 CPU 回退精度 `1.82e-15`）；新增 `fem/sdf_csg.py`（7 类可微隐式 3D 射频几何原语与平滑 CSG/倒圆/倒角，解析 `param_deriv` 误差 `5.66e-13`，`mesh_sdf_csg_domain` 生成 `3,965` 四面体且 `n_inverted=0`）；并在 `diff_pixel_schur.py` 新增 `±15 µm` 三场侵蚀-膨胀极小极大拓扑优化与 CBF MFS/DRC 硬约束（非共轭伴随误差 `9.61e-7`，`-15 / 0 / +15 µm` 三工艺角同时满足严格无源 `max_sv=0.9956`、`min|S21|=-0.07 dB`、`max|S11|=-28.21 dB`、`DRC=True`）。
 - **稀疏 CORK/FEAST（10 万+ DOF）、真 `p=2` 分层 AMS/AMG、二阶 Robin ORAS+GenEO（32.4 万 DOF）与 `iSAM2` 局域重分析（`v1.4.0`）**：彻底淘汰稠密 `nonlinear_eigen.py`，落地紧致稀疏隐式 Krylov-CORK 与围道积分 FEAST（`100,000` DOF 有耗色散腔仅 `0.497 s` / `0.452 s`，$f_0$/$Q_u$ 误差 `< 1e-6`）；将 `ams_precond.py` 升级为真 `p=2` 分层 Hiptmair-Xu AMS + 纯代数聚合 AMG V-cycle + Rust 对称 Gauss-Seidel 平滑核并接入 `block_gcro_dr_solve`（`preconditioner="ams_p2"`，`24` 步收敛 `res=8.55e-10` vs Jacobi `96` 步不收敛，严守外层 FP64 与 `m<=40, k<=16`）；将 `ddm_3d.py` + `oras_ddm.rs` 升级为无 GIL `rayon` 并行真重叠双通道二阶 Robin ORAS-DDM + GenEO 粗空间（16 子域迭代由 `17` 降至 `10`；31 GB 本机内存分阶实测冲破 **`324,800` DOFs，总耗时 `9.15 s`、峰值 RSS `3.56 GB`**，`res=5.10e-8`）；并新增严守黑名单 #16 的确定性 `rf_mesher.rs` GSM 砖缓存、`iSAM2` 脏子树消元树重分析（`EliminationTreeSchur3D` 单子域更新提速 **`24.3×`**、误差 `4.66e-15`；`LocalPatchSchur3D.eval_mask_incremental` `<= 1e-12`）、磁盘持久化 `RadixOperatorTree`、`faer`/`MKL` 缓存 `HarmonicALEMorpher` 与迭代式 `ParametricMorphSession`（`3` 次 vs `9` 次 LU 分解）。
@@ -170,7 +171,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.8.0/rfauto_helm-1.8.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.0.0-rc.1/rfauto_helm-2.0.0rc1-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -195,16 +196,17 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.1.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.2.0"
 ```
 
 ## 文档索引
+- [核心架构与技术细节概览](docs/TECHNICAL_OVERVIEW_zh.md)（[English](docs/TECHNICAL_OVERVIEW.md)）
 - [架构总览](docs/ARCHITECTURE.md)
 - [数学规范](docs/MATHEMATICAL_SPEC.md)
-- [物理保真度与已知局限](docs/FIDELITY.md)
+- [物理保真度与已知局限](docs/FIDELITY.md) · [笼中可学习预条件诚实基准](docs/LEARNED_PRECOND_BENCHMARK.md)
 - [进程外基准沙盒规范](docs/BENCHMARKS_HARNESS_SPEC.md)
 - [更新日志](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [安全策略](SECURITY.md) · [第三方许可证](THIRD_PARTY_LICENSES.md)
 
 ## 更新日志
 
-更新日志：本次更新了无 GIL Rust `rayon` 分层 `p=3` 44 自由度静态凝聚核（`nedelec_p3.rs`，提速 `11.6×`、误差 `6.61e-16`）、共形 `hp`（`p=1/2/3`，零悬空节点）与 2D `p=3` 矢量波端口（`TE10` 精度较 `p=2` 提升 `27.6×`）、联立 3D 内部端口的多端口解析转换矩阵谐波平衡 `MultiPortHarmonicBalanceSolver`（解析雅可比误差 `1.13e-10`、`7` 步二次收敛至 `2.82e-16`）、纯二端 Foster RLGC SPICE `.subckt` 综合（MNA 频响误差 `1.61e-10`），以及试验性 FP64 笼中可学习热启/预条件器与 SPD 各向异性网格度量接口（`learned_caged_precond.py`，默认禁用并附诚实红牌基准 `docs/LEARNED_PRECOND_BENCHMARK.md`）；优化了 `HarmonicBalanceSolver` 淘汰稠密有限差分雅可比以及 `macromodel_tdr.py` 的带内 Gramian 加权 Grivet-Talocia 哈密顿特征值微扰无源化（清除全部虚轴违约特征值且带内失真较全局缩放降低 `9.67×`，严格仅限 opt-in SPICE `.subckt` 导出、绝不篡改 `.sNp`）；以及对于 `block_gcro_dr.py` 增补防黑名单 #7 热启守卫与 `error_estimator.py` 扩展各向异性 SPD 网格度量入口实现了更改。目前版本 v1.8.0。
+更新日志：本次更新了 `v2.0` 候选版（Python PEP 440 `2.0.0rc1` / Cargo SemVer `2.0.0-rc.1`）全套 8 张零外链双语双主题生态/架构 SVG（4 张生态图跨家族公开仓逐字节一致，且全部 8 张随 `llms.txt` 一并收录入 sdist）、`cli.py` `self-test --json` 的 PEP 440 ↔ Cargo SemVer 预发布归一化版本核验与 W6 收敛回归测试；优化了 `AGENTS.md`、逐字节双镜像 `SKILL.md`、`llms.txt`、`docs/TECHNICAL_OVERVIEW*.md`、`docs/FIDELITY.md` 与 `CHANGELOG.md` 对 W1–W5 全链能力（纯 Rust CDT、曲边 `p=2`、`E-phi`、双向电-热-ALE、稀疏 CORK/FEAST、`p=2` AMS-AMG、二阶 Robin ORAS-DDM+GenEO、`iSAM2` 局域重分析、全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、GPU 生产闭环、可微 SDF/CSG、`±15 µm` 抗蚀刻拓扑、Rust `p=3` 静凝聚/共形 `hp`/2D `p=3` 波端口、多端口解析转换矩阵 HB、哈密顿 Foster RLGC `.subckt` 与诚实笼中预条件基准）的系统化呈现；以及对于 `pyproject.toml`、`__init__.py` 与 `crates/helm_core/Cargo.toml` 的 `2.0.0rc1` / `2.0.0-rc.1` 版本锁及打包清单实现了更改。目前版本 v2.0.0-rc.1。

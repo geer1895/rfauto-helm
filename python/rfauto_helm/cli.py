@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import sys
 import tempfile
 import time
@@ -112,15 +113,34 @@ def _cmd_audit_snp(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _normalize_version_pep440(raw: str) -> str:
+    """Normalize PEP 440 and Cargo SemVer pre-release strings (e.g. 2.0.0-rc.1 -> 2.0.0rc1)."""
+    text = raw.strip()
+    norm = re.sub(r"-rc\.(\d+)$", r"rc\1", text)
+    norm = re.sub(r"-alpha\.(\d+)$", r"a\1", norm)
+    norm = re.sub(r"-beta\.(\d+)$", r"b\1", norm)
+    return norm
+
+
 def _cmd_self_test(args: argparse.Namespace) -> int:
     checks: dict[str, dict[str, Any]] = {}
     ok = True
 
-    # 1. Rust core check
+    # 1. Rust core check (PEP 440 <-> Cargo SemVer, e.g. 2.0.0rc1 == 2.0.0-rc.1)
     try:
         from rfauto_helm import _helm_core
 
-        checks["rust_core"] = {"passed": True, "version": _helm_core.core_version()}
+        rust_ver = str(_helm_core.core_version())
+        norm_rust = _normalize_version_pep440(rust_ver)
+        norm_py = _normalize_version_pep440(__version__)
+        ver_match = norm_rust == norm_py
+        checks["rust_core"] = {
+            "passed": ver_match,
+            "version": rust_ver,
+            "normalized_version": norm_rust,
+            "version_match": ver_match,
+        }
+        ok = ok and ver_match
     except ImportError as exc:
         checks["rust_core"] = {"passed": False, "error": str(exc)}
         ok = False
