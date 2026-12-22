@@ -2,6 +2,26 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.4.0] - 2026-12-22 — Sparse CORK/FEAST (100k+ DOF), `p=2` Hierarchical AMS/AMG, 2nd-Order Robin ORAS+GenEO (324k DOF) & `iSAM2` Reanalysis
+
+### Sparse Implicit Krylov-CORK & Contour-Integral FEAST (`solver/nonlinear_eigen.py`)
+- **Zero-Dense Sparse Nonlinear Eigensolver**: eliminated legacy `c.toarray()` and dense `(d*n) x (d*n)` colleague matrices; implemented compact factored implicit Krylov-CORK (`Q_k = (I_d kron U_r) H_compact`, single sparse `faer`/`MKL` shift-invert solve) and complex elliptical contour-integral FEAST (`solve_nonlinear_eigen_feast`, Beyn projection reusing one symbolic LU analysis across all contour nodes), both polished via 1-solve-per-step sparse Ruhe-Newton with scale-invariant action-norm residuals.
+- **100,000-DOF Dispersive Cavity Verification**: on a `100,000`-DOF sparse lossy/dispersive cavity, CORK converges in **`0.497 s`** (`f0_err = 1.24e-8`, `Q_u_err = 6.91e-9`) and FEAST converges in **`0.452 s`** (`f0_err = 2.52e-7`, `Q_u_err = 1.41e-7`) — zero OOM, `< 1e-6` accuracy on both $f_0$ and $Q_u$.
+
+### True `p=2` Hierarchical Hiptmair-Xu AMS + Pure-Algebraic AMG (`ams_precond.py`, `block_gcro_dr.py`, `oras_ddm.rs`)
+- **Pure-Algebraic Aggregation AMG V-Cycle (`AlgebraicAMGVcycle`) & Rust Symmetric GS Smoother (`symmetric_gs_sweep_csr_soa`)**: replaces monolithic SuperLU on auxiliary nodal matrices `G^T A G` and `Pi^T A Pi` using strength-of-connection aggregation and strictly non-conjugate Galerkin `P^T A P`.
+- **Hierarchical `p=2` AMS Wired into `block_gcro_dr_solve`**: splits `p=2` DOFs into lowest-order `p=1` edges + high-order bubble smoothing (`HierarchicalP2AMSPreconditioner`), exposed via opt-in `preconditioner="ams_p2"` inside `block_gcro_dr_solve` while strictly preserving Iron Rule 5 FP64 outer residuals and `m <= 40, k <= 16`. On a `2,246`-DOF lossy `p=2` Nédélec mesh, converges in **`24` iterations** (`res = 8.55e-10`) where diagonal Jacobi stalls at `96` iterations (`conv=False`).
+
+### Two-Channel 2nd-Order Robin ORAS-DDM + GenEO Coarse Space (`oras_ddm.rs`, `ddm_3d.py`)
+- **Genuine Overlapping Schwarz + Rust `rayon` Pool (`OrasSubdomainPool`, `ORASDDMSolver3D`)**: retired legacy artificial diagonal damping; implemented physical overlapping subdomains (`sum_i R_i^T D_i R_i = I`), complex-symmetric two-channel 2nd-order Robin transmission BC (`A_i + alpha_0 M_Gamma + alpha_2 S_tang`), balanced two-level GenEO coarse deflation (`Z (Z^T A Z)^{-1} Z^T`, strictly non-conjugate), and GIL-free Rust `rayon` parallel subdomain solves (zero OpenMP).
+- **Honest Tiered 31 GB RAM Scaling**: on a 16-subdomain waveguide, 2-level GenEO cuts iterations from `17` to **`10`** (subdomain-count independent: `10` at 8 subs -> `10` at 16 subs). Across 3D Helmholtz tiers on a 31 GB host: `10k` DOFs (`0.60 s`, `12` iters, `137 MB` peak RSS), `51.2k` DOFs (`5.63 s`, `19` iters, `645 MB`), `151.9k` DOFs (`2.67 s`, `39` iters, `1.49 GB`), **`324.8k` DOFs (`9.15 s` total, `67` iters, `res = 5.10e-8`, `3.56 GB` peak RSS)**.
+
+### Deterministic `rf_mesher.rs` GSM Cache, `iSAM2` Elimination Trees, Persistent Radix & Fast `harmonic_ale`
+- **Deterministic GSM Brick Cache (`gsm_brick_cache.py`)**: wired `solve_or_load_rf_brick` & `make_deterministic_rf_mesher_key` directly to deterministic `rf_mesher.rs` parameter/material/freq specs with explicit Blacklist #16 rejection of external Gmsh `.msh` hashing.
+- **`iSAM2`-Style Dirty-Subtree Reanalysis (`EliminationTreeSchur3D`, `LocalPatchSchur3D.eval_mask_incremental`)**: `16`-subdomain binary elimination tree local 1-leaf update achieves **`24.3×`** speedup (`40.40 ms -> 1.66 ms`, `5/31` tree nodes re-factored, exact parity **`4.66e-15`**); incremental block-Schur pixel updates match full `eval_mask` to `<= 1e-12`.
+- **Cross-Session Disk-Persistent `RadixOperatorTree` (`radix_cache.py`)**: safe JSON + `.npz` persistence (zero pickle, algebraic CSR keys only).
+- **Accelerated `harmonic_ale.py`**: switched `HarmonicALEMorpher.solve_harmonic_mode` to cached `mkl_pardiso`/`faer_sparse` factorizations and added opt-in `ParametricMorphSession(..., solver_mode="iterative")` using recycled `block_gcro_dr_solve` (`3` vs `9` factorizations across 3 morph steps × 3 freqs, `<= 1e-8` S-parameter & `<= 1e-7` exact bilinear adjoint parity).
+
 ## [1.3.0] - 2026-12-22 — Rust Curved `p=2` Tets, Arbitrary Tagged-Mesh `E-phi` + AL-Schur, 2-Way EM-Thermal-ALE & Persistent `PDSessionPool`
 
 ### Pure-Rust 11-Point Keast Curved Isoparametric `p=2` FEM (`curved_p2.rs`)

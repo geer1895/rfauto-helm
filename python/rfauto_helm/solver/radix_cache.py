@@ -2,19 +2,19 @@
 
 Strictly keyed by **algebraic CSR matrix topology & component signatures** (shape, nnz,
 sample index/ptr checksums, symmetry signature) — NEVER by non-deterministic Gmsh mesh files
-(Ban #16 compliant!). Enables zero-cold-start sharing of:
-- Level 1: Parity orbits + folded component templates + symbolic factorization metadata
-- Level 2: Persistent reduced bases / latent snapshots across multi-agent sessions
-with deterministic LRU eviction.
+(Ban #16 compliant!). Supports both in-memory LRU caching and safe cross-session disk
+persistence (`save_disk` / `load_disk` / `persist_dir`, JSON + `.npz`, zero pickle).
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import threading
 from collections import OrderedDict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -61,6 +61,83 @@ def compute_algebraic_operator_key(
     return h.hexdigest()
 
 
+def _path_disk_stem(prefix_path: tuple[str, ...]) -> str:
+    raw = json.dumps(list(prefix_path), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _serialize_payload_to_disk(
+    entry_dir: Path, stem: str, prefix_path: tuple[str, ...], val: Any
+) -> bool:
+    """Persist safe JSON scalars/dicts and numpy arrays to `<stem>.json` + `<stem>.npz`."""
+    arrays: dict[str, np.ndarray] = {}
+    meta: dict[str, Any] = {
+        "schema_version": "1.0",
+        "prefix_path": list(prefix_path),
+    }
+    if isinstance(val, np.ndarray):
+        meta["kind"] = "ndarray"
+        arrays["value"] = val
+    elif isinstance(val, dict):
+        json_part: dict[str, Any] = {}
+        arr_keys: list[str] = []
+        for k, v in val.items():
+            ks = str(k)
+            if isinstance(v, np.ndarray):
+                arrays[f"arr_{ks}"] = v
+                arr_keys.append(ks)
+            elif isinstance(v, (int, float, str, bool, list, dict)) or v is None:
+                json_part[ks] = v
+            else:
+                return False
+        meta["kind"] = "dict"
+        meta["json_fields"] = json_part
+        meta["array_keys"] = arr_keys
+    elif isinstance(val, (int, float, str, bool, list)) or val is None:
+        meta["kind"] = "json"
+        meta["value"] = val
+    else:
+        return False
+
+    entry_dir.mkdir(parents=True, exist_ok=True)
+    if arrays:
+        save_fn: Any = np.savez_compressed
+        save_fn(entry_dir / f"{stem}.npz", **arrays)
+    (entry_dir / f"{stem}.json").write_text(
+        json.dumps(meta, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+    )
+    return True
+
+
+def _deserialize_payload_from_disk(json_path: Path) -> tuple[tuple[str, ...], Any] | None:
+    if not json_path.is_file():
+        return None
+    meta = json.loads(json_path.read_text(encoding="utf-8"))
+    if meta.get("schema_version") != "1.0" or "prefix_path" not in meta:
+        return None
+    prefix_path = tuple(str(x) for x in meta["prefix_path"])
+    kind = meta.get("kind")
+    npz_path = json_path.with_suffix(".npz")
+    if kind == "ndarray":
+        if not npz_path.is_file():
+            return None
+        with np.load(npz_path) as data:
+            return prefix_path, np.array(data["value"], copy=True)
+    if kind == "dict":
+        out: dict[str, Any] = dict(meta.get("json_fields", {}))
+        arr_keys = list(meta.get("array_keys", []))
+        if arr_keys:
+            if not npz_path.is_file():
+                return None
+            with np.load(npz_path) as data:
+                for ks in arr_keys:
+                    out[ks] = np.array(data[f"arr_{ks}"], copy=True)
+        return prefix_path, out
+    if kind == "json":
+        return prefix_path, meta.get("value")
+    return None
+
+
 @dataclass(slots=True)
 class RadixNode:
     """Cached algebraic prefix payload at one level of the radix tree."""
@@ -71,15 +148,25 @@ class RadixNode:
 
 
 class RadixOperatorTree:
-    """Thread-safe LRU-capped algebraic prefix cache for multi-session & multi-agent reuse."""
+    """Thread-safe LRU-capped algebraic prefix cache with optional disk persistence."""
 
-    def __init__(self, *, max_entries: int = 32) -> None:
+    def __init__(
+        self,
+        *,
+        max_entries: int = 32,
+        persist_dir: str | Path | None = None,
+    ) -> None:
         self._max_entries = max(1, int(max_entries))
         self._entries: OrderedDict[tuple[str, ...], Any] = OrderedDict()
         self._lock = threading.Lock()
         self.hits: int = 0
         self.misses: int = 0
         self.evictions: int = 0
+        self.disk_loads: int = 0
+        self.disk_saves: int = 0
+        self._persist_dir: Path | None = Path(persist_dir) if persist_dir is not None else None
+        if self._persist_dir is not None and self._persist_dir.is_dir():
+            self.load_disk(self._persist_dir)
 
     @property
     def size(self) -> int:
@@ -93,6 +180,17 @@ class RadixOperatorTree:
                 self._entries.move_to_end(key)
                 self.hits += 1
                 return self._entries[key]
+            if self._persist_dir is not None:
+                stem = _path_disk_stem(key)
+                loaded = _deserialize_payload_from_disk(self._persist_dir / f"{stem}.json")
+                if loaded is not None and loaded[0] == key:
+                    self._entries[key] = loaded[1]
+                    while len(self._entries) > self._max_entries:
+                        self._entries.popitem(last=False)
+                        self.evictions += 1
+                    self.disk_loads += 1
+                    self.hits += 1
+                    return loaded[1]
             self.misses += 1
             return None
 
@@ -102,11 +200,48 @@ class RadixOperatorTree:
             if key in self._entries:
                 self._entries[key] = value
                 self._entries.move_to_end(key)
-                return
-            while len(self._entries) >= self._max_entries:
-                self._entries.popitem(last=False)
-                self.evictions += 1
-            self._entries[key] = value
+            else:
+                while len(self._entries) >= self._max_entries:
+                    self._entries.popitem(last=False)
+                    self.evictions += 1
+                self._entries[key] = value
+            if self._persist_dir is not None:
+                stem = _path_disk_stem(key)
+                if _serialize_payload_to_disk(self._persist_dir, stem, key, value):
+                    self.disk_saves += 1
+
+    def save_disk(self, cache_dir: str | Path) -> int:
+        """Persist serializable algebraic entries to `cache_dir` (JSON + `.npz`, zero pickle)."""
+        target = Path(cache_dir)
+        saved = 0
+        with self._lock:
+            for key, val in self._entries.items():
+                stem = _path_disk_stem(key)
+                if _serialize_payload_to_disk(target, stem, key, val):
+                    saved += 1
+            self.disk_saves += saved
+        return saved
+
+    def load_disk(self, cache_dir: str | Path) -> int:
+        """Hydrate persisted algebraic entries from `cache_dir` into this session cache."""
+        src = Path(cache_dir)
+        if not src.is_dir():
+            return 0
+        loaded_n = 0
+        with self._lock:
+            for jp in sorted(src.glob("*.json")):
+                item = _deserialize_payload_from_disk(jp)
+                if item is None:
+                    continue
+                key, val = item
+                if key not in self._entries:
+                    while len(self._entries) >= self._max_entries:
+                        self._entries.popitem(last=False)
+                        self.evictions += 1
+                    self._entries[key] = val
+                    loaded_n += 1
+            self.disk_loads += loaded_n
+        return loaded_n
 
     def longest_prefix_match(self, path: Sequence[str]) -> tuple[tuple[str, ...], Any] | None:
         """Return the deepest cached ancestor matching `path` (RadixAttention prefix reuse)."""

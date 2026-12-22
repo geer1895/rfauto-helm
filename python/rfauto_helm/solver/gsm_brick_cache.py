@@ -1,19 +1,26 @@
-"""Opt-in disk-backed Generalized Scattering Matrix (GSM) reusable brick cache.
+"""Opt-in disk-backed Generalized Scattering Matrix (GSM) reusable brick cache (`v1.4.0`).
 
-Stores verified multi-mode `GSMBlock` blocks as compact `.npz` + `.json` artifacts keyed by
-a caller-supplied geometry/material hash, enabling instant Redheffer star-product assembly
-of repeated waveguide, iris, via-transition, and array-cell topologies.
+Stores verified multi-mode `GSMBrick` blocks as compact `.npz` + `.json` artifacts keyed
+STRICTLY by canonical deterministic `rf_mesher.rs` geometry + material + frequency JSON specs
+(safely bypassing Blacklist #16 — NEVER hashing non-deterministic external Gmsh `.msh` meshes!),
+enabling instant Redheffer star-product assembly of repeated waveguide, iris, via-transition,
+and array-cell topologies.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from rfauto_helm import __version__ as _HELM_VERSION
+
+_FORBIDDEN_GMSH_KEYS = frozenset({"msh_path", "gmsh_path", "gmsh_msh", "mesh_bytes", "msh_file"})
 
 
 @dataclass(slots=True)
@@ -33,6 +40,45 @@ def make_brick_key(spec: dict[str, Any]) -> str:
     """Return a deterministic SHA-256 hex key for a brick parameter dictionary."""
     blob = json.dumps(spec, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()[:24]
+
+
+def make_deterministic_rf_mesher_key(
+    archetype: str,
+    spec_dict: dict[str, Any],
+    freqs_hz: np.ndarray | Sequence[float],
+    *,
+    mesher_version: str = f"rf_mesher_{_HELM_VERSION}",
+    n_modes: int = 1,
+) -> str:
+    """Compute a content-addressed key strictly for deterministic `rf_mesher.rs` bricks.
+
+    Explicitly enforces Blacklist #16: refuses external Gmsh `.msh` mesh hashes.
+    """
+    arch_norm = str(archetype).strip().lower()
+    if "gmsh" in arch_norm or arch_norm.endswith(".msh"):
+        raise ValueError(
+            "Blacklist #16: GSMBrickCache keys strictly on deterministic rf_mesher.rs specs; "
+            f"external Gmsh archetype {archetype!r} is forbidden."
+        )
+    for k, v in spec_dict.items():
+        if str(k).lower() in _FORBIDDEN_GMSH_KEYS or (
+            isinstance(v, str) and v.lower().endswith(".msh")
+        ):
+            raise ValueError(
+                f"Blacklist #16: external Gmsh mesh parameter {k!r} cannot be hashed into GSM cache"
+            )
+    f_arr = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
+    f_hash = hashlib.sha256(f_arr.tobytes()).hexdigest()[:16]
+    canonical = {
+        "schema": "rf_mesher_gsm_brick.v1",
+        "archetype": arch_norm,
+        "mesher_version": str(mesher_version),
+        "n_modes": int(n_modes),
+        "n_freqs": int(f_arr.size),
+        "freqs_sha256": f_hash,
+        "spec": spec_dict,
+    }
+    return make_brick_key(canonical)
 
 
 def redheffer_star_cascade(left: GSMBrick, right: GSMBrick, *, key: str = "") -> GSMBrick:
@@ -70,11 +116,13 @@ def redheffer_star_cascade(left: GSMBrick, right: GSMBrick, *, key: str = "") ->
 
 
 class GSMBrickCache:
-    """Disk-backed `.npz` + `.json` cache for reusable multi-mode GSM building blocks."""
+    """Disk-backed `.npz` + `.json` cache for deterministic `rf_mesher.rs` multi-mode GSM bricks."""
 
     def __init__(self, cache_dir: str | Path) -> None:
         self.root = Path(cache_dir)
         self.root.mkdir(parents=True, exist_ok=True)
+        self.hits: int = 0
+        self.misses: int = 0
 
     def _paths(self, key: str) -> tuple[Path, Path]:
         return self.root / f"{key}.npz", self.root / f"{key}.json"
@@ -96,17 +144,98 @@ class GSMBrickCache:
         npz_p, json_p = self._paths(key)
         if not npz_p.is_file():
             return None
-        data = np.load(npz_p)
+        with np.load(npz_p) as data:
+            freqs_hz = np.array(data["freqs_hz"], copy=True)
+            s11 = np.array(data["s11"], copy=True)
+            s12 = np.array(data["s12"], copy=True)
+            s21 = np.array(data["s21"], copy=True)
+            s22 = np.array(data["s22"], copy=True)
         meta = json.loads(json_p.read_text(encoding="utf-8")) if json_p.is_file() else {}
         return GSMBrick(
             key=key,
-            freqs_hz=data["freqs_hz"],
-            s11=data["s11"],
-            s12=data["s12"],
-            s21=data["s21"],
-            s22=data["s22"],
+            freqs_hz=freqs_hz,
+            s11=s11,
+            s12=s12,
+            s21=s21,
+            s22=s22,
             metadata=meta,
         )
 
+    def solve_or_load_rf_brick(
+        self,
+        archetype: str,
+        spec: Any,
+        freqs_hz: np.ndarray | Sequence[float],
+        *,
+        hilbert_order: bool = True,
+        curved_geometry: bool = False,
+    ) -> tuple[GSMBrick, bool]:
+        """Load cached deterministic `rf_mesher.rs` 2-port GSM brick or solve & persist it.
 
-__all__ = ["GSMBrick", "GSMBrickCache", "make_brick_key", "redheffer_star_cascade"]
+        Returns `(brick, cache_hit)`. Safely bypasses Blacklist #16 by keying strictly on
+        deterministic `rf_mesher.rs` SI parameters, materials, and frequency grid.
+        """
+        from rfauto_helm.fem.rf_mesher import build_rf_system_from_spec
+        from rfauto_helm.solver.sweep_engine import run_frequency_sweep
+
+        f_arr = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
+        if f_arr.size == 0:
+            raise ValueError("freqs_hz must be non-empty")
+        spec_dict = spec.to_dict() if hasattr(spec, "to_dict") else dict(spec)
+        key_dict = {**spec_dict, "curved_geometry": bool(curved_geometry)}
+        key = make_deterministic_rf_mesher_key(archetype, key_dict, f_arr)
+
+        cached = self.get(key)
+        if cached is not None:
+            self.hits += 1
+            return cached, True
+
+        self.misses += 1
+        f_mid = float(0.5 * (f_arr[0] + f_arr[-1]))
+        f_rng = (float(f_arr[0]), float(f_arr[-1])) if f_arr.size > 1 else None
+        sys_em, _mesh = build_rf_system_from_spec(
+            spec,
+            mode_freq_hz=f_mid,
+            port_freq_range_hz=f_rng,
+            hilbert_order=hilbert_order,
+        )
+        if sys_em.n_ports != 2:
+            raise ValueError(
+                f"GSMBrickCache expects 2-port brick, got {sys_em.n_ports} ports ({archetype!r})"
+            )
+        rec, _ = run_frequency_sweep(
+            f_arr,
+            sys_em.assemble,
+            sys_em.B,
+            semi_affine_components=sys_em.semi_affine_components,
+            coeff_fn=sys_em.coeff_fn,
+            s_postprocess_fn=sys_em.s_postprocess,
+            s_error_scale_fn=sys_em.s_error_scale,
+        )
+        s = rec.s_params.s_matrix  # (n_f, 2, 2)
+        brick = GSMBrick(
+            key=key,
+            freqs_hz=f_arr.copy(),
+            s11=s[:, 0:1, 0:1].copy(),
+            s12=s[:, 0:1, 1:2].copy(),
+            s21=s[:, 1:2, 0:1].copy(),
+            s22=s[:, 1:2, 1:2].copy(),
+            metadata={
+                "archetype": str(archetype),
+                "mesher_version": f"rf_mesher_{_HELM_VERSION}",
+                "spec": key_dict,
+                "n_dofs": int(sys_em.n_free_dofs),
+                "n_tets": int(sys_em.n_tets),
+            },
+        )
+        self.put(brick)
+        return brick, False
+
+
+__all__ = [
+    "GSMBrick",
+    "GSMBrickCache",
+    "make_brick_key",
+    "make_deterministic_rf_mesher_key",
+    "redheffer_star_cascade",
+]

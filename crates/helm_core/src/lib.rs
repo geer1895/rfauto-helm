@@ -16,6 +16,7 @@ pub mod hilbert;
 pub mod matrix_free;
 pub mod mesh_io;
 pub mod mkl_bridge;
+pub mod oras_ddm;
 pub mod rf_mesher;
 pub mod roofline_fsm;
 pub mod simd_kernels;
@@ -108,6 +109,10 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_surface_mass_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p1_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p2_rs, m)?)?;
+
+    // v1.4 W3: rayon-parallel ORAS subdomain pool & complex128 symmetric Gauss-Seidel smoother
+    m.add_class::<oras_ddm::OrasSubdomainPool>()?;
+    m.add_function(wrap_pyfunction!(oras_ddm::symmetric_gs_sweep_csr_soa, m)?)?;
 
     // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
     m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;

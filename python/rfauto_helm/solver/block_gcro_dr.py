@@ -224,7 +224,9 @@ def block_gcro_dr_solve(
     A: sparse.spmatrix | np.ndarray,
     B: np.ndarray,
     *,
-    precond: Callable[[np.ndarray], np.ndarray],
+    precond: Callable[[np.ndarray], np.ndarray] | None = None,
+    preconditioner: str = "custom",
+    ams_context: dict[str, Any] | None = None,
     x0: np.ndarray | None = None,
     recycle: RecycleSubspace | None = None,
     tol: float = 1e-10,
@@ -234,13 +236,66 @@ def block_gcro_dr_solve(
     fsm: Any | None = None,
     async_ritz: bool = True,
 ) -> BlockGCRODRResult:
-    """Solve `A X = B` with recycled Block-FGMRES/GCRO-DR & column-wise Active-Set freezing."""
+    """Solve `A X = B` with recycled Block-FGMRES/GCRO-DR & column-wise Active-Set freezing.
+
+    Supports opt-in `preconditioner="ams_p2"` / `"ams_p1"` (passing mesh topology via
+    `ams_context={"vertices", "edges", "free_dofs", ...}`) while strictly keeping outer
+    residuals in FP64 (`complex128`) and locking `2 <= max_restart_m <= 40, 0 <= recycle_k <= 16`.
+    """
     if max_restart_m > 40 or max_restart_m < 2:
         raise ValueError(
             f"Iron Rule 5: max_restart_m must satisfy 2 <= m <= 40, got {max_restart_m}"
         )
     if recycle_k > 16 or recycle_k < 0:
         raise ValueError(f"Iron Rule 5: recycle_k must satisfy 0 <= k <= 16, got {recycle_k}")
+
+    eff_precond: Callable[[np.ndarray], np.ndarray]
+    if precond is not None:
+        eff_precond = precond
+    elif preconditioner == "ams_p2":
+        if not sparse.issparse(A) or ams_context is None:
+            raise ValueError("preconditioner='ams_p2' requires sparse A and ams_context")
+        from rfauto_helm.solver.ams_precond import HierarchicalP2AMSPreconditioner
+
+        ams_p2 = HierarchicalP2AMSPreconditioner(
+            A,
+            ams_context["vertices"],
+            ams_context["edges"],
+            ams_context["free_dofs"],
+            free_vertices=ams_context.get("free_vertices"),
+            omega_smooth=float(ams_context.get("omega_smooth", 0.85)),
+            n_smooth=int(ams_context.get("n_smooth", 1)),
+            coarse_solver=ams_context.get("coarse_solver", "amg"),
+            amg_coarse_limit=int(ams_context.get("amg_coarse_limit", 256)),
+        )
+        eff_precond = ams_p2.apply
+    elif preconditioner == "ams_p1":
+        if not sparse.issparse(A) or ams_context is None:
+            raise ValueError("preconditioner='ams_p1' requires sparse A and ams_context")
+        from rfauto_helm.solver.ams_precond import (
+            AMSPreconditioner,
+            build_discrete_gradient,
+            build_vector_nodal_interp,
+        )
+
+        verts = ams_context["vertices"]
+        edges = ams_context["edges"]
+        fe = ams_context.get("free_edges", ams_context.get("free_dofs"))
+        fv = ams_context.get("free_vertices")
+        G = build_discrete_gradient(edges, int(verts.shape[0]), free_edges=fe, free_vertices=fv)
+        Pi = build_vector_nodal_interp(verts, edges, free_edges=fe, free_vertices=fv)
+        ams_p1 = AMSPreconditioner(
+            A,
+            G,
+            Pi,
+            coarse_solver=ams_context.get("coarse_solver", "amg"),
+            amg_coarse_limit=int(ams_context.get("amg_coarse_limit", 256)),
+        )
+        eff_precond = ams_p1.apply
+    else:
+        raise ValueError(
+            "Provide either `precond` callable or `preconditioner` in {'ams_p2', 'ams_p1'}"
+        )
 
     t0 = time.perf_counter()
     B_arr = np.asarray(B, dtype=np.complex128)
@@ -333,8 +388,8 @@ def block_gcro_dr_solve(
         for _step in range(step_cap):
             t_step = time.perf_counter()
             V_cur = V_blocks[-1]
-            # Inner preconditioning (may run in complex64)
-            Z_cur = np.asarray(precond(V_cur), dtype=np.complex128)
+            # Inner preconditioning (may run in complex64 or hierarchical p=2 AMS)
+            Z_cur = np.asarray(eff_precond(V_cur), dtype=np.complex128)
             # Outer FP64 matvec (Iron Rule 5)
             W = A_op.matvec(Z_cur)
 

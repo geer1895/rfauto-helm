@@ -26,7 +26,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse import linalg as spla
 
-from rfauto_helm.backends.faer_sparse_backend import FaerSymbolicPool
+from rfauto_helm.backends.faer_sparse_backend import FaerSymbolicPool, _is_faer_available
 from rfauto_helm.backends.mkl_pardiso_backend import (
     MKLPardisoBackend,
     MKLPardisoSymbolicPool,
@@ -44,6 +44,7 @@ from rfauto_helm.fem.mesh_solver_3d import (
     _slice_csr_fast,
 )
 from rfauto_helm.solver.bilin import bilin_batch_dot, check_complex_symmetry
+from rfauto_helm.solver.block_gcro_dr import RecycleSubspace, block_gcro_dr_solve
 from rfauto_helm.solver.geometric_adjoint import _contract_wirtinger, _resolve_objective_grad_s
 
 # Reference P1 barycentric shape-function gradients on unit reference tet (4 x 3)
@@ -74,10 +75,13 @@ class MorphAccounting:
     """End-to-end symbolic reuse and timing ledger for `ParametricMorphSession`."""
 
     backend_name: str = ""
+    solver_mode: str = "direct"
     n_geom_steps: int = 0
     n_freq_solves: int = 0
     n_symbolic_analyses: int = 0
     symbolic_reuses: int = 0
+    n_iterative_solves: int = 0
+    total_iterative_iters: int = 0
     n_adjoint_evals: int = 0
     n_cbf_clamps: int = 0
     min_det_ratio_seen: float = 1.0
@@ -192,6 +196,15 @@ class HarmonicALEMorpher:
         )
         self._modes: dict[str, np.ndarray] = {}
         self._mode_order: list[str] = []
+        self._lap_factor_cache: dict[bytes, tuple[str, Any, Any]] = {}
+        self.last_mode_solver_backend: str = ""
+
+    def close(self) -> None:
+        """Release any cached `faer`/`MKL` harmonic Laplacian factorizations."""
+        for bk_name, owner, _slot in self._lap_factor_cache.values():
+            if bk_name in ("mkl_pardiso", "faer_sparse") and hasattr(owner, "close"):
+                owner.close()
+        self._lap_factor_cache.clear()
 
     @staticmethod
     def build_rigid_mask_from_mesh(
@@ -265,17 +278,52 @@ class HarmonicALEMorpher:
         free_idx = np.flatnonzero(~bc_mask)
         bc_idx = np.flatnonzero(bc_mask)
         if free_idx.size > 0 and bc_idx.size > 0:
-            L_ff = self.laplacian[free_idx, :][:, free_idx].tocsc()
-            L_fb = self.laplacian[free_idx, :][:, bc_idx].tocsr()
-            # Guard any isolated vertex row (diag == 0)
-            diag = np.asarray(L_ff.diagonal(), dtype=np.float64)
-            zero_d = np.abs(diag) <= 1e-30
-            if bool(np.any(zero_d)):
-                L_ff = (
-                    L_ff + sparse.diags(zero_d.astype(np.float64), format="csc")
-                ).tocsc()
-            rhs = -(L_fb @ u_all[bc_idx])
-            sol = np.asarray(spla.spsolve(L_ff, rhs), dtype=np.float64)
+            rhs = -(self.laplacian[free_idx, :][:, bc_idx].tocsr() @ u_all[bc_idx])
+            bc_key = bc_mask.tobytes()
+            cached = self._lap_factor_cache.get(bc_key)
+            if cached is None:
+                L_ff = self.laplacian[free_idx, :][:, free_idx].tocsc()
+                diag = np.asarray(L_ff.diagonal(), dtype=np.float64)
+                zero_d = np.abs(diag) <= 1e-30
+                if bool(np.any(zero_d)):
+                    L_ff = (
+                        L_ff + sparse.diags(zero_d.astype(np.float64), format="csc")
+                    ).tocsc()
+                n_f = int(free_idx.size)
+                if MKLPardisoBackend.is_available() and n_f >= 256:
+                    bk = MKLPardisoBackend()
+                    bk.factorize(
+                        L_ff.tocsr().astype(np.complex128),
+                        is_complex_symmetric=True,
+                        precision="complex128",
+                    )
+                    cached = ("mkl_pardiso", bk, bk)
+                elif _is_faer_available() and n_f >= 32:
+                    L_csc = L_ff.tocsc()
+                    L_csc.sum_duplicates()
+                    L_csc.sort_indices()
+                    fpool = FaerSymbolicPool(
+                        n_f,
+                        n_f,
+                        np.ascontiguousarray(L_csc.indptr, dtype=np.int64),
+                        np.ascontiguousarray(L_csc.indices, dtype=np.int64),
+                        precision="complex128",
+                    )
+                    fslot = fpool.factorize_values(L_csc.data.astype(np.complex128))
+                    cached = ("faer_sparse", fpool, fslot)
+                else:
+                    lu = spla.splu(L_ff)
+                    cached = ("scipy_splu", lu, lu)
+                self._lap_factor_cache[bc_key] = cached
+
+            bk_name, _owner, solver_obj = cached
+            self.last_mode_solver_backend = bk_name
+            if bk_name in ("mkl_pardiso", "faer_sparse"):
+                rhs_c = np.asfortranarray(rhs.astype(np.complex128))
+                sol_c = np.asarray(solver_obj.solve(rhs_c), dtype=np.complex128)
+                sol = sol_c.real
+            else:
+                sol = np.column_stack([solver_obj.solve(rhs[:, c]) for c in range(rhs.shape[1])])
             if sol.ndim == 1:
                 sol = sol[:, np.newaxis]
             u_all[free_idx] = sol
@@ -398,7 +446,12 @@ class ParametricMorphSession:
         precision: Literal["complex128", "complex64"] = "complex128",
         max_slots: int = 32,
         symmetry_tol: float = 1e-12,
+        solver_mode: Literal["direct", "iterative"] = "direct",
+        iterative_tol: float = 1e-9,
+        iterative_reanchor_iters: int = 24,
     ) -> None:
+        if solver_mode not in ("direct", "iterative"):
+            raise ValueError(f"solver_mode must be 'direct' or 'iterative', got {solver_mode!r}")
         if sys_obj.vertices.shape != morpher.vertices_ref.shape:
             raise ValueError("sys_obj.vertices shape does not match morpher.vertices_ref")
         if sys_obj.tets.shape != morpher.tets.shape:
@@ -409,6 +462,9 @@ class ParametricMorphSession:
         self._precision = precision
         self._max_slots = max(4, int(max_slots))
         self._symmetry_tol = float(symmetry_tol)
+        self._solver_mode: Literal["direct", "iterative"] = solver_mode
+        self._iterative_tol = float(iterative_tol)
+        self._iterative_reanchor_iters = max(4, int(iterative_reanchor_iters))
         self._n = int(sys_obj.n_free_dofs)
         self._n_aux = int(sys_obj.n_free_dofs) - int(len(sys_obj.free_dofs))
         self._B_F = np.asfortranarray(sys_obj.B, dtype=np.complex128)
@@ -417,6 +473,9 @@ class ParametricMorphSession:
             for c in sys_obj.semi_affine_components
         )
         self._closed = False
+        self._iter_precond_slots: dict[float, Any] = {}
+        self._iter_recycles: dict[float, RecycleSubspace | None] = {}
+        self._iter_last_x: dict[float, np.ndarray] = {}
 
         # Build invariant union sparsity pattern across K, M, and all fixed boundary components
         pat_csr = sparse.csr_matrix((self._n, self._n), dtype=np.float64)
@@ -439,6 +498,7 @@ class ParametricMorphSession:
         self._use_mkl = bool(use_mkl and MKLPardisoBackend.is_available())
         self._accounting = MorphAccounting(
             backend_name="mkl_pardiso" if self._use_mkl else "faer_sparse",
+            solver_mode=self._solver_mode,
             n_symbolic_analyses=1,
         )
 
@@ -709,20 +769,103 @@ class ParametricMorphSession:
         for fi, f_raw in enumerate(freqs):
             f_hz = float(f_raw)
             coeffs = self.sys.coeff_fn(f_hz)
-            a_vals = complex(coeffs[0]) * k_vals + complex(coeffs[1]) * m_vals
-            for c_val, f_buf in zip(coeffs[2:], self._fixed_vals, strict=True):
-                a_vals = a_vals + complex(c_val) * f_buf
+            f_key = round(f_hz, 3)
 
-            slot = self._factorize_on_pool(a_vals)
-            t_s0 = time.perf_counter()
-            X = np.asarray(slot.solve(self._B_F, transpose=False), dtype=np.complex128)
-            if self._is_sym:
-                Y = X
+            if self._solver_mode == "iterative" and f_key in self._iter_precond_slots:
+                # Reuse cached anchor LU preconditioner + Block-GCRO-DR (ZERO re-factorization!)
+                A_cur = (complex(coeffs[0]) * K_f + complex(coeffs[1]) * M_f).tocsr()
+                for c_val, f_comp in zip(coeffs[2:], self._fixed_comps, strict=True):
+                    if c_val != 0.0:
+                        A_cur = (A_cur + complex(c_val) * f_comp).tocsr()
+                pre_slot = self._iter_precond_slots[f_key]
+                t_s0 = time.perf_counter()
+
+                def _pre_fwd(v_blk: np.ndarray, _s: Any = pre_slot) -> np.ndarray:
+                    return np.asarray(
+                        _s.solve(np.asfortranarray(v_blk), transpose=False), dtype=np.complex128
+                    )
+
+                g_res = block_gcro_dr_solve(
+                    A_cur,
+                    self._B_F,
+                    precond=_pre_fwd,
+                    x0=self._iter_last_x.get(f_key),
+                    recycle=self._iter_recycles.get(f_key),
+                    tol=self._iterative_tol,
+                    max_restart_m=min(40, max(16, self._iterative_reanchor_iters)),
+                    recycle_k=min(12, 16),
+                    max_cycles=4,
+                    async_ritz=False,
+                )
+                self._accounting.n_iterative_solves += 1
+                self._accounting.total_iterative_iters += int(g_res.iterations)
+                if g_res.converged:
+                    X = np.asarray(g_res.x, dtype=np.complex128)
+                    if X.ndim == 1:
+                        X = X[:, np.newaxis]
+                    self._iter_recycles[f_key] = g_res.recycle
+                    self._iter_last_x[f_key] = X.copy()
+                    if self._is_sym:
+                        Y = X
+                    else:
+
+                        def _pre_tr(v_blk: np.ndarray, _s: Any = pre_slot) -> np.ndarray:
+                            return np.asarray(
+                                _s.solve(np.asfortranarray(v_blk), transpose=True),
+                                dtype=np.complex128,
+                            )
+
+                        g_adj = block_gcro_dr_solve(
+                            A_cur.T.tocsr(),
+                            self._B_F,
+                            precond=_pre_tr,
+                            tol=self._iterative_tol,
+                            max_restart_m=32,
+                            recycle_k=8,
+                            max_cycles=4,
+                            async_ritz=False,
+                        )
+                        Y = np.asarray(g_adj.x, dtype=np.complex128)
+                        if Y.ndim == 1:
+                            Y = Y[:, np.newaxis]
+                    self._accounting.t_solve_s += time.perf_counter() - t_s0
+                    self._accounting.n_freq_solves += 1
+                else:
+                    # Automatic re-anchor if geometry moved too far from reference factor
+                    a_vals = complex(coeffs[0]) * k_vals + complex(coeffs[1]) * m_vals
+                    for c_val, f_buf in zip(coeffs[2:], self._fixed_vals, strict=True):
+                        a_vals = a_vals + complex(c_val) * f_buf
+                    slot = self._factorize_on_pool(a_vals)
+                    self._iter_precond_slots[f_key] = slot
+                    t_s0 = time.perf_counter()
+                    X = np.asarray(slot.solve(self._B_F, transpose=False), dtype=np.complex128)
+                    Y = (
+                        X
+                        if self._is_sym
+                        else np.asarray(slot.solve(self._B_F, transpose=True), dtype=np.complex128)
+                    )
+                    self._iter_last_x[f_key] = X.copy()
+                    self._accounting.t_solve_s += time.perf_counter() - t_s0
+                    self._accounting.n_freq_solves += 1
             else:
-                # Strict non-conjugate transpose A^T Y = B (Iron Rule 1!)
-                Y = np.asarray(slot.solve(self._B_F, transpose=True), dtype=np.complex128)
-            self._accounting.t_solve_s += time.perf_counter() - t_s0
-            self._accounting.n_freq_solves += 1
+                a_vals = complex(coeffs[0]) * k_vals + complex(coeffs[1]) * m_vals
+                for c_val, f_buf in zip(coeffs[2:], self._fixed_vals, strict=True):
+                    a_vals = a_vals + complex(c_val) * f_buf
+
+                slot = self._factorize_on_pool(a_vals)
+                if self._solver_mode == "iterative":
+                    self._iter_precond_slots[f_key] = slot
+                t_s0 = time.perf_counter()
+                X = np.asarray(slot.solve(self._B_F, transpose=False), dtype=np.complex128)
+                if self._is_sym:
+                    Y = X
+                else:
+                    # Strict non-conjugate transpose A^T Y = B (Iron Rule 1!)
+                    Y = np.asarray(slot.solve(self._B_F, transpose=True), dtype=np.complex128)
+                if self._solver_mode == "iterative":
+                    self._iter_last_x[f_key] = X.copy()
+                self._accounting.t_solve_s += time.perf_counter() - t_s0
+                self._accounting.n_freq_solves += 1
 
             # Strict non-conjugate bilinear port reaction B^T X
             s_raw = bilin_batch_dot(self._B_F, X)
@@ -765,6 +908,9 @@ class ParametricMorphSession:
     def close(self) -> None:
         if self._closed:
             return
+        self._iter_precond_slots.clear()
+        self._iter_recycles.clear()
+        self._iter_last_x.clear()
         if self._faer_pool is not None:
             self._faer_pool.close()
             self._faer_pool = None

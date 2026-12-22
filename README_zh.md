@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 1.3.0" src="https://img.shields.io/badge/Version-1.3.0-EA580C?style=flat-square" />
+  <img alt="Version: 1.4.0" src="https://img.shields.io/badge/Version-1.4.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -80,7 +80,7 @@
 | 24×16 35 µm 实体铜像素 SISL BPF（`10–30 GHz`, `41f`） | **`rfauto-helm` v3.0.0（`67,662` DOFs, `5/41` 锚点）** | **`1.41 + 5.28 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.849 dB`（`max=1.702 dB`） | `passive=True`, `KK=0.999` |
 | | **`rfauto-helm` v3.0.0（`105,762` DOFs, `5/41` 锚点）** | **`16.11 + 9.91 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.815 dB`（`max=1.665 dB`） | `recip=5.66e-13`, `KK=0.999` |
 
-*其他 v1.3.0 专项实测亮点*：
+*其他 v1.4.0 专项实测亮点*：
 - **50 组 3D 像素化 SISL 重构扫频（`LocalPatchSchur3D`，`2,384` DOFs, `16` 像素, `21f`）**：预计算 `693.4 ms` + **50 组完整 21 频点全波扫频总计 `882.8 ms`（`17.66 ms/设计`）**，与单体 3D FEM 精确误差 **`2.563e-15`**。
 - **外部 `Gmsh` 闭环 AMR（WR-90 膜片滤波器）**：严格单调加密 `1,814 → 2,020 → 2,802 → 4,052` 四面体（`rel_eta: 0.216 → 0.169`，`max|dS vs HFSS|: 0.273 → 0.237`，每轮均仅 `3` 锚点）。
 - **3D `SubdomainSchur3D`（`9,932` DOFs, `gamma=1,693`）**：初始化精确误差 `2.941e-14`，单子域局部修改精确误差 `5.363e-15`。
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v1.3.0 核心能力
+## v1.4.0 核心能力
+- **稀疏 CORK/FEAST（10 万+ DOF）、真 `p=2` 分层 AMS/AMG、二阶 Robin ORAS+GenEO（32.4 万 DOF）与 `iSAM2` 局域重分析（`v1.4.0`）**：彻底淘汰稠密 `nonlinear_eigen.py`，落地紧致稀疏隐式 Krylov-CORK 与围道积分 FEAST（`100,000` DOF 有耗色散腔仅 `0.497 s` / `0.452 s`，$f_0$/$Q_u$ 误差 `< 1e-6`）；将 `ams_precond.py` 升级为真 `p=2` 分层 Hiptmair-Xu AMS + 纯代数聚合 AMG V-cycle + Rust 对称 Gauss-Seidel 平滑核并接入 `block_gcro_dr_solve`（`preconditioner="ams_p2"`，`24` 步收敛 `res=8.55e-10` vs Jacobi `96` 步不收敛，严守外层 FP64 与 `m<=40, k<=16`）；将 `ddm_3d.py` + `oras_ddm.rs` 升级为无 GIL `rayon` 并行真重叠双通道二阶 Robin ORAS-DDM + GenEO 粗空间（16 子域迭代由 `17` 降至 `10`；31 GB 本机内存分阶实测冲破 **`324,800` DOFs，总耗时 `9.15 s`、峰值 RSS `3.56 GB`**，`res=5.10e-8`）；并新增严守黑名单 #16 的确定性 `rf_mesher.rs` GSM 砖缓存、`iSAM2` 脏子树消元树重分析（`EliminationTreeSchur3D` 单子域更新提速 **`24.3×`**、误差 `4.66e-15`；`LocalPatchSchur3D.eval_mask_incremental` `<= 1e-12`）、磁盘持久化 `RadixOperatorTree`、`faer`/`MKL` 缓存 `HarmonicALEMorpher` 与迭代式 `ParametricMorphSession`（`3` 次 vs `9` 次 LU 分解）。
 - **纯 Rust 曲面 `p=2` 四面体、任意 `tagged_mesh` 低频 `E-phi` + AL-Schur、双向电-热-ALE 与常驻 `PDSessionPool`（`v1.3.0`）**：将 11 点 Keast 10 节点曲面 `p=2` 体/7 点曲面表面质量矩阵卸载至 `rayon` 并行 Rust（`curved_p2.rs`，提速 **21.3×**、误差 `4.70e-16`，按需 `curved_geometry=True` 接入 `mesh_solver_3d.py`，使 8 边形圆柱腔 `TM010` 频率误差由 `6.236%` 骤降至 `0.0402%`，几何精度提升 **155.0×**）；将 `p=1`/`p=2` `E-phi` 散度矩阵卸载至 Rust（`ephi_asm.rs`，`<= 1e-12`），扩展至任意多材料多端口 `tagged_mesh` 并引入 Benzi-Olshanskii 增广拉格朗日块 Schur 预条件，在 **`1 Hz`–`1 GHz`** 九个量级内仅 `4–10` 次 GMRES 迭代即收敛（残差 `<= 2.9e-13`，双线性端口反应矩阵误差 `<= 6.84e-15`）；新增 Rust Robin 对流边界核（`thermal_cpu.rs`）与双向 3D 电-热-ALE 不动点温漂与冷态预畸变（`100 W` WR-90 腔 `2` 轮收敛，`dT=+8.94 °C`，`df0=+0.394 MHz`，`.rfpack.zip` `thermal_drift.json`）；并将 `PDSessionPool` 升级为零泄漏常驻 `spawn` 进程池（热复用提速 **297.6×**，`280.8 ms -> 0.94 ms`）。
 - **纯 Rust `spade` 2D CDT + Ruppert + Dompierre、任意多边形/圆柱过孔 Layout IR、Rust 卸载核与 `.rfpack.zip v2`（`v1.2.0`）**：引入零 GPL 的 `spade = "2.15"`（`MIT OR Apache-2.0`，Shewchuk 精确谓词）2D 约束 Delaunay 三角剖分 + Ruppert 质量加密并与 Dompierre 3D 挤出融通（`triangulate_pslg_2d_rs`、`extrude_pslg_dompierre_3d_rs`），原生支持 45° 斜切多边形走线 `TracePoly`、圆形反焊盘 `CircularAntipad` 与真实 16 边形圆柱 `ViaCyl`（零 Gmsh，`n_inverted=0`、`n_hanging=0`、`min_2d_angle=20.31°`，同步升级 GDSII/KiCad 斜向走线导入）；新增 `surface_asm.rs` 三项 `rayon` 并行 Rust 卸载核——2D 波端口模态右端项（**57.2×**，`2.81e-16`）、7 点 Dunavant 惠更斯电流提取（**168.2×**，`1.77e-15`）与 4 点 Keast EPR 能量参与比（**3,103.5×**，`3.04e-16`）；扩展 `.rfpack.zip v2` 可选载荷键（`farfield`、`budget_context`、`thermal_drift`、`calibration_profile`、`causal_receipt`，保持 `schema_version: "1.0"` 向后兼容）。
 - **Kirby-Logg 参考张量 `p=2` 收缩与融合 Rust 核（`assembly_p2.rs`、`surface_asm.rs`、`simd_kernels.rs`）**：L1 常驻参考张量（`T_mass` `6×210`、`T_curl` `6×105`）、栈数组零堆分配与运行期 AVX-512/AVX2+FMA/NEON 跨单元 SIMD 打包，在 `1,728` 四面体 / `12,304` DOFs 上实测相对 Python 36 点 Duffy 黄金参考提速 **59.2×**（`18.29 ms` MT vs `1082.19 ms`，误差 `<= 1e-13`）；同步落地解析 6 标量 3D `p=2` 形状导数、Rust 3D 表面质量矩阵与单遍融合 SymCSR 双门控核。
@@ -167,7 +168,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.3.0/rfauto_helm-1.3.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.4.0/rfauto_helm-1.4.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -192,7 +193,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.9.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v0.9.5"
 ```
 
 ## 文档索引
@@ -204,4 +205,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了 `rayon` 并行纯 Rust 11 点 Keast 曲面二阶等参四面体体/面组装核（`curved_p2.rs`，提速 `21.3×`，误差 `4.70e-16`，圆柱腔 `TM010` 几何误差降低 `155.0×`）、纯 Rust `p=1`/`p=2` 任意多材料多端口 `tagged_mesh` 低频混合 `E-phi` 散度核（`ephi_asm.rs`）、Rust Robin 热对流边界核（`thermal_cpu.rs`）与双向 3D 电-热-ALE 不动点谐振温漂及冷态预畸变求解闭环（含 `.rfpack.zip` `thermal_drift.json`）；优化了 `E-phi` 鞍点求解器的 Benzi-Olshanskii 增广拉格朗日块 Schur 预条件（`1 Hz`–`1 GHz` 九量级仅 `4–10` 次 GMRES 迭代，双线性反应矩阵误差 `<= 6.84e-15`）以及 `PDSessionPool` 常驻 `spawn` 进程池热复用机制（热批延迟 `280.8 ms -> 0.94 ms`，提速 `297.6×`，零 `SharedMemory` 泄漏）；以及对于 `mesh_solver_3d.py` 接入按需 `curved_geometry=True` 曲面几何链路与 `electro_thermal.py` 精确波端口 Poynting 功率标定及热应力回调实现了更改。目前版本 v1.3.0。
+更新日志：本次更新了零稠密稀疏隐式 Krylov-CORK 与围道积分 FEAST 非线性特征值求解器（`10 万` DOF 色散腔仅 `0.45–0.50 s`，$f_0$/$Q_u$ 精度 `< 1e-6`）、真 `p=2` 分层 Hiptmair-Xu AMS 与纯代数聚合 AMG V-cycle 及 Rust 对称 Gauss-Seidel 平滑核（`oras_ddm.rs`，接入 `block_gcro_dr_solve` `preconditioner="ams_p2"`）、无 GIL Rust `rayon` 真重叠双通道二阶 Robin ORAS-DDM 与 GenEO 粗空间（31 GB 内存实测 `324,800` DOFs 总耗时 `9.15 s`、峰值 RSS `3.56 GB`）、严守黑名单 #16 的确定性 `rf_mesher.rs` GSM 砖缓存、`iSAM2` 脏子树消元树局部重分析（`EliminationTreeSchur3D` 单子域提速 `24.3×`、误差 `4.66e-15`；`LocalPatchSchur3D.eval_mask_incremental` `<= 1e-12`）与跨会话磁盘持久化 `RadixOperatorTree`；优化了 `HarmonicALEMorpher.solve_harmonic_mode` 的 `faer`/`MKL` 缓存分解与 `ParametricMorphSession` 按需迭代求解路径（`3` 次 vs `9` 次分解，S 参数与精确双线性伴随误差 `<= 1e-7`）；以及对于 `ddm_3d.py` 淘汰人工对角阻尼、`nonlinear_eigen.py` 淘汰稠密矩阵及 `block_gcro_dr.py` 扩展分层预条件入口实现了更改。目前版本 v1.4.0。
