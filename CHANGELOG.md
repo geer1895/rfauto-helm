@@ -2,6 +2,22 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [3.9.0] - 2026-12-23 — Q5 Milestone: Full-Repo Hygiene, Resource-Leak Zeroing & Core Performance Regression Snapshot (W21 / C-390-1)
+
+### Full-Repo Static AST, Warning & Compliance Zeroing (`tests/test_v390_w21_hygiene_and_perf_guard.py`)
+- **Zero Executable `.vdot` & Zero Bare `open()` Across All `137` Python + `36` Rust Files**: AST audit confirms **0** executable `.vdot` attribute/name references anywhere in `python/rfauto_helm/` (all 8 text-matching files are docstring-only negative statements; `0` misuse in bilinear/adjoint/port paths), **0** bare `open()` calls outside `with` context managers, **0** Windows drive letters, **0** `-C target-cpu=native` flags, **0** OpenMP code references, **`STRAY_PYDS = 0`**, and full-repo SuiteSparse GPL AST audit **`compliant=True, files_scanned=137, violations=0`**.
+- **Zero-Warning Build & Type Gates**: `cargo clippy --all-targets -- -D warnings` (`0` warnings), `cargo test --workspace` (`52/52`), `ruff check python tests examples` (`All checks passed!`), and `mypy python` (`137` source files, `0` issues).
+
+### Resource-Handle Zero-Leak Verification & Core Regression Snapshot (`docs/FIDELITY.md`)
+- **Zero Leaked OS Handles, `SharedMemory` & CWD Pollution**: verified under strict `ResourceWarning` capture (`0` warnings) that `PDSessionPool` (`2` persistent spawn workers, `pool_spawns=1`, `<= 1e-13` parity) unlinks all `3/3` OS `SharedMemory` segments on exit (`0` leaked), `MKLPardiso64Backend(ooc_mode=2)` solves both $A$ and strict non-conjugate $A^T$ (`<= 1e-12`) with `0` CWD pollution, and `.rfpack.zip v3` round-trips SHA-256 and unlinks cleanly on Windows with `0` lingering locks.
+- **Measured Core Regression Snapshot (AMD Ryzen 7 7700, CPU-only)**:
+  - `cavity_2p5d` (`51f`, `8.2–12.4 GHz`): **`118.36 ms`**, peak traced memory **`8.54 MB`**, `n_anchors=9`, `n_variational_skips=93`, strict passivity **`max_sv=0.999211 <= 1.0`** (zero clamping);
+  - `SparseTensorIR` (`512×512` `SELL-C-σ`, Rust `rayon`): **`0.32 ms`**, `spmv_err=0.00`, `bilin_err=0.00` vs SciPy FP64 gold;
+  - Kirby-Logg Rust `rayon` `p=2` tet assembly (`576` tets / `4,316` DOFs): **`7.30 ms`**, `err_K=1.40e-15`, `err_M=1.53e-15` vs 36-pt Duffy Python golden ref.
+
+### Version & Compliance Continuity
+- **Version Lock (`3.9.0`) & CI Pin Continuity**: synchronized Python (`3.9.0`) and Cargo (`3.9.0`), preserving `AccuracyCertificate` (`schema_version = "3.0"`), `.rfpack.zip v3` (`manifest.schema_version = "1.0"`), and `.github/workflows/ci.yml` `@v0.6.0` pin; converted `tests/test_v380_w20_fidelity_double_ledger.py` to dynamic PEP 440 version parity.
+
 ## [3.8.0] - 2026-12-23 — End-to-End Full-Wave & Multiphysics Accuracy–Speed–Memory–Blind-Spot Double Ledger & Anti-Drift Verification Gate (W20 / C-380-1)
 
 ### Consolidated 13-Family Fidelity Double Ledger (`docs/FIDELITY.md`)

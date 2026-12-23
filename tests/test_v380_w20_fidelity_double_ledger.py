@@ -258,17 +258,20 @@ def test_w20_live_representative_kernel_consistency() -> None:
 
 
 def test_w20_version_380_lock_ci_pin_and_hygiene() -> None:
-    """Verify 3.8.0 Python/Cargo parity, ci.yml @v0.6.0 pin, zero .vdot & zero drive letters."""
-    assert rfauto_helm.__version__ == "3.8.0"
-    assert _helm_core.core_version() == "3.8.0"
+    """Verify synchronized Python/Cargo parity, ci.yml @v0.6.0 pin, zero .vdot & zero drives."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    py_ver = _normalize_version_pep440(rfauto_helm.__version__)
+    rs_ver = _normalize_version_pep440(_helm_core.core_version())
+    assert py_ver == rs_ver
 
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "3.8.0"
+    assert _normalize_version_pep440(str(pyproj["project"]["version"])) == py_ver
     core_deps = [str(d).lower() for d in pyproj["project"]["dependencies"]]
     assert len(core_deps) == 2 and all(k in " ".join(core_deps) for k in ("numpy", "scipy"))
 
     cargo_text = (REPO_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
-    assert 'version = "3.8.0"' in cargo_text
+    assert f'version = "{_helm_core.core_version()}"' in cargo_text
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "@v0.6.0" in ci_text

@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.8.0" src="https://img.shields.io/badge/Version-3.8.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.9.0" src="https://img.shields.io/badge/Version-3.9.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v3.8.0 核心能力
+## v3.9.0 核心能力
+- **Q5 里程碑：全仓卫生与告警清零、资源句柄零泄漏与核心性能回归快照（`v3.9.0`）**：新增 **`tests/test_v390_w21_hygiene_and_perf_guard.py`** 审计全部 `137` 个 Python + `36` 个 Rust 源码文件（**`0`** 处可执行 `.vdot` 调用、**`0`** 处 `with` 外裸 `open()`、**`0`** 盘符字面量、**`0`** `-C target-cpu=native`、**`0`** OpenMP、**`STRAY_PYDS=0`**、SuiteSparse GPL AST **`137` 文件 `0` 违规**），实证 `PDSessionPool` 零残留 OS `SharedMemory`、`MKLPardiso64Backend` OOC 零污染工作目录、`.rfpack.zip v3` 零句柄锁且 **`0` `ResourceWarning`**，并记录实测 CPU 核心性能回归快照（`cavity_2p5d 51f`: **`118.36 ms`**、峰值 **`8.54 MB`**、`max_sv=0.999211`；`SparseTensorIR 512×512`: **`0.32 ms`**、误差 `0.00`；Kirby-Logg `p=2` `576` 四面体: **`7.30 ms`**、`err_K=1.40e-15`、`err_M=1.53e-15`）。
 - **端到端 13 大能力族精度-速度-内存-盲区双账本与防漂移门禁（`v3.8.0`）**：升级 [`docs/FIDELITY.md`](docs/FIDELITY.md)，清零全部滞后 `v3.2.0` 标题并结构化固化 `W7–W19` 全部 13 大能力族（`F01`–`F13`）的真实仓内 `.py`/`.rs` 模块路径、实测定量误差、速度/内存/CPU 回退诚实披露（离散 GPU 与多节点 MPI 绝不虚报加速比）及明确盲区边界；新增 `tests/test_v380_w20_fidelity_double_ledger.py` 实现每次 CI 自动文档防漂移与代表性内核活体数值核验（`SparseTensorIR <= 1e-13`、非互易转置伴随守卫 `<= 1e-8`、BCS `T -> 0+` 与单模 Transmon `|alpha| = E_C/h <= 1e-14`、`sbr_po_utd` 亚波长 `OUT_OF_ASYMPTOTIC_REGIME_WARNING` 及全仓 SuiteSparse AST `violations = 0`）。
 - **净室 ISO-10303-21 STEP AP214 B-Rep 拓扑导入与多材料曲边 3D 一键直通管线（`v3.7.0`）**：新增 100% Apache-2.0 净室 **`io/step_brep_importer.py`**（零 GPL `CGAL`/零 LGPL `OpenCASCADE`），解析 ISO-10303-21 `MANIFOLD_SOLID_BREP` / `CLOSED_SHELL` / `ADVANCED_FACE` / `PLANE` / `CYLINDRICAL_SURFACE` / `SPHERICAL_SURFACE`，往返 W18 `.step` 误差 **`v_err=0.0`**、**`vol_err=1.96e-16`**（`watertight=True, chi=2`），精确提取解析圆柱半径（误差 `0.0`），对悬空引用或非闭合壳抛 `StepImportError`；新增 **`fem/unified_cad_pipeline.py`**（`run_csg_to_curved_3d_solve_pipeline`）并加固 `crates/helm_core/src/curved_snap.rs` 多轮不动点安全曲率回退，端到端贯通 `多材料 CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 曲边 3D p=2 求解`（`1,920` 四面体 / `11,494` 自由度、`n_materials=2`、**`n_inverted=0, n_hanging_nodes=0, mixed_hcurl_sym_err=0.0`**、`n_snapped=108/104`、**`n_invalid_curved_tets=0, min_det_keast11=6.01e-11/1.09e-10 > 0`**、严格无源 **`max_sv=0.998967/0.998785 <= 1.0`**、互易 `<= 2.89e-14` 并导出 `.rfpack.zip v3`；全仓 SuiteSparse AST 审查 **`137` 文件 `0` 违规**）。
 - **可选 `[diff]` 隐式 AD 桥、包络瞬态与 ISF 相噪、3D 多材料拓扑/ILT/悬垂 DRC/STEP 与 Zarr·Parquet 物理数据工厂（`v3.6.0`）**：新增可选 **`[diff]`**（`fem/diff_bridge.py`：`jax.custom_vjp`、`torch.autograd.Function` 与连续伴随 RK4 ODE 钩子，严格封装非共轭双线性伴随，对照中心有限差分误差：对称 **`2.55e-10`**、非互易 **`2.19e-10`**、ODE **`5.74e-9`**，零 `.vdot`、零新增必选依赖，硬门控红牌 #19 拒绝展开 Krylov/LU 与 `wp.Tape`）；新增 **`active/envelope_phase_noise.py`**（Crank–Nicolson/BDF2 慢变复包络瞬态对照失谐 RLC 阶跃解析解误差 **`5.79e-6`**，非线性 PA 检出 ACPR `-85.45 -> -21.60 dBc`，以及 Poincaré-Floquet Hajimiri–Lee ISF **`gamma_rms_sq=0.500030`**、`corr=0.999963`、精确 Leeson 斜率 **`-20.0000 dB/dec`**）；新增 **`fem/volume_topology_ilt.py`**（3D 多材料 SIMP 非共轭伴随误差 **`2.99e-9`**、L-BFGS-B `loss: 6.86 -> 5.05`、曲边 ILT `R_min=18.42 µm / MFS=120.0 µm`、`>= 45°` 悬垂 DRC 检出 `0.0°` 悬臂、零 OpenCASCADE 净室 ISO-10303-21 STEP AP214 导出 `255` 实体 `chi=2`）；新增可选 **`[data]`**（`io/physics_data_factory.py`：中性 `rfauto.physics_factory.v1` Zarr v3 + JSONL/Parquet 数据工厂与 SHA-256 防篡改守卫，直连 `rfauto-kb 2.6.0`，配良构 `.vtu`、零外链 glTF 2.0 `.gltf` 与局部/1g/10g SAR `1.076923 W/kg` 精确误差 `<= 1e-12`；全仓 SuiteSparse AST 审查 **`135` 文件 `0` 违规**）。
@@ -185,7 +186,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.8.0/rfauto_helm-3.8.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.9.0/rfauto_helm-3.9.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -210,7 +211,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.8.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.9.0"
 ```
 
 ## 文档索引
@@ -223,4 +224,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了 `docs/FIDELITY.md` 端到端全波-多物理场精度-速度-内存-盲区双账本（清零滞后 `v3.2.0` 标题，结构化固化 `W7–W19` 全部 13 大能力族 `F01`–`F13` 的真实 `.py`/`.rs` 模块路径、实测定量误差、速度/内存/CPU 回退口径与诚实盲区边界，离散 GPU 与多节点 MPI 严守未实测不虚报原则）以及机器可复验防漂移门禁单测 `tests/test_v380_w20_fidelity_double_ledger.py`（自动校验双账本完整性、全部源码路径真实存在并活体复核 `SparseTensorIR`、非互易转置伴随守卫、`superconducting_epr`、`sbr_po_utd` 渐近告警及全仓 SuiteSparse AST `0` 违规）；优化了 `docs/TECHNICAL_OVERVIEW*.md` 尾部版本一致性口径与 `tests/test_v370_w19_step_brep_unified_pipeline.py` 动态 PEP 440 版本对齐；以及对于 Python/Cargo `3.8.0` 版本号、跨仓 `rfauto-contract@v2.8.0` 引用与全套中英文技术文档、Agent 技能卡双镜像实现了更改（继续保持 `.github/workflows/ci.yml` `@v0.6.0` 锁定与 `AccuracyCertificate 3.0` / `.rfpack.zip v3 1.0` 兼容）。目前版本 v3.8.0。
+更新日志：本次更新了 Q5 里程碑全仓卫生、句柄零泄漏与性能回归守护测试 `tests/test_v390_w21_hygiene_and_perf_guard.py`（审计全部 `137` 个 Python 与 `36` 个 Rust 文件实现 `0` 可执行 `.vdot`、`0` 裸 `open()`、`0` 盘符字面量、`0` `-C target-cpu=native`、`0` OpenMP、`STRAY_PYDS=0` 与 SuiteSparse AST `137` 文件 `0` 违规，并在严格 `ResourceWarning` 监控下实证 `PDSessionPool` 零残留 `SharedMemory`、`pardiso_64` OOC 零污染工作目录、`.rfpack.zip v3` 零句柄锁）以及 `docs/FIDELITY.md` 与 `CHANGELOG.md` 中的实测 CPU 核心性能回归快照（`cavity_2p5d 51f`: `118.36 ms` / 峰值 `8.54 MB` / `max_sv=0.999211`、`SparseTensorIR 512×512`: `0.32 ms` / `0.00` 误差、Kirby-Logg `p=2` `576` 四面体: `7.30 ms` / 误差 `<= 1.53e-15`）；优化了 `tests/test_v380_w20_fidelity_double_ledger.py` 动态 PEP 440 版本一致性校验以实现跨版本零漂移；以及对于 Python/Cargo `3.9.0` 版本号、跨仓 `rfauto-contract@v2.9.0` 引用与全套中英文技术文档、Agent 技能卡双镜像实现了更改（继续保持 `.github/workflows/ci.yml` `@v0.6.0` 锁定、`AccuracyCertificate 3.0` 与 `.rfpack.zip v3 1.0` 兼容）。目前版本 v3.9.0。
