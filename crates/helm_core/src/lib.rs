@@ -124,6 +124,10 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(ale_cbf::ale_cbf_morph_and_check, m)?)?;
     m.add_function(wrap_pyfunction!(matrix_free::apply_fdfd_2p5d_stencil_soa, m)?)?;
     m.add_function(wrap_pyfunction!(matrix_free::apply_helmholtz_3d_mf_soa, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        matrix_free::apply_hcurl_hex_sumfact_soa_rs,
+        m
+    )?)?;
 
     // Phase 4 & W2: same-mesh pure-Rust P1 steady-state thermal conduction + Robin convection
     m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_tet_p1_csr, m)?)?;

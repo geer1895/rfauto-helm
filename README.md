@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.3.0" src="https://img.shields.io/badge/Version-3.3.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.4.0" src="https://img.shields.io/badge/Version-3.4.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -179,7 +179,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.3.0/rfauto_helm-3.3.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.4.0/rfauto_helm-3.4.0-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -204,7 +204,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.3.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.4.0"
 ```
 
 ## Documentation
@@ -217,4 +217,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v3.3.0` adds pure-Rust `rayon` 3D nodal DGTD + conservative 2-tier multi-rate LTS + matched UPML (`crates/helm_core/src/dgtd_lts.rs`, `timedomain/dgtd_lts.py`: Hesthaven–Warburton Eq. 10.5 upwind parity `<= 2.11e-16` vs FP64 gold, PEC cavity energy non-increasing `1.000000000000` & `f101` `0.087%`, `2.62:1` LTS `2.18e-5` with 50% coarse RHS savings, WR-90 `8.2–12.4 GHz` single-run Gaussian pulse `max|dS|=0.00356`, `max_sv=1.000338`, exporting `.s2p` & `.rfpack.zip v3`), clean-room electrically-large SBR-PO + Kouyoumjian–Pathak UTD (`radiation/sbr_po_utd.py`: AABB BVH + Gordon PO + multi-bounce SBR + dielectric radome Fresnel hitting `0.0000 dB` on $6\lambda$ plate & $5\lambda\times 4\lambda$ 90° dihedral / `+40.03 dB` over 1-bounce PO, UTD `F(X)` `7.53e-15` vs `quad` + continuous ISB/RSB, mandatory `asymptotic_validity`), and goal-oriented non-conjugate bilinear `hp`-DWR adaptive meshing (`crates/helm_core/src/dwr_hp_amr.rs`, `fem/dwr_hp_amr.py`: zero `.vdot`, strictly $A^T z = c$, `2.08e-16` vs FP64 gold, outperforming uniform `p=1` on a 10 GHz WR-90 iris cavity at `3.09×` fewer DOFs with curved P2 `n_invalid_curved_tets=0` & `.rfpack.zip` `mesh_quality.json`), plus aligns single-mode Koch (2007) dispersive shift sign in `superconducting_epr.py` with `rfauto-contract@v2.3.0`. Current version: `v3.3.0`.
+Release Notes: `rfauto-helm v3.4.0` upgrades `crates/helm_core/src/matrix_free.rs` + `fem/matrix_free_hcurl.py` with pure-Rust `rayon` high-order `p=2..6` 3D $H(\text{curl})$ hexahedral sum-factorization (`3.56e-16`–`7.86e-16` vs explicit FP64 CSR gold, `sym <= 2.74e-15`), conforming Low-Order Refined (LOR) `p=1` GLL preconditioning (cutting lossy GMRES iterations `33 -> 18` at `p=2`, `273 -> 25` at `p=3`, and `874 -> 30` at `p=4`), and honest CSR-vs-MF memory accounting (`389.6×` at `p=5`, `625.2×` at `p=6`), adds optional `[gpu-triton]` fused complex split-SoA SpMV/SpMM/non-conjugate bilinear-dot kernels (`backends/triton_kernels.py`, zero `.vdot`, transparent Rust/NumPy CPU fallback `<= 3.21e-17`), and adds a strict SuiteSparse license-split firewall (`backends/suitesparse_adapter.py`: permitting ONLY Apache-2.0 `graphblas` and BSD-3 `amd`/`colamd` while hard-vetoing GPL/LGPL `umfpack`/`spqr`/`cholmod` at runtime and across all `128` Python files via static AST CI audit). Current version: `v3.4.0`.

@@ -543,9 +543,12 @@ def test_w15_dwr_hp_rust_vs_gold_nonconjugate_and_3d_curved_amr_rfpack(tmp_path:
 
 
 def test_w15_version_330_and_static_hygiene() -> None:
-    """Verify v3.3.0 parity and AST zero `.vdot` / zero drive letters across all W15 modules."""
-    assert rfauto_helm.__version__ == "3.3.0"
-    assert _helm_core.core_version() == "3.3.0"
+    """Verify Python/Cargo parity and AST zero `.vdot` / zero drive letters across W15 modules."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    assert _normalize_version_pep440(_helm_core.core_version()) == _normalize_version_pep440(
+        rfauto_helm.__version__
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     w15_files = [

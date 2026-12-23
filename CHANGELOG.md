@@ -2,6 +2,21 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [3.4.0] - 2026-12-23 — High-Order `p=2..6` $H(\text{curl})$ Sum-Factorization + LOR Preconditioning, Optional `[gpu-triton]` Split-SoA Kernels & SuiteSparse License Firewall (W16 / C-340-1)
+
+### High-Order `p=2..6` $H(\text{curl})$ Sum-Factorization + LOR Preconditioning (`crates/helm_core/src/matrix_free.rs`, `fem/matrix_free_hcurl.py`)
+- **Pure-Rust `rayon` Hexahedral Sum-Factorization (`apply_hcurl_hex_sumfact_soa_rs`, `HexHCurlGridSpec`)**: implemented clean-room Apache-2.0 $Q_p^{\text{curl}}$ ($p \in \{2,3,4,5,6\}$) 1D GLL Lagrange + commuting histopolation edge-integral basis with exact $q = p+1$ Gauss–Legendre quadrature and $O(p^4)$ separable contractions in split-SoA complex128 arithmetic (zero C/C++ OpenMP, zero `.vdot(`, preserving existing 2.5D/3D scalar matrix-free operators 100% intact). Verified across all five orders `p=2..6` with complex lossy $\varepsilon_r$ against explicit assembled FP64 CSR golden references: **`3.56e-16` (`p=2`), `3.74e-16` (`p=3`), `5.09e-16` (`p=4`), `6.23e-16` (`p=5`), `7.86e-16` (`p=6`)** (`<= 1e-12`), with non-conjugate complex symmetry `0.00`–`2.74e-15`.
+- **Low-Order Refined (LOR) `p=1` Preconditioning & Honest Memory Accounting (`build_hcurl_lor_preconditioner_csr`, `solve_hcurl_matrix_free_lor`, `compare_matrix_free_vs_csr_memory`)**: exact commuting histopolation DOFs share `P = I` with the conforming `p=1` GLL sub-grid CSR matrix (`<= 33` nnz/row independent of $p$), cutting GMRES iterations on lossy $H(\text{curl})$ boxes from **`33 -> 18` (`p=2`), `273 -> 25` (`p=3`, `10.9×`), and `874 -> 30` (`p=4`, `29.1×`, `rel_res = 1.35e-10`)**. Honest exact byte counts on a `2×2×2` hex grid show `csr_bytes / matrix_free_bytes` scaling **`41.80×` (`p=2`) → `109.17×` (`p=3`) → `221.34×` (`p=4`) → `389.59×` (`p=5`, `45.8 MB` vs `117.6 KB`) → `625.19×` (`p=6`, `122.8 MB` vs `196.4 KB`)** (`20.85×` / `32.63×` including the LOR `p=1` matrix).
+
+### Optional `[gpu-triton]` Fused Complex Split-SoA Kernels (`backends/triton_kernels.py`, `pyproject.toml`)
+- **Lazy MIT `triton` Extra & Transparent CPU Fallback (`fused_csr_spmv_soa`, `fused_csr_spmm_soa`, `fused_bilinear_dot_soa`)**: added strictly optional `gpu-triton = ["triton>=3.0"]` to `pyproject.toml` (zero new core dependencies). Uses real `@triton.jit` kernels when CUDA + Triton are installed and transparently falls back to Rust `helm_core` / NumPy FP64 CPU kernels in standard CI: **`spmv = 0.00`** (`rust_cpu_fallback`), **`spmm = 0.00`** (`rust_cpu_fallback`), and strictly non-conjugate **`bilinear_dot = 3.21e-17`** (`numpy_cpu_fallback`, explicit wrong-`.vdot` divergence **`2.076`**).
+
+### SuiteSparse Strict License-Split Firewall (`backends/suitesparse_adapter.py`)
+- **Permissive-Only Whitelist & Hard Runtime/AST Veto**: permits ONLY Apache-2.0 **`graphblas`** (`graphblas_spmv_soa`, `<= 1e-13`) and BSD-3 **`amd` / `colamd`** (`compute_fill_reducing_ordering`, verified bijections). Requesting any GPL/LGPL sub-library (`umfpack`, `spqr`, `cholmod`, `cholmod_supernodal`, `klu`, `btf`, `cxsparse`, `ldl`) or unaudited component immediately raises `SuiteSparseLicenseViolationError`. Full-repository static AST + `pyproject.toml` CI audit (`audit_repo_suitesparse_license_compliance`) verified **`compliant=True, files_scanned=128, violations=0`**.
+
+### Version Continuity
+- **Version Lock (`3.4.0`)**: synchronized Python (`3.4.0`) and Cargo (`3.4.0`), preserving `AccuracyCertificate` (`schema_version = "3.0"`) and `.rfpack.zip v3` (`manifest.schema_version = "1.0"`).
+
 ## [3.3.0] - 2026-12-23 — 3D Nodal DGTD + Conservative LTS + Matched UPML, Electrically-Large SBR-PO + UTD & Goal-Oriented Non-Conjugate `hp`-DWR AMR (W15 / C-330-1)
 
 ### 3D Nodal DGTD + Conservative Multi-Rate LTS + Matched UPML (`crates/helm_core/src/dgtd_lts.rs`, `timedomain/dgtd_lts.py`)

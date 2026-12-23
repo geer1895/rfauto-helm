@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.3.0" src="https://img.shields.io/badge/Version-3.3.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.4.0" src="https://img.shields.io/badge/Version-3.4.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -179,7 +179,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.3.0/rfauto_helm-3.3.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.4.0/rfauto_helm-3.4.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -204,7 +204,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.3.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.4.0"
 ```
 
 ## 文档索引
@@ -217,4 +217,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了纯 Rust `rayon` 3D 节点 DGTD + 两级保守多速率 LTS + 匹配 UPML 宽带时域引擎（`crates/helm_core/src/dgtd_lts.rs`、`timedomain/dgtd_lts.py`：Hesthaven–Warburton Eq. 10.5 迎风通量对照 FP64 黄金误差 `<= 2.11e-16`、PEC 腔 600 步能量不增 `1.000000000000` 与 `f101` 误差 `0.087%`、`2.62:1` LTS 误差 `2.18e-5` 且粗单元 RHS 减半 `50.0%`、WR-90 单次脉冲 `8.2–12.4 GHz` 误差 `0.00356` 且无源 `max_sv=1.000338`）、净室电大尺寸 SBR-PO + Kouyoumjian–Pathak UTD 渐近求解器（`radiation/sbr_po_utd.py`：AABB BVH 多跳追踪 + Gordon PO + 介质天线罩 Fresnel 在 `6λ` 平板与 `5λ×4λ` 90° 二面角实测误差 `0.0000 dB`、2 跳较 1 跳 PO 高 `+40.03 dB`、UTD $F(X)$ 对照数值积分 `7.53e-15` 且 ISB/RSB 连续、强制附带 `asymptotic_validity` 边界报告）以及目标导向非共轭双线性 `hp`-DWR 自适应加密（`crates/helm_core/src/dwr_hp_amr.rs`、`fem/dwr_hp_amr.py`：零 `.vdot`、严格 $A^T z = c$ 对照黄金 `2.08e-16`，在 10 GHz WR-90 膜片腔以 `3.09×` 更少自由度超越均匀 `p=1` 加密并联动曲面 P2 重投影 `n_invalid_curved_tets=0` 直出 `.rfpack.zip` `mesh_quality.json`）；优化了 WR-90 时域 7 点 Dunavant 截面模态电压探针与 `superconducting_epr.py` 单模 Koch (2007) 色散频移正负号口径；以及对于 Python/Cargo `3.3.0` 版本号、跨仓 `rfauto-contract@v2.3.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.3.0。
+更新日志：本次更新了纯 Rust `rayon` 高阶 `p=2..6` 3D $H(\text{curl})$ 六面体和因子分解无矩阵算子与共形低阶精细化（LOR `p=1`）稀疏预条件器（`crates/helm_core/src/matrix_free.rs`、`fem/matrix_free_hcurl.py`：全五阶对照显式 FP64 CSR 黄金误差 `3.56e-16`–`7.86e-16`、复对称误差 `<= 2.74e-15`、`p=4` 损耗系统 LOR 将 GMRES 迭代由 `874` 步压至 `30` 步、`p=5/6` 相对 CSR 实测节省内存 `389.6×` / `625.2×`）、可选 `[gpu-triton]` 融合复数分离实虚 SoA 核（`backends/triton_kernels.py`：SpMV/SpMM/严格非共轭双线性点积零 `.vdot`，无 GPU 透明回退 Rust/NumPy CPU 精度 `<= 3.21e-17`）以及 SuiteSparse 严格许可隔离适配器（`backends/suitesparse_adapter.py`：仅允许 Apache-2.0 `graphblas` 与 BSD-3 `amd`/`colamd`，运行期与全仓 `128` 文件静态 AST CI 双层硬拦截 GPL/LGPL `umfpack`/`spqr`/`cholmod`）；优化了 `matrix_free.rs` 保留既有标量无矩阵接口兼容与 `tests/test_v330` 版本动态归一化断言；以及对于 Python/Cargo `3.4.0` 版本号、`pyproject.toml` `[gpu-triton]` 可选扩展、跨仓 `rfauto-contract@v2.4.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.4.0。
