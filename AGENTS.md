@@ -17,7 +17,7 @@
 | 生成名义 + 高斯角点 `.s2p` 与 `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
 | 60 秒公开擂台基准 / 进程外沙盒模板 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v3.7.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.7.0`；可选 `[mcp]`、`[gpu-triton]`、`[gpu-wgpu]`、`[mpi]`、`[diff]`、`[data]`） |
+| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v3.8.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.8.0`；可选 `[mcp]`、`[gpu-triton]`、`[gpu-wgpu]`、`[mpi]`、`[diff]`、`[data]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。

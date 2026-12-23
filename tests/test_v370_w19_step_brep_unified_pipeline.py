@@ -180,9 +180,12 @@ def test_w19_unified_csg_and_step_to_curved_3d_solve_pipeline(tmp_path: Path) ->
 
 
 def test_w19_version_370_cleanroom_license_and_static_hygiene() -> None:
-    """Verify v3.7.0 parity, zero GPL/LGPL CAD imports, SuiteSparse AST & zero .vdot."""
-    assert rfauto_helm.__version__ == "3.7.0"
-    assert _helm_core.core_version() == "3.7.0"
+    """Verify synchronized Python/Cargo version parity, zero GPL/LGPL CAD imports & zero .vdot."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    assert _normalize_version_pep440(rfauto_helm.__version__) == _normalize_version_pep440(
+        _helm_core.core_version()
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))

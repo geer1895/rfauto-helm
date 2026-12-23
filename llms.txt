@@ -28,6 +28,6 @@
 - `rfauto-helm audit-snp out.s2p --json`
 - `rfauto-helm mcp` (optional stdio MCP server, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — v3.7.0)
-- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v3.7.0
+## Installation (GitHub-Only, No PyPI — v3.8.0)
+- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v3.8.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

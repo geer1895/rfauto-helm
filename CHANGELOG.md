@@ -2,6 +2,19 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [3.8.0] - 2026-12-23 — End-to-End Full-Wave & Multiphysics Accuracy–Speed–Memory–Blind-Spot Double Ledger & Anti-Drift Verification Gate (W20 / C-380-1)
+
+### Consolidated 13-Family Fidelity Double Ledger (`docs/FIDELITY.md`)
+- **Zero Stale Headings & Structured 13-Family Double Ledger (`F01`–`F13`, `W7–W19`)**: updated stale `v3.2.0` headings (`Verified Physical Domains` and benchmark rollup) to **`v3.8.0`** and consolidated all 13 `W7–W19` capability families (`sparse_tensor_ir`/`pardiso_64`, `tet_wild_3d`/GDSII·OASIS·KiCad, `aniso_remesh_3d`/`curved_snap`/`mixed_hcurl`, 9-scalar non-reciprocal Polder ferrite, Floquet/TFSF/RWG CMA, causal dispersion/Gradient SIBC/6-link adjoints, `thermo_elastic_p2`/multipactor, superconducting EPR/Q3D PDN, `dgtd_lts`/SBR-PO+UTD/`hp`-DWR, `p=2..6` matrix-free/LOR/`[gpu-triton]`/SuiteSparse firewall, GPU-resident/`wgpu`/`[mpi]` DDM, `[diff]` implicit AD/envelope·ISF/3D topo·ILT·STEP/`[data]` factory, and `step_brep_importer`/unified CAD pipeline) with verified repo-relative `.py`/`.rs` module paths, measured quantitative errors, speed/memory/CPU-fallback disclosure, and honest blind-spot boundaries.
+- **Zero-Fabrication Hardware Honesty**: discrete GPU PCIe (`[gpu-triton]`, `gpu_resident_backend`, `[gpu-wgpu]`) and multi-node `[mpi]` cluster speedups remain explicitly labeled as CPU fallback / contract-verified on the AMD Ryzen 7 7700 CPU host with zero fabricated hardware speedup numbers.
+
+### Automated Anti-Drift CI Gate (`tests/test_v380_w20_fidelity_double_ledger.py`)
+- **Continuous Documentation-to-Code Audit**: parses `docs/FIDELITY.md` on every `pytest` run to assert zero stale `v3.2.0` headings, all 13 `F01`–`F13` rows with complete quantitative/fallback/blind-spot columns, real on-disk existence of every referenced `.py`/`.rs` module path, honest CPU-fallback disclosure for GPU/MPI rows, and zero banned marketing terms or Windows drive letters.
+- **Fast Live Representative Kernel Cross-Checks**: verifies live FP64 parity on Rust `SparseTensorIR` (`CSR` & `SELL-C-σ` `<= 1e-13`), unconditional non-reciprocal transposed adjoint switching in `ImplicitHelmholtzOperator` (`<= 1e-8` vs centered FD, zero `.vdot`), exact `T -> 0+` BCS kinetic inductance & single-mode Transmon `|alpha| = E_C/h` (`<= 1e-14`), `sbr_po_utd` `OUT_OF_ASYMPTOTIC_REGIME_WARNING` on `0.25λ`, and full-repo SuiteSparse GPL AST audit (`violations = 0`).
+
+### Version & Compliance Continuity
+- **Version Lock (`3.8.0`) & CI Pin Continuity**: synchronized Python (`3.8.0`) and Cargo (`3.8.0`), preserving `AccuracyCertificate` (`schema_version = "3.0"`), `.rfpack.zip v3` (`manifest.schema_version = "1.0"`), and `.github/workflows/ci.yml` `@v0.6.0` pin; converted `tests/test_v370_w19_step_brep_unified_pipeline.py` to dynamic PEP 440 version parity.
+
 ## [3.7.0] - 2026-12-23 — Clean-Room ISO-10303-21 STEP AP214 B-Rep Importer & One-Shot Multi-Material `CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 3D Solve` Pipeline (W19 / C-370-1)
 
 ### Clean-Room 3D B-Rep / STEP AP214 Topology Importer (`io/step_brep_importer.py`)
