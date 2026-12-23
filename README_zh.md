@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.1.0" src="https://img.shields.io/badge/Version-3.1.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.2.0" src="https://img.shields.io/badge/Version-3.2.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v3.1.0 核心能力
+## v3.2.0 核心能力
+- **低温超导量子 EPR/BBQ 物理模块与纯 Rust `rayon` 3D Q3D / PDN / IR-Drop 提取器（`v3.2.0`）**：新增净室 **`quantum/superconducting_epr.py`**，落地 BCS / Mattis–Bardeen 表面阻抗与薄层动态电感（内置 `Al`/`Nb`/`Ta`/`NbTiN`，$T\to 0^+$ 精确收敛至 $\hbar R_\square/(\pi\Delta_0)$ 误差 **`0.00`**，`Al 0.579`–`NbTiN 11.407 pH/sq`，随 $T\uparrow T_c^-$ 单调递增，经无溢出 `k0e` 保证 $\operatorname{Re}(Z_s)\ge 0$ 严格无源）、三界面 `MS`/`MA`/`SA` TLS 能量参与比（支持直连 3D `p=2` FEM 场解或平面 CPW 边界连续性解析缩放，`sum_p=1.0`、`Q_TLS=1.35e6`、`T1_TLS=42.97 µs`）及 Minev/Nigg EPR-BBQ 约瑟夫森 Kerr 与非谐性（单模 Transmon 极限 `|\alpha|=E_C/h=242.1279 MHz` 误差 **`2.35e-16`**，2 模耦合 `chi_qr=-10.017 MHz`、`T1_P=99.47 µs`、`n_crit=156.25`，校验 Foster 和法则并导出 §15.1 `quantum_epr.json`）；新增纯 Rust `rayon` **`crates/helm_core/src/q3d_pdn.rs`** 与 **`sipi/q3d_pdn.py`**（零 OpenMP、零 GPL `FastCap`/`FastHenry`），实现对称伽辽金 Wilton (1984) 3D 面板 BEM RLCG 与精确镜像地平面（相对纯 NumPy FP64 黄金参考误差 **`rel_P=1.84e-16`、`rel_C=1.00e-16`、`rel_L=9.63e-16`**、镜像地 **`1.01e-15`**，双耦合微带 `Z0=53.22 Ω`）、零原子加 2D P1 直流 IR-Drop（1D 均匀铜带解析误差 **`4.69e-15`**）以及宽带 VRM + 3 组去耦电容 + Q3D 电源地平面 PDN 签核，直出严格无源 2 端口 Shunt-Thru `.s2p`（**`max_sv=1.000000000000`**，零钳位）与 §15.1 `pdn_signoff.json`（`source="3d_q3d_pdn_ir_drop"`）。
 - **3D `P2` 热-力结构 FEA、瞬态/辐射/CHT 传热与真空微放电 / 巴申电晕评估（`v3.1.0`）**：新增零原子加纯 Rust `rayon` 10 节点 `P2` 11 点 Keast 线性热-弹性刚度/热载荷组装与 Cauchy/von Mises 应力评估核（`crates/helm_core/src/thermo_elastic_p2.rs`、`multiphysics/thermo_elastic_p2.py`，零 OpenMP），相对纯 NumPy Voigt `B^T D B` FP64 黄金参考误差 **`7.83e-16`（`K`）/ `1.67e-15`（`f_th`）/ `1.92e-16`（`sigma`）/ `3.72e-16`（`vm`）**，通过精确 6 自由度增广刚体消除保证无约束自由热膨胀残余应力低至 **`2.18e-12 MPa`**（应变误差 `2.82e-12`），单轴约束 `96.525 MPa`（误差 **`2.65e-15`**）、静水压约束 `-301.641 MPa`（误差 **`0.00`**），并计算面积加权表面均方根变形 `surface_rms_um` 与 §15.1 `.rfpack.zip` `multiphysics_stress.json`；升级 `multiphysics/electro_thermal.py`，新增后向欧拉瞬态传热（相对解析指数冷却误差 **`2.29e-3`**）、阻尼 Newton–Raphson Stefan–Boltzmann 辐射传热（`1358.53 -> 401.18 °C`，`6` 步收敛）与共轭传热 CHT 回调（`cht_flux_hook`，降至 `147.30 °C`），并将 `ElectroThermalCoupler` 默认切换至真实 3D `P2` FEA（`use_3d_p2_fea=True`）；新增净室真空微放电与巴申气体电晕评估模块（`multiphysics/multipactor.py`）：内置 6 种宇航/射频金属 Vaughan (1989) SEY（含低 SEY 氮化钛 `titanium_nitride`）、3D `p=2` 峰值电场包络提取、Hatch–Williams/Woo `f*d` 微放电阈值及巴申气体击穿（空气 `pd_min = 0.5668 Torr·cm / V_min = 327.01 V` 及 `n2`/`sf6`），低于 `0 dB` 诚实报告 `HARD_VIOLATION`（零钳位），10 GHz WR-90 宇航滤波器端到端直出 SHA-256 校验的 `multiphysics_stress.json` 与 `multipactor_margin.json`。
 - **`MaterialSpec` 色散材料库、Gold-Helmreich Gradient 粗糙度 SIBC 贯通与 6 链路全链非共轭伴随（`v3.0.0a1` / Cargo `3.0.0-alpha.1`）**：在 `fem/materials.py` 新增 64 层 Darlington/Brune 严格正实 **`GradientRoughnessConductor`** 导体粗糙度模型（$R_q \to 0$ 光滑 Leontovich 极限误差 `4.80e-9` / `7.16e-8`，10 GHz 铜表面电阻 `0.02609 -> 0.04166 -> 0.08306 Ω/sq`，严格无源因果 $\operatorname{Re}(Z_s)>0, \operatorname{Im}(Z_s)>0$）与 **`validate_material_passivity_causality`** 无源因果审查器（零钳位，诚实拦截有源/负损材料），并将 4 类因果色散模型（`Djordjevic-Sarkar`、`Debye`、`Lorentz`、`Drude`）及 `Gradient`/`Huray`/`Leontovich` SIBC 直接接入 `MaterialSpec`/`BoundarySpec` 半仿射 3D 组装（4 类色散 3D `p=2` 波导扫频严格无源 `sigma_max <= 0.980034 <= 1.0`，Gradient 粗糙度 3D 导体插损随 `0 / 0.5 / 1.5 µm` 单调递增 `0.00174 -> 0.00278 -> 0.00553 dB`）；新增 **`solver/full_chain_adjoint.py`** 补齐全部 6 条非共轭转置伴随链路（严格 $A^T$ 绝不用 $A^H$、零 `.vdot(`、零有限差分雅可比），对照中心有限差分误差全部达到 `1.98e-11`–`9.14e-8`（`<< 1e-5`）：① 端口激励与观测导数 `dB`/`dC`/`dD`（`9.44e-10`，遗漏端口导数对照误差 `5.53e-2`）；② 曲面 10 节点 `P2` 铁氧体（`6.87e-9`）与 `p=3` 非对称静凝聚（互易几何 `8.82e-10`，Polder 铁氧体 `6.46e-9` vs 错误互易捷径 `3.91e-1`）；③ 前向解析切线 Gradient/Huray SIBC 伴随（`1.16e-8`–`9.14e-8`）；④ 7 点 Dunavant 惠更斯远场方向性伴随（线性算子 `7.31e-15`，`dU`/`dD`/`dD_dBi` 误差 `2.04e-9`–`3.94e-9`）；⑤ 稳态耦合电-热热点伴随（`1.32e-10`–`4.12e-8`）；⑥ 单/多端口解析转换矩阵谐波平衡伴随（`dP_out = 2.54e-10`、`dHD3 = 1.98e-11`）。
 - **3D `p=2` 驱动式 `floquet_port`、主从 Bloch 周期边界、扫描盲区、TFSF 散射 RCS 与 3D RWG 特征模分析（`v2.9.0`）**：新增 **`fem/floquet_port_3d.py`** 并升级 **`fem/floquet_dispersion_3d.py`**（100% 保留旧版 `scan_floquet_dispersion_3d` 向后兼容），落地无共轭 `p=2` 主从 Bloch 周期投影（斜入射下满足 $A_{\text{red}}(\mathbf{k}_t)^T = A_{\text{red}}(-\mathbf{k}_t)$）与 7 点 Dunavant `TE_{mn}/TM_{mn}` 驱动式 Floquet 端口：10 GHz 有耗介质板正入射（`0°`）、斜入射（`30°`）及双端口透射（`25°`）相对解析 Fresnel 闭式解误差 **`1.06e-4`–`6.22e-4`**（严格无源零钳位），有耗 `p=2` 复色散精确给出 `Q = 50.005`，接地 `eps_r = 10.2` 周期阵列准确检出 `TM_0` 扫描盲区角 **`33.162°`**（与解析表面波 Floquet 根 **`33.162°`** 一致，`beta_sw/k0=1.4516`，`|S00|_blind=0.9601 <= 1.0` vs 盲区外 `0.5151`，反射相位曲线摆动 `74.7°`）；实现精确背景相减离散 TFSF 平面波散射（空背景散射场泄漏 **`2.29e-13`**，7 点 Dunavant 惠更斯 PEC 方板 `-28.37 dBsm`、前向/后向对称差 `0.08%`、90° 掠射零点 `-290.5 dBsm`，PEC 立方体 `-36.33 dBsm`）；新增纯 Rust `rayon` **`crates/helm_core/src/rwg_cma.rs`** 与 **`radiation/rwg_cma.py`** 组装复对称 RWG EFIE `Z = R + j X`（相对纯 NumPy FP64 黄金参考误差 **`2.50e-16`**、对称误差 `0.0`、零 `.vdot(`），基于良态导纳算子 `Z^{-1} R` 求解特征模（免秩亏 `R` 截断，两遍 MGS2 `R`-正交误差 `2.70e-14`）并采用匈牙利二分匹配去跳支跟踪（`30×4 mm` 半波 PEC 条实测 `f0 = 4.4504 GHz`、**`MS_1(f0) = 0.999984 >= 0.98`**、`min_corr = 0.999928`；`30×26 mm` 近方板 `min_corr = 0.999967`、`R`-正交 `6.36e-15`）。
@@ -178,7 +179,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.1.0/rfauto_helm-3.1.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.2.0/rfauto_helm-3.2.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -203,7 +204,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.1.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.2.0"
 ```
 
 ## 文档索引
@@ -216,4 +217,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了纯 Rust `rayon` 10 节点 `P2` 3D 线性热-弹性结构 FEA（`crates/helm_core/src/thermo_elastic_p2.rs`、`multiphysics/thermo_elastic_p2.py`，相对 FP64 Voigt 黄金参考误差 `<= 1.67e-15`，自由热膨胀 `vm=2.18e-12 MPa`，单轴 `2.65e-15`，静水压 `0.00`，输出 §15.1 `multiphysics_stress.json`）、后向欧拉瞬态传热（误差 `2.29e-3`）与 Stefan–Boltzmann 辐射/CHT 传热接口，以及净室真空微放电与巴申气体电晕击穿评估模块（`multiphysics/multipactor.py`，Vaughan 1989 6 金属 SEY、3D `p=2` 峰值电场提取、空气巴申极小值 `0.5668 Torr·cm / 327.01 V`、`< 0 dB` 诚实报 `HARD_VIOLATION` 零钳位，直出 §15.1 `multipactor_margin.json`）；优化了 `ElectroThermalCoupler` 默认结构耦合链路（由 0D 代理升级为真实 3D `P2` FEA 并保留向下兼容回调）与 W12/W13 跨版本自检兼容性；以及对于 Python/Cargo `3.1.0` 版本号、跨仓 `rfauto-contract@v2.1.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.1.0。
+更新日志：本次更新了低温超导与量子电路物理模块（`quantum/superconducting_epr.py`：BCS/Mattis–Bardeen 表面阻抗与动态电感 $T\to 0^+$ 精确对齐 `0.00` 误差、三界面 `MS`/`MA`/`SA` TLS 参与比、EPR/BBQ 约瑟夫森 Kerr 与单模 Transmon $|\alpha|=E_C/h$ 精度 `2.35e-16`、Purcell $T_1$/$n_{\text{crit}}$ 与 §15.1 `quantum_epr.json`）以及纯 Rust `rayon` 3D 准静态 Q3D / PDN / IR-Drop 提取器（`crates/helm_core/src/q3d_pdn.rs`、`sipi/q3d_pdn.py`：Wilton 1984 面板 BEM RLCG 与精确镜像地平面误差 `<= 1.01e-15`、1D 直流 IR-Drop 误差 `4.69e-15`、宽带去耦 PDN 严格无源 Shunt-Thru `.s2p` `max_sv=1.000000000000` 与 §15.1 `pdn_signoff.json`）；优化了多导体准静态总电感与特征阻抗矩阵量纲及 W13 版本自检动态归一化；以及对于 Python/Cargo `3.2.0` 版本号、跨仓 `rfauto-contract@v2.2.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.2.0。

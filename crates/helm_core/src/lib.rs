@@ -22,6 +22,7 @@ pub mod mixed_hcurl;
 pub mod mkl_bridge;
 pub mod nedelec_p3;
 pub mod oras_ddm;
+pub mod q3d_pdn;
 pub mod rf_mesher;
 pub mod roofline_fsm;
 pub mod rwg_cma;
@@ -219,6 +220,20 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(
         thermo_elastic_p2::eval_thermo_elastic_p2_stress_rs,
+        m
+    )?)?;
+
+    // v3.2 W14: clean-room 3D quasi-static Q3D panel BEM RLCG & planar DC IR-Drop CSR assembler
+    m.add_function(wrap_pyfunction!(
+        q3d_pdn::assemble_q3d_potential_matrix_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        q3d_pdn::extract_q3d_capacitance_matrix_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        q3d_pdn::assemble_planar_ir_drop_csr_rs,
         m
     )?)?;
     Ok(())

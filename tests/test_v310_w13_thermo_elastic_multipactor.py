@@ -459,8 +459,11 @@ def test_w13_end_to_end_3d_em_thermo_elastic_multipactor_and_rfpack(tmp_path: Pa
 
 
 def test_w13_version_310_and_static_hygiene() -> None:
-    assert rfauto_helm.__version__ == "3.1.0"
-    assert str(_helm_core.core_version()) == "3.1.0"
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    assert _normalize_version_pep440(rfauto_helm.__version__) == _normalize_version_pep440(
+        str(_helm_core.core_version())
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     audit_files = [
