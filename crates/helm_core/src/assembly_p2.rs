@@ -1069,6 +1069,630 @@ fn assemble_aniso_or_deriv_core(
     Ok((indptr, indices, k_re_all, k_im_all, m_re_all, m_im_all))
 }
 
+// =========================================================================
+// v2.8 W10: 9-scalar full non-reciprocal / bianisotropic tensor assembly
+// (Polder ferrite, chiral Pasteur, Tellegen; strictly non-conjugate bilinear)
+// =========================================================================
+
+struct RefTensorsP2Full9 {
+    /// `t_mass_9[3*a + b][i*20 + j] = int_{K_hat} phi_i[a] * phi_j[b] dV_hat`
+    t_mass_9: [[f64; 400]; 9],
+    /// `t_curl_9[3*a + b][ci*14 + cj] = int_{K_hat} curl_i[a] * curl_j[b] dV_hat`
+    t_curl_9: [[f64; 196]; 9],
+    /// `t_cross_ce_9[3*a + b][ci*20 + j] = int_{K_hat} curl_{ci}[a] * phi_j[b] dV_hat`
+    t_cross_ce_9: [[f64; 280]; 9],
+}
+
+static REF_TENSORS_P2_FULL9: OnceLock<RefTensorsP2Full9> = OnceLock::new();
+
+fn build_ref_tensors_p2_full9() -> RefTensorsP2Full9 {
+    let (bary, w_ref) = duffy_quad36();
+    let grad_l: [[f64; 3]; 4] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+    ];
+    let mut edge_curl = [[0.0f64; 3]; 6];
+    for (loc, &(a, b)) in LOCAL_EDGES.iter().enumerate() {
+        let cr = cross3(grad_l[a], grad_l[b]);
+        edge_curl[loc] = [2.0 * cr[0], 2.0 * cr[1], 2.0 * cr[2]];
+    }
+    let mut face_cross = [([0.0f64; 3], [0.0f64; 3]); 4];
+    for (fl, &(a, b, c)) in LOCAL_FACES.iter().enumerate() {
+        face_cross[fl] = (cross3(grad_l[b], grad_l[c]), cross3(grad_l[c], grad_l[a]));
+    }
+
+    let mut t_mass_9 = [[0.0f64; 400]; 9];
+    let mut t_curl_9 = [[0.0f64; 196]; 9];
+    let mut t_cross_ce_9 = [[0.0f64; 280]; 9];
+    let mut phi = [[0.0f64; 3]; 20];
+    let mut cphi = [[0.0f64; 3]; 20];
+
+    for q in 0..36 {
+        let l = bary[q];
+        let wq = w_ref[q] / 6.0;
+        for (loc, &(a, b)) in LOCAL_EDGES.iter().enumerate() {
+            phi[loc] = [
+                l[a] * grad_l[b][0] - l[b] * grad_l[a][0],
+                l[a] * grad_l[b][1] - l[b] * grad_l[a][1],
+                l[a] * grad_l[b][2] - l[b] * grad_l[a][2],
+            ];
+            cphi[loc] = edge_curl[loc];
+            phi[6 + loc] = [
+                l[a] * grad_l[b][0] + l[b] * grad_l[a][0],
+                l[a] * grad_l[b][1] + l[b] * grad_l[a][1],
+                l[a] * grad_l[b][2] + l[b] * grad_l[a][2],
+            ];
+            cphi[6 + loc] = [0.0, 0.0, 0.0];
+        }
+        for (fl, &(i0, i1, i2)) in LOCAL_FACES.iter().enumerate() {
+            let (g12, g20) = face_cross[fl];
+            let (l0, l1, l2) = (l[i0], l[i1], l[i2]);
+            let (gr0, gr1, gr2) = (grad_l[i0], grad_l[i1], grad_l[i2]);
+            let idx1 = 12 + 2 * fl;
+            let t1 = [
+                l1 * gr2[0] - l2 * gr1[0],
+                l1 * gr2[1] - l2 * gr1[1],
+                l1 * gr2[2] - l2 * gr1[2],
+            ];
+            phi[idx1] = [l0 * t1[0], l0 * t1[1], l0 * t1[2]];
+            let cr1 = cross3(gr0, t1);
+            cphi[idx1] = [
+                cr1[0] + 2.0 * l0 * g12[0],
+                cr1[1] + 2.0 * l0 * g12[1],
+                cr1[2] + 2.0 * l0 * g12[2],
+            ];
+            let idx2 = idx1 + 1;
+            let t2 = [
+                l2 * gr0[0] - l0 * gr2[0],
+                l2 * gr0[1] - l0 * gr2[1],
+                l2 * gr0[2] - l0 * gr2[2],
+            ];
+            phi[idx2] = [l1 * t2[0], l1 * t2[1], l1 * t2[2]];
+            let cr2 = cross3(gr1, t2);
+            cphi[idx2] = [
+                cr2[0] + 2.0 * l1 * g20[0],
+                cr2[1] + 2.0 * l1 * g20[1],
+                cr2[2] + 2.0 * l1 * g20[2],
+            ];
+        }
+
+        for (i, &u) in phi.iter().enumerate() {
+            for (j, &v) in phi.iter().enumerate() {
+                let idx = i * 20 + j;
+                for a in 0..3 {
+                    let wua = wq * u[a];
+                    t_mass_9[a * 3][idx] += wua * v[0];
+                    t_mass_9[a * 3 + 1][idx] += wua * v[1];
+                    t_mass_9[a * 3 + 2][idx] += wua * v[2];
+                }
+            }
+        }
+        for (ci, &d_ci) in CURL_DOFS.iter().enumerate() {
+            let u = cphi[d_ci];
+            for (cj, &d_cj) in CURL_DOFS.iter().enumerate() {
+                let v = cphi[d_cj];
+                let idx = ci * 14 + cj;
+                for a in 0..3 {
+                    let wua = wq * u[a];
+                    t_curl_9[a * 3][idx] += wua * v[0];
+                    t_curl_9[a * 3 + 1][idx] += wua * v[1];
+                    t_curl_9[a * 3 + 2][idx] += wua * v[2];
+                }
+            }
+            for (j, &v) in phi.iter().enumerate() {
+                let idx = ci * 20 + j;
+                for a in 0..3 {
+                    let wua = wq * u[a];
+                    t_cross_ce_9[a * 3][idx] += wua * v[0];
+                    t_cross_ce_9[a * 3 + 1][idx] += wua * v[1];
+                    t_cross_ce_9[a * 3 + 2][idx] += wua * v[2];
+                }
+            }
+        }
+    }
+    RefTensorsP2Full9 {
+        t_mass_9,
+        t_curl_9,
+        t_cross_ce_9,
+    }
+}
+
+#[inline]
+fn ref_tensors_p2_full9() -> &'static RefTensorsP2Full9 {
+    REF_TENSORS_P2_FULL9.get_or_init(build_ref_tensors_p2_full9)
+}
+
+#[inline]
+fn mat3_mul_complex9(
+    ar: [f64; 9],
+    ai: [f64; 9],
+    br: [f64; 9],
+    bi: [f64; 9],
+) -> ([f64; 9], [f64; 9]) {
+    let mut cr = [0.0f64; 9];
+    let mut ci = [0.0f64; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            let mut sr = 0.0;
+            let mut si = 0.0;
+            for k in 0..3 {
+                let x_r = ar[r * 3 + k];
+                let x_i = ai[r * 3 + k];
+                let y_r = br[k * 3 + c];
+                let y_i = bi[k * 3 + c];
+                sr += x_r * y_r - x_i * y_i;
+                si += x_r * y_i + x_i * y_r;
+            }
+            cr[r * 3 + c] = sr;
+            ci[r * 3 + c] = si;
+        }
+    }
+    (cr, ci)
+}
+
+/// Pull back 3x3 real tensor `t9` via `G[a, b] = scale * u[a]^T * T * v[b]`.
+#[inline]
+fn pullback9_real(u: [[f64; 3]; 3], v: [[f64; 3]; 3], t9: [f64; 9], scale: f64) -> [f64; 9] {
+    let mut out = [0.0f64; 9];
+    for a in 0..3 {
+        let ua = u[a];
+        // w[c] = sum_r ua[r] * T[r, c]
+        let w0 = ua[0] * t9[0] + ua[1] * t9[3] + ua[2] * t9[6];
+        let w1 = ua[0] * t9[1] + ua[1] * t9[4] + ua[2] * t9[7];
+        let w2 = ua[0] * t9[2] + ua[1] * t9[5] + ua[2] * t9[8];
+        for b in 0..3 {
+            let vb = v[b];
+            out[a * 3 + b] = scale * (w0 * vb[0] + w1 * vb[1] + w2 * vb[2]);
+        }
+    }
+    out
+}
+
+#[inline]
+fn contract9_full<const N: usize>(t: &[[f64; N]; 9], g: &[f64; 9], out: &mut [f64; N]) {
+    let (g0, g1, g2) = (g[0], g[1], g[2]);
+    let (g3, g4, g5) = (g[3], g[4], g[5]);
+    let (g6, g7, g8) = (g[6], g[7], g[8]);
+    let (t0, t1, t2) = (&t[0], &t[1], &t[2]);
+    let (t3, t4, t5) = (&t[3], &t[4], &t[5]);
+    let (t6, t7, t8) = (&t[6], &t[7], &t[8]);
+    for p in 0..N {
+        out[p] = g0 * t0[p]
+            + g1 * t1[p]
+            + g2 * t2[p]
+            + g3 * t3[p]
+            + g4 * t4[p]
+            + g5 * t5[p]
+            + g6 * t6[p]
+            + g7 * t7[p]
+            + g8 * t8[p];
+    }
+}
+
+/// Compute one tetrahedron's full non-symmetric `(K_re, K_im, M_re, M_im, C_re, C_im)` for 9-scalar tensors.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn compute_elem_p2_full_tensor(
+    verts: [[f64; 3]; 4],
+    nodes: [i64; 4],
+    signs_edge: [f64; 6],
+    eps_re: [f64; 9],
+    eps_im: [f64; 9],
+    imu_re: [f64; 9],
+    imu_im: [f64; 9],
+    xi_re_opt: Option<[f64; 9]>,
+    xi_im_opt: Option<[f64; 9]>,
+    zeta_re_opt: Option<[f64; 9]>,
+    zeta_im_opt: Option<[f64; 9]>,
+) -> Result<([f64; 400], [f64; 400], [f64; 400], [f64; 400], [f64; 400], [f64; 400]), String> {
+    let e1 = [
+        verts[1][0] - verts[0][0],
+        verts[1][1] - verts[0][1],
+        verts[1][2] - verts[0][2],
+    ];
+    let e2 = [
+        verts[2][0] - verts[0][0],
+        verts[2][1] - verts[0][1],
+        verts[2][2] - verts[0][2],
+    ];
+    let e3 = [
+        verts[3][0] - verts[0][0],
+        verts[3][1] - verts[0][1],
+        verts[3][2] - verts[0][2],
+    ];
+    let det = det3(e1, e2, e3);
+    let abs_det = det.abs();
+    if abs_det <= 0.0 || !abs_det.is_finite() {
+        return Err(format!(
+            "Degenerate tetrahedron encountered (volume={})",
+            abs_det / 6.0
+        ));
+    }
+    let inv_det = 1.0 / det;
+    let sgn_det = if det >= 0.0 { 1.0 } else { -1.0 };
+    let c23 = cross3(e2, e3);
+    let c31 = cross3(e3, e1);
+    let c12 = cross3(e1, e2);
+    let g_rows = [
+        [c23[0] * inv_det, c23[1] * inv_det, c23[2] * inv_det],
+        [c31[0] * inv_det, c31[1] * inv_det, c31[2] * inv_det],
+        [c12[0] * inv_det, c12[1] * inv_det, c12[2] * inv_det],
+    ];
+    let e_cols = [e1, e2, e3];
+
+    let has_me = xi_re_opt.is_some()
+        || xi_im_opt.is_some()
+        || zeta_re_opt.is_some()
+        || zeta_im_opt.is_some();
+
+    let (eff_er, eff_ei, q1_r, q1_i, q2_r, q2_i) = if has_me {
+        let xr = xi_re_opt.unwrap_or([0.0; 9]);
+        let xi = xi_im_opt.unwrap_or([0.0; 9]);
+        let zr = zeta_re_opt.unwrap_or([0.0; 9]);
+        let zi = zeta_im_opt.unwrap_or([0.0; 9]);
+        // Q1 = inv_mu * zeta, Q2 = xi * inv_mu, eps_eff = eps - xi * (inv_mu * zeta)
+        let (q1r, q1i) = mat3_mul_complex9(imu_re, imu_im, zr, zi);
+        let (q2r, q2i) = mat3_mul_complex9(xr, xi, imu_re, imu_im);
+        let (sub_r, sub_i) = mat3_mul_complex9(xr, xi, q1r, q1i);
+        let mut er = eps_re;
+        let mut ei = eps_im;
+        for k in 0..9 {
+            er[k] -= sub_r[k];
+            ei[k] -= sub_i[k];
+        }
+        (er, ei, q1r, q1i, q2r, q2i)
+    } else {
+        (eps_re, eps_im, [0.0; 9], [0.0; 9], [0.0; 9], [0.0; 9])
+    };
+
+    let rt = ref_tensors_p2_full9();
+    let orient = ElemOrient::from_elem(nodes, signs_edge);
+
+    // 1. Mass matrix M = int phi^T eps_eff phi dV
+    let gmr = pullback9_real(g_rows, g_rows, eff_er, abs_det);
+    let gmi = pullback9_real(g_rows, g_rows, eff_ei, abs_det);
+    let mut mr = [0.0f64; 400];
+    let mut mi = [0.0f64; 400];
+    contract9_full(&rt.t_mass_9, &gmr, &mut mr);
+    contract9_full(&rt.t_mass_9, &gmi, &mut mi);
+    orient.apply_in_place(&mut mr);
+    orient.apply_in_place(&mut mi);
+
+    // 2. Stiffness matrix K = int (curl phi)^T inv_mu (curl phi) dV
+    let inv_abs = 1.0 / abs_det;
+    let gcr = pullback9_real(e_cols, e_cols, imu_re, inv_abs);
+    let gci = pullback9_real(e_cols, e_cols, imu_im, inv_abs);
+    let mut k14_r = [0.0f64; 196];
+    let mut k14_i = [0.0f64; 196];
+    contract9_full(&rt.t_curl_9, &gcr, &mut k14_r);
+    contract9_full(&rt.t_curl_9, &gci, &mut k14_i);
+    let mut kr = [0.0f64; 400];
+    let mut ki = [0.0f64; 400];
+    for (ci, &dof_i) in CURL_DOFS.iter().enumerate() {
+        let row = dof_i * 20;
+        let src = ci * 14;
+        for (cj, &col) in CURL_DOFS.iter().enumerate() {
+            kr[row + col] = k14_r[src + cj];
+            ki[row + col] = k14_i[src + cj];
+        }
+    }
+    orient.apply_in_place(&mut kr);
+    orient.apply_in_place(&mut ki);
+
+    // 3. Optional magnetoelectric coupling C = int [(curl phi)^T Q1 phi - phi^T Q2 (curl phi)] dV
+    let mut cr = [0.0f64; 400];
+    let mut ci_mat = [0.0f64; 400];
+    if has_me {
+        let g_cer = pullback9_real(e_cols, g_rows, q1_r, sgn_det);
+        let g_cei = pullback9_real(e_cols, g_rows, q1_i, sgn_det);
+        let g_ecr = pullback9_real(g_rows, e_cols, q2_r, sgn_det);
+        let g_eci = pullback9_real(g_rows, e_cols, q2_i, sgn_det);
+        let mut ce_r = [0.0f64; 280];
+        let mut ce_i = [0.0f64; 280];
+        contract9_full(&rt.t_cross_ce_9, &g_cer, &mut ce_r);
+        contract9_full(&rt.t_cross_ce_9, &g_cei, &mut ce_i);
+
+        // Transpose G_ec into G_ec^T so we reuse t_cross_ce_9 directly:
+        // (phi_i)^T G_ec (curl_{cj}) = sum_{a,b} G_ec[a,b] * (curl_{cj}[b] * phi_i[a])
+        let g_ecr_t = [
+            g_ecr[0], g_ecr[3], g_ecr[6], g_ecr[1], g_ecr[4], g_ecr[7], g_ecr[2], g_ecr[5],
+            g_ecr[8],
+        ];
+        let g_eci_t = [
+            g_eci[0], g_eci[3], g_eci[6], g_eci[1], g_eci[4], g_eci[7], g_eci[2], g_eci[5],
+            g_eci[8],
+        ];
+        let mut ec_tr = [0.0f64; 280];
+        let mut ec_ti = [0.0f64; 280];
+        contract9_full(&rt.t_cross_ce_9, &g_ecr_t, &mut ec_tr);
+        contract9_full(&rt.t_cross_ce_9, &g_eci_t, &mut ec_ti);
+
+        for (c_idx, &row_dof) in CURL_DOFS.iter().enumerate() {
+            let base = c_idx * 20;
+            for j in 0..20 {
+                cr[row_dof * 20 + j] += ce_r[base + j];
+                ci_mat[row_dof * 20 + j] += ce_i[base + j];
+                // Term -phi_j^T Q2 (curl_{c_idx}) sits at matrix entry (j, row_dof)
+                cr[j * 20 + row_dof] -= ec_tr[base + j];
+                ci_mat[j * 20 + row_dof] -= ec_ti[base + j];
+            }
+        }
+        orient.apply_in_place(&mut cr);
+        orient.apply_in_place(&mut ci_mat);
+    }
+
+    Ok((kr, ki, mr, mi, cr, ci_mat))
+}
+
+/// Assemble full non-symmetric 3D hierarchical `p=2` Nedelec CSR matrices `(K, M, C)` with
+/// arbitrary 9-scalar `3x3` complex tensors (Polder ferrite, chiral Pasteur, Tellegen, bianisotropic).
+///
+/// Strictly non-conjugate bilinear weak form: `A(omega) = K + j k0 C - k0^2 M` where
+/// `M` uses `eps_eff = eps - xi * inv_mu * zeta` and `C = int (curl u)^T (inv_mu zeta) v - u^T (xi inv_mu) (curl v)`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyfunction]
+#[pyo3(signature = (vertices, tets, elem_dofs, elem_signs, n_dofs, eps9_re, eps9_im, inv_mu9_re, inv_mu9_im, xi9_re = None, xi9_im = None, zeta9_re = None, zeta9_im = None))]
+pub fn assemble_nedelec_p2_tet_full_tensor_csr<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    n_dofs: usize,
+    eps9_re: PyReadonlyArray2<'py, f64>,
+    eps9_im: PyReadonlyArray2<'py, f64>,
+    inv_mu9_re: PyReadonlyArray2<'py, f64>,
+    inv_mu9_im: PyReadonlyArray2<'py, f64>,
+    xi9_re: Option<PyReadonlyArray2<'py, f64>>,
+    xi9_im: Option<PyReadonlyArray2<'py, f64>>,
+    zeta9_re: Option<PyReadonlyArray2<'py, f64>>,
+    zeta9_im: Option<PyReadonlyArray2<'py, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_arr = vertices.as_array();
+    let t_arr = tets.as_array();
+    let d_arr = elem_dofs.as_array();
+    let s_arr = elem_signs.as_array();
+    let er = eps9_re.as_array();
+    let ei = eps9_im.as_array();
+    let mr = inv_mu9_re.as_array();
+    let mi = inv_mu9_im.as_array();
+
+    let n_elems = t_arr.nrows();
+    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 || s_arr.nrows() != n_elems || s_arr.ncols() < 6
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "elem_dofs must be (n_tets, 20) and elem_signs (n_tets, >=6)",
+        ));
+    }
+    if er.nrows() != n_elems
+        || er.ncols() != 9
+        || ei.nrows() != n_elems
+        || ei.ncols() != 9
+        || mr.nrows() != n_elems
+        || mr.ncols() != 9
+        || mi.nrows() != n_elems
+        || mi.ncols() != 9
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "9-scalar full tensors eps9/inv_mu9 must have shape (n_tets, 9)",
+        ));
+    }
+
+    let read_opt9 = |opt: Option<PyReadonlyArray2<'py, f64>>| -> PyResult<Option<Vec<[f64; 9]>>> {
+        if let Some(a) = opt {
+            let av = a.as_array();
+            if av.nrows() != n_elems || av.ncols() != 9 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Optional xi9/zeta9 tensors must have shape (n_tets, 9)",
+                ));
+            }
+            let mut out = Vec::with_capacity(n_elems);
+            for e in 0..n_elems {
+                let mut r = [0.0f64; 9];
+                for k in 0..9 {
+                    r[k] = av[[e, k]];
+                }
+                out.push(r);
+            }
+            Ok(Some(out))
+        } else {
+            Ok(None)
+        }
+    };
+
+    let xr_opt = read_opt9(xi9_re)?;
+    let xi_opt = read_opt9(xi9_im)?;
+    let zr_opt = read_opt9(zeta9_re)?;
+    let zi_opt = read_opt9(zeta9_im)?;
+
+    let verts_vec: Vec<[f64; 3]> = (0..v_arr.nrows())
+        .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
+        .collect();
+    let tets_vec: Vec<[i64; 4]> = (0..n_elems)
+        .map(|e| [t_arr[[e, 0]], t_arr[[e, 1]], t_arr[[e, 2]], t_arr[[e, 3]]])
+        .collect();
+    let signs6_vec: Vec<[f64; 6]> = (0..n_elems)
+        .map(|e| {
+            [
+                s_arr[[e, 0]],
+                s_arr[[e, 1]],
+                s_arr[[e, 2]],
+                s_arr[[e, 3]],
+                s_arr[[e, 4]],
+                s_arr[[e, 5]],
+            ]
+        })
+        .collect();
+    let mut flat_dofs = Vec::with_capacity(n_elems * 20);
+    for e in 0..n_elems {
+        for loc in 0..20 {
+            flat_dofs.push(d_arr[[e, loc]] as usize);
+        }
+    }
+    let to_vec9 = |av: numpy::ndarray::ArrayView2<'_, f64>| -> Vec<[f64; 9]> {
+        (0..n_elems)
+            .map(|e| {
+                let mut r = [0.0f64; 9];
+                for k in 0..9 {
+                    r[k] = av[[e, k]];
+                }
+                r
+            })
+            .collect()
+    };
+    let er_v = to_vec9(er);
+    let ei_v = to_vec9(ei);
+    let mr_v = to_vec9(mr);
+    let mi_v = to_vec9(mi);
+
+    let (indptr, indices, k_re, k_im, m_re, m_im, c_re, c_im) = py
+        .allow_threads(|| -> Result<_, String> {
+            let gather = build_gather_by_dof_map_rs(&flat_dofs, n_elems, 20, n_dofs);
+            type ElemFullRes = (
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+            );
+            let elem_res: Result<Vec<ElemFullRes>, String> = (0..n_elems)
+                .into_par_iter()
+                .map(|e| {
+                    let nd = tets_vec[e];
+                    let vs = [
+                        verts_vec[nd[0] as usize],
+                        verts_vec[nd[1] as usize],
+                        verts_vec[nd[2] as usize],
+                        verts_vec[nd[3] as usize],
+                    ];
+                    compute_elem_p2_full_tensor(
+                        vs,
+                        nd,
+                        signs6_vec[e],
+                        er_v[e],
+                        ei_v[e],
+                        mr_v[e],
+                        mi_v[e],
+                        xr_opt.as_ref().map(|v| v[e]),
+                        xi_opt.as_ref().map(|v| v[e]),
+                        zr_opt.as_ref().map(|v| v[e]),
+                        zi_opt.as_ref().map(|v| v[e]),
+                    )
+                })
+                .collect();
+            let elems = elem_res?;
+
+            type Row6 = (
+                Vec<i64>,
+                Vec<f64>,
+                Vec<f64>,
+                Vec<f64>,
+                Vec<f64>,
+                Vec<f64>,
+                Vec<f64>,
+            );
+            let rows_data: Vec<Row6> = (0..n_dofs)
+                .into_par_iter()
+                .map(|row| {
+                    let start = gather.dof_ptr[row];
+                    let end = gather.dof_ptr[row + 1];
+                    let mut entries: Vec<(i64, f64, f64, f64, f64, f64, f64)> =
+                        Vec::with_capacity((end - start) * 20);
+                    for p in start..end {
+                        let e = gather.elem_ids[p];
+                        let li = gather.local_pos[p];
+                        let row_off = li * 20;
+                        let dof_base = e * 20;
+                        let (kr, ki, mr_l, mi_l, cr, ci_l) = &elems[e];
+                        for lj in 0..20 {
+                            let col = flat_dofs[dof_base + lj] as i64;
+                            let idx = row_off + lj;
+                            entries.push((
+                                col,
+                                kr[idx],
+                                ki[idx],
+                                mr_l[idx],
+                                mi_l[idx],
+                                cr[idx],
+                                ci_l[idx],
+                            ));
+                        }
+                    }
+                    entries.sort_unstable_by_key(|t| t.0);
+                    let mut cols = Vec::with_capacity(entries.len());
+                    let mut kre = Vec::with_capacity(entries.len());
+                    let mut kim = Vec::with_capacity(entries.len());
+                    let mut mre = Vec::with_capacity(entries.len());
+                    let mut mim = Vec::with_capacity(entries.len());
+                    let mut cre = Vec::with_capacity(entries.len());
+                    let mut cim = Vec::with_capacity(entries.len());
+                    for (c, vkr, vki, vmr, vmi, vcr, vci) in entries {
+                        if let Some(&last_c) = cols.last() {
+                            if last_c == c {
+                                let idx = cols.len() - 1;
+                                kre[idx] += vkr;
+                                kim[idx] += vki;
+                                mre[idx] += vmr;
+                                mim[idx] += vmi;
+                                cre[idx] += vcr;
+                                cim[idx] += vci;
+                                continue;
+                            }
+                        }
+                        cols.push(c);
+                        kre.push(vkr);
+                        kim.push(vki);
+                        mre.push(vmr);
+                        mim.push(vmi);
+                        cre.push(vcr);
+                        cim.push(vci);
+                    }
+                    (cols, kre, kim, mre, mim, cre, cim)
+                })
+                .collect();
+
+            let mut indptr = Vec::with_capacity(n_dofs + 1);
+            indptr.push(0i64);
+            let mut total_nnz = 0usize;
+            for r in &rows_data {
+                total_nnz += r.0.len();
+                indptr.push(total_nnz as i64);
+            }
+            let mut indices = Vec::with_capacity(total_nnz);
+            let mut kr_all = Vec::with_capacity(total_nnz);
+            let mut ki_all = Vec::with_capacity(total_nnz);
+            let mut mr_all = Vec::with_capacity(total_nnz);
+            let mut mi_all = Vec::with_capacity(total_nnz);
+            let mut cr_all = Vec::with_capacity(total_nnz);
+            let mut ci_all = Vec::with_capacity(total_nnz);
+            for (c, kr, ki, mrv, miv, crv, civ) in rows_data {
+                indices.extend(c);
+                kr_all.extend(kr);
+                ki_all.extend(ki);
+                mr_all.extend(mrv);
+                mi_all.extend(miv);
+                cr_all.extend(crv);
+                ci_all.extend(civ);
+            }
+            Ok((indptr, indices, kr_all, ki_all, mr_all, mi_all, cr_all, ci_all))
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("indptr", PyArray1::from_vec(py, indptr))?;
+    out.set_item("indices", PyArray1::from_vec(py, indices))?;
+    out.set_item("k_re", PyArray1::from_vec(py, k_re))?;
+    out.set_item("k_im", PyArray1::from_vec(py, k_im))?;
+    out.set_item("m_re", PyArray1::from_vec(py, m_re))?;
+    out.set_item("m_im", PyArray1::from_vec(py, m_im))?;
+    out.set_item("c_re", PyArray1::from_vec(py, c_re))?;
+    out.set_item("c_im", PyArray1::from_vec(py, c_im))?;
+    out.set_item("n_dofs", n_dofs)?;
+    Ok(out)
+}
+
 /// Assemble 3D hierarchical `p=2` Nedelec CSR matrices with diagonal complex anisotropic tensors
 /// `(eps_x, eps_y, eps_z)` and `(inv_mu_x, inv_mu_y, inv_mu_z)` via Kirby-Logg tensor contraction.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1557,5 +2181,112 @@ mod tests {
         }
         assert!((dk_err_sq.sqrt() / dk_ref_sq.sqrt()) <= 1e-8);
         assert!((dm_err_sq.sqrt() / dm_ref_sq.sqrt()) <= 1e-8);
+    }
+
+    #[test]
+    fn test_full9_polder_ferrite_and_chiral_tellegen_symmetries() {
+        let vs = [
+            [0.0, 0.0, 0.0],
+            [0.011, 0.001, 0.0],
+            [0.002, 0.010, 0.001],
+            [0.001, 0.002, 0.009],
+        ];
+        let nodes = [40i64, 10, 30, 20];
+        let mut signs = [1.0f64; 6];
+        for (loc, &(a, b)) in LOCAL_EDGES.iter().enumerate() {
+            signs[loc] = if nodes[a] < nodes[b] { 1.0 } else { -1.0 };
+        }
+        // Lossless Polder inv_mu: Hermitian (K^H = K) yet non-reciprocal (K^T != K)!
+        let eps_r = [14.0, 0.0, 0.0, 0.0, 14.0, 0.0, 0.0, 0.0, 14.0];
+        let eps_i = [0.0; 9];
+        let imu_r = [1.25, 0.0, 0.0, 0.0, 1.25, 0.0, 0.0, 0.0, 1.0];
+        let imu_i = [0.0, 0.45, 0.0, -0.45, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let (kr, ki, _, _, _, _) = compute_elem_p2_full_tensor(
+            vs, nodes, signs, eps_r, eps_i, imu_r, imu_i, None, None, None, None,
+        )
+        .unwrap();
+
+        let mut asym_sq = 0.0f64;
+        let mut herm_sq = 0.0f64;
+        let mut norm_sq = 0.0f64;
+        for i in 0..20 {
+            for j in 0..20 {
+                let ij = i * 20 + j;
+                let ji = j * 20 + i;
+                asym_sq += (kr[ij] - kr[ji]).powi(2) + (ki[ij] - ki[ji]).powi(2);
+                herm_sq += (kr[ij] - kr[ji]).powi(2) + (ki[ij] + ki[ji]).powi(2);
+                norm_sq += kr[ij].powi(2) + ki[ij].powi(2);
+            }
+        }
+        assert!((asym_sq / norm_sq).sqrt() > 0.05, "Polder K must be non-reciprocal");
+        assert!((herm_sq / norm_sq).sqrt() < 1e-14, "Lossless Polder K must be Hermitian");
+
+        // Chiral Pasteur: xi = -j*kc*I, zeta = +j*kc*I => C^T == C (Lorentz reciprocal!)
+        let kc = 0.25;
+        let xi_i = [-kc, 0.0, 0.0, 0.0, -kc, 0.0, 0.0, 0.0, -kc];
+        let zeta_i = [kc, 0.0, 0.0, 0.0, kc, 0.0, 0.0, 0.0, kc];
+        let id9 = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let (_, _, _, _, cr_p, ci_p) = compute_elem_p2_full_tensor(
+            vs,
+            nodes,
+            signs,
+            eps_r,
+            eps_i,
+            id9,
+            [0.0; 9],
+            Some([0.0; 9]),
+            Some(xi_i),
+            Some([0.0; 9]),
+            Some(zeta_i),
+        )
+        .unwrap();
+        let mut c_asym_sq = 0.0f64;
+        let mut c_norm_sq = 0.0f64;
+        for i in 0..20 {
+            for j in 0..20 {
+                let ij = i * 20 + j;
+                let ji = j * 20 + i;
+                c_asym_sq += (cr_p[ij] - cr_p[ji]).powi(2) + (ci_p[ij] - ci_p[ji]).powi(2);
+                c_norm_sq += cr_p[ij].powi(2) + ci_p[ij].powi(2);
+            }
+        }
+        assert!(c_norm_sq > 0.0);
+        assert!(
+            (c_asym_sq / c_norm_sq).sqrt() < 1e-14,
+            "Chiral Pasteur C must be symmetric"
+        );
+
+        // Non-reciprocal Tellegen: xi = chi*I, zeta = chi*I => C^T == -C (skew-symmetric!)
+        let chi = 0.30;
+        let chi9 = [chi, 0.0, 0.0, 0.0, chi, 0.0, 0.0, 0.0, chi];
+        let (_, _, _, _, cr_t, ci_t) = compute_elem_p2_full_tensor(
+            vs,
+            nodes,
+            signs,
+            eps_r,
+            eps_i,
+            id9,
+            [0.0; 9],
+            Some(chi9),
+            Some([0.0; 9]),
+            Some(chi9),
+            Some([0.0; 9]),
+        )
+        .unwrap();
+        let mut c_skew_sq = 0.0f64;
+        let mut c_t_norm_sq = 0.0f64;
+        for i in 0..20 {
+            for j in 0..20 {
+                let ij = i * 20 + j;
+                let ji = j * 20 + i;
+                c_skew_sq += (cr_t[ij] + cr_t[ji]).powi(2) + (ci_t[ij] + ci_t[ji]).powi(2);
+                c_t_norm_sq += cr_t[ij].powi(2) + ci_t[ij].powi(2);
+            }
+        }
+        assert!(c_t_norm_sq > 0.0);
+        assert!(
+            (c_skew_sq / c_t_norm_sq).sqrt() < 1e-14,
+            "Tellegen C must be skew-symmetric"
+        );
     }
 }

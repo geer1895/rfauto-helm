@@ -342,9 +342,10 @@ fn invert_6x6_complex(a: &[[Complex64; N_BUB]; N_BUB]) -> [[Complex64; N_BUB]; N
 
 /// Element static condensation result: 38x38 condensed skeleton matrix + bubble recovery blocks.
 struct ElemP3Condensed {
-    a_cc: Vec<Complex64>,   // 38 * 38 row-major
+    a_cc: Vec<Complex64>,     // 38 * 38 row-major
     a_ii_inv: Vec<Complex64>, // 6 * 6 row-major
-    a_ie: Vec<Complex64>,   // 6 * 38 row-major
+    a_ie: Vec<Complex64>,     // 6 * 38 row-major
+    a_ei: Vec<Complex64>,     // 38 * 6 row-major (distinct from A_ie^T when non-reciprocal!)
 }
 
 /// Compute one tetrahedron's statically condensed `38x38` `p=3` operator `A_cc = A_ee - A_ei A_ii^{-1} A_ie`.
@@ -452,10 +453,170 @@ fn compute_elem_p3_condensed(
         a_ie.extend_from_slice(row);
     }
 
+    let mut a_ei = Vec::with_capacity(N_SKEL * N_BUB);
+    for i in 0..N_SKEL {
+        for row in &a_ie_mat {
+            a_ei.push(row[i]);
+        }
+    }
+
     ElemP3Condensed {
         a_cc,
         a_ii_inv,
         a_ie,
+        a_ei,
+    }
+}
+
+#[inline]
+fn mat3_mul_c9_p3(a: [Complex64; 9], b: [Complex64; 9]) -> [Complex64; 9] {
+    let mut out = [Complex64::new(0.0, 0.0); 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[r * 3 + c] = a[r * 3] * b[c]
+                + a[r * 3 + 1] * b[3 + c]
+                + a[r * 3 + 2] * b[6 + c];
+        }
+    }
+    out
+}
+
+#[inline]
+fn vtv_c9(u: [f64; 3], m: [Complex64; 9], v: [f64; 3]) -> Complex64 {
+    let w0 = m[0] * u[0] + m[3] * u[1] + m[6] * u[2];
+    let w1 = m[1] * u[0] + m[4] * u[1] + m[7] * u[2];
+    let w2 = m[2] * u[0] + m[5] * u[1] + m[8] * u[2];
+    w0 * v[0] + w1 * v[1] + w2 * v[2]
+}
+
+/// v2.8 W10: Non-reciprocal / bianisotropic 9-scalar `p=3` element assembly & unsymmetric
+/// `6x6` interior-bubble static condensation `A_cc = A_ee - A_ei A_ii^{-1} A_ie` (`A_ei != A_ie^T`).
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn compute_elem_p3_condensed_full_tensor(
+    vs: &[[f64; 3]; 4],
+    nodes: [i64; 4],
+    signs_edge: [f64; 6],
+    eps9: [Complex64; 9],
+    imu9: [Complex64; 9],
+    xi9_opt: Option<[Complex64; 9]>,
+    zeta9_opt: Option<[Complex64; 9]>,
+    k0: f64,
+) -> ElemP3Condensed {
+    let rule = keast11();
+    let (vol, grad_l) = tet_vol_and_grad_l(vs);
+    let k0_sq = k0 * k0;
+    let jk0 = Complex64::new(0.0, k0);
+
+    let has_me = xi9_opt.is_some() || zeta9_opt.is_some();
+    let (eps_eff, q1, q2) = if has_me {
+        let xi = xi9_opt.unwrap_or([Complex64::new(0.0, 0.0); 9]);
+        let zeta = zeta9_opt.unwrap_or([Complex64::new(0.0, 0.0); 9]);
+        let q1_m = mat3_mul_c9_p3(imu9, zeta);
+        let q2_m = mat3_mul_c9_p3(xi, imu9);
+        let sub = mat3_mul_c9_p3(xi, q1_m);
+        let mut ee = eps9;
+        for k in 0..9 {
+            ee[k] -= sub[k];
+        }
+        (ee, q1_m, q2_m)
+    } else {
+        (
+            eps9,
+            [Complex64::new(0.0, 0.0); 9],
+            [Complex64::new(0.0, 0.0); 9],
+        )
+    };
+
+    // Full non-symmetric 44x44 local operator A_loc = K + j*k0*C - k0^2*M (strictly non-conjugate!)
+    let mut a_loc = [[Complex64::new(0.0, 0.0); N_LOC]; N_LOC];
+    let mut phi = [[0.0f64; 3]; N_LOC];
+    let mut curl_p = [[0.0f64; 3]; N_LOC];
+
+    for q in 0..11 {
+        eval_p3_basis_at_point(
+            rule.pts[q],
+            &grad_l,
+            nodes,
+            signs_edge,
+            &mut phi,
+            &mut curl_p,
+        );
+        let wq = rule.wts[q] * vol;
+        for i in 0..N_LOC {
+            let pi = phi[i];
+            let ci = curl_p[i];
+            for j in 0..N_LOC {
+                let pj = phi[j];
+                let cj = curl_p[j];
+                let mut val = vtv_c9(ci, imu9, cj) - vtv_c9(pi, eps_eff, pj) * k0_sq;
+                if has_me {
+                    val += jk0 * (vtv_c9(ci, q1, pj) - vtv_c9(pi, q2, cj));
+                }
+                a_loc[i][j] += val * wq;
+            }
+        }
+    }
+
+    let mut a_ii = [[Complex64::new(0.0, 0.0); N_BUB]; N_BUB];
+    for i in 0..N_BUB {
+        for j in 0..N_BUB {
+            a_ii[i][j] = a_loc[N_SKEL + i][N_SKEL + j];
+        }
+    }
+    let a_ii_inv_mat = invert_6x6_complex(&a_ii);
+
+    // Explicitly store BOTH A_ie (6 x 38) and A_ei (38 x 6) without assuming symmetry!
+    let mut a_ie_mat = [[Complex64::new(0.0, 0.0); N_SKEL]; N_BUB];
+    let mut a_ei_mat = [[Complex64::new(0.0, 0.0); N_BUB]; N_SKEL];
+    for i in 0..N_BUB {
+        for j in 0..N_SKEL {
+            a_ie_mat[i][j] = a_loc[N_SKEL + i][j];
+            a_ei_mat[j][i] = a_loc[j][N_SKEL + i];
+        }
+    }
+
+    // tmp = A_ii^{-1} @ A_ie (6 x 38)
+    let mut tmp = [[Complex64::new(0.0, 0.0); N_SKEL]; N_BUB];
+    for i in 0..N_BUB {
+        for j in 0..N_SKEL {
+            let mut acc = Complex64::new(0.0, 0.0);
+            for p in 0..N_BUB {
+                acc += a_ii_inv_mat[i][p] * a_ie_mat[p][j];
+            }
+            tmp[i][j] = acc;
+        }
+    }
+
+    // Full non-symmetric Schur complement A_cc = A_ee - A_ei @ (A_ii^{-1} @ A_ie)
+    let mut a_cc = vec![Complex64::new(0.0, 0.0); N_SKEL * N_SKEL];
+    for i in 0..N_SKEL {
+        for j in 0..N_SKEL {
+            let mut schur = Complex64::new(0.0, 0.0);
+            for p in 0..N_BUB {
+                schur += a_ei_mat[i][p] * tmp[p][j];
+            }
+            a_cc[i * N_SKEL + j] = a_loc[i][j] - schur;
+        }
+    }
+
+    let mut a_ii_inv = Vec::with_capacity(N_BUB * N_BUB);
+    for row in &a_ii_inv_mat {
+        a_ii_inv.extend_from_slice(row);
+    }
+    let mut a_ie = Vec::with_capacity(N_BUB * N_SKEL);
+    for row in &a_ie_mat {
+        a_ie.extend_from_slice(row);
+    }
+    let mut a_ei = Vec::with_capacity(N_SKEL * N_BUB);
+    for row in &a_ei_mat {
+        a_ei.extend_from_slice(row);
+    }
+
+    ElemP3Condensed {
+        a_cc,
+        a_ii_inv,
+        a_ie,
+        a_ei,
     }
 }
 
@@ -654,6 +815,212 @@ pub fn assemble_nedelec_p3_condensed_rs<'py>(
     Ok(out)
 }
 
+/// v2.8 W10: GIL-free `rayon`-parallel Rust hierarchical `p=3` H(curl) static condensation
+/// assembler supporting arbitrary 9-scalar non-reciprocal / bianisotropic `3x3` complex tensors
+/// and exact unsymmetric `6x6` interior-bubble Schur complement `A_cc = A_ee - A_ei A_ii^{-1} A_ie`.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyfunction]
+#[pyo3(signature = (vertices, tets, elem_dofs, elem_signs, eps9_re, eps9_im, imu9_re, imu9_im, k0, n_skel, xi9_re = None, xi9_im = None, zeta9_re = None, zeta9_im = None))]
+pub fn assemble_nedelec_p3_condensed_full_tensor_rs<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    eps9_re: PyReadonlyArray2<'py, f64>,
+    eps9_im: PyReadonlyArray2<'py, f64>,
+    imu9_re: PyReadonlyArray2<'py, f64>,
+    imu9_im: PyReadonlyArray2<'py, f64>,
+    k0: f64,
+    n_skel: usize,
+    xi9_re: Option<PyReadonlyArray2<'py, f64>>,
+    xi9_im: Option<PyReadonlyArray2<'py, f64>>,
+    zeta9_re: Option<PyReadonlyArray2<'py, f64>>,
+    zeta9_im: Option<PyReadonlyArray2<'py, f64>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_arr = vertices.as_array();
+    let t_arr = tets.as_array();
+    let d_arr = elem_dofs.as_array();
+    let s_arr = elem_signs.as_array();
+    let er_arr = eps9_re.as_array();
+    let ei_arr = eps9_im.as_array();
+    let ir_arr = imu9_re.as_array();
+    let ii_arr = imu9_im.as_array();
+
+    let n_t = t_arr.nrows();
+    if d_arr.nrows() != n_t || d_arr.ncols() != N_SKEL || s_arr.nrows() != n_t || s_arr.ncols() < 6
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "elem_dofs must be (n_tets, 38) and elem_signs (n_tets, >=6)",
+        ));
+    }
+    if er_arr.nrows() != n_t
+        || er_arr.ncols() != 9
+        || ei_arr.nrows() != n_t
+        || ei_arr.ncols() != 9
+        || ir_arr.nrows() != n_t
+        || ir_arr.ncols() != 9
+        || ii_arr.nrows() != n_t
+        || ii_arr.ncols() != 9
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "9-scalar eps9/imu9 tensors must have shape (n_tets, 9)",
+        ));
+    }
+
+    let read_opt_c9 = |r_opt: Option<PyReadonlyArray2<'py, f64>>,
+                       i_opt: Option<PyReadonlyArray2<'py, f64>>|
+     -> PyResult<Option<Vec<[Complex64; 9]>>> {
+        if r_opt.is_none() && i_opt.is_none() {
+            return Ok(None);
+        }
+        let rv = r_opt.as_ref().map(|a| a.as_array());
+        let iv = i_opt.as_ref().map(|a| a.as_array());
+        if let Some(a) = &rv {
+            if a.nrows() != n_t || a.ncols() != 9 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Optional xi9/zeta9 real tensor must have shape (n_tets, 9)",
+                ));
+            }
+        }
+        if let Some(a) = &iv {
+            if a.nrows() != n_t || a.ncols() != 9 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Optional xi9/zeta9 imag tensor must have shape (n_tets, 9)",
+                ));
+            }
+        }
+        let mut out = Vec::with_capacity(n_t);
+        for e in 0..n_t {
+            let mut m = [Complex64::new(0.0, 0.0); 9];
+            for k in 0..9 {
+                let re = rv.as_ref().map_or(0.0, |a| a[[e, k]]);
+                let im = iv.as_ref().map_or(0.0, |a| a[[e, k]]);
+                m[k] = Complex64::new(re, im);
+            }
+            out.push(m);
+        }
+        Ok(Some(out))
+    };
+
+    let xi_v = read_opt_c9(xi9_re, xi9_im)?;
+    let zeta_v = read_opt_c9(zeta9_re, zeta9_im)?;
+
+    let verts_v: Vec<[f64; 3]> = (0..v_arr.nrows())
+        .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
+        .collect();
+    let mut tets_v = Vec::with_capacity(n_t);
+    let mut dofs_v = Vec::with_capacity(n_t);
+    let mut signs_v = Vec::with_capacity(n_t);
+    let mut eps_v = Vec::with_capacity(n_t);
+    let mut imu_v = Vec::with_capacity(n_t);
+    for e in 0..n_t {
+        tets_v.push([t_arr[[e, 0]], t_arr[[e, 1]], t_arr[[e, 2]], t_arr[[e, 3]]]);
+        let mut gd = [0usize; N_SKEL];
+        for j in 0..N_SKEL {
+            gd[j] = d_arr[[e, j]] as usize;
+        }
+        dofs_v.push(gd);
+        signs_v.push([
+            s_arr[[e, 0]],
+            s_arr[[e, 1]],
+            s_arr[[e, 2]],
+            s_arr[[e, 3]],
+            s_arr[[e, 4]],
+            s_arr[[e, 5]],
+        ]);
+        let mut ec = [Complex64::new(0.0, 0.0); 9];
+        let mut uc = [Complex64::new(0.0, 0.0); 9];
+        for k in 0..9 {
+            ec[k] = Complex64::new(er_arr[[e, k]], ei_arr[[e, k]]);
+            uc[k] = Complex64::new(ir_arr[[e, k]], ii_arr[[e, k]]);
+        }
+        eps_v.push(ec);
+        imu_v.push(uc);
+    }
+
+    let (indptr, indices, val_re, val_im, binv_re, binv_im, baie_re, baie_im, baei_re, baei_im) =
+        py.allow_threads(move || {
+            let elems: Vec<ElemP3Condensed> = (0..n_t)
+                .into_par_iter()
+                .map(|e| {
+                    let nd = tets_v[e];
+                    let vs = [
+                        verts_v[nd[0] as usize],
+                        verts_v[nd[1] as usize],
+                        verts_v[nd[2] as usize],
+                        verts_v[nd[3] as usize],
+                    ];
+                    compute_elem_p3_condensed_full_tensor(
+                        &vs,
+                        nd,
+                        signs_v[e],
+                        eps_v[e],
+                        imu_v[e],
+                        xi_v.as_ref().map(|v| v[e]),
+                        zeta_v.as_ref().map(|v| v[e]),
+                        k0,
+                    )
+                })
+                .collect();
+
+            let (ip, ix, vr, vi) = build_csr_from_elem_38x38(n_skel, &dofs_v, &elems);
+
+            let mut inv_re = Vec::with_capacity(n_t * N_BUB * N_BUB);
+            let mut inv_im = Vec::with_capacity(n_t * N_BUB * N_BUB);
+            let mut aie_re = Vec::with_capacity(n_t * N_BUB * N_SKEL);
+            let mut aie_im = Vec::with_capacity(n_t * N_BUB * N_SKEL);
+            let mut aei_re = Vec::with_capacity(n_t * N_SKEL * N_BUB);
+            let mut aei_im = Vec::with_capacity(n_t * N_SKEL * N_BUB);
+            for el in &elems {
+                for z in &el.a_ii_inv {
+                    inv_re.push(z.re);
+                    inv_im.push(z.im);
+                }
+                for z in &el.a_ie {
+                    aie_re.push(z.re);
+                    aie_im.push(z.im);
+                }
+                for z in &el.a_ei {
+                    aei_re.push(z.re);
+                    aei_im.push(z.im);
+                }
+            }
+            (ip, ix, vr, vi, inv_re, inv_im, aie_re, aie_im, aei_re, aei_im)
+        });
+
+    let out = PyDict::new(py);
+    out.set_item("indptr", PyArray1::from_vec(py, indptr))?;
+    out.set_item("indices", PyArray1::from_vec(py, indices))?;
+    out.set_item("val_re", PyArray1::from_vec(py, val_re))?;
+    out.set_item("val_im", PyArray1::from_vec(py, val_im))?;
+    out.set_item(
+        "bubble_inv_re",
+        PyArray1::from_vec(py, binv_re).reshape([n_t, N_BUB, N_BUB])?,
+    )?;
+    out.set_item(
+        "bubble_inv_im",
+        PyArray1::from_vec(py, binv_im).reshape([n_t, N_BUB, N_BUB])?,
+    )?;
+    out.set_item(
+        "bubble_aie_re",
+        PyArray1::from_vec(py, baie_re).reshape([n_t, N_BUB, N_SKEL])?,
+    )?;
+    out.set_item(
+        "bubble_aie_im",
+        PyArray1::from_vec(py, baie_im).reshape([n_t, N_BUB, N_SKEL])?,
+    )?;
+    out.set_item(
+        "bubble_aei_re",
+        PyArray1::from_vec(py, baei_re).reshape([n_t, N_SKEL, N_BUB])?,
+    )?;
+    out.set_item(
+        "bubble_aei_im",
+        PyArray1::from_vec(py, baei_im).reshape([n_t, N_SKEL, N_BUB])?,
+    )?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,5 +1128,74 @@ mod tests {
             }
         }
         assert!(max_id_err < 1e-12, "6x6 bubble inverse error {max_id_err}");
+    }
+
+    #[test]
+    fn test_p3_full9_nonreciprocal_unsymmetric_bubble_condensation() {
+        let vs = [
+            [0.0, 0.0, 0.0],
+            [0.011, 0.001, 0.0],
+            [0.001, 0.010, 0.001],
+            [0.001, 0.001, 0.009],
+        ];
+        let nodes = [0i64, 1, 2, 3];
+        let signs = [1.0; 6];
+        let z0 = Complex64::new(0.0, 0.0);
+        let eps9 = [
+            Complex64::new(12.0, -0.05),
+            z0,
+            z0,
+            z0,
+            Complex64::new(12.0, -0.05),
+            z0,
+            z0,
+            z0,
+            Complex64::new(12.0, -0.05),
+        ];
+        // Polder ferrite inv_mu tensor (non-reciprocal: imu[0,1] = +j*0.42, imu[1,0] = -j*0.42)
+        let imu9 = [
+            Complex64::new(1.20, 0.01),
+            Complex64::new(0.0, 0.42),
+            z0,
+            Complex64::new(0.0, -0.42),
+            Complex64::new(1.20, 0.01),
+            z0,
+            z0,
+            z0,
+            Complex64::new(1.0, 0.0),
+        ];
+        let k0 = 2.0 * std::f64::consts::PI * 10.0e9 / 299_792_458.0;
+        let cond = compute_elem_p3_condensed_full_tensor(
+            &vs, nodes, signs, eps9, imu9, None, None, k0,
+        );
+
+        // Verify condensed A_cc is genuinely non-symmetric (A_cc^T != A_cc)
+        let mut asym_sq = 0.0f64;
+        let mut norm_sq = 0.0f64;
+        for i in 0..N_SKEL {
+            for j in 0..N_SKEL {
+                let a = cond.a_cc[i * N_SKEL + j];
+                let b = cond.a_cc[j * N_SKEL + i];
+                asym_sq += (a - b).norm_sqr();
+                norm_sq += a.norm_sqr();
+            }
+        }
+        assert!(
+            (asym_sq / norm_sq).sqrt() > 0.05,
+            "Polder p=3 condensed matrix must be non-symmetric"
+        );
+        // Verify A_ei != A_ie^T in non-reciprocal ferrite
+        let mut coup_diff = 0.0f64;
+        for i in 0..N_SKEL {
+            for p in 0..N_BUB {
+                let aei = cond.a_ei[i * N_BUB + p];
+                let aie_t = cond.a_ie[p * N_SKEL + i];
+                coup_diff += (aei - aie_t).norm_sqr();
+            }
+        }
+        assert!(
+            coup_diff.sqrt() > 1e-3,
+            "Non-reciprocal A_ei must differ from A_ie^T"
+        );
     }
 }

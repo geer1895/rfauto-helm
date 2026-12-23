@@ -2009,6 +2009,7 @@ class _P3StaticCondSweepPlugin:
         s_all = np.empty((freqs.size, n_ports, n_ports), dtype=np.complex128)
         max_res = 0.0
         bubbles_eliminated = 0
+        all_sym = True
         for fi, fh in enumerate(freqs):
             if _is_cancelled(cancel_token):
                 raise SweepCancelledError(f"p=3 sweep cancelled at freq index {fi}.")
@@ -2018,6 +2019,7 @@ class _P3StaticCondSweepPlugin:
                 bubbles_eliminated = int(op_f.n_interior_bubbles_eliminated)
             bk = select_backend(cfg.backend if cfg.backend != "auto" else "auto")
             is_sym, _ = check_complex_symmetry(A_f, tol=cfg.gate.symmetry_tol)
+            all_sym = all_sym and is_sym
             bk.factorize(A_f, is_complex_symmetric=is_sym, precision="complex128")
             X_f = np.asarray(bk.solve(np.asfortranarray(B_all)), dtype=np.complex128)
             if X_f.ndim == 1:
@@ -2040,7 +2042,7 @@ class _P3StaticCondSweepPlugin:
             n_anchors=int(freqs.size),
             max_rel_residual=max_res,
             backend_name="p3_static_condensation",
-            is_complex_symmetric=True,
+            is_complex_symmetric=all_sym,
         )
         return _finalize_unified_receipt(
             method_name=self.name,

@@ -476,8 +476,169 @@ def upgrade_tagged_mesh_to_curved_cylinders(
     return out
 
 
+def _norm_c9(arr: np.ndarray, n_t: int, name: str) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.complex128)
+    if a.shape == (3, 3) or a.shape == (9,):
+        a = np.broadcast_to(a.reshape(1, 9), (n_t, 9)).copy()
+    elif a.shape == (n_t, 3, 3):
+        a = a.reshape(n_t, 9).copy()
+    elif a.shape != (n_t, 9):
+        raise ValueError(f"{name} must have shape (n_tets, 9), (n_tets, 3, 3), or (3, 3)")
+    return np.ascontiguousarray(a, dtype=np.complex128)
+
+
+def assemble_curved_p2_nedelec_full_tensor_csr(
+    verts10: np.ndarray,
+    tets10: np.ndarray,
+    *,
+    eps_tensor: np.ndarray,
+    inv_mu_tensor: np.ndarray,
+    xi_tensor: np.ndarray | None = None,
+    zeta_tensor: np.ndarray | None = None,
+    strict_positive_det: bool = False,
+    use_rust: bool = True,
+) -> tuple[sparse.csr_matrix, sparse.csr_matrix, sparse.csr_matrix, np.ndarray, np.ndarray, int]:
+    """Assemble curved 10-node `P2` `p=2` Nedelec `(K, M, C)` with full 9-scalar non-reciprocal
+    or bianisotropic tensors via 11-pt Keast quadrature (Rust `rayon` + FP64 Python gold ref).
+    """
+    v10 = np.ascontiguousarray(verts10, dtype=np.float64)
+    t10 = np.ascontiguousarray(tets10, dtype=np.int64)
+    n_t = int(t10.shape[0])
+    _, _, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(t10[:, :4])
+
+    eps9 = _norm_c9(eps_tensor, n_t, "eps_tensor")
+    imu9 = _norm_c9(inv_mu_tensor, n_t, "inv_mu_tensor")
+    xi9 = _norm_c9(xi_tensor, n_t, "xi_tensor") if xi_tensor is not None else None
+    zeta9 = _norm_c9(zeta_tensor, n_t, "zeta_tensor") if zeta_tensor is not None else None
+
+    if use_rust and n_t > 0:
+        try:
+            from rfauto_helm import _helm_core
+
+            rs_fn = getattr(_helm_core, "assemble_curved_nedelec_p2_full_tensor_csr", None)
+            if rs_fn is not None:
+                out = rs_fn(
+                    v10,
+                    t10,
+                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    int(n_dofs),
+                    np.ascontiguousarray(eps9.real, dtype=np.float64),
+                    np.ascontiguousarray(eps9.imag, dtype=np.float64),
+                    np.ascontiguousarray(imu9.real, dtype=np.float64),
+                    np.ascontiguousarray(imu9.imag, dtype=np.float64),
+                    None if xi9 is None else np.ascontiguousarray(xi9.real, dtype=np.float64),
+                    None if xi9 is None else np.ascontiguousarray(xi9.imag, dtype=np.float64),
+                    None if zeta9 is None else np.ascontiguousarray(zeta9.real, dtype=np.float64),
+                    None if zeta9 is None else np.ascontiguousarray(zeta9.imag, dtype=np.float64),
+                    bool(strict_positive_det),
+                )
+                K_rs = sparse.csr_matrix(
+                    (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                M_rs = sparse.csr_matrix(
+                    (out["m_re"] + 1j * out["m_im"], out["indices"], out["indptr"]),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                C_rs = sparse.csr_matrix(
+                    (out["c_re"] + 1j * out["c_im"], out["indices"], out["indptr"]),
+                    shape=(n_dofs, n_dofs),
+                    dtype=np.complex128,
+                )
+                return K_rs, M_rs, C_rs, elem_dofs, elem_signs, n_dofs
+        except ImportError:
+            pass
+
+    # Pure-NumPy FP64 11-pt Keast golden reference (strictly non-conjugate bilinear)
+    dN = _p2_geom_grad_shape(_KEAST_11_PTS)
+    ii, jj = np.meshgrid(np.arange(20), np.arange(20), indexing="ij")
+    ii_f, jj_f = ii.ravel(), jj.ravel()
+    k_rows: list[np.ndarray] = []
+    k_cols: list[np.ndarray] = []
+    k_vals: list[np.ndarray] = []
+    m_vals: list[np.ndarray] = []
+    c_vals: list[np.ndarray] = []
+
+    eps_33 = eps9.reshape(n_t, 3, 3)
+    imu_33 = imu9.reshape(n_t, 3, 3)
+    has_me = xi9 is not None or zeta9 is not None
+    xi_33 = (
+        xi9.reshape(n_t, 3, 3) if xi9 is not None else np.zeros((n_t, 3, 3), dtype=np.complex128)
+    )
+    zeta_33 = (
+        zeta9.reshape(n_t, 3, 3)
+        if zeta9 is not None
+        else np.zeros((n_t, 3, 3), dtype=np.complex128)
+    )
+
+    for e in range(n_t):
+        nd = t10[e]
+        coords = v10[nd]
+        e1 = coords[1] - coords[0]
+        e2 = coords[2] - coords[0]
+        e3 = coords[3] - coords[0]
+        det_lin = float(np.dot(e1, np.cross(e2, e3)))
+        phi_hat, curl_hat = _ref_p2_tet_basis_and_curl(_KEAST_11_PTS, nd[:4], elem_signs[e])
+        imu_e = imu_33[e]
+        if has_me:
+            q1_e = imu_e @ zeta_33[e]
+            q2_e = xi_33[e] @ imu_e
+            eps_eff_e = eps_33[e] - (xi_33[e] @ q1_e)
+        else:
+            q1_e = np.zeros((3, 3), dtype=np.complex128)
+            q2_e = np.zeros((3, 3), dtype=np.complex128)
+            eps_eff_e = eps_33[e]
+
+        K_loc = np.zeros((20, 20), dtype=np.complex128)
+        M_loc = np.zeros((20, 20), dtype=np.complex128)
+        C_loc = np.zeros((20, 20), dtype=np.complex128)
+        for q in range(len(_KEAST_11_WTS)):
+            J = coords.T @ dN[q]
+            det_j = float(np.linalg.det(J))
+            abs_det = abs(det_j)
+            if abs_det <= 1e-30 or det_j * det_lin <= 0.0:
+                raise ValueError(f"Inverted or degenerate curved tet {e} (det J={det_j})")
+            if strict_positive_det and det_j <= 0.0:
+                raise ValueError(f"Negative det J={det_j} in curved tet {e}")
+            J_inv_T = np.linalg.inv(J).T
+            wq = float(_KEAST_11_WTS[q]) * (abs_det / 6.0)
+            phi_p = phi_hat[:, q, :] @ J_inv_T.T
+            curl_p = (curl_hat[:, q, :] @ J.T) / det_j
+            K_loc += wq * (curl_p @ imu_e @ curl_p.T)
+            M_loc += wq * (phi_p @ eps_eff_e @ phi_p.T)
+            if has_me:
+                C_loc += wq * (curl_p @ q1_e @ phi_p.T - phi_p @ q2_e @ curl_p.T)
+
+        gd = elem_dofs[e]
+        k_rows.append(gd[ii_f])
+        k_cols.append(gd[jj_f])
+        k_vals.append(K_loc.ravel())
+        m_vals.append(M_loc.ravel())
+        c_vals.append(C_loc.ravel())
+
+    r_all = np.concatenate(k_rows)
+    c_all = np.concatenate(k_cols)
+    K = sparse.csr_matrix(
+        (np.concatenate(k_vals), (r_all, c_all)), shape=(n_dofs, n_dofs), dtype=np.complex128
+    )
+    M = sparse.csr_matrix(
+        (np.concatenate(m_vals), (r_all, c_all)), shape=(n_dofs, n_dofs), dtype=np.complex128
+    )
+    C = sparse.csr_matrix(
+        (np.concatenate(c_vals), (r_all, c_all)), shape=(n_dofs, n_dofs), dtype=np.complex128
+    )
+    K.sum_duplicates()
+    M.sum_duplicates()
+    C.sum_duplicates()
+    return K, M, C, elem_dofs, elem_signs, n_dofs
+
+
 __all__ = [
     "assemble_curved_p2_nedelec_csr",
+    "assemble_curved_p2_nedelec_full_tensor_csr",
     "assemble_curved_surface_mass_p2",
     "build_p2_curved_geometry_nodes",
     "curve_cylindrical_surface_nodes",

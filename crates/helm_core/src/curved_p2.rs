@@ -512,6 +512,445 @@ pub fn assemble_curved_nedelec_p2_csr<'py>(
     Ok(out)
 }
 
+#[inline]
+fn mat3_mul_c9(ar: [f64; 9], ai: [f64; 9], br: [f64; 9], bi: [f64; 9]) -> ([f64; 9], [f64; 9]) {
+    let mut cr = [0.0f64; 9];
+    let mut ci = [0.0f64; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            let mut sr = 0.0;
+            let mut si = 0.0;
+            for k in 0..3 {
+                sr += ar[r * 3 + k] * br[k * 3 + c] - ai[r * 3 + k] * bi[k * 3 + c];
+                si += ar[r * 3 + k] * bi[k * 3 + c] + ai[r * 3 + k] * br[k * 3 + c];
+            }
+            cr[r * 3 + c] = sr;
+            ci[r * 3 + c] = si;
+        }
+    }
+    (cr, ci)
+}
+
+#[inline]
+fn vec_t_mat3_vec(u: [f64; 3], m: [f64; 9], v: [f64; 3]) -> f64 {
+    let w0 = u[0] * m[0] + u[1] * m[3] + u[2] * m[6];
+    let w1 = u[0] * m[1] + u[1] * m[4] + u[2] * m[7];
+    let w2 = u[0] * m[2] + u[1] * m[5] + u[2] * m[8];
+    w0 * v[0] + w1 * v[1] + w2 * v[2]
+}
+
+#[allow(clippy::type_complexity)]
+fn build_csr_from_elem_20x20_kmc(
+    n_dofs: usize,
+    edofs: &[[i64; 20]],
+    elem_kmc: &[([f64; 400], [f64; 400], [f64; 400], [f64; 400], [f64; 400], [f64; 400])],
+) -> (
+    Vec<i64>,
+    Vec<i64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+) {
+    let mut row_elems: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_dofs];
+    for (e, gd) in edofs.iter().enumerate() {
+        for (li, &row) in gd.iter().enumerate() {
+            row_elems[row as usize].push((e, li));
+        }
+    }
+    type Row6 = (
+        Vec<i64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+    );
+    let rows_out: Vec<Row6> = (0..n_dofs)
+        .into_par_iter()
+        .map(|row| {
+            let elems = &row_elems[row];
+            let mut entries: Vec<(i64, f64, f64, f64, f64, f64, f64)> =
+                Vec::with_capacity(elems.len() * 20);
+            for &(e, li) in elems {
+                let gd = &edofs[e];
+                let (kr, ki, mr, mi, cr, ci) = &elem_kmc[e];
+                let base = li * 20;
+                for (lj, &col) in gd.iter().enumerate() {
+                    let idx = base + lj;
+                    entries.push((col, kr[idx], ki[idx], mr[idx], mi[idx], cr[idx], ci[idx]));
+                }
+            }
+            entries.sort_unstable_by_key(|p| p.0);
+            let mut cols = Vec::with_capacity(entries.len());
+            let mut k_re = Vec::with_capacity(entries.len());
+            let mut k_im = Vec::with_capacity(entries.len());
+            let mut m_re = Vec::with_capacity(entries.len());
+            let mut m_im = Vec::with_capacity(entries.len());
+            let mut c_re = Vec::with_capacity(entries.len());
+            let mut c_im = Vec::with_capacity(entries.len());
+            for (c, vkr, vki, vmr, vmi, vcr, vci) in entries {
+                if let Some(&last_c) = cols.last() {
+                    if last_c == c {
+                        *k_re.last_mut().unwrap() += vkr;
+                        *k_im.last_mut().unwrap() += vki;
+                        *m_re.last_mut().unwrap() += vmr;
+                        *m_im.last_mut().unwrap() += vmi;
+                        *c_re.last_mut().unwrap() += vcr;
+                        *c_im.last_mut().unwrap() += vci;
+                        continue;
+                    }
+                }
+                cols.push(c);
+                k_re.push(vkr);
+                k_im.push(vki);
+                m_re.push(vmr);
+                m_im.push(vmi);
+                c_re.push(vcr);
+                c_im.push(vci);
+            }
+            (cols, k_re, k_im, m_re, m_im, c_re, c_im)
+        })
+        .collect();
+
+    let mut indptr = Vec::with_capacity(n_dofs + 1);
+    let mut indices = Vec::new();
+    let mut k_re = Vec::new();
+    let mut k_im = Vec::new();
+    let mut m_re = Vec::new();
+    let mut m_im = Vec::new();
+    let mut c_re = Vec::new();
+    let mut c_im = Vec::new();
+    indptr.push(0i64);
+    for (c, kr, ki, mr, mi, cr, ci) in rows_out {
+        indices.extend(c);
+        k_re.extend(kr);
+        k_im.extend(ki);
+        m_re.extend(mr);
+        m_im.extend(mi);
+        c_re.extend(cr);
+        c_im.extend(ci);
+        indptr.push(indices.len() as i64);
+    }
+    (indptr, indices, k_re, k_im, m_re, m_im, c_re, c_im)
+}
+
+/// v2.8 W10: Curved 10-node isoparametric `P2` `p=2` Nedelec full 9-scalar non-reciprocal /
+/// bianisotropic assembler (11-pt Keast, strictly non-conjugate bilinear, zero OpenMP).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyfunction]
+#[pyo3(signature = (verts10, tets10, elem_dofs, elem_signs, n_dofs, eps9_re, eps9_im, imu9_re, imu9_im, xi9_re = None, xi9_im = None, zeta9_re = None, zeta9_im = None, strict_positive_det = false))]
+pub fn assemble_curved_nedelec_p2_full_tensor_csr<'py>(
+    py: Python<'py>,
+    verts10: PyReadonlyArray2<'py, f64>,
+    tets10: PyReadonlyArray2<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    n_dofs: usize,
+    eps9_re: PyReadonlyArray2<'py, f64>,
+    eps9_im: PyReadonlyArray2<'py, f64>,
+    imu9_re: PyReadonlyArray2<'py, f64>,
+    imu9_im: PyReadonlyArray2<'py, f64>,
+    xi9_re: Option<PyReadonlyArray2<'py, f64>>,
+    xi9_im: Option<PyReadonlyArray2<'py, f64>>,
+    zeta9_re: Option<PyReadonlyArray2<'py, f64>>,
+    zeta9_im: Option<PyReadonlyArray2<'py, f64>>,
+    strict_positive_det: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_a = verts10.as_array();
+    let t_a = tets10.as_array();
+    let d_a = elem_dofs.as_array();
+    let s_a = elem_signs.as_array();
+    let er_a = eps9_re.as_array();
+    let ei_a = eps9_im.as_array();
+    let ir_a = imu9_re.as_array();
+    let ii_a = imu9_im.as_array();
+
+    let n_t = t_a.nrows();
+    if v_a.ncols() != 3 || t_a.ncols() != 10 || d_a.ncols() != 20 || s_a.ncols() < 6 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Invalid array shapes in assemble_curved_nedelec_p2_full_tensor_csr",
+        ));
+    }
+    if er_a.nrows() != n_t || er_a.ncols() != 9 || ir_a.nrows() != n_t || ir_a.ncols() != 9 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "9-scalar eps9/imu9 tensors must have shape (N_tets, 9)",
+        ));
+    }
+    let read_opt9 = |opt: Option<PyReadonlyArray2<'py, f64>>| -> PyResult<Option<Vec<[f64; 9]>>> {
+        if let Some(a) = opt {
+            let av = a.as_array();
+            if av.nrows() != n_t || av.ncols() != 9 {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Optional xi9/zeta9 tensors must have shape (N_tets, 9)",
+                ));
+            }
+            Ok(Some(
+                (0..n_t)
+                    .map(|e| {
+                        let mut r = [0.0f64; 9];
+                        for k in 0..9 {
+                            r[k] = av[[e, k]];
+                        }
+                        r
+                    })
+                    .collect(),
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let xr_opt = read_opt9(xi9_re)?;
+    let xi_opt = read_opt9(xi9_im)?;
+    let zr_opt = read_opt9(zeta9_re)?;
+    let zi_opt = read_opt9(zeta9_im)?;
+
+    let verts_v: Vec<[f64; 3]> = (0..v_a.nrows())
+        .map(|i| [v_a[[i, 0]], v_a[[i, 1]], v_a[[i, 2]]])
+        .collect();
+    let tets_v: Vec<[i64; 10]> = (0..n_t)
+        .map(|e| {
+            let mut r = [0i64; 10];
+            for k in 0..10 {
+                r[k] = t_a[[e, k]];
+            }
+            r
+        })
+        .collect();
+    let edofs_v: Vec<[i64; 20]> = (0..n_t)
+        .map(|e| {
+            let mut r = [0i64; 20];
+            for k in 0..20 {
+                r[k] = d_a[[e, k]];
+            }
+            r
+        })
+        .collect();
+    let esigns_v: Vec<[f64; 6]> = (0..n_t)
+        .map(|e| {
+            [
+                s_a[[e, 0]],
+                s_a[[e, 1]],
+                s_a[[e, 2]],
+                s_a[[e, 3]],
+                s_a[[e, 4]],
+                s_a[[e, 5]],
+            ]
+        })
+        .collect();
+    let to_v9 = |av: numpy::ndarray::ArrayView2<'_, f64>| -> Vec<[f64; 9]> {
+        (0..n_t)
+            .map(|e| {
+                let mut r = [0.0f64; 9];
+                for k in 0..9 {
+                    r[k] = av[[e, k]];
+                }
+                r
+            })
+            .collect()
+    };
+    let er_v = to_v9(er_a);
+    let ei_v = to_v9(ei_a);
+    let ir_v = to_v9(ir_a);
+    let ii_v = to_v9(ii_a);
+
+    let res = py
+        .allow_threads(|| -> Result<_, String> {
+            let kref = keast11_ref();
+            type CurvedFullElem = (
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                [f64; 400],
+                f64,
+                f64,
+            );
+            let elem_results: Result<Vec<CurvedFullElem>, String> = (0..n_t)
+                .into_par_iter()
+                .map(|e| {
+                    let nd = tets_v[e];
+                    let nd4 = [nd[0], nd[1], nd[2], nd[3]];
+                    let mut coords = [[0.0f64; 3]; 10];
+                    for k in 0..10 {
+                        coords[k] = verts_v[nd[k] as usize];
+                    }
+                    let e1 = [
+                        coords[1][0] - coords[0][0],
+                        coords[1][1] - coords[0][1],
+                        coords[1][2] - coords[0][2],
+                    ];
+                    let e2 = [
+                        coords[2][0] - coords[0][0],
+                        coords[2][1] - coords[0][1],
+                        coords[2][2] - coords[0][2],
+                    ];
+                    let e3 = [
+                        coords[3][0] - coords[0][0],
+                        coords[3][1] - coords[0][1],
+                        coords[3][2] - coords[0][2],
+                    ];
+                    let det_lin = dot3(e1, cross3(e2, e3));
+                    if det_lin.abs() <= 1e-36 {
+                        return Err(format!("Degenerate linear base tet {e} (det_lin={det_lin})"));
+                    }
+
+                    let ir_e = ir_v[e];
+                    let ii_e = ii_v[e];
+                    let has_me = xr_opt.is_some()
+                        || xi_opt.is_some()
+                        || zr_opt.is_some()
+                        || zi_opt.is_some();
+                    let (er_eff, ei_eff, q1r, q1i, q2r, q2i) = if has_me {
+                        let xr = xr_opt.as_ref().map_or([0.0; 9], |v| v[e]);
+                        let xi = xi_opt.as_ref().map_or([0.0; 9], |v| v[e]);
+                        let zr = zr_opt.as_ref().map_or([0.0; 9], |v| v[e]);
+                        let zi = zi_opt.as_ref().map_or([0.0; 9], |v| v[e]);
+                        let (q1_r, q1_i) = mat3_mul_c9(ir_e, ii_e, zr, zi);
+                        let (q2_r, q2_i) = mat3_mul_c9(xr, xi, ir_e, ii_e);
+                        let (sub_r, sub_i) = mat3_mul_c9(xr, xi, q1_r, q1_i);
+                        let mut ee_r = er_v[e];
+                        let mut ee_i = ei_v[e];
+                        for k in 0..9 {
+                            ee_r[k] -= sub_r[k];
+                            ee_i[k] -= sub_i[k];
+                        }
+                        (ee_r, ee_i, q1_r, q1_i, q2_r, q2_i)
+                    } else {
+                        (er_v[e], ei_v[e], [0.0; 9], [0.0; 9], [0.0; 9], [0.0; 9])
+                    };
+
+                    let mut k_re_loc = [0.0f64; 400];
+                    let mut k_im_loc = [0.0f64; 400];
+                    let mut m_re_loc = [0.0f64; 400];
+                    let mut m_im_loc = [0.0f64; 400];
+                    let mut c_re_loc = [0.0f64; 400];
+                    let mut c_im_loc = [0.0f64; 400];
+                    let s6 = esigns_v[e];
+                    let mut min_det_e = f64::INFINITY;
+                    let mut min_ratio_e = f64::INFINITY;
+
+                    for q in 0..11 {
+                        let mut jmat = [[0.0f64; 3]; 3];
+                        for k in 0..10 {
+                            let ck = coords[k];
+                            let dnk = kref.dn[q][k];
+                            for i in 0..3 {
+                                jmat[i][0] += ck[i] * dnk[0];
+                                jmat[i][1] += ck[i] * dnk[1];
+                                jmat[i][2] += ck[i] * dnk[2];
+                            }
+                        }
+                        let (det_j, j_inv) = det_and_inv_3x3(jmat);
+                        let abs_det = det_j.abs();
+                        if abs_det <= 1e-30 {
+                            return Err(format!(
+                                "Degenerate curved tet {e} at Keast pt {q} (det J={det_j})"
+                            ));
+                        }
+                        if det_j * det_lin <= 0.0 {
+                            return Err(format!(
+                                "Inverted/folded curved tet {e} at Keast pt {q} (det J={det_j}, det_lin={det_lin})"
+                            ));
+                        }
+                        if strict_positive_det && det_j <= 0.0 {
+                            return Err(format!(
+                                "Negative det J={det_j} in curved tet {e} at Keast pt {q}"
+                            ));
+                        }
+                        min_det_e = min_det_e.min(det_j);
+                        min_ratio_e = min_ratio_e.min(det_j / det_lin);
+
+                        let (phi_hat, curl_hat) = eval_ref_p2_at_bary(kref.pts[q], nd4, s6);
+                        let wq = kref.wts[q] * (abs_det / 6.0);
+                        let inv_det = 1.0 / det_j;
+
+                        let mut phi_p = [[0.0f64; 3]; 20];
+                        let mut curl_p = [[0.0f64; 3]; 20];
+                        for b in 0..20 {
+                            let ph = phi_hat[b];
+                            let ch = curl_hat[b];
+                            for c in 0..3 {
+                                phi_p[b][c] = j_inv[0][c] * ph[0]
+                                    + j_inv[1][c] * ph[1]
+                                    + j_inv[2][c] * ph[2];
+                                curl_p[b][c] = (jmat[c][0] * ch[0]
+                                    + jmat[c][1] * ch[1]
+                                    + jmat[c][2] * ch[2])
+                                    * inv_det;
+                            }
+                        }
+
+                        // Full non-symmetric 20x20 accumulation (zero conjugation!)
+                        for i in 0..20 {
+                            let pi = phi_p[i];
+                            let ci = curl_p[i];
+                            for j in 0..20 {
+                                let pj = phi_p[j];
+                                let cj = curl_p[j];
+                                let idx = i * 20 + j;
+                                k_re_loc[idx] += wq * vec_t_mat3_vec(ci, ir_e, cj);
+                                k_im_loc[idx] += wq * vec_t_mat3_vec(ci, ii_e, cj);
+                                m_re_loc[idx] += wq * vec_t_mat3_vec(pi, er_eff, pj);
+                                m_im_loc[idx] += wq * vec_t_mat3_vec(pi, ei_eff, pj);
+                                if has_me {
+                                    c_re_loc[idx] += wq
+                                        * (vec_t_mat3_vec(ci, q1r, pj)
+                                            - vec_t_mat3_vec(pi, q2r, cj));
+                                    c_im_loc[idx] += wq
+                                        * (vec_t_mat3_vec(ci, q1i, pj)
+                                            - vec_t_mat3_vec(pi, q2i, cj));
+                                }
+                            }
+                        }
+                    }
+                    Ok((
+                        k_re_loc,
+                        k_im_loc,
+                        m_re_loc,
+                        m_im_loc,
+                        c_re_loc,
+                        c_im_loc,
+                        min_det_e,
+                        min_ratio_e,
+                    ))
+                })
+                .collect();
+
+            let elems = elem_results?;
+            let mut min_det_all = f64::INFINITY;
+            let mut min_ratio_all = f64::INFINITY;
+            let mut elem_kmc = Vec::with_capacity(n_t);
+            for (kr, ki, mr, mi, cr, ci, md, mr_det) in elems {
+                min_det_all = min_det_all.min(md);
+                min_ratio_all = min_ratio_all.min(mr_det);
+                elem_kmc.push((kr, ki, mr, mi, cr, ci));
+            }
+            let (ip, ix, kr, ki, mr, mi, cr, ci) =
+                build_csr_from_elem_20x20_kmc(n_dofs, &edofs_v, &elem_kmc);
+            Ok((ip, ix, kr, ki, mr, mi, cr, ci, min_det_all, min_ratio_all))
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let (indptr, indices, k_re, k_im, m_re, m_im, c_re, c_im, min_det_j, min_det_ratio) = res;
+    let out = PyDict::new(py);
+    out.set_item("indptr", PyArray1::from_vec(py, indptr))?;
+    out.set_item("indices", PyArray1::from_vec(py, indices))?;
+    out.set_item("k_re", PyArray1::from_vec(py, k_re))?;
+    out.set_item("k_im", PyArray1::from_vec(py, k_im))?;
+    out.set_item("m_re", PyArray1::from_vec(py, m_re))?;
+    out.set_item("m_im", PyArray1::from_vec(py, m_im))?;
+    out.set_item("c_re", PyArray1::from_vec(py, c_re))?;
+    out.set_item("c_im", PyArray1::from_vec(py, c_im))?;
+    out.set_item("min_det_j", min_det_j)?;
+    out.set_item("min_det_ratio", min_det_ratio)?;
+    Ok(out)
+}
+
 /// Assemble tangential 3D `p=2` surface mass `M_s` (ABC / Huray SIBC / lumped ports / curved ports)
 /// on curved 6-node quadratic boundary triangles extracted from 10-node `P2` tetrahedra.
 ///

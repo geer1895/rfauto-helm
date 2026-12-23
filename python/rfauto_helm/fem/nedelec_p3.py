@@ -86,6 +86,7 @@ class CondensedP3Operator:
     bubble_inv: list[np.ndarray] | np.ndarray
     bubble_aie: list[np.ndarray] | np.ndarray
     backend: str = "python_ref"
+    bubble_aei: list[np.ndarray] | np.ndarray | None = None
 
     def recover_interior_bubbles(self, x_skeleton: np.ndarray) -> list[np.ndarray]:
         """Exact post-solve recovery `x_i = -A_ii^{-1} A_ie x_e` for each tetrahedron."""
@@ -94,6 +95,16 @@ class CondensedP3Operator:
         for e in range(self.elem_skel_dofs.shape[0]):
             xe = xs[self.elem_skel_dofs[e]]
             out.append(-(self.bubble_inv[e] @ (self.bubble_aie[e] @ xe)))
+        return out
+
+    def recover_adjoint_interior_bubbles(self, y_skeleton: np.ndarray) -> list[np.ndarray]:
+        """Exact transposed-adjoint bubble recovery `y_i = -A_ii^{-T} A_ei^T y_e` (zero conj)."""
+        ys = np.asarray(y_skeleton, dtype=np.complex128).ravel()
+        out: list[np.ndarray] = []
+        for e in range(self.elem_skel_dofs.shape[0]):
+            ye = ys[self.elem_skel_dofs[e]]
+            aei_e = self.bubble_aie[e].T if self.bubble_aei is None else self.bubble_aei[e]
+            out.append(-(self.bubble_inv[e].T @ (aei_e.T @ ye)))
         return out
 
 
@@ -400,9 +411,213 @@ def assemble_nedelec_p3_condensed(
     )
 
 
+def _norm_p3_t9(arr: np.ndarray, n_t: int, name: str) -> np.ndarray:
+    a = np.asarray(arr, dtype=np.complex128)
+    if a.shape == (3, 3) or a.shape == (9,):
+        a = np.broadcast_to(a.reshape(1, 9), (n_t, 9)).copy()
+    elif a.shape == (n_t, 3, 3):
+        a = a.reshape(n_t, 9).copy()
+    elif a.shape != (n_t, 9):
+        raise ValueError(f"{name} must have shape (n_tets, 9), (n_tets, 3, 3), or (3, 3)")
+    return np.ascontiguousarray(a, dtype=np.complex128)
+
+
+def assemble_nedelec_p3_condensed_full_tensor_ref(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    k0: float,
+    *,
+    eps_tensor: np.ndarray,
+    inv_mu_tensor: np.ndarray,
+    xi_tensor: np.ndarray | None = None,
+    zeta_tensor: np.ndarray | None = None,
+) -> CondensedP3Operator:
+    """Pure-NumPy FP64 golden ref for 9-scalar non-reciprocal / bianisotropic `p=3` condensation."""
+    verts = np.asarray(vertices, dtype=np.float64)
+    tets_a = np.asarray(tets, dtype=np.int64)
+    n_t = int(tets_a.shape[0])
+    _, _, elem_dofs, elem_signs, n_skel = extract_tet_p3_skeleton_dofs(tets_a)
+
+    eps9 = _norm_p3_t9(eps_tensor, n_t, "eps_tensor").reshape(n_t, 3, 3)
+    imu9 = _norm_p3_t9(inv_mu_tensor, n_t, "inv_mu_tensor").reshape(n_t, 3, 3)
+    has_me = xi_tensor is not None or zeta_tensor is not None
+    xi9 = (
+        _norm_p3_t9(xi_tensor, n_t, "xi_tensor").reshape(n_t, 3, 3)
+        if xi_tensor is not None
+        else np.zeros((n_t, 3, 3), dtype=np.complex128)
+    )
+    zeta9 = (
+        _norm_p3_t9(zeta_tensor, n_t, "zeta_tensor").reshape(n_t, 3, 3)
+        if zeta_tensor is not None
+        else np.zeros((n_t, 3, 3), dtype=np.complex128)
+    )
+
+    k0_f = float(k0)
+    k0_sq = k0_f * k0_f
+    ii, jj = np.meshgrid(np.arange(38), np.arange(38), indexing="ij")
+    ii_f, jj_f = ii.ravel(), jj.ravel()
+    rows: list[np.ndarray] = []
+    cols: list[np.ndarray] = []
+    vals: list[np.ndarray] = []
+    bub_inv: list[np.ndarray] = []
+    bub_aie: list[np.ndarray] = []
+    bub_aei: list[np.ndarray] = []
+
+    for e in range(n_t):
+        nd = tets_a[e]
+        vs = verts[nd]
+        mat = np.ones((4, 4), dtype=np.float64)
+        mat[:, 1:] = vs
+        vol = abs(float(np.linalg.det(mat))) / 6.0
+        grad_l = np.linalg.inv(mat)[1:, :].T
+        phi, curl_p = _eval_p3_basis_and_curl(_KEAST_11_PTS, grad_l, nd, elem_signs[e])
+        wq = _KEAST_11_WTS * vol
+
+        imu_e = imu9[e]
+        if has_me:
+            q1_e = imu_e @ zeta9[e]
+            q2_e = xi9[e] @ imu_e
+            eps_eff_e = eps9[e] - (xi9[e] @ q1_e)
+            C_loc = np.einsum(
+                "q,ab,iqa,jqb->ij", wq, q1_e, curl_p, phi, optimize=True
+            ) - np.einsum("q,ab,iqa,jqb->ij", wq, q2_e, phi, curl_p, optimize=True)
+        else:
+            eps_eff_e = eps9[e]
+            C_loc = np.zeros((44, 44), dtype=np.complex128)
+        K_loc = np.einsum("q,ab,iqa,jqb->ij", wq, imu_e, curl_p, curl_p, optimize=True)
+        M_loc = np.einsum("q,ab,iqa,jqb->ij", wq, eps_eff_e, phi, phi, optimize=True)
+        A_loc = K_loc + (1j * k0_f) * C_loc - k0_sq * M_loc
+
+        A_ee = A_loc[:38, :38]
+        A_ei = A_loc[:38, 38:]
+        A_ie = A_loc[38:, :38]
+        A_ii = A_loc[38:, 38:]
+        try:
+            A_ii_inv = np.linalg.inv(A_ii)
+        except np.linalg.LinAlgError:
+            A_ii_inv = np.linalg.pinv(A_ii, rcond=1e-12)
+        # Strictly unsymmetric Schur complement (A_ei != A_ie^T when non-reciprocal!)
+        A_cc = A_ee - (A_ei @ (A_ii_inv @ A_ie))
+        bub_inv.append(A_ii_inv)
+        bub_aie.append(A_ie)
+        bub_aei.append(A_ei)
+
+        gd = elem_dofs[e]
+        rows.append(gd[ii_f])
+        cols.append(gd[jj_f])
+        vals.append(A_cc.ravel())
+
+    A_glob = sparse.csr_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(n_skel, n_skel),
+        dtype=np.complex128,
+    )
+    A_glob.sum_duplicates()
+    return CondensedP3Operator(
+        A_condensed=A_glob,
+        n_skeleton_dofs=n_skel,
+        n_interior_bubbles_eliminated=6 * n_t,
+        elem_skel_dofs=elem_dofs,
+        bubble_inv=bub_inv,
+        bubble_aie=bub_aie,
+        backend="python_ref_full9",
+        bubble_aei=bub_aei,
+    )
+
+
+def assemble_nedelec_p3_condensed_full_tensor(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    k0: float,
+    *,
+    eps_tensor: np.ndarray,
+    inv_mu_tensor: np.ndarray,
+    xi_tensor: np.ndarray | None = None,
+    zeta_tensor: np.ndarray | None = None,
+    use_rust: bool = True,
+) -> CondensedP3Operator:
+    """Assemble 9-scalar non-reciprocal / bianisotropic statically condensed 3D `p=3` operator."""
+    verts = np.ascontiguousarray(vertices, dtype=np.float64)
+    tets_a = np.ascontiguousarray(tets, dtype=np.int64)
+    n_t = int(tets_a.shape[0])
+    eps9 = _norm_p3_t9(eps_tensor, n_t, "eps_tensor")
+    imu9 = _norm_p3_t9(inv_mu_tensor, n_t, "inv_mu_tensor")
+    xi9 = _norm_p3_t9(xi_tensor, n_t, "xi_tensor") if xi_tensor is not None else None
+    zeta9 = _norm_p3_t9(zeta_tensor, n_t, "zeta_tensor") if zeta_tensor is not None else None
+
+    if use_rust and n_t > 0:
+        try:
+            from rfauto_helm import _helm_core
+
+            rs_fn = getattr(_helm_core, "assemble_nedelec_p3_condensed_full_tensor_rs", None)
+            if rs_fn is not None:
+                _, _, elem_dofs, elem_signs, n_skel = extract_tet_p3_skeleton_dofs(tets_a)
+                res_rs = rs_fn(
+                    verts,
+                    tets_a,
+                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                    np.ascontiguousarray(elem_signs, dtype=np.float64),
+                    np.ascontiguousarray(eps9.real, dtype=np.float64),
+                    np.ascontiguousarray(eps9.imag, dtype=np.float64),
+                    np.ascontiguousarray(imu9.real, dtype=np.float64),
+                    np.ascontiguousarray(imu9.imag, dtype=np.float64),
+                    float(k0),
+                    int(n_skel),
+                    None if xi9 is None else np.ascontiguousarray(xi9.real, dtype=np.float64),
+                    None if xi9 is None else np.ascontiguousarray(xi9.imag, dtype=np.float64),
+                    None if zeta9 is None else np.ascontiguousarray(zeta9.real, dtype=np.float64),
+                    None if zeta9 is None else np.ascontiguousarray(zeta9.imag, dtype=np.float64),
+                )
+                A_glob = sparse.csr_matrix(
+                    (
+                        res_rs["val_re"] + 1j * res_rs["val_im"],
+                        res_rs["indices"],
+                        res_rs["indptr"],
+                    ),
+                    shape=(n_skel, n_skel),
+                    dtype=np.complex128,
+                )
+                bub_inv = np.asarray(
+                    res_rs["bubble_inv_re"] + 1j * res_rs["bubble_inv_im"],
+                    dtype=np.complex128,
+                )
+                bub_aie = np.asarray(
+                    res_rs["bubble_aie_re"] + 1j * res_rs["bubble_aie_im"],
+                    dtype=np.complex128,
+                )
+                bub_aei = np.asarray(
+                    res_rs["bubble_aei_re"] + 1j * res_rs["bubble_aei_im"],
+                    dtype=np.complex128,
+                )
+                return CondensedP3Operator(
+                    A_condensed=A_glob,
+                    n_skeleton_dofs=n_skel,
+                    n_interior_bubbles_eliminated=6 * n_t,
+                    elem_skel_dofs=elem_dofs,
+                    bubble_inv=bub_inv,
+                    bubble_aie=bub_aie,
+                    backend="rust_rayon_full9",
+                    bubble_aei=bub_aei,
+                )
+        except ImportError:
+            pass
+
+    return assemble_nedelec_p3_condensed_full_tensor_ref(
+        verts,
+        tets_a,
+        k0,
+        eps_tensor=eps9,
+        inv_mu_tensor=imu9,
+        xi_tensor=xi9,
+        zeta_tensor=zeta9,
+    )
+
+
 __all__ = [
     "CondensedP3Operator",
     "assemble_nedelec_p3_condensed",
+    "assemble_nedelec_p3_condensed_full_tensor",
+    "assemble_nedelec_p3_condensed_full_tensor_ref",
     "assemble_nedelec_p3_condensed_ref",
     "extract_tet_p3_skeleton_dofs",
 ]

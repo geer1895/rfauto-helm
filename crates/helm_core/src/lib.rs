@@ -107,9 +107,13 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sparse_lu_faer::cpu_isa_info, m)?)?;
     m.add_class::<sparse_lu_faer::FaerSparseSymbolicPool>()?;
 
-    // Phase 3 & v1.1: 3D p=2 Nedelec Kirby-Logg assembly, shape deriv, ALE-CBF, matrix-free
+    // Phase 3, v1.1 & v2.8 W10: 3D p=2 Nedelec Kirby-Logg assembly (6-scalar sym & 9-scalar full)
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_csr, m)?)?;
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_aniso_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        assembly_p2::assemble_nedelec_p2_tet_full_tensor_csr,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_shape_deriv_csr, m)?)?;
     m.add_function(wrap_pyfunction!(error_est::compute_hcurl_error_indicators_p2, m)?)?;
     m.add_function(wrap_pyfunction!(ale_cbf::ale_cbf_morph_and_check, m)?)?;
@@ -120,8 +124,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_tet_p1_csr, m)?)?;
     m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_robin_bc_p1_rs, m)?)?;
 
-    // v1.3 W2: curved 10-node isoparametric p=2 volume/surface & low-frequency E-phi divergence
+    // v1.3 W2 & v2.8 W10: curved 10-node isoparametric p=2 (6-scalar & 9-scalar full) + E-phi
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_nedelec_p2_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        curved_p2::assemble_curved_nedelec_p2_full_tensor_csr,
+        m
+    )?)?;
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_surface_mass_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p1_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p2_rs, m)?)?;
@@ -134,8 +142,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(febi_aca::assemble_rwg_efie_mfie_block_rs, m)?)?;
     m.add_class::<febi_aca::RwgFebiAcaOperatorRs>()?;
 
-    // v1.8 W5: rayon-parallel hierarchical p=3 Nedelec static condensation (38 skel + 6 bubbles)
+    // v1.8 W5 & v2.8 W10: rayon-parallel hierarchical p=3 Nedelec static condensation (sym & full 9-scalar)
     m.add_function(wrap_pyfunction!(nedelec_p3::assemble_nedelec_p3_condensed_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        nedelec_p3::assemble_nedelec_p3_condensed_full_tensor_rs,
+        m
+    )?)?;
 
     // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
     m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;
