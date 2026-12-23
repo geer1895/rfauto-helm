@@ -19,20 +19,7 @@ import numpy as np
 from rfauto_helm.io.neutral_contract import write_touchstone
 from rfauto_helm.spi import SolveReceipt
 
-# §15.1 Unified `.rfpack.zip v3` 10 optional payload keys (backward-compatible schema_version="1.0")
-RFPACK_V3_OPTIONAL_KEYS: tuple[str, ...] = (
-    "formal_proof",
-    "si_pi_com",
-    "pdn_signoff",
-    "xparam_nonlinear",
-    "quantum_epr",
-    "multiphysics_stress",
-    "multipactor_margin",
-    "hil_measurement",
-    "merkle_lineage",
-    "tapeout_certificate",
-)
-
+# Authentic v1/v2 `.rfpack.zip` optional payload keys (14 total including nominal touchstone)
 RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "accuracy_certificate",
     "gradients",
@@ -47,7 +34,6 @@ RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "thermal_drift",
     "calibration_profile",
     "causal_receipt",
-    *RFPACK_V3_OPTIONAL_KEYS,
 )
 
 
@@ -198,37 +184,16 @@ def export_rfpack(
     calibration_profile: dict[str, Any] | None = None,
     causal_receipt_path: str | Path | None = None,
     causal_receipt: dict[str, Any] | None = None,
-    formal_proof_path: str | Path | None = None,
-    formal_proof: dict[str, Any] | None = None,
-    si_pi_com_path: str | Path | None = None,
-    si_pi_com: dict[str, Any] | None = None,
-    pdn_signoff_path: str | Path | None = None,
-    pdn_signoff: dict[str, Any] | None = None,
-    xparam_nonlinear_path: str | Path | None = None,
-    xparam_nonlinear: dict[str, Any] | None = None,
-    quantum_epr_path: str | Path | None = None,
-    quantum_epr: dict[str, Any] | None = None,
-    multiphysics_stress_path: str | Path | None = None,
-    multiphysics_stress: dict[str, Any] | None = None,
-    multipactor_margin_path: str | Path | None = None,
-    multipactor_margin: dict[str, Any] | None = None,
-    hil_measurement_path: str | Path | None = None,
-    hil_measurement: dict[str, Any] | None = None,
-    merkle_lineage_path: str | Path | None = None,
-    merkle_lineage: dict[str, Any] | None = None,
-    tapeout_certificate_path: str | Path | None = None,
-    tapeout_certificate: dict[str, Any] | None = None,
     extra_payloads: Mapping[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
-    """Create a §10/§15 ``RFAuto Portable Bundle`` (``.rfpack.zip``) with SHA-256 verification.
+    """Create a §10 ``RFAuto Portable Bundle`` (``.rfpack.zip``) with SHA-256 verification.
 
-    Maintains `schema_version = "1.0"` backward compatibility while supporting optional v1.1.0
-    (`mesh_quality`, `geometry_spec`), v1.2.0 (`farfield`, `budget_context`, `thermal_drift`,
-    `calibration_profile`, `causal_receipt`), and v3 (`formal_proof`, `si_pi_com`, `pdn_signoff`,
-    `xparam_nonlinear`, `quantum_epr`, `multiphysics_stress`, `multipactor_margin`,
-    `hil_measurement`, `merkle_lineage`, `tapeout_certificate`) JSON payloads plus safe
-    `extra_payloads` unknown-key passthrough (`allow_nan=False`, strict relative POSIX paths).
+    Maintains `schema_version = "1.0"` backward compatibility with 14 authentic v1/v2
+    payloads (`touchstone`, `accuracy_certificate`, `gradients`, `corner_manifest`,
+    `contract_mask`, `contract_report`, `kb_provenance`, `mesh_quality`, `geometry_spec`,
+    `farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, `causal_receipt`)
+    plus safe `extra_payloads` unknown-key passthrough (`allow_nan=False`, strict relative paths).
     """
     target = Path(out_zip)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -270,16 +235,6 @@ def export_rfpack(
         ("thermal_drift", "thermal_drift.json", thermal_drift_path),
         ("calibration_profile", "calibration_profile.json", calibration_profile_path),
         ("causal_receipt", "causal_receipt.json", causal_receipt_path),
-        ("formal_proof", "formal_proof.json", formal_proof_path),
-        ("si_pi_com", "si_pi_com.json", si_pi_com_path),
-        ("pdn_signoff", "pdn_signoff.json", pdn_signoff_path),
-        ("xparam_nonlinear", "xparam_nonlinear.json", xparam_nonlinear_path),
-        ("quantum_epr", "quantum_epr.json", quantum_epr_path),
-        ("multiphysics_stress", "multiphysics_stress.json", multiphysics_stress_path),
-        ("multipactor_margin", "multipactor_margin.json", multipactor_margin_path),
-        ("hil_measurement", "hil_measurement.json", hil_measurement_path),
-        ("merkle_lineage", "merkle_lineage.json", merkle_lineage_path),
-        ("tapeout_certificate", "tapeout_certificate.json", tapeout_certificate_path),
     ]
     for key, member_name, src_path in optional_inputs:
         if src_path is not None:
@@ -295,16 +250,6 @@ def export_rfpack(
         ("thermal_drift", "thermal_drift.json", thermal_drift),
         ("calibration_profile", "calibration_profile.json", calibration_profile),
         ("causal_receipt", "causal_receipt.json", causal_receipt),
-        ("formal_proof", "formal_proof.json", formal_proof),
-        ("si_pi_com", "si_pi_com.json", si_pi_com),
-        ("pdn_signoff", "pdn_signoff.json", pdn_signoff),
-        ("xparam_nonlinear", "xparam_nonlinear.json", xparam_nonlinear),
-        ("quantum_epr", "quantum_epr.json", quantum_epr),
-        ("multiphysics_stress", "multiphysics_stress.json", multiphysics_stress),
-        ("multipactor_margin", "multipactor_margin.json", multipactor_margin),
-        ("hil_measurement", "hil_measurement.json", hil_measurement),
-        ("merkle_lineage", "merkle_lineage.json", merkle_lineage),
-        ("tapeout_certificate", "tapeout_certificate.json", tapeout_certificate),
     ]
     for key, member_name, payload_dict in optional_dicts:
         if payload_dict is not None and key not in files_map:
@@ -406,7 +351,6 @@ def load_rfpack(zip_path: str | Path) -> dict[str, Any]:
 
 __all__ = [
     "RFPACK_ALL_REGISTERED_KEYS",
-    "RFPACK_V3_OPTIONAL_KEYS",
     "export_gradients_json",
     "export_rfpack",
     "export_sensitivity_vtk",

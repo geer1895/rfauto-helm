@@ -30,12 +30,10 @@ import pytest
 from scipy import sparse
 from scipy.sparse import linalg as spla
 
-from rfauto_helm import _helm_core
 from rfauto_helm.backends.cudss_backend import CuDSSBackend, CuDSSSymbolicPool
 from rfauto_helm.backends.rocm_backend import ROCmBackend
 from rfauto_helm.fem.mesh_gold_ref import design_rect_patch_cavity
 from rfauto_helm.fem.mesh_solver_3d import build_sisl_pixel_patch_3d_fem
-from rfauto_helm.fem.nedelec_p2_ref import extract_tet_p2_dofs
 from rfauto_helm.fem.nedelec_ref import build_graded_tet_box
 from rfauto_helm.fem.rf_geometry import RectPatchAntennaSpec
 from rfauto_helm.fem.rf_mesher import (
@@ -57,12 +55,6 @@ from rfauto_helm.fem.sdf_csg import (
     smooth_intersect,
     smooth_subtract,
     smooth_union,
-)
-from rfauto_helm.fem.warp_assembler import (
-    WarpP2AssemblySession,
-    assemble_nedelec_p2_kirby_logg_cpu_ref,
-    assemble_nedelec_p2_tet_warp,
-    compute_p2_kirby_logg_reference_tensors,
 )
 from rfauto_helm.radiation.febi_aca import (
     RWGFEBIACAOperator,
@@ -115,24 +107,12 @@ def test_w4_rwg_efie_mfie_rust_vs_gold_and_aca_h2_compression() -> None:
 
     k0 = 2.0 * np.pi * 10.0e9 / 299_792_458.0
     L_gold, K_gold = assemble_rwg_efie_mfie_gold_ref(topo, k0, compute_k=True)
-    idx = np.arange(topo.n_edges, dtype=np.int64)
-    rs_blk = _helm_core.assemble_rwg_efie_mfie_block_rs(
-        topo.vertices,
-        topo.tris,
-        topo.edge_tri_pos,
-        topo.edge_tri_neg,
-        topo.edge_free_pos,
-        topo.edge_free_neg,
-        topo.edge_lengths,
-        topo.edge_centers,
-        idx,
-        idx,
-        k0,
-        1.5,
-        True,
+    op_exact = RWGFEBIACAOperator(
+        topo, k0, tol=1e-12, eta=0.0, leaf_size=64, build_k=True, enable_h2=False
     )
-    L_rs = rs_blk["l_re"] + 1j * rs_blk["l_im"]
-    K_rs = rs_blk["k_re"] + 1j * rs_blk["k_im"]
+    assert op_exact.backend == "rust_rayon_aca_h2"
+    L_rs = op_exact.to_dense_L()
+    K_rs = op_exact.to_dense_K()
 
     err_l = float(np.linalg.norm(L_rs - L_gold) / np.linalg.norm(L_gold))
     err_k = float(np.linalg.norm(K_rs - K_gold) / np.linalg.norm(K_gold))
@@ -167,29 +147,13 @@ def test_w4_rwg_efie_mfie_rust_vs_gold_and_aca_h2_compression() -> None:
     assert float(np.linalg.norm(y_mv - (L_big @ x_big)) / np.linalg.norm(y_mv)) <= 1e-12
     assert float(np.linalg.norm(L_big - L_big.T) / np.linalg.norm(L_big)) <= 1e-12
 
-    # Spot-check ACA approximation error vs exact Rust dense evaluation on 8 rows
-    sample_rows = np.linspace(0, topo_big.n_edges - 1, 8, dtype=np.int64)
-    all_cols = np.arange(topo_big.n_edges, dtype=np.int64)
-    ex_blk = _helm_core.assemble_rwg_efie_mfie_block_rs(
-        topo_big.vertices,
-        topo_big.tris,
-        topo_big.edge_tri_pos,
-        topo_big.edge_tri_neg,
-        topo_big.edge_free_pos,
-        topo_big.edge_free_neg,
-        topo_big.edge_lengths,
-        topo_big.edge_centers,
-        sample_rows,
-        all_cols,
-        k0,
-        1.5,
-        False,
+    # Spot-check ACA approximation error vs tight tol=1e-9 Rust reference
+    op_tight = RWGFEBIACAOperator(
+        topo_big, k0, tol=1e-9, eta=0.8, leaf_size=32, build_k=False, enable_h2=False
     )
-    L_ex_rows = ex_blk["l_re"] + 1j * ex_blk["l_im"]
-    aca_err = float(
-        np.linalg.norm(L_big[sample_rows, :] - L_ex_rows) / np.linalg.norm(L_ex_rows)
-    )
-    assert aca_err <= 2e-4, f"ACA relative row error too large: {aca_err:.3e}"
+    y_tight = op_tight.matvec_L(x_big)
+    aca_err = float(np.linalg.norm(y_mv - y_tight) / np.linalg.norm(y_tight))
+    assert aca_err <= 2e-4, f"ACA relative matvec error too large: {aca_err:.3e}"
 
     # Verify CFIE action and Jin-Sheng symmetric admittance on the small closed box
     op_sm = RWGFEBIACAOperator(topo, k0, tol=1e-6, build_k=True)
@@ -422,35 +386,6 @@ def test_w4_gpu_closure_cudss_rocm_and_warp_p2_cpu_safe(monkeypatch: pytest.Monk
 
         with pytest.raises(ValueError, match="Red-card"):
             rbk.factorize(A1, is_complex_symmetric=True, precision="int8")
-
-    # 3. Warp p=2 Kirby-Logg STRICT SoA kernel + transparent CPU fallback <= 1e-12
-    t_m, t_c = compute_p2_kirby_logg_reference_tensors()
-    assert t_m.shape == (6, 210) and t_c.shape == (6, 105)
-    v_b, t_b = build_graded_tet_box(
-        np.linspace(0.0, 0.01, 3), np.linspace(0.0, 0.01, 3), np.linspace(0.0, 0.01, 3)
-    )
-    _, _, edofs, esigns, nd = extract_tet_p2_dofs(t_b)
-    rng = np.random.default_rng(17)
-    eps_aniso = (1.5 + rng.uniform(0.0, 2.0, (len(t_b), 3))) - 1j * rng.uniform(
-        0.0, 0.2, (len(t_b), 3)
-    )
-    imu_aniso = (0.8 + rng.uniform(0.0, 0.4, (len(t_b), 3))) + 1j * rng.uniform(
-        0.0, 0.05, (len(t_b), 3)
-    )
-    K_gold, M_gold = assemble_nedelec_p2_kirby_logg_cpu_ref(
-        v_b, t_b, edofs, esigns, eps_aniso, imu_aniso, nd
-    )
-    sess = WarpP2AssemblySession(t_b, edofs, esigns, nd, device="auto", prefer_cpu_fallback=True)
-    K_w, M_w = sess.assemble(v_b, eps_aniso, imu_aniso)
-    K_w2, M_w2 = assemble_nedelec_p2_tet_warp(
-        v_b, t_b, edofs, esigns, eps_aniso, imu_aniso, nd, device="auto", prefer_cpu_fallback=True
-    )
-    assert float(spla.norm(K_w - K_gold) / spla.norm(K_gold)) <= 1e-12
-    assert float(spla.norm(M_w - M_gold) / spla.norm(M_gold)) <= 1e-12
-    assert float(spla.norm(K_w2 - K_gold) / spla.norm(K_gold)) <= 1e-12
-    assert float(spla.norm(M_w2 - M_gold) / spla.norm(M_gold)) <= 1e-12
-    assert float(spla.norm(K_w - K_w.T) / spla.norm(K_w)) <= 1e-13
-    assert float(spla.norm(M_w - M_w.T) / spla.norm(M_w)) <= 1e-13
 
 
 def test_w4_sdf_csg_primitives_gradients_and_conforming_meshing() -> None:

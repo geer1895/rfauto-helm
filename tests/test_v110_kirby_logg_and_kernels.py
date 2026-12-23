@@ -13,13 +13,7 @@ from rfauto_helm.fem.mesh_gold_ref import (
     design_rect_patch_cavity,
     patch_antenna_cavity_reference,
 )
-from rfauto_helm.fem.mesh_solver_3d import (
-    BoundarySpec,
-    MaterialSpec,
-    _assemble_surface_mass_on_tris,
-    build_general_3d_fem_from_tagged_mesh,
-)
-from rfauto_helm.fem.multiaxis_ale import MultiAxisTensorALE3D
+from rfauto_helm.fem.mesh_solver_3d import _assemble_surface_mass_on_tris
 from rfauto_helm.fem.nedelec_p2_ref import (
     LOCAL_FACES,
     assemble_nedelec_p2_ref,
@@ -28,78 +22,8 @@ from rfauto_helm.fem.nedelec_p2_ref import (
 )
 from rfauto_helm.fem.nedelec_ref import build_structured_tet_box
 from rfauto_helm.radiation.huygens_ntff_3d import extract_huygens_currents_p2
-from rfauto_helm.solver.bilin import bilin_batch_dot
 
 pytestmark = pytest.mark.rust_ext
-
-
-def test_m0_multiaxis_ale_lumped_port_dimensions() -> None:
-    """M0-1: MultiAxisTensorALE3D matches dimensions cleanly on lumped-port systems (n_aux=0)."""
-    verts, tets = build_structured_tet_box(2, 2, 2, lx=0.01, ly=0.01, lz=0.01)
-    tet_tags = np.ones(tets.shape[0], dtype=np.int64)
-    tris_l: list[list[int]] = []
-    tags_l: list[int] = []
-    tol = 1e-10
-    for e in range(tets.shape[0]):
-        nd = tets[e]
-        for a, b, c in LOCAL_FACES:
-            tri = [int(nd[a]), int(nd[b]), int(nd[c])]
-            pt = verts[tri]
-            if np.all(np.abs(pt[:, 2]) <= tol):
-                tris_l.append(tri)
-                tags_l.append(11)
-            elif np.all(np.abs(pt[:, 2] - 0.01) <= tol):
-                tris_l.append(tri)
-                tags_l.append(14)
-            elif (
-                np.all(np.abs(pt[:, 0]) <= tol)
-                or np.all(np.abs(pt[:, 0] - 0.01) <= tol)
-                or np.all(np.abs(pt[:, 1]) <= tol)
-                or np.all(np.abs(pt[:, 1] - 0.01) <= tol)
-            ):
-                tris_l.append(tri)
-                tags_l.append(10)
-    mesh = {
-        "vertices": verts,
-        "tets": tets,
-        "tet_tags": tet_tags,
-        "tris": np.asarray(tris_l, dtype=np.int64),
-        "tri_tags": np.asarray(tags_l, dtype=np.int64),
-    }
-    sys_lp = build_general_3d_fem_from_tagged_mesh(
-        mesh,
-        {1: MaterialSpec(eps_r=2.2)},
-        {
-            10: BoundarySpec(kind="pec"),
-            14: BoundarySpec(kind="abc"),
-            11: BoundarySpec(
-                kind="lumped_port",
-                port_index=0,
-                z_ref_ohm=50.0,
-                port_axis_dir=(0.0, 1.0, 0.0),
-                lumped_width_m=0.01,
-                lumped_height_m=0.01,
-            ),
-        },
-        mode_freq_hz=10.0e9,
-    )
-    assert sys_lp.n_ports == 1
-    assert sys_lp.n_free_dofs == len(sys_lp.free_dofs)
-
-    ale = MultiAxisTensorALE3D(sys_lp, [np.ones(sys_lp.n_tets, dtype=bool)])
-    A0 = sys_lp.assemble(10.0e9)
-    A_s = ale.assemble_at_scales(10.0e9, np.array([[1.0, 1.0, 1.0]]))
-    assert A_s.shape == A0.shape
-    rel = float(sparse.linalg.norm(A_s - A0) / max(sparse.linalg.norm(A0), 1e-30))
-    assert rel <= 1e-13
-
-    # Verify analytic derivative vs centered FD on lumped-port system
-    eps = 1e-5
-    Ap = ale.assemble_at_scales(10.0e9, np.array([[1.0 + eps, 1.0, 1.0]]))
-    Am = ale.assemble_at_scales(10.0e9, np.array([[1.0 - eps, 1.0, 1.0]]))
-    dA_fd = (Ap - Am) / (2.0 * eps)
-    dA_an = ale.assemble_derivative(10.0e9, np.array([[1.0, 1.0, 1.0]]), 0, 0)
-    assert float(sparse.linalg.norm(dA_an - dA_fd) / sparse.linalg.norm(dA_fd)) <= 1e-7
 
 
 def test_m0_huygens_7pt_dunavant_and_patch_cavity_ref() -> None:
@@ -358,54 +282,3 @@ def test_m1_surface_mass_rust_matches_python_ref() -> None:
             b_rs = np.asarray(out_rs["b_re"], dtype=np.complex128)
             assert b_py is not None
             assert float(np.linalg.norm(b_rs - b_py) / np.linalg.norm(b_py)) <= 1e-13
-
-
-def test_m1_fused_sym_csr_dualgate_exact_non_conjugate() -> None:
-    """M1-4: Single-pass fused SymCSR SpMM+residual+Dual-Gate <= 1e-13 vs NumPy/SciPy ref."""
-    from rfauto_helm import _helm_core
-
-    rng = np.random.default_rng(77)
-    n = 180
-    nrhs = 3
-    nobs = 4
-    G = sparse.random(n, n, density=0.06, random_state=77, format="csr")
-    A_re = (G + G.T) * 0.5 + sparse.diags(rng.uniform(2.0, 5.0, n))
-    H = sparse.random(n, n, density=0.05, random_state=78, format="csr")
-    A_im = (H + H.T) * 0.5 - sparse.diags(rng.uniform(0.1, 1.0, n))
-    A = (A_re + 1j * A_im).tocsr()
-    A_u = sparse.triu(A, k=0, format="csr")
-    A_u.sum_duplicates()
-    A_u.sort_indices()
-
-    X = rng.standard_normal((n, nrhs)) + 1j * rng.standard_normal((n, nrhs))
-    B = rng.standard_normal((n, nrhs)) + 1j * rng.standard_normal((n, nrhs))
-    Y = rng.standard_normal((n, nobs)) + 1j * rng.standard_normal((n, nobs))
-
-    res = _helm_core.fused_sym_csr_spmm_residual_dualgate_soa(
-        np.ascontiguousarray(A_u.indptr, dtype=np.int64),
-        np.ascontiguousarray(A_u.indices, dtype=np.int64),
-        np.ascontiguousarray(A_u.data.real, dtype=np.float64),
-        np.ascontiguousarray(A_u.data.imag, dtype=np.float64),
-        np.ascontiguousarray(X.real, dtype=np.float64),
-        np.ascontiguousarray(X.imag, dtype=np.float64),
-        np.ascontiguousarray(B.real, dtype=np.float64),
-        np.ascontiguousarray(B.imag, dtype=np.float64),
-        np.ascontiguousarray(Y.real, dtype=np.float64),
-        np.ascontiguousarray(Y.imag, dtype=np.float64),
-    )
-
-    AX_ref = A @ X
-    R_ref = B - AX_ref
-    AX_rs = res["ax_re"] + 1j * res["ax_im"]
-    R_rs = res["r_re"] + 1j * res["r_im"]
-    V_rs = res["var_re"] + 1j * res["var_im"]
-    V_ref = bilin_batch_dot(Y, R_ref)  # Strict NON-CONJUGATE Y^T R
-    V_herm = Y.conj().T @ R_ref
-
-    assert float(np.linalg.norm(AX_rs - AX_ref) / np.linalg.norm(AX_ref)) <= 1e-13
-    assert float(np.linalg.norm(R_rs - R_ref) / np.linalg.norm(R_ref)) <= 1e-13
-    assert float(np.linalg.norm(res["res_norms"] - np.linalg.norm(R_ref, axis=0))) <= 1e-13
-    assert float(np.linalg.norm(res["b_norms"] - np.linalg.norm(B, axis=0))) <= 1e-13
-    assert float(np.linalg.norm(V_rs - V_ref) / np.linalg.norm(V_ref)) <= 1e-13
-    # Iron Rule 1 sanity check: strictly distinct from Hermitian Y^H R
-    assert float(np.linalg.norm(V_rs - V_herm) / np.linalg.norm(V_ref)) > 0.1

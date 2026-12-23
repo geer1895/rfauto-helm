@@ -33,12 +33,6 @@ from rfauto_helm.fem.rf_geometry import (
     RectWaveguideIrisSpec,
     compute_rf_graded_coords,
 )
-from rfauto_helm.fem.tet_wild_3d import (
-    compute_gwn,
-    compute_gwn_gold_ref,
-    mesh_layout_ir_tet_wild,
-    tetrahedralize_surface_wild,
-)
 
 
 def _generate_graded_box_fast(
@@ -1193,14 +1187,10 @@ __all__ = [
     "apply_hilbert_tet_order",
     "audit_tet_mesh_quality",
     "build_rf_system_from_spec",
-    "compute_gwn",
-    "compute_gwn_gold_ref",
     "mesh_coax_ogrid",
-    "mesh_layout_ir_tet_wild",
     "mesh_multilayer_microstrip",
     "mesh_rect_patch_antenna",
     "mesh_rect_waveguide_iris",
     "mesh_sdf_csg_domain",
-    "tetrahedralize_surface_wild",
     "write_tagged_gmsh_msh",
 ]

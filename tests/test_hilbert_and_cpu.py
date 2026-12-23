@@ -28,6 +28,35 @@ def _split_to_csr(
     return sparse.csr_matrix((data, indices, indptr), shape=(n, n))
 
 
+def _detect_mirror_edges_py(
+    verts: np.ndarray, edges: np.ndarray, axis: int, center: float, tol: float = 1e-9
+) -> tuple[np.ndarray, np.ndarray]:
+    inv_tol = 1.0 / tol
+    v_map = {tuple(np.round(p * inv_tol).astype(np.int64)): i for i, p in enumerate(verts)}
+    v_mir = np.empty(verts.shape[0], dtype=np.int64)
+    for i, p in enumerate(verts):
+        mp = p.copy()
+        mp[axis] = 2.0 * center - p[axis]
+        v_mir[i] = v_map[tuple(np.round(mp * inv_tol).astype(np.int64))]
+    e_map = {(min(int(u), int(v)), max(int(u), int(v))): i for i, (u, v) in enumerate(edges)}
+    perm = np.empty(edges.shape[0], dtype=np.int64)
+    sign = np.empty(edges.shape[0], dtype=np.float64)
+    for eid, (u, v) in enumerate(edges):
+        mu, mv = int(v_mir[int(u)]), int(v_mir[int(v)])
+        perm[eid] = e_map[(min(mu, mv), max(mu, mv))]
+        sign[eid] = 1.0 if mu < mv else -1.0
+    return perm, sign
+
+
+def _unfold_py(
+    x_red: np.ndarray, full_to_red: np.ndarray, full_sign: np.ndarray
+) -> np.ndarray:
+    out = np.zeros((full_to_red.size, x_red.shape[1]), dtype=np.complex128)
+    mask = full_to_red >= 0
+    out[mask] = full_sign[mask, np.newaxis] * x_red[full_to_red[mask]]
+    return out
+
+
 @pytest.mark.rust_ext
 def test_t07_pec_pmc_parity_folding_asymmetric_excitation() -> None:
     """T-07: Single-port asymmetric excitation on 1- & 2-plane symmetric cavities <= 1e-14."""
@@ -67,7 +96,7 @@ def test_t07_pec_pmc_parity_folding_asymmetric_excitation() -> None:
     x_exact = spla.spsolve(A_full.tocsc(), b_full)
 
     # 1-plane folding (x = 1.0)
-    perm_x, sign_x = _helm_core.detect_mirror_symmetry_edges(verts, edges, 0, 1.0, 1e-9)
+    perm_x, sign_x = _detect_mirror_edges_py(verts, edges, 0, 1.0, 1e-9)
     subs_1 = _helm_core.fold_symmetric_csr(
         A_full.indptr.astype(np.int64),
         A_full.indices.astype(np.int64),
@@ -89,18 +118,12 @@ def test_t07_pec_pmc_parity_folding_asymmetric_excitation() -> None:
             n_red,
         )
         x_red = spla.spsolve(A_red.tocsc(), br + 1j * bi)
-        xr, xi = _helm_core.unfold_solution(
-            np.ascontiguousarray(x_red.real),
-            np.ascontiguousarray(x_red.imag),
-            sub["full_to_red"],
-            sub["full_sign"],
-        )
-        x_recon_1 += xr + 1j * xi
+        x_recon_1 += _unfold_py(x_red, sub["full_to_red"], sub["full_sign"])
     rel_err_1 = float(np.linalg.norm(x_recon_1 - x_exact) / np.linalg.norm(x_exact))
     assert rel_err_1 <= 1e-14, f"1-plane folding error too large: {rel_err_1}"
 
     # 2-plane folding (x = 1.0 and y = 0.5)
-    perm_y, sign_y = _helm_core.detect_mirror_symmetry_edges(verts, edges, 1, 0.5, 1e-9)
+    perm_y, sign_y = _detect_mirror_edges_py(verts, edges, 1, 0.5, 1e-9)
     subs_2 = _helm_core.fold_symmetric_csr(
         A_full.indptr.astype(np.int64),
         A_full.indices.astype(np.int64),
@@ -122,13 +145,7 @@ def test_t07_pec_pmc_parity_folding_asymmetric_excitation() -> None:
             n_red,
         )
         x_red = spla.spsolve(A_red.tocsc(), br + 1j * bi)
-        xr, xi = _helm_core.unfold_solution(
-            np.ascontiguousarray(x_red.real),
-            np.ascontiguousarray(x_red.imag),
-            sub["full_to_red"],
-            sub["full_sign"],
-        )
-        x_recon_2 += xr + 1j * xi
+        x_recon_2 += _unfold_py(x_red, sub["full_to_red"], sub["full_sign"])
     rel_err_2 = float(np.linalg.norm(x_recon_2 - x_exact) / np.linalg.norm(x_exact))
     assert rel_err_2 <= 1e-14, f"2-plane folding error too large: {rel_err_2}"
 
@@ -146,19 +163,7 @@ def test_t08_hilbert_coloring_and_columnar_assembly_vs_golden(tmp_path: Path) ->
     order = _helm_core.hilbert_order_points(np.ascontiguousarray(centroids))
     assert np.array_equal(np.sort(order), np.arange(n_tets, dtype=np.int64))
 
-    # 2. Coloring conflict-free + Gather-by-DOF completeness
-    color_ids, color_offsets, colored_elems = _helm_core.color_elements(elem_dofs, n_dofs)
-    assert color_ids.shape == (n_tets,)
-    for c in range(len(color_offsets) - 1):
-        bucket = colored_elems[color_offsets[c] : color_offsets[c + 1]]
-        dofs_in_color = elem_dofs[bucket].ravel()
-        assert len(dofs_in_color) == len(np.unique(dofs_in_color))
-
-    dof_ptr, elem_ids, _ = _helm_core.build_gather_by_dof_map(elem_dofs, n_dofs)
-    assert len(dof_ptr) == n_dofs + 1
-    assert len(elem_ids) == n_tets * 6
-
-    # 3. Heterogeneous complex materials: Rust columnar assembly vs FP64 golden reference
+    # 2. Heterogeneous complex materials: Rust columnar assembly vs FP64 golden reference
     rng = np.random.default_rng(99)
     eps_r = rng.uniform(1.0, 9.0, n_tets) - 1j * rng.uniform(0.0, 0.2, n_tets)
     inv_mu = rng.uniform(0.5, 1.5, n_tets) - 1j * rng.uniform(0.0, 0.05, n_tets)

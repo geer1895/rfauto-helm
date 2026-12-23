@@ -743,7 +743,9 @@ def _cmd_deembed(args: argparse.Namespace) -> int:
 
 
 def _load_geometry_target(
-    archetype: str | None, spec_path: str | None
+    archetype: str | None,
+    spec_path: str | None,
+    layout_file: str | None = None,
 ) -> tuple[str, Any, tuple[float, float], float]:
     """Resolve CLI `(archetype, spec_or_ir, default_freq_range_hz, max_eps_r)`."""
     from rfauto_helm.fem.mesh_gold_ref import design_rect_patch_cavity
@@ -754,6 +756,11 @@ def _load_geometry_target(
         RectPatchAntennaSpec,
         RectWaveguideIrisSpec,
     )
+    from rfauto_helm.io.layout_importers import (
+        import_gdsii_to_layout_ir,
+        import_kicad_pcb_to_layout_ir,
+        import_oasis_to_layout_ir,
+    )
     from rfauto_helm.io.layout_ir import LayoutDesignIR, StackupLayer, TraceRect
 
     raw_cfg: dict[str, Any] = {}
@@ -762,6 +769,46 @@ def _load_geometry_target(
         if not isinstance(raw_obj, dict):
             raise ValueError("--spec JSON root must be an object")
         raw_cfg = dict(raw_obj)
+
+    if layout_file is not None:
+        lp = Path(layout_file)
+        if not lp.is_file():
+            raise FileNotFoundError(f"--layout-file not found: {lp}")
+        if raw_cfg.get("layers"):
+            layers = [StackupLayer(**ly) for ly in raw_cfg["layers"]]
+        else:
+            layers = [
+                StackupLayer("substrate", 0.0, 0.000508, eps_r=3.66, tan_delta=0.0037, tag=2),
+                StackupLayer("air", 0.000508, 0.003508, eps_r=1.0, tan_delta=0.0, tag=1),
+            ]
+        top_sub_y = float(layers[0].y_top_m) if layers else 0.000508
+        margin_x_m = float(raw_cfg.get("margin_x_m", 0.002))
+        suffix = lp.suffix.lower()
+        if suffix in (".gds", ".gdsii"):
+            raw_map = raw_cfg.get("layer_y_map", {"1": top_sub_y})
+            int_map = {int(k): float(v) for k, v in raw_map.items()}
+            ir = import_gdsii_to_layout_ir(
+                lp, int_map, layers, name=lp.stem, margin_x_m=margin_x_m
+            )
+        elif suffix in (".oas", ".oasis"):
+            raw_map = raw_cfg.get("layer_y_map", {"1": top_sub_y})
+            int_map = {int(k): float(v) for k, v in raw_map.items()}
+            ir = import_oasis_to_layout_ir(
+                lp, int_map, layers, name=lp.stem, margin_x_m=margin_x_m
+            )
+        elif suffix == ".kicad_pcb":
+            raw_map = raw_cfg.get("layer_y_map", {"F.Cu": top_sub_y, "B.Cu": 0.0})
+            str_map = {str(k): float(v) for k, v in raw_map.items()}
+            ir = import_kicad_pcb_to_layout_ir(
+                lp, str_map, layers, name=lp.stem, margin_x_m=margin_x_m
+            )
+        else:
+            raise ValueError(
+                f"Unsupported --layout-file extension {suffix!r}; "
+                "expected .gds, .gdsii, .oas, .oasis, or .kicad_pcb"
+            )
+        max_er = max((float(ly.eps_r) for ly in ir.layers), default=1.0)
+        return "layout_ir", ir, (2.0e9, 8.0e9), max_er
 
     arch = archetype or str(raw_cfg.get("archetype", ""))
     if not arch and "layers" in raw_cfg and "x_span_m" in raw_cfg:
@@ -867,7 +914,9 @@ def _cmd_mesh_gen(args: argparse.Namespace) -> int:
     from rfauto_helm.io.layout_ir import LayoutDesignIR, extrude_layout_ir_to_3d_tagged_mesh
 
     try:
-        arch, target, def_range, max_er = _load_geometry_target(args.archetype, args.spec)
+        arch, target, def_range, max_er = _load_geometry_target(
+            args.archetype, args.spec, getattr(args, "layout_file", None)
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"Error resolving geometry spec: {exc}", file=sys.stderr)
         return 2
@@ -945,7 +994,9 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
     from rfauto_helm.spi import SolveReceipt
 
     try:
-        arch, target, def_range, max_er = _load_geometry_target(args.archetype, args.spec)
+        arch, target, def_range, max_er = _load_geometry_target(
+            args.archetype, args.spec, getattr(args, "layout_file", None)
+        )
     except Exception as exc:  # noqa: BLE001
         print(f"Error resolving geometry spec: {exc}", file=sys.stderr)
         return 2
@@ -1381,6 +1432,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     p_mg.add_argument("--spec", type=str, default=None, help="Optional JSON spec or LayoutDesignIR")
+    p_mg.add_argument(
+        "--layout-file",
+        type=str,
+        default=None,
+        help="Optional .gds/.oas/.kicad_pcb layout file imported to LayoutDesignIR",
+    )
     p_mg.add_argument("--out", type=str, default=None, help="Optional output Gmsh v4.1 ASCII .msh")
     p_mg.add_argument("--quality-out", type=str, default=None)
     p_mg.add_argument("--spec-out", type=str, default=None)
@@ -1403,6 +1460,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
     )
     p_sg.add_argument("--spec", type=str, default=None, help="Optional JSON spec or LayoutDesignIR")
+    p_sg.add_argument(
+        "--layout-file",
+        type=str,
+        default=None,
+        help="Optional .gds/.oas/.kicad_pcb layout file imported to LayoutDesignIR",
+    )
     p_sg.add_argument("--f-start", type=float, default=None)
     p_sg.add_argument("--f-stop", type=float, default=None)
     p_sg.add_argument("--n-freqs", type=int, default=21)

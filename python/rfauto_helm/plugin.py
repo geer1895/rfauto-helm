@@ -57,13 +57,6 @@ def _probe_backends() -> list[str]:
             available.append("rocm")
     except ImportError:
         pass
-    try:
-        import importlib.util
-
-        if importlib.util.find_spec("warp") is not None:
-            available.append("warp")
-    except ImportError:
-        pass
     return available
 
 

@@ -10,7 +10,6 @@ from scipy.sparse import linalg as spla
 from rfauto_helm.config import SweepAccounting
 from rfauto_helm.fem.hybrid_p_fem import build_hybrid_p1_p2_subsystem
 from rfauto_helm.fem.mesh_solver_3d import build_sisl_line_3d_fem
-from rfauto_helm.fem.multiaxis_ale import MultiAxisTensorALE3D
 from rfauto_helm.fem.nedelec_ref import assemble_nedelec_tet_reference, build_graded_tet_box
 from rfauto_helm.io.layout_importers import (
     import_gdsii_to_layout_ir,
@@ -47,30 +46,6 @@ def test_t40a_hybrid_p1_p2_subsystem() -> None:
     x_h = spla.spsolve(A_h, hyb.B[:, 0])
     rel = float(np.linalg.norm(A_h @ x_h - hyb.B[:, 0])) / float(np.linalg.norm(hyb.B[:, 0]))
     assert rel <= 1e-11
-
-
-def test_t40b_multiaxis_tensor_ale_analytic_derivative() -> None:
-    """MultiAxisTensorALE3D analytic dA/ds matches central finite differences <= 1e-7."""
-    sys_p2, _ = build_sisl_line_3d_fem(
-        nx_side=1, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=3
-    )
-    zc = sys_p2.vertices[sys_p2.tets, 2].mean(axis=1)
-    mask0 = zc < 0.005
-    ale = MultiAxisTensorALE3D(sys_p2, [mask0])
-    scales = np.array([[1.08, 0.96, 1.12]], dtype=np.float64)
-    f0 = 20.0e9
-    eps = 1e-5
-    for ax in (0, 1, 2):
-        sp = scales.copy()
-        sm = scales.copy()
-        sp[0, ax] += eps
-        sm[0, ax] -= eps
-        dA_fd = (ale.assemble_at_scales(f0, sp) - ale.assemble_at_scales(f0, sm)) / (2.0 * eps)
-        dA_an = ale.assemble_derivative(f0, scales, 0, ax)
-        rel = float(np.linalg.norm((dA_an - dA_fd).data)) / max(
-            float(np.linalg.norm(dA_fd.data)), 1e-30
-        )
-        assert rel <= 1e-7
 
 
 def test_t40c_ams_preconditioner_accelerates_gmres() -> None:

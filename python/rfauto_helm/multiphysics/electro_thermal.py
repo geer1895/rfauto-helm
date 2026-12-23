@@ -757,29 +757,7 @@ class ElectroThermalCoupler:
     ) -> dict[str, Any]:
         if self.stress_hook is not None:
             return dict(self.stress_hook(v0, v_new, dT_node))
-        if self.use_3d_p2_fea and tets is not None and np.asarray(tets).shape[0] > 0:
-            from rfauto_helm.multiphysics.thermo_elastic_p2 import solve_thermo_elastic_p2
-
-            fea = solve_thermo_elastic_p2(
-                v0,
-                tets,
-                dT_node,
-                youngs_modulus_pa=self.youngs_modulus_gpa * 1.0e9,
-                poisson_ratio=self.poisson_ratio,
-                alpha_cte_per_c=self.alpha_cte,
-                yield_strength_mpa=self.yield_strength_mpa,
-                fixed_nodes=fixed_nodes,
-                surface_tris=surface_tris,
-                t_ambient_c=self.t_ambient_c,
-                freq_hz=freq_hz,
-                delta_f0_hz=delta_f0_hz,
-            )
-            max_dt = float(np.max(np.abs(dT_node))) if dT_node.size > 0 else 0.0
-            payload = fea.to_multiphysics_stress_payload()
-            payload["max_thermal_strain"] = abs(self.alpha_cte) * max_dt
-            payload["von_mises_proxy_mpa"] = float(fea.von_mises_max_mpa)
-            payload["youngs_modulus_gpa"] = self.youngs_modulus_gpa
-            return payload
+        del tets, fixed_nodes, surface_tris, freq_hz, delta_f0_hz
         max_dt = float(np.max(np.abs(dT_node))) if dT_node.size > 0 else 0.0
         strain = abs(self.alpha_cte) * max_dt
         vm_mpa = self.youngs_modulus_gpa * 1e3 * strain

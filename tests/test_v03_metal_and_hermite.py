@@ -8,20 +8,17 @@ from scipy.sparse import linalg as spla
 
 from rfauto_helm import _helm_core
 from rfauto_helm.backends.mkl_pardiso_backend import (
-    MKLPardisoBackend,
-    _load_mkl_rt,
-    _prepare_upper_csr_with_explicit_diag,
+    MKLPardiso64Backend,
 )
 from rfauto_helm.config import GateConfig, SolverConfig
 from rfauto_helm.fem.fdfd_2p5d import build_high_q_iris_cavity_2p5d
 from rfauto_helm.solver.bilin import bilin_batch_dot
-from rfauto_helm.solver.equilibration import symmetric_diagonal_equilibrate
 from rfauto_helm.solver.reduced_basis import SemiAffineReducedBasis
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
 
-def test_t21_simd_cgs2_symcsr_batch_r2_and_rust_mkl_bridge() -> None:
-    """T-21: Verify Rust SIMD/SymCSR/batch_r2/MKL-bridge match FP64 golden references."""
+def test_t21_simd_cgs2_batch_r2_and_mkl64_bridge() -> None:
+    """T-21: Verify Rust SIMD CGS2 & 64-bit MKL/faer bridge match FP64 golden references."""
     rng = np.random.default_rng(101)
     n, s, p = 257, 6, 4
     Q, _ = np.linalg.qr(rng.standard_normal((n, s)) + 1j * rng.standard_normal((n, s)))
@@ -52,89 +49,31 @@ def test_t21_simd_cgs2_symcsr_batch_r2_and_rust_mkl_bridge() -> None:
         assert np.max(np.abs(H_rs - H_ref)) <= 1e-12
         assert np.max(np.abs(X_rs - Xr)) <= 1e-12
 
-    # SymCSR upper-only SpMM vs full CSR SpMM
+    # 64-bit MKL/faer bridge (reciprocal mtype=6 & non-reciprocal mtype=13 transpose)
     sys_em = build_high_q_iris_cavity_2p5d(nz=64, nx=10, pml_cells=16, pml_strength=5.0)
     A = sys_em.assemble(10.0e9).tocsr()
-    Au = _prepare_upper_csr_with_explicit_diag(A)
-    X_mv = rng.standard_normal((A.shape[0], 3)) + 1j * rng.standard_normal((A.shape[0], 3))
-    yr_u, yi_u = _helm_core.sym_csr_upper_spmm_soa_complex128(
-        np.ascontiguousarray(Au.indptr, dtype=np.int64),
-        np.ascontiguousarray(Au.indices, dtype=np.int64),
-        np.ascontiguousarray(Au.data.real, dtype=np.float64),
-        np.ascontiguousarray(Au.data.imag, dtype=np.float64),
-        np.ascontiguousarray(X_mv.real, dtype=np.float64),
-        np.ascontiguousarray(X_mv.imag, dtype=np.float64),
+    with MKLPardiso64Backend() as bk_sym:
+        bk_sym.factorize(A, is_complex_symmetric=True, precision="complex128")
+        X_rs = bk_sym.solve(np.asfortranarray(sys_em.B), transpose=False)
+    X_lu = spla.spsolve(A.tocsc(), sys_em.B)
+    assert float(np.linalg.norm(X_rs - X_lu) / np.linalg.norm(X_lu)) <= 1e-12
+
+    n_nr = 24
+    A_nr = sparse.diags(
+        [
+            np.full(n_nr - 1, -1.0 + 0.5j),
+            np.full(n_nr, 4.0 - 0.2j),
+            np.full(n_nr - 1, -0.3 - 0.7j),
+        ],
+        offsets=[-1, 0, 1],
+        format="csr",
     )
-    Y_sym = yr_u + 1j * yi_u
-    Y_ref = A @ X_mv
-    assert float(np.linalg.norm(Y_sym - Y_ref) / np.linalg.norm(Y_ref)) <= 1e-13
-
-    # Rust libloading MKL bridge (mtype=6 & mtype=13 transpose)
-    if MKLPardisoBackend.is_available():
-        lib_path = _load_mkl_rt()._name
-        A_eq, d = symmetric_diagonal_equilibrate(A)
-        Au_eq = _prepare_upper_csr_with_explicit_diag(A_eq)
-        pool = _helm_core.RustMklSymbolicPool(
-            lib_path,
-            Au_eq.shape[0],
-            np.ascontiguousarray(Au_eq.indptr, dtype=np.int32),
-            np.ascontiguousarray(Au_eq.indices, dtype=np.int32),
-            True,
-            "complex128",
-            4,
-        )
-        mnum = pool.factorize_values(
-            np.ascontiguousarray(Au_eq.data.real, dtype=np.float64),
-            np.ascontiguousarray(Au_eq.data.imag, dtype=np.float64),
-        )
-        b_eq = d[:, np.newaxis] * sys_em.B
-        xr, xi = pool.solve_slot_f(
-            mnum,
-            np.ascontiguousarray(b_eq.real, dtype=np.float64),
-            np.ascontiguousarray(b_eq.imag, dtype=np.float64),
-            False,
-        )
-        X_rs_mkl = d[:, np.newaxis] * (xr + 1j * xi)
-        X_lu = spla.spsolve(A.tocsc(), sys_em.B)
-        assert float(np.linalg.norm(X_rs_mkl - X_lu) / np.linalg.norm(X_lu)) <= 1e-12
-        pool.close()
-
-        # Non-reciprocal mtype=13 transpose=True (strict A^T!)
-        n_nr = 24
-        A_nr = sparse.diags(
-            [
-                np.full(n_nr - 1, -1.0 + 0.5j),
-                np.full(n_nr, 4.0 - 0.2j),
-                np.full(n_nr - 1, -0.3 - 0.7j),
-            ],
-            offsets=[-1, 0, 1],
-            format="csr",
-        )
-        A_nr.sum_duplicates()
-        A_nr.sort_indices()
-        b_nr = rng.standard_normal((n_nr, 2)) + 1j * rng.standard_normal((n_nr, 2))
-        pool_nr = _helm_core.RustMklSymbolicPool(
-            lib_path,
-            n_nr,
-            np.ascontiguousarray(A_nr.indptr, dtype=np.int32),
-            np.ascontiguousarray(A_nr.indices, dtype=np.int32),
-            False,
-            "complex128",
-            4,
-        )
-        m_nr = pool_nr.factorize_values(
-            np.ascontiguousarray(A_nr.data.real, dtype=np.float64),
-            np.ascontiguousarray(A_nr.data.imag, dtype=np.float64),
-        )
-        xtr, xti = pool_nr.solve_slot_f(
-            m_nr,
-            np.ascontiguousarray(b_nr.real, dtype=np.float64),
-            np.ascontiguousarray(b_nr.imag, dtype=np.float64),
-            True,
-        )
-        X_t_ref = spla.spsolve(A_nr.T.tocsc(), b_nr)
-        assert float(np.linalg.norm((xtr + 1j * xti) - X_t_ref) / np.linalg.norm(X_t_ref)) <= 1e-12
-        pool_nr.close()
+    b_nr = rng.standard_normal((n_nr, 2)) + 1j * rng.standard_normal((n_nr, 2))
+    with MKLPardiso64Backend() as bk_nr:
+        bk_nr.factorize(A_nr, is_complex_symmetric=False, precision="complex128")
+        X_t = bk_nr.solve(np.asfortranarray(b_nr), transpose=True)
+    X_t_ref = spla.spsolve(A_nr.T.tocsc(), b_nr)
+    assert float(np.linalg.norm(X_t - X_t_ref) / np.linalg.norm(X_t_ref)) <= 1e-12
 
 
 def test_t22_incremental_qr_and_hermite_sweeps() -> None:

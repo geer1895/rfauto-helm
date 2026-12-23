@@ -257,7 +257,7 @@ def test_t48_rf_signoff_deembed_mixed_mode_causality_and_35um_layout() -> None:
     info_d = json.loads(out_info)
     assert info_d["version"] == helm_version
     assert info_d["schema_version"] == "3.0"
-    assert info_d["capabilities"]["specialized_opt_in_plugins"] >= 20
+    assert info_d["capabilities"]["specialized_opt_in_plugins"] >= 18
 
 
 if __name__ == "__main__":

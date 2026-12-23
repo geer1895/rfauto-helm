@@ -26,7 +26,6 @@ from rfauto_helm.multiphysics.electro_thermal import (
     assemble_thermal_tet_p1,
     assemble_thermal_tet_p1_reference,
 )
-from rfauto_helm.solver.speculative_screener import SpeculativeScreener
 
 
 def test_t37a_rust_thermal_kernel_and_electro_thermal_ale() -> None:
@@ -52,22 +51,6 @@ def test_t37a_rust_thermal_kernel_and_electro_thermal_ale() -> None:
     assert res.max_delta_t_c > 0.0
     assert res.min_det_ratio >= 0.8
     assert np.all(np.real(res.eps_r_shifted) < 3.66)
-
-
-def test_t37b_speculative_screener_zero_unverified_accepts() -> None:
-    """T-37b: Draft-and-verify catches false positives and guarantees zero unverified accepts."""
-    # Exact true scores; draft under-estimates index 2 (false positive!)
-    true_scores = [5.0, 0.8, 1.9, 0.5, 3.0, 0.9]
-    draft_scores = [4.8, 0.9, 0.4, 0.6, 2.9, 1.05]
-    screener = SpeculativeScreener(accept_threshold=1.0, safety_margin=0.1)
-    res = screener.screen(
-        range(len(true_scores)),
-        draft_score_fn=lambda i: draft_scores[i],
-        verify_score_fn=lambda i: true_scores[i],
-    )
-    assert res.accepted_indices == [1, 3, 5]
-    assert res.false_positives_caught == 1
-    assert res.n_verified == 4  # skipped clearly bad candidates 0 and 4!
 
 
 def test_t37c_neutral_layout_ir_roundtrip_and_mesh(tmp_path: Path) -> None:

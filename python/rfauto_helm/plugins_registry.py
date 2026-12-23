@@ -1,4 +1,4 @@
-"""Modular plugin registry, universal-default feature flags, and opt-in recommendation detector.
+"""Modular plugin registry, universal-default feature flags, lazy plugin loader, and detector.
 
 Design contract:
 - Universal optimizations that benefit every EM device default to ``True``.
@@ -6,12 +6,14 @@ Design contract:
   unrelated devices never pay cold-start overhead or risk adverse behavior.
 - ``recommend_plugins(problem)`` is a pure read-only detector: it proposes which opt-in plugins
   match a described problem without mutating global defaults.
+- ``load_plugin(name)`` lazily imports and returns the concrete runtime module(s) backing a
+  registered plugin (zero eager GPU/MKL import tax at package import time).
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field, fields
-from typing import Literal
+from typing import Any, Literal
 
 PluginCategory = Literal["universal", "specialized"]
 
@@ -81,9 +83,9 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         name="goal_oriented_dwr_amr",
         category="specialized",
         default_enabled=False,
-        summary="Dual-Weighted Residual (DWR) primal+adjoint error weighting for external AMR.",
+        summary="Conforming 3D NVB mesh refinement guided by p=2 primal+adjoint DWR indicators.",
         when_to_enable="Multi-pass adaptive refinement targeting S-parameter accuracy near peaks.",
-        potential_overhead="Requires an extra adjoint solve on each AMR pass.",
+        potential_overhead="Requires an extra adjoint solve and mesh refinement pass.",
     ),
     "implicit_krylov_schur_ddm": PluginDescriptor(
         name="implicit_krylov_schur_ddm",
@@ -109,14 +111,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="DC-to-GHz packaging, PDN, interconnects, and broadband SI/PI sweeps.",
         potential_overhead="Adds scalar nodal potential DOFs unnecessary for pure microwave bands.",
     ),
-    "passive_macromodel_tdr": PluginDescriptor(
-        name="passive_macromodel_tdr",
-        category="specialized",
-        default_enabled=False,
-        summary="Passive Vector Fitting rational macromodel with TDR/TDT and eye diagram.",
-        when_to_enable="High-speed channel SI/PI signoff and transient post-processing.",
-        potential_overhead="Post-sweep pole fitting and convolution simulation time.",
-    ),
     "huray_conductor_loss": PluginDescriptor(
         name="huray_conductor_loss",
         category="specialized",
@@ -124,14 +118,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         summary="Huray snowball surface roughness and finite-thickness coth conductor impedance.",
         when_to_enable="mmWave PCB/SISL/packaging traces with rough copper or sub-skin thickness.",
         potential_overhead="Negligible; requires measured/process snowball geometry parameters.",
-    ),
-    "active_circuit_cosim": PluginDescriptor(
-        name="active_circuit_cosim",
-        category="specialized",
-        default_enabled=False,
-        summary="Internal-port Schur termination, Bosma noise, stability, and Harmonic Balance.",
-        when_to_enable="PA/LNA/mixer/varactor EM-active co-simulation and nonlinear Load-Pull.",
-        potential_overhead="Newton-Raphson HB iterations and internal-port extraction.",
     ),
     "radiation_ntff_3d": PluginDescriptor(
         name="radiation_ntff_3d",
@@ -149,21 +135,13 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="High-power filters, PAs, and packages where self-heating shifts f0.",
         potential_overhead="Adds a thermal Poisson solve and vertex morphing pass.",
     ),
-    "speculative_multifidelity": PluginDescriptor(
-        name="speculative_multifidelity",
-        category="specialized",
-        default_enabled=False,
-        summary="Draft-and-verify batch candidate screening guaranteeing zero unverified accepts.",
-        when_to_enable="Large batch sweeps (>= 8 candidates) from AI agents or optimizers.",
-        potential_overhead="Draft evaluation overhead when only 1-2 candidates are evaluated.",
-    ),
     "layout_neutral_bridge": PluginDescriptor(
         name="layout_neutral_bridge",
         category="specialized",
         default_enabled=False,
-        summary="Clean-room JSON multi-layer Layout IR -> tagged mesh / neutral Gmsh .geo export.",
+        summary="Clean-room GDSII/OASIS/KiCad -> LayoutDesignIR -> spade 2D CDT + Dompierre 3D.",
         when_to_enable="PCB/IC/package stackup import without embedding any CAD/GPL kernel.",
-        potential_overhead="IR serialization and external meshing handoff.",
+        potential_overhead="IR parsing and conforming 3D extrusion time.",
     ),
     "adaptive_hp_local": PluginDescriptor(
         name="adaptive_hp_local",
@@ -173,14 +151,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Large 3D models where high field gradients localize in small regions.",
         potential_overhead="Subspace slicing overhead; negligible benefit on tiny meshes.",
     ),
-    "multiaxis_tensor_ale": PluginDescriptor(
-        name="multiaxis_tensor_ale",
-        category="specialized",
-        default_enabled=False,
-        summary="Multi-zone 3-axis coordinate-stretch ALE morphing with exact analytic dA/ds.",
-        when_to_enable="Parametric X/Y/Z geometry tuning without remeshing.",
-        potential_overhead="Re-assembles volume matrices per stretch vector.",
-    ),
     "scalable_ams_preconditioner": PluginDescriptor(
         name="scalable_ams_preconditioner",
         category="specialized",
@@ -188,22 +158,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         summary="Additive Hiptmair-Xu Auxiliary-Space Maxwell preconditioner (AMS-lite).",
         when_to_enable="Memory-constrained iterative H(curl) solves where LU fill dominates.",
         potential_overhead="Builds nodal scalar and vector coarse solves.",
-    ),
-    "floquet_dispersion_3d": PluginDescriptor(
-        name="floquet_dispersion_3d",
-        category="specialized",
-        default_enabled=False,
-        summary="3D Bloch-periodic Nedelec Gamma->X->M->Gamma dispersion & EBG bandgap scanner.",
-        when_to_enable="Periodic metasurface, AMC, EBG, and SIW unit-cell design.",
-        potential_overhead="Eigen-solve per Brillouin-zone k-point.",
-    ),
-    "tolerance_yield": PluginDescriptor(
-        name="tolerance_yield",
-        category="specialized",
-        default_enabled=False,
-        summary="Adjoint 1000-sample Monte Carlo yield with exact worst-corner verification.",
-        when_to_enable="Manufacturing tolerance signoff and statistical yield analysis.",
-        potential_overhead="Requires precomputed Jacobian dS/dtheta and corner re-verification.",
     ),
     "gsm_brick_cache": PluginDescriptor(
         name="gsm_brick_cache",
@@ -213,16 +167,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Modular filters, waveguide irises, vias, and repeated array blocks.",
         potential_overhead="Disk serialization and frequency-grid matching checks.",
     ),
-    "static_condensed_p3_fem": PluginDescriptor(
-        name="static_condensed_p3_fem",
-        category="specialized",
-        default_enabled=False,
-        summary=(
-            "Hierarchical p=3 Nedelec tet with element-level interior-bubble static condensation."
-        ),
-        when_to_enable="Ultra-high-Q cavities and low-dispersion precision solves.",
-        potential_overhead="Higher skeleton DOF count and element bandwidth than p=2.",
-    ),
     "curved_isoparametric_tet": PluginDescriptor(
         name="curved_isoparametric_tet",
         category="specialized",
@@ -230,14 +174,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         summary="10-node isoparametric curved quadratic tetrahedra with exact Piola mapping.",
         when_to_enable="Circular vias, coaxial lines, and cylindrical/spherical cavities.",
         potential_overhead="11-point quadrature and curved Jacobian evaluation per tet.",
-    ),
-    "subcell_anisotropic_smoothing": PluginDescriptor(
-        name="subcell_anisotropic_smoothing",
-        category="specialized",
-        default_enabled=False,
-        summary="Conformal subcell arithmetic/harmonic anisotropic permittivity averaging.",
-        when_to_enable="Interfaces straddling tetrahedral elements (curved or oblique boundaries).",
-        potential_overhead="Sub-element SDF sampling pass prior to assembly.",
     ),
     "oras_robin_ddm_3d": PluginDescriptor(
         name="oras_robin_ddm_3d",
@@ -259,27 +195,17 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         name="febi_radiation_truncation",
         category="specialized",
         default_enabled=False,
-        summary="3D FE-BI exterior free-space Green's function radiation impedance operator.",
+        summary="3D FE-BI exterior free-space Green's function & ACA/H2 radiation truncation.",
         when_to_enable="Open antennas and radiating packages replacing thick air boxes/PML.",
-        potential_overhead="Dense O(B^2) boundary integral matrix on exterior surface.",
+        potential_overhead="Boundary integral assembly and ACA octree compression.",
     ),
     "epr_loss_analysis": PluginDescriptor(
         name="epr_loss_analysis",
         category="specialized",
         default_enabled=False,
         summary="Energy Participation Ratio (EPR) and loss-limited dielectric Q_diel extraction.",
-        when_to_enable="High-Q resonators, superconducting cavities, and loss budget breakdown.",
+        when_to_enable="High-Q dielectric resonators and material loss budget breakdown.",
         potential_overhead="Post-solve 4-point Keast element quadrature loop.",
-    ),
-    "nitsche_nonconforming_stitch": PluginDescriptor(
-        name="nitsche_nonconforming_stitch",
-        category="specialized",
-        default_enabled=False,
-        summary=(
-            "Symmetric Nitsche weak tangential continuity coupling across non-conforming grids."
-        ),
-        when_to_enable="Joining independently meshed 3D subdomains without global remeshing.",
-        potential_overhead="Cross-interface quadrature assembly.",
     ),
     "nonlinear_dispersive_eigen": PluginDescriptor(
         name="nonlinear_dispersive_eigen",
@@ -300,6 +226,85 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
 }
 
 
+def load_plugin(name: str) -> dict[str, Any]:
+    """Lazily import and return the runtime API objects implementing plugin ``name``."""
+    if name not in PLUGIN_REGISTRY:
+        raise ValueError(f"Unknown plugin {name!r}; valid={sorted(PLUGIN_REGISTRY)}")
+    if name in ("fast_sparse_waveport", "multimode_bordered_waveport"):
+        from rfauto_helm.fem import mesh_solver_3d, waveport_2d_fem
+
+        return {"waveport_2d_fem": waveport_2d_fem, "mesh_solver_3d": mesh_solver_3d}
+    if name in ("p2_mirror_symmetry_folding", "guarded_fp32_anchor_auto"):
+        from rfauto_helm.solver import sweep_engine
+
+        return {"sweep_engine": sweep_engine}
+    if name == "rust_p2_topology_axpby":
+        from rfauto_helm.fem import nedelec_p2_ref
+
+        return {"nedelec_p2_ref": nedelec_p2_ref}
+    if name in ("p2_hierarchical_self_audit", "goal_oriented_dwr_amr"):
+        from rfauto_helm.fem import amr_nvb_ref, amr_protocol, error_estimator
+
+        return {
+            "amr_nvb_ref": amr_nvb_ref,
+            "amr_protocol": amr_protocol,
+            "error_estimator": error_estimator,
+        }
+    if name in ("implicit_krylov_schur_ddm", "oras_robin_ddm_3d", "blr_interface_precond"):
+        from rfauto_helm.solver import ddm_3d
+
+        return {"ddm_3d": ddm_3d}
+    if name == "differentiable_pixel_topology":
+        from rfauto_helm.solver import diff_pixel_schur, pixel_schur_3d
+
+        return {"diff_pixel_schur": diff_pixel_schur, "pixel_schur_3d": pixel_schur_3d}
+    if name in ("low_freq_stabilization", "broadband_ephi_p2_gauge"):
+        from rfauto_helm.fem import low_freq_ephi
+
+        return {"low_freq_ephi": low_freq_ephi}
+    if name == "huray_conductor_loss":
+        from rfauto_helm.fem import materials
+
+        return {"materials": materials}
+    if name in ("radiation_ntff_3d", "epr_loss_analysis"):
+        from rfauto_helm.radiation import huygens_ntff_3d
+
+        return {"huygens_ntff_3d": huygens_ntff_3d}
+    if name == "electro_thermal_ale_coupling":
+        from rfauto_helm.multiphysics import electro_thermal
+
+        return {"electro_thermal": electro_thermal}
+    if name == "layout_neutral_bridge":
+        from rfauto_helm.io import layout_importers, layout_ir
+
+        return {"layout_ir": layout_ir, "layout_importers": layout_importers}
+    if name == "adaptive_hp_local":
+        from rfauto_helm.fem import hybrid_p_fem
+
+        return {"hybrid_p_fem": hybrid_p_fem}
+    if name == "scalable_ams_preconditioner":
+        from rfauto_helm.solver import ams_precond
+
+        return {"ams_precond": ams_precond}
+    if name == "gsm_brick_cache":
+        from rfauto_helm.solver import gsm_brick_cache, gsm_cascade
+
+        return {"gsm_brick_cache": gsm_brick_cache, "gsm_cascade": gsm_cascade}
+    if name == "curved_isoparametric_tet":
+        from rfauto_helm.fem import curved_tet_p2
+
+        return {"curved_tet_p2": curved_tet_p2}
+    if name == "febi_radiation_truncation":
+        from rfauto_helm.radiation import febi_3d, febi_aca
+
+        return {"febi_3d": febi_3d, "febi_aca": febi_aca}
+    if name == "nonlinear_dispersive_eigen":
+        from rfauto_helm.solver import nonlinear_eigen
+
+        return {"nonlinear_eigen": nonlinear_eigen}
+    raise ValueError(f"No loader bound for plugin {name!r}")
+
+
 @dataclass(slots=True)
 class AccelerationFlags:
     """Feature switches separating universal default-ON engines from opt-in specialized plugins."""
@@ -317,27 +322,18 @@ class AccelerationFlags:
     implicit_krylov_schur_ddm: bool = False
     differentiable_pixel_topology: bool = False
     low_freq_stabilization: bool = False
-    passive_macromodel_tdr: bool = False
     huray_conductor_loss: bool = False
-    active_circuit_cosim: bool = False
     radiation_ntff_3d: bool = False
     electro_thermal_ale_coupling: bool = False
-    speculative_multifidelity: bool = False
     layout_neutral_bridge: bool = False
     adaptive_hp_local: bool = False
-    multiaxis_tensor_ale: bool = False
     scalable_ams_preconditioner: bool = False
-    floquet_dispersion_3d: bool = False
-    tolerance_yield: bool = False
     gsm_brick_cache: bool = False
-    static_condensed_p3_fem: bool = False
     curved_isoparametric_tet: bool = False
-    subcell_anisotropic_smoothing: bool = False
     oras_robin_ddm_3d: bool = False
     blr_interface_precond: bool = False
     febi_radiation_truncation: bool = False
     epr_loss_analysis: bool = False
-    nitsche_nonconforming_stitch: bool = False
     nonlinear_dispersive_eigen: bool = False
     broadband_ephi_p2_gauge: bool = False
 
@@ -368,26 +364,18 @@ class ProblemDescriptor:
     min_freq_hz: float = 1.0e9
     max_freq_hz: float = 10.0e9
     has_tunable_pixels: bool = False
-    has_active_internal_ports: bool = False
     is_radiating_open: bool = False
     has_array_elements: bool = False
     high_power_watts: float = 0.0
     is_multilayer_package: bool = False
     n_dofs_estimate: int = 0
     has_rough_conductors: bool = False
-    n_design_candidates: int = 1
     needs_amr: bool = False
     needs_local_hp: bool = False
-    needs_multiaxis_ale: bool = False
     needs_ams_precond: bool = False
-    is_periodic_unit_cell: bool = False
-    needs_tolerance_yield: bool = False
     has_repeated_blocks: bool = False
-    needs_high_order_p3: bool = False
     has_curved_geometry: bool = False
-    has_subcell_thin_features: bool = False
     needs_ddm_interface_precond: bool = False
-    needs_nonconforming_mesh: bool = False
     needs_dispersive_eigen: bool = False
 
 
@@ -431,20 +419,10 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         reasons["low_freq_stabilization"] = (
             f"Low start frequency ({problem.min_freq_hz:.3g} Hz < 10 MHz) benefits from E-phi."
         )
-    if problem.is_multilayer_package or problem.min_freq_hz < 100.0e6:
-        rec.append("passive_macromodel_tdr")
-        reasons["passive_macromodel_tdr"] = (
-            "Broadband package/interconnect sweep benefits from passive Vector Fitting & TDR/eye."
-        )
     if problem.has_rough_conductors or problem.max_freq_hz >= 20.0e9:
         rec.append("huray_conductor_loss")
         reasons["huray_conductor_loss"] = (
             "Rough or mmWave conductors benefit from Huray snowball/finite-thickness loss model."
-        )
-    if problem.has_active_internal_ports:
-        rec.append("active_circuit_cosim")
-        reasons["active_circuit_cosim"] = (
-            "Internal active device ports detected; enable Schur/Bosma/Harmonic Balance co-sim."
         )
     if problem.is_radiating_open or problem.has_array_elements:
         rec.append("radiation_ntff_3d")
@@ -456,11 +434,6 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         reasons["electro_thermal_ale_coupling"] = (
             f"High RF power ({problem.high_power_watts:.2f} W) may induce thermal frequency drift."
         )
-    if problem.n_design_candidates >= 8:
-        rec.append("speculative_multifidelity")
-        reasons["speculative_multifidelity"] = (
-            f"Batch of {problem.n_design_candidates} candidates benefits from draft-and-verify."
-        )
     if problem.is_multilayer_package:
         rec.append("layout_neutral_bridge")
         reasons["layout_neutral_bridge"] = (
@@ -471,45 +444,20 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         reasons["adaptive_hp_local"] = (
             "Localized steep field gradients benefit from conformal hybrid p=1/p=2 slicing."
         )
-    if problem.needs_multiaxis_ale:
-        rec.append("multiaxis_tensor_ale")
-        reasons["multiaxis_tensor_ale"] = (
-            "Multi-zone X/Y/Z tuning uses zero-remesh anisotropic stretch tensor ALE."
-        )
     if problem.needs_ams_precond:
         rec.append("scalable_ams_preconditioner")
         reasons["scalable_ams_preconditioner"] = (
             "Memory-bound iterative H(curl) solves benefit from Hiptmair-Xu AMS-lite."
-        )
-    if problem.is_periodic_unit_cell:
-        rec.append("floquet_dispersion_3d")
-        reasons["floquet_dispersion_3d"] = (
-            "Periodic unit-cell analysis uses Bloch-periodic Gamma->X->M->Gamma dispersion."
-        )
-    if problem.needs_tolerance_yield:
-        rec.append("tolerance_yield")
-        reasons["tolerance_yield"] = (
-            "Statistical manufacturing yield uses adjoint MC with exact corner checks."
         )
     if problem.has_repeated_blocks:
         rec.append("gsm_brick_cache")
         reasons["gsm_brick_cache"] = (
             "Repeated building blocks reuse disk-cached GSM bricks via Redheffer cascade."
         )
-    if problem.needs_high_order_p3:
-        rec.append("static_condensed_p3_fem")
-        reasons["static_condensed_p3_fem"] = (
-            "High-Q or electrically large smooth cavity benefits from static-condensed p=3 FEM."
-        )
     if problem.has_curved_geometry:
         rec.append("curved_isoparametric_tet")
         reasons["curved_isoparametric_tet"] = (
             "Curved cylindrical/spherical walls benefit from 10-node isoparametric tets."
-        )
-    if problem.has_subcell_thin_features:
-        rec.append("subcell_anisotropic_smoothing")
-        reasons["subcell_anisotropic_smoothing"] = (
-            "Sub-cell dielectric interfaces benefit from anisotropic tensor averaging."
         )
     if problem.n_dofs_estimate >= 50_000 or problem.needs_ddm_interface_precond:
         rec.append("oras_robin_ddm_3d")
@@ -528,12 +476,7 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
     if problem.is_multilayer_package or problem.max_freq_hz >= 20.0e9:
         rec.append("epr_loss_analysis")
         reasons["epr_loss_analysis"] = (
-            "Lossy dielectric/superconducting cavities benefit from EPR & Q_d breakdown."
-        )
-    if problem.needs_nonconforming_mesh:
-        rec.append("nitsche_nonconforming_stitch")
-        reasons["nitsche_nonconforming_stitch"] = (
-            "Non-conforming multi-scale meshes benefit from symmetric Nitsche coupling."
+            "Lossy dielectric cavities benefit from EPR & Q_diel loss budget breakdown."
         )
     if problem.needs_dispersive_eigen:
         rec.append("nonlinear_dispersive_eigen")
@@ -560,5 +503,6 @@ __all__ = [
     "PluginDescriptor",
     "PluginRecommendation",
     "ProblemDescriptor",
+    "load_plugin",
     "recommend_plugins",
 ]

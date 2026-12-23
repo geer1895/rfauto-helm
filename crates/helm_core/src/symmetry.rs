@@ -409,40 +409,6 @@ pub fn fold_symmetric_csr_batch_rs(
     Ok(out)
 }
 
-/// PyO3 binding: detect mirror symmetry signed edge permutation `(perm, sign)` for one plane.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-pub fn detect_mirror_symmetry_edges<'py>(
-    py: Python<'py>,
-    vertices: PyReadonlyArray2<'py, f64>,
-    edges: PyReadonlyArray2<'py, i64>,
-    axis: usize,
-    center: f64,
-    tol: f64,
-) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<f64>>)> {
-    let vv = vertices.as_array();
-    let ev = edges.as_array();
-    if vv.ncols() != 3 || ev.ncols() != 2 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "Expected vertices (V, 3) and edges (E, 2)",
-        ));
-    }
-    let verts: Vec<[f64; 3]> = (0..vv.nrows())
-        .map(|i| [vv[[i, 0]], vv[[i, 1]], vv[[i, 2]]])
-        .collect();
-    let edge_vec: Vec<[usize; 2]> = (0..ev.nrows())
-        .map(|i| [ev[[i, 0]] as usize, ev[[i, 1]] as usize])
-        .collect();
-
-    let (perm, sign) = py
-        .allow_threads(|| detect_mirror_symmetry_edges_rs(&verts, &edge_vec, axis, center, tol))
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    Ok((
-        PyArray1::from_vec(py, perm.into_iter().map(|x| x as i64).collect()),
-        PyArray1::from_vec(py, sign),
-    ))
-}
-
 /// PyO3 binding: fold a CSR matrix across 1, 2, or 3 orthogonal mirror planes.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -590,48 +556,6 @@ pub fn fold_rhs<'py>(
     Ok((
         PyArray1::from_vec(py, out_re).reshape([n_red, nrhs])?,
         PyArray1::from_vec(py, out_im).reshape([n_red, nrhs])?,
-    ))
-}
-
-/// PyO3 binding: lift reduced subspace solution back to full space `Q_sigma x_sigma`.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-pub fn unfold_solution<'py>(
-    py: Python<'py>,
-    x_red_re: PyReadonlyArray2<'py, f64>,
-    x_red_im: PyReadonlyArray2<'py, f64>,
-    full_to_red: PyReadonlyArray1<'py, i64>,
-    full_sign: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
-    let xr = x_red_re.as_array();
-    let xi = x_red_im.as_array();
-    let f2r = full_to_red.as_slice()?;
-    let fs = full_sign.as_slice()?;
-    let n = f2r.len();
-    let nrhs = xr.ncols();
-    if xi.shape() != xr.shape() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "x_red_re and x_red_im must share shape (n_red, nrhs)",
-        ));
-    }
-    let mut out_re = vec![0.0f64; n * nrhs];
-    let mut out_im = vec![0.0f64; n * nrhs];
-    for i in 0..n {
-        let rid = f2r[i];
-        if rid < 0 {
-            continue;
-        }
-        let s = fs[i];
-        let base = i * nrhs;
-        let r = rid as usize;
-        for c in 0..nrhs {
-            out_re[base + c] = s * xr[[r, c]];
-            out_im[base + c] = s * xi[[r, c]];
-        }
-    }
-    Ok((
-        PyArray1::from_vec(py, out_re).reshape([n, nrhs])?,
-        PyArray1::from_vec(py, out_im).reshape([n, nrhs])?,
     ))
 }
 

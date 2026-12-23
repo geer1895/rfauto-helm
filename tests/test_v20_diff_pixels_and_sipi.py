@@ -8,11 +8,6 @@ from scipy.sparse import linalg as spla
 from rfauto_helm.fem.low_freq_ephi import build_low_freq_ephi_box
 from rfauto_helm.fem.mesh_solver_3d import build_sisl_pixel_patch_3d_fem
 from rfauto_helm.fem.operators.sibc import HuraySIBC
-from rfauto_helm.sipi.macromodel_tdr import (
-    fit_vector_fitting,
-    simulate_eye_diagram,
-    simulate_tdr_tdt,
-)
 from rfauto_helm.solver.diff_pixel_schur import DifferentiablePixelSchur
 
 
@@ -76,23 +71,8 @@ def test_t35b_low_freq_ephi_stability_at_1khz() -> None:
         assert rel_res < 1e-10, f"Low-freq E-phi failed at {f_hz} Hz: rel_res={rel_res:.3e}"
 
 
-def test_t35c_vector_fitting_tdr_eye_and_huray() -> None:
-    """T-35c: Passive Vector Fitting fits rational channel, runs TDR/Eye, and Huray > smooth."""
-    freqs = np.linspace(100.0e6, 20.0e9, 100, dtype=np.float64)
-    s = 2j * np.pi * freqs
-    w1, w2 = 2.0 * np.pi * 8e9, 2.0 * np.pi * 14e9
-    h_true = 1.0 / (1.0 + s / w1) * (1.0 / (1.0 + s / w2))
-    model = fit_vector_fitting(freqs, h_true, n_pole_pairs=3, n_iters=6)
-    assert bool(np.all(model.poles.real < 0.0))
-    fit_err = float(np.max(np.abs(model.eval_freq(freqs) - h_true)))
-    assert fit_err < 1e-2, f"VF fit_err={fit_err:.3e}"
-
-    t, step_y = simulate_tdr_tdt(model, dt_s=5e-12, n_steps=200, rise_time_s=30e-12)
-    assert t.size == 200 and abs(float(step_y[-1]) - 1.0) < 0.05
-
-    eye = simulate_eye_diagram(model, bit_rate_bps=10.0e9, n_bits=48, samples_per_bit=16)
-    assert float(eye["eye_height_v"]) > 0.5
-
+def test_t35c_huray_roughness_loss() -> None:
+    """T-35c: Huray snowball roughness increases mmWave surface resistance above smooth copper."""
     huray = HuraySIBC(thickness_m=0.5e-6)
     zs_28 = huray.eval_zs(28.0e9)
     rs_smooth = float(np.sqrt(np.pi * 28.0e9 * 4.0e-7 * np.pi / 5.8e7))

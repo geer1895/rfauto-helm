@@ -1,23 +1,23 @@
 # AGENTS.md — rfauto-helm 架构宪法与工程铁律
 
 ## AI Coding Agent 快速入口
-- **定位**：RFAuto 开源家族的物理算力层（Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL）。
+- **定位**：RFAuto 开源家族的物理算力层（`v1.5.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
 - **常用命令（建议优先带 `--json`）**：
 
 | 任务 | 命令 |
 | :--- | :--- |
 | 探测环境、ISA 与可用后端 | `rfauto-helm info --json` |
-| 查看通用默认与专属按需插件 | `rfauto-helm plugins --json` |
+| 查看通用默认（6）与专属按需（18）插件 | `rfauto-helm plugins --json` |
 | 运行数学与物理内置自检 | `rfauto-helm self-test --json` |
 | 审计 Touchstone `.sNp` 无源/互易/因果 | `rfauto-helm audit-snp out.s2p --json` |
 | 执行 2.5D PML / 器件扫频并导出报告、梯度、rfpack 与清单 | `rfauto-helm benchmark --case {cavity_2p5d,wr90_waveguide,combline_cavity,microstrip_filter,wr90_3d_fem,parallel_plate_3d} --n-freqs 101 --out out.s2p --report report.html --manifest run.json [--adjoint --gradients-out g.json --rfpack out.rfpack.zip --contract-mask mask.json --solver-hints hints.json] --json` |
-| 生成并质检净室 3D 射频四面体网格（4 类原型 / Layout IR） | `rfauto-helm mesh-gen --archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir} [--spec spec.json] --out model.msh --quality-out qa.json --json` |
-| 端到端参数化 3D 射频几何求解（含远场、调和 ALE 伴随与 rfpack） | `rfauto-helm solve-geom --archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir} [--spec spec.json] --n-freqs 21 --out out.s1p [--farfield ff.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip] --json` |
+| 生成并质检净室 3D 射频四面体网格（4 类原型 / Layout IR / `.gds`·`.oas`·`.kicad_pcb`） | `rfauto-helm mesh-gen [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.gds] --out model.msh --quality-out qa.json --json` |
+| 端到端参数化 3D 射频几何或版图求解（含远场、调和 ALE 伴随与 rfpack） | `rfauto-helm solve-geom [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.kicad_pcb] --n-freqs 21 --out out.s1p [--farfield ff.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip] --json` |
 | 求解外部标签化 Gmsh v4.1 网格 | `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p --json` |
 | 生成名义 + 高斯角点 `.s2p` 与 `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
 | 60 秒公开擂台基准 / 进程外沙盒模板 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选 MCP（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v4.0.0rc1"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v3.0.0rc1`；可选 `[mcp]`、`[gpu-triton]`、`[gpu-wgpu]`、`[mpi]`、`[diff]`、`[data]`） |
+| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v1.5.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.0.0`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。
@@ -34,7 +34,6 @@
   - 图文版核心架构与技术细节概览：[`docs/TECHNICAL_OVERVIEW.md`](docs/TECHNICAL_OVERVIEW.md) · [`docs/TECHNICAL_OVERVIEW_zh.md`](docs/TECHNICAL_OVERVIEW_zh.md)
   - 架构与数学规范：[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/MATHEMATICAL_SPEC.md`](docs/MATHEMATICAL_SPEC.md)
   - 物理保真度与诚实边界：[`docs/FIDELITY.md`](docs/FIDELITY.md)
-  - 试验性 FP64 笼中可学习预条件诚实基准：[`docs/LEARNED_PRECOND_BENCHMARK.md`](docs/LEARNED_PRECOND_BENCHMARK.md)
   - 进程外基准沙盒规范：[`docs/BENCHMARKS_HARNESS_SPEC.md`](docs/BENCHMARKS_HARNESS_SPEC.md)
 
 ---
@@ -70,7 +69,7 @@
 16. 全域体矩阵 `Physics-Nix` Merkle 哈希（Gmsh 非确定性与拓扑翻转击穿缓存）
 17. `Walk-on-Spheres (WoS)` 端口/过孔提取（无法无偏处理多介质突变，远逊 2D 端口 FEM）
 18. `DAPO`/`RLVR` 训练物理编译器、节点级 `MCTS` 消元排序、`egg`/`egglog`、`Subspace-JEPA`
-19. `wp.Tape` 自动微分穿越稀疏求解器或 Warp Tile 核函数
+19. `wp.Tape` 自动微分穿越稀疏求解器或 GPU Tile 核函数
 20. 稀疏 FEM 组装/Krylov 主循环内的 `laser-omega` / `AlphaEvolve 48-mult` 变体矩阵乘（破坏稀疏局部性且恶化小块数值稳定性）
 21. 外层 FP64 残差与高 Q 低损系统中的 `Gauss 3M` 复数乘法（实部/虚部数量级悬殊时产生灾难性相消，实测相对误差 > 50%）
 
@@ -88,9 +87,9 @@
   2. 全局场防正交抵消熔断门：||r_i||_2 / ||b_i||_2 <= tau_res（默认 `2e-2`）。
 - **DON'T**：严禁使用分式 Schwinger 泛函，严禁在传输零点附近使用相对误差 |Delta S_21| / |S_21| 作为跳过判据。
 
-### 铁律 3：NVIDIA Warp 强制 STRICT 模式 + 分离实虚 SoA + 无 FP64 原子争用
-- **DO**：导入 `warp` 后首行必须执行 `wp.config.launch_array_access_mode = wp.config.LaunchArrayAccessMode.STRICT`；有限元组装与自定义 SpMV/SpMM 核使用分离实虚 SoA 数组（`val_re`, `val_im`），并配合 Rust 生成的单元着色表或 Gather-by-DOF 映射消除 `float64` `atomic_add` 串行争用。
-- **DON'T**：严禁保留默认 `RELAXED` 访问模式（防止 HMM 静默破坏主机堆）；严禁用 `wp.vec2d` 叠加热点 `float64` 原子加做组装；严禁开启 `wp.Tape` 穿越稀疏求解。
+### 铁律 3：分离实虚 SoA + 无 FP64 原子争用（零 C/C++ OpenMP）
+- **DO**：有限元组装与稀疏核使用分离实虚 SoA 数组（`val_re`, `val_im`），配合 Rust 生成的 Gather-by-DOF 映射与 `rayon` 无原子归约消除 `float64` 串行争用；若未来扩展 GPU 组装核，须强制严格越界检查且禁止 `float64` 热点原子加。
+- **DON'T**：严禁用热点 `float64` 原子加做组装；严禁开启自动微分 Tape 穿越稀疏求解。
 
 ### 铁律 4：cuDSS 1.0 强制列主序（F-order）与对称均衡选主元校验
 - **DO**：向 `cuDSS` / `nvmath.sparse.advanced.DirectSolver` 传入多端口 RHS 矩阵前必须硬断言 `B.flags.f_contiguous`（`CUDSS_LAYOUT_COL_MAJOR`）；锚点分解前必须执行对称对角平衡 D_r A D_c，分解后必须执行单次残差抽检，超阈自动回退 `matching_algorithm` 或 `ALG_1`；复用 `CUDSS_MTYPE_SYMMETRIC` 处理复对称矩阵。
@@ -108,16 +107,16 @@
 - **DO**：对满足正交镜面对称（1/2/3 个对称面）的几何与材料，即使端口激励完全非对称，也须按 b_even/odd = 0.5 * (b +/- P b) 拆解为解耦的 PMC（自然边界）与 PEC（本质边界）子问题分别求解再精确叠加。
 - **DON'T**：严禁假设“只有激励对称才能折叠”；严禁引入 `egg`/`egglog` 做重写。
 
-### 铁律 8：Nédélec 棱边元拉回不变性定理（为 v0.2 ALE-CBF 预埋硬规范）
+### 铁律 8：Nédélec 棱边元拉回不变性定理
 - **DO**：明确标注基函数归一化约定。对于规范 Whitney 1-形式（线积分 DOF），固定拓扑网格变形后保持 DOF 系数不变即已精确实现协变 Piola 变换 E_new = J^{-T} E_old；仅边长归一化基需施加对角缩放 c_tilde_new = c_tilde_old * (|e_old| / |e_new|)。所有变形接口必须保留薄层刚体约束与全单元 det(J_K) / CBF-QP 防翻转门控签名。
 - **DON'T**：严禁对规范 Nédélec DOF 重复乘以 J^{-T}（造成双重 Piola 变换破坏热启动）。
 
-### 铁律 9：全项互易伴随 + 自适应强迫容差 + FSI 频移不变早杀（v0.2 契约预留）
+### 铁律 9：全项互易伴随 + 自适应强迫容差 + FSI 频移不变早杀
 - **DO**：凡预留梯度与 `rf-contract` 扩展接口，必须显式包含端口激励与观察导数项（db/dtheta, dc/dtheta）或刚性端口缓冲段标记；L-BFGS 强迫容差绑定外层梯度范数；Tier-1 剪枝接口必须基于扩展频窗的 FSI 频移不变指标与 `Contract-Masked` 动态容差。
 - **DON'T**：严禁在 L-BFGS 接口中允许静态 `1e-2`/`1e-3` 粗糙伴随；严禁在粗筛选阶段用固定带内掩模杀高 Q 候选。
 
 ### 铁律 10：黄金参考先行 + 零隐瞒端到端总账
-- **DO**：每一个 Rust 或 Warp 数值核函数，必须先实现一份 20–50 行的纯 NumPy/SciPy FP64 黄金参考函数；单元测试必须验证核函数与黄金参考相对误差不超过 `1e-12`（FP64 路径）。所有性能基准必须从网格/矩阵读入计时至 `.sNp` 落盘，并汇报全频段最坏复数绝对误差 E_max_dB = max 20*log10(|S - S_ref|)。
+- **DO**：每一个 Rust 数值核函数，必须先实现一份纯 NumPy/SciPy FP64 黄金参考函数；单元测试必须验证核函数与黄金参考相对误差不超过 `1e-12`（FP64 路径）。所有性能基准必须从网格/矩阵读入计时至 `.sNp` 落盘，并汇报全频段最坏复数绝对误差 E_max_dB = max 20*log10(|S - S_ref|)。
 - **DON'T**：严禁跳过黄金参考直接写底层优化核；严禁仅汇报单步热启动迭代时间或通带平均幅值误差。
 
 ---

@@ -15,10 +15,7 @@ from rfauto_helm.fem.curved_tet_p2 import (
 )
 from rfauto_helm.fem.low_freq_ephi import build_low_freq_ephi_p2_box
 from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES, extract_tet_p2_dofs
-from rfauto_helm.fem.nedelec_p3 import assemble_nedelec_p3_condensed
 from rfauto_helm.fem.nedelec_ref import build_structured_tet_box
-from rfauto_helm.fem.nitsche_interface import build_nitsche_interface_coupling
-from rfauto_helm.fem.subcell_smoothing import compute_subcell_eps_diag
 from rfauto_helm.plugins_registry import PLUGIN_REGISTRY, AccelerationFlags
 from rfauto_helm.radiation.febi_3d import assemble_febi_radiation_operator
 from rfauto_helm.radiation.huygens_ntff_3d import (
@@ -37,19 +34,10 @@ def test_t46_all_cross_ecosystem_opt_in_plugins() -> None:
     assert set(PLUGIN_REGISTRY.keys()) == set(flags.to_dict().keys())
     assert flags.enabled_specialized() == []
 
-    # 1. Static-condensed p=3 hierarchical Nedelec tetrahedron
-    v_p3, t_p3 = build_structured_tet_box(1, 1, 1, 0.01, 0.01, 0.01, mirror_symmetric=True)
-    p3_op = assemble_nedelec_p3_condensed(v_p3, t_p3, k0=200.0, eps_r=2.2)
-    assert p3_op.n_interior_bubbles_eliminated == 6 * t_p3.shape[0]
-    diff_p3 = (p3_op.A_condensed - p3_op.A_condensed.T).tocsr()
-    assert diff_p3.nnz == 0 or float(np.max(np.abs(diff_p3.data))) <= 1e-11
-    x_skel = np.ones(p3_op.n_skeleton_dofs, dtype=np.complex128)
-    bubs = p3_op.recover_interior_bubbles(x_skel)
-    assert len(bubs) == t_p3.shape[0] and bubs[0].shape == (6,)
-
-    # 2. 10-node isoparametric curved quadratic tetrahedron (exact parity & Piola invariance)
+    # 1. 10-node isoparametric curved quadratic tetrahedron (exact parity & Piola invariance)
     from rfauto_helm.fem.nedelec_p2_ref import assemble_nedelec_p2_ref
 
+    v_p3, t_p3 = build_structured_tet_box(1, 1, 1, 0.01, 0.01, 0.01, mirror_symmetric=True)
     v10_s, t10_s = build_p2_curved_geometry_nodes(v_p3, t_p3)
     K_cs, M_cs, _, _, _ = assemble_curved_p2_nedelec_csr(v10_s, t10_s, eps_r=2.5, inv_mu_r=1.0)
     K_ref, M_ref, _ = assemble_nedelec_p2_ref(
@@ -64,14 +52,7 @@ def test_t46_all_cross_ecosystem_opt_in_plugins() -> None:
     assert K_c.shape == (n_dc, n_dc) and M_c.shape == (n_dc, n_dc)
     assert float(np.max(np.abs((K_c - K_c.T).toarray()))) <= 1e-12
 
-    # 3. Subcell anisotropic permittivity averaging across planar interface
-    eps_sc = compute_subcell_eps_diag(
-        v_p3, t_p3, lambda xyz: xyz[:, 2] - 0.005, eps_inside=4.0, eps_outside=1.0, n_subsamples=3
-    )
-    assert eps_sc.shape == (t_p3.shape[0], 3)
-    assert np.all(eps_sc.real >= 1.0 - 1e-12) and np.all(eps_sc.real <= 4.0 + 1e-12)
-
-    # 4. ORAS Robin DDM & BLR interface Schur preconditioner match monolithic solve <= 1e-10
+    # 2. ORAS Robin DDM & BLR interface Schur preconditioner match monolithic solve <= 1e-10
     v_d, t_d = build_structured_tet_box(2, 1, 4, 0.01, 0.005, 0.02, mirror_symmetric=True)
     _, _, edofs_d, esigns_d, nd_d = extract_tet_p2_dofs(t_d)
     from rfauto_helm import _helm_core
@@ -141,50 +122,7 @@ def test_t46_all_cross_ecosystem_opt_in_plugins() -> None:
     assert np.isclose(sum(epr_res["epr_by_tag"].values()), 1.0, atol=1e-12)
     assert 1.0 / 0.003 <= epr_res["q_dielectric"] <= 1.0 / 0.001
 
-    # 6. Symmetric PSD Nitsche non-conforming interface coupling (zero constant-field energy)
-    v_n1, t_n1 = build_structured_tet_box(1, 1, 1, 0.01, 0.01, 0.01, mirror_symmetric=True)
-    v_n2, t_n2 = build_structured_tet_box(2, 2, 1, 0.01, 0.01, 0.01, mirror_symmetric=True)
-    v_n2[:, 2] += 0.01
-    e1_n, _, ed1, es1, nd1 = extract_tet_p2_dofs(t_n1)
-    e2_n, _, ed2, es2, nd2 = extract_tet_p2_dofs(t_n2)
-    if1 = np.asarray(
-        [
-            [nd[a], nd[b], nd[c]]
-            for nd in t_n1
-            for a, b, c in LOCAL_FACES
-            if np.all(np.abs(v_n1[[nd[a], nd[b], nd[c]], 2] - 0.01) < 1e-9)
-        ],
-        dtype=np.int64,
-    )
-    if2 = np.asarray(
-        [
-            [nd[a], nd[b], nd[c]]
-            for nd in t_n2
-            for a, b, c in LOCAL_FACES
-            if np.all(np.abs(v_n2[[nd[a], nd[b], nd[c]], 2] - 0.01) < 1e-9)
-        ],
-        dtype=np.int64,
-    )
-    C_n = build_nitsche_interface_coupling(
-        sparse.csr_matrix((nd1, nd1), dtype=np.complex128),
-        sparse.csr_matrix((nd2, nd2), dtype=np.complex128),
-        v_n1, t_n1, ed1, es1, if1,
-        v_n2, t_n2, ed2, es2, if2,
-        penalty_gamma=10.0,
-    )
-    diff_n = (C_n - C_n.T).tocsr()
-    assert diff_n.nnz == 0 or float(np.max(np.abs(diff_n.data))) <= 1e-12
-    x1_c = np.zeros(nd1, dtype=np.complex128)
-    x1_c[: len(e1_n)] = v_n1[e1_n[:, 1], 0] - v_n1[e1_n[:, 0], 0]
-    x2_c = np.zeros(nd2, dtype=np.complex128)
-    x2_c[: len(e2_n)] = v_n2[e2_n[:, 1], 0] - v_n2[e2_n[:, 0], 0]
-    x_const = np.concatenate([x1_c, x2_c])
-    x_jump = np.concatenate([x1_c, -x2_c])
-    e_const = float(np.real(np.vdot(x_const, C_n @ x_const)))
-    e_jump = float(np.real(np.vdot(x_jump, C_n @ x_jump)))
-    assert e_jump > 0.0 and abs(e_const) / e_jump <= 1e-12
-
-    # 7. CORK-style nonlinear dispersive/lossy cavity eigensolver recovers exact complex f0 & Q_u
+    # 4. CORK-style nonlinear dispersive/lossy cavity eigensolver recovers exact complex f0 & Q_u
     f_true = 10.0e9
     q_true = 50.0
     tan_d = 1.0 / q_true

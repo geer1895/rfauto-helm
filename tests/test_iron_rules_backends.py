@@ -50,47 +50,6 @@ def test_t10_equilibrated_complex64_anchor_refinement(pml_cavity_builder) -> Non
     assert rel_res <= 1e-10
 
 
-@pytest.mark.gpu
-def test_t09_warp_strict_mode_and_soa_golden_match() -> None:
-    """T-09: Verify Warp STRICT mode and SoA zero-atomic assembly matches nedelec_ref <= 1e-12."""
-    pytest.importorskip("warp")
-    from scipy.sparse import linalg as spla
-
-    from rfauto_helm.fem.nedelec_ref import (
-        assemble_nedelec_tet_reference,
-        build_structured_tet_box,
-        extract_tet_edges,
-    )
-    from rfauto_helm.fem.warp_assembler import assemble_nedelec_tet_warp, import_warp_strict
-
-    wp = import_warp_strict()
-    assert wp.config.launch_array_access_mode == wp.config.LaunchArrayAccessMode.STRICT
-
-    verts, tets = build_structured_tet_box(2, 2, 2, lx=1.2, ly=0.9, lz=0.7)
-    edges, elem_dofs, elem_signs = extract_tet_edges(tets)
-    rng = np.random.default_rng(17)
-    eps_r = rng.uniform(1.0, 6.0, tets.shape[0]) - 1j * rng.uniform(0.0, 0.1, tets.shape[0])
-    inv_mu = rng.uniform(0.7, 1.3, tets.shape[0]) - 1j * rng.uniform(0.0, 0.05, tets.shape[0])
-
-    k_ref, m_ref, _, _, _ = assemble_nedelec_tet_reference(
-        verts,
-        tets,
-        eps_r=eps_r,
-        inv_mu_r=inv_mu,
-        edges=edges,
-        elem_dofs=elem_dofs,
-        elem_signs=elem_signs,
-    )
-    dev = "cuda" if wp.is_cuda_available() else "cpu"
-    k_wp, m_wp = assemble_nedelec_tet_warp(
-        verts, tets, elem_dofs, elem_signs, eps_r, inv_mu, edges.shape[0], device=dev
-    )
-    rel_k = float(spla.norm(k_wp - k_ref, ord="fro") / spla.norm(k_ref, ord="fro"))
-    rel_m = float(spla.norm(m_wp - m_ref, ord="fro") / spla.norm(m_ref, ord="fro"))
-    assert rel_k <= 1e-12, f"Warp K mismatch vs golden reference: {rel_k}"
-    assert rel_m <= 1e-12, f"Warp M mismatch vs golden reference: {rel_m}"
-
-
 @pytest.mark.rust_ext
 def test_t11_rust_roofline_fsm_bindings() -> None:
     """T-11: Verify compiled Rust RooflineFsm bindings via PyO3."""

@@ -1,1 +1,1 @@
-"""Clean-room FEM/FDFD reference and GPU Warp assemblers."""
+"""Clean-room FEM/FDFD Nedelec assemblers, autonomous RF mesher, and ALE morphers."""

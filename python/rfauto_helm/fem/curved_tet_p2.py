@@ -11,8 +11,58 @@ import numpy as np
 from scipy import sparse
 
 from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES, extract_tet_p2_dofs
-from rfauto_helm.fem.nedelec_p3 import _KEAST_11_PTS, _KEAST_11_WTS
 from rfauto_helm.fem.nedelec_ref import LOCAL_EDGES
+
+# 11-point Keast degree-4 symmetric quadrature rule on the reference tetrahedron
+_KEAST_11_PTS = np.array(
+    [
+        [0.25, 0.25, 0.25, 0.25],
+        [11.0 / 14.0, 1.0 / 14.0, 1.0 / 14.0, 1.0 / 14.0],
+        [1.0 / 14.0, 11.0 / 14.0, 1.0 / 14.0, 1.0 / 14.0],
+        [1.0 / 14.0, 1.0 / 14.0, 11.0 / 14.0, 1.0 / 14.0],
+        [1.0 / 14.0, 1.0 / 14.0, 1.0 / 14.0, 11.0 / 14.0],
+        [
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+        ],
+        [
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+        ],
+        [
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+        ],
+        [
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+        ],
+        [
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+        ],
+        [
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 - np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+            0.25 * (1.0 + np.sqrt(5.0 / 14.0)),
+        ],
+    ],
+    dtype=np.float64,
+)
+_KEAST_11_WTS = 6.0 * np.array(
+    [-74.0 / 5625.0] + [343.0 / 45000.0] * 4 + [56.0 / 2250.0] * 6, dtype=np.float64
+)
 
 
 def build_p2_curved_geometry_nodes(

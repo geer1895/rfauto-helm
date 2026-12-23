@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rfauto-helm"
-version = "4.0.0rc1"
+version = "1.5.0"
 description = "Apache-2.0 clean-room frequency-domain Maxwell/Helmholtz electromagnetic acceleration engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -32,25 +32,7 @@ cpu-mkl = [
     "mkl>=2024.0",
 ]
 gpu = [
-    "warp-lang>=1.15",
     "nvmath-python>=1.1.0",
-]
-gpu-triton = [
-    "triton>=3.0",
-]
-gpu-wgpu = [
-    "wgpu>=0.19",
-]
-mpi = [
-    "mpi4py>=3.1",
-]
-diff = [
-    "jax>=0.4.28",
-    "torch>=2.2",
-]
-data = [
-    "zarr>=2.18",
-    "pyarrow>=16.0",
 ]
 io = [
     "h5py>=3.10",
@@ -108,7 +90,7 @@ include = [
 testpaths = ["tests"]
 addopts = "-ra"
 markers = [
-    "gpu: tests requiring NVIDIA GPU or warp-lang runtime",
+    "gpu: tests requiring NVIDIA CUDA or AMD ROCm GPU runtime",
     "rust_ext: tests requiring compiled rfauto_helm._helm_core Rust extension",
     "contract: tests requiring rfauto-contract physics referee",
 ]
@@ -129,7 +111,3 @@ python_version = "3.11"
 warn_unused_ignores = true
 ignore_missing_imports = true
 exclude = ["^tests/"]
-
-[[tool.mypy.overrides]]
-module = ["rfauto_helm.fem.warp_assembler"]
-disable_error_code = ["valid-type"]

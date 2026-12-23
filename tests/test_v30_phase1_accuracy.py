@@ -8,7 +8,6 @@ from scipy import sparse
 
 from rfauto_helm.config import GateConfig, SolverConfig
 from rfauto_helm.fem.analytical_gold import C0_M_PER_S
-from rfauto_helm.fem.devices_advanced import build_mushroom_metamaterial_bpf_3d_fem
 from rfauto_helm.fem.materials import (
     CausalHurayConductor,
     DjordjevicSarkarMaterial,
@@ -261,8 +260,8 @@ def test_t42_kurokawa_waveport_fingerprint_degenerate_and_lumped() -> None:
     assert float(np.max(np.abs(rec_pod.s_params.s_matrix[:, 0, 0]))) < 0.02
 
 
-def test_t43_causal_materials_huray_sibc_eim_and_mushroom_face_dofs() -> None:
-    """T-43: Causal DS/Debye, complex Huray-SIBC, EIM-CFS-PML, and mushroom p=2 face DOFs."""
+def test_t43_causal_materials_huray_sibc_eim() -> None:
+    """T-43: Causal DS/Debye, complex Huray-SIBC, EIM-CFS-PML, and multi-metal microstrip SIBC."""
     # 1. Djordjevic-Sarkar causal model matches reference permittivity & loss tangent
     ds = DjordjevicSarkarMaterial(eps_r_ref=3.66, tan_delta_ref=0.0037, f_ref_hz=10.0e9)
     e10 = ds.eval_eps_r(10.0e9)
@@ -307,22 +306,6 @@ def test_t43_causal_materials_huray_sibc_eim_and_mushroom_face_dofs() -> None:
     )
     assert len(sys_ms.sibc_groups) == 1
     assert sys_ms.M_abc is not None and sys_ms.M_abc.nnz > 0
-
-    # 6. Mushroom metamaterial patch groups now include p=2 face DOFs (M1 fix!)
-    sys_mush, groups_m = build_mushroom_metamaterial_bpf_3d_fem(
-        nx=4, ny_sub=1, ny_air=1, nz=4, via_radius_m=0.00025
-    )
-    assert len(groups_m) == 2
-    assert all(g.size > 0 for g in groups_m)
-    # Check that at least one group contains face DOFs (global DOF >= 2 * n_edges)
-    from rfauto_helm.fem.nedelec_p2_ref import extract_tet_p2_dofs
-
-    edges, _, _, _, _ = extract_tet_p2_dofs(sys_mush.tets)
-    n_edges = int(edges.shape[0])
-    has_face_dof = any(
-        int(sys_mush.free_dofs[idx]) >= 2 * n_edges for grp in groups_m for idx in grp
-    )
-    assert has_face_dof
 
 
 if __name__ == "__main__":

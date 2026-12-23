@@ -9,10 +9,6 @@ from rfauto_helm.backends import select_backend
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.config import SolverConfig
-from rfauto_helm.fem.devices_advanced import (
-    build_mushroom_metamaterial_bpf_3d_fem,
-    build_siw_cavity_filter_3d_fem,
-)
 from rfauto_helm.fem.error_estimator import assess_mesh_fidelity_p2_dwr
 from rfauto_helm.fem.mesh_solver_3d import (
     BoundarySpec,
@@ -33,6 +29,7 @@ from rfauto_helm.plugins_registry import (
     PLUGIN_REGISTRY,
     AccelerationFlags,
     ProblemDescriptor,
+    load_plugin,
     recommend_plugins,
 )
 from rfauto_helm.solver.ddm_3d import SubdomainSchur3D
@@ -59,24 +56,16 @@ def test_t34a_plugin_defaults_and_recommendation_detector() -> None:
         min_freq_hz=1e3,
         max_freq_hz=40e9,
         has_tunable_pixels=True,
-        has_active_internal_ports=True,
         is_radiating_open=True,
         high_power_watts=10.0,
         is_multilayer_package=True,
         n_dofs_estimate=100_000,
-        n_design_candidates=32,
         needs_amr=True,
         needs_local_hp=True,
-        needs_multiaxis_ale=True,
         needs_ams_precond=True,
-        is_periodic_unit_cell=True,
-        needs_tolerance_yield=True,
         has_repeated_blocks=True,
-        needs_high_order_p3=True,
         has_curved_geometry=True,
-        has_subcell_thin_features=True,
         needs_ddm_interface_precond=True,
-        needs_nonconforming_mesh=True,
         needs_dispersive_eigen=True,
     )
     rec = recommend_plugins(prob)
@@ -86,7 +75,10 @@ def test_t34a_plugin_defaults_and_recommendation_detector() -> None:
     assert AccelerationFlags().enabled_specialized() == []
     applied = rec.apply_to_flags()
     assert applied.differentiable_pixel_topology is True
-    assert applied.active_circuit_cosim is True
+    assert applied.febi_radiation_truncation is True
+    for pname in PLUGIN_REGISTRY:
+        loaded = load_plugin(pname)
+        assert isinstance(loaded, dict) and len(loaded) >= 1
 
     # SolverConfig carries flags and CLI plugins exits 0
     assert SolverConfig().plugins.enabled_specialized() == []
@@ -188,24 +180,21 @@ def test_t34d_implicit_krylov_ddm_and_dwr_amr() -> None:
         assert ddm.last_krylov_iters > 0
         assert float(np.max(np.abs(s_kry - s_mono))) <= 1e-9
 
-    # DWR error weighting on mushroom metamaterial BPF + SIW cavity filter construction check
-    mush, groups = build_mushroom_metamaterial_bpf_3d_fem(nx=4, ny_sub=1, ny_air=1, nz=4)
-    assert len(groups) == 2
-    A_m = mush.assemble(15.0e9)
-    X_m = _direct_solve_fp64(A_m, mush.B)
+    # DWR error weighting on 3D p=2 SISL line primal+adjoint fields
+    sisl_dwr, _ = build_sisl_line_3d_fem(
+        nx_side=2, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=3
+    )
+    A_s = sisl_dwr.assemble(15.0e9)
+    X_s = _direct_solve_fp64(A_s, sisl_dwr.B)
     rep_dwr = assess_mesh_fidelity_p2_dwr(
-        mush.vertices,
-        mush.tets,
-        mush.elem_dofs,
-        mush.elem_signs,
-        mush.eps_diag,
-        mush.inv_mu_diag,
-        mush.expand_full_field(X_m[:, 0]),
-        mush.expand_full_field(X_m[:, 1]),
+        sisl_dwr.vertices,
+        sisl_dwr.tets,
+        sisl_dwr.elem_dofs,
+        sisl_dwr.elem_signs,
+        sisl_dwr.eps_diag,
+        sisl_dwr.inv_mu_diag,
+        sisl_dwr.expand_full_field(X_s[:, 0]),
+        sisl_dwr.expand_full_field(X_s[:, 1]),
         15.0e9,
     )
-    assert rep_dwr.eta_tet.size == mush.n_tets and np.any(rep_dwr.dorfler_marked_tets)
-
-    siw = build_siw_cavity_filter_3d_fem(nx=4, ny=1, nz=6)
-    S_siw = siw.s_postprocess(10.0e9, siw.B.T @ _direct_solve_fp64(siw.assemble(10.0e9), siw.B))
-    assert float(np.max(np.linalg.svd(S_siw, compute_uv=False))) <= 1.0 + 1e-4
+    assert rep_dwr.eta_tet.size == sisl_dwr.n_tets and np.any(rep_dwr.dorfler_marked_tets)

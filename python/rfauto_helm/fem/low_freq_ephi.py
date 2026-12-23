@@ -148,8 +148,8 @@ def assemble_ephi_c_p2(
         except ImportError:
             pass
 
+    from rfauto_helm.fem.curved_tet_p2 import _KEAST_11_PTS, _KEAST_11_WTS
     from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES
-    from rfauto_helm.fem.nedelec_p3 import _KEAST_11_PTS, _KEAST_11_WTS
 
     edge_lookup: dict[tuple[int, int], int] = {
         (int(edges_a[ei, 0]), int(edges_a[ei, 1])): ei for ei in range(n_edges)

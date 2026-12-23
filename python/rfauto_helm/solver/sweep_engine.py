@@ -1969,95 +1969,6 @@ class _AMSP2SweepPlugin:
         )
 
 
-class _P3StaticCondSweepPlugin:
-    name = "p3_static_cond"
-    description = "Rust rayon hierarchical p=3 / conformal hp static condensation sweep"
-
-    def run(
-        self,
-        freqs_hz: np.ndarray,
-        target: Any,
-        *,
-        config: SolverConfig | None = None,
-        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
-        cancel_token: Any | None = None,
-        **kwargs: Any,
-    ) -> tuple[SolveReceipt, SweepAccounting]:
-        cfg = config or SolverConfig()
-        freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
-        if freqs.size == 0:
-            raise ValueError("freqs_hz must be non-empty")
-
-        if isinstance(target, Mapping):
-            assemble_p3 = target["assemble_p3"]
-            rhs = np.asarray(target["rhs"], dtype=np.complex128)
-            obs = np.asarray(target.get("obs", rhs), dtype=np.complex128)
-            s_post = target.get("s_postprocess_fn")
-            port_z = target.get("port_z", kwargs.get("port_z", 50.0))
-        else:
-            assemble_p3 = target.assemble_condensed_at_freq
-            rhs = np.asarray(target.B, dtype=np.complex128)
-            obs = np.asarray(getattr(target, "C", rhs), dtype=np.complex128)
-            s_post = getattr(target, "s_postprocess", None)
-            port_z = kwargs.get("port_z", getattr(target, "port_z_refs", 50.0))
-
-        B_all = rhs[:, np.newaxis] if rhs.ndim == 1 else rhs
-        C_all = obs[:, np.newaxis] if obs.ndim == 1 else obs
-        n_ports = int(B_all.shape[1])
-
-        t0 = time.perf_counter()
-        s_all = np.empty((freqs.size, n_ports, n_ports), dtype=np.complex128)
-        max_res = 0.0
-        bubbles_eliminated = 0
-        all_sym = True
-        for fi, fh in enumerate(freqs):
-            if _is_cancelled(cancel_token):
-                raise SweepCancelledError(f"p=3 sweep cancelled at freq index {fi}.")
-            op_f = assemble_p3(float(fh))
-            A_f = op_f.A_condensed.tocsr() if hasattr(op_f, "A_condensed") else op_f.tocsr()
-            if hasattr(op_f, "n_interior_bubbles_eliminated"):
-                bubbles_eliminated = int(op_f.n_interior_bubbles_eliminated)
-            bk = select_backend(cfg.backend if cfg.backend != "auto" else "auto")
-            is_sym, _ = check_complex_symmetry(A_f, tol=cfg.gate.symmetry_tol)
-            all_sym = all_sym and is_sym
-            bk.factorize(A_f, is_complex_symmetric=is_sym, precision="complex128")
-            X_f = np.asarray(bk.solve(np.asfortranarray(B_all)), dtype=np.complex128)
-            if X_f.ndim == 1:
-                X_f = X_f[:, np.newaxis]
-            close_fn = getattr(bk, "close", None)
-            if callable(close_fn):
-                close_fn()
-            R_f = B_all - A_f @ X_f
-            res_f = float(np.linalg.norm(R_f) / max(float(np.linalg.norm(B_all)), 1e-30))
-            max_res = max(max_res, res_f)
-            # Strictly non-conjugate bilinear port reaction (Iron Rule 1!)
-            s_raw = bilin_batch_dot(C_all, X_f)
-            s_all[fi] = s_post(float(fh), s_raw) if callable(s_post) else s_raw
-
-        elapsed = time.perf_counter() - t0
-        acc = SweepAccounting(
-            t_anchor_factor_s=elapsed,
-            t_total_e2e_s=elapsed,
-            n_freqs=int(freqs.size),
-            n_anchors=int(freqs.size),
-            max_rel_residual=max_res,
-            backend_name="p3_static_condensation",
-            is_complex_symmetric=all_sym,
-        )
-        return _finalize_unified_receipt(
-            method_name=self.name,
-            freqs=freqs,
-            s_total=s_all,
-            port_z=port_z,
-            accounting=acc,
-            cfg=cfg,
-            source=kwargs.get("source"),
-            ir_hash=str(kwargs.get("ir_hash", "")),
-            extra_convergence={"n_interior_bubbles_eliminated": bubbles_eliminated},
-            progress_cb=progress_cb,
-        )
-
-
 class _EPhiLowFreqSweepPlugin:
     name = "ephi_low_freq"
     description = "Broadband DC/Hz-to-GHz mixed E-phi divergence-stabilized sweep"
@@ -2142,7 +2053,6 @@ SWEEP_DISPATCH_REGISTRY: dict[str, SweepMethodPlugin] = {
     "febi": _FEBISweepPlugin(),
     "oras_ddm": _ORASDDMSweepPlugin(),
     "ams": _AMSP2SweepPlugin(),
-    "p3_static_cond": _P3StaticCondSweepPlugin(),
     "ephi_low_freq": _EPhiLowFreqSweepPlugin(),
 }
 
@@ -2167,8 +2077,8 @@ def run_unified_frequency_sweep(
     cancel_token: Any | None = None,
     **kwargs: Any,
 ) -> tuple[SolveReceipt, SweepAccounting]:
-    """Dispatch any EM sweep (`direct_anchor`, `febi`, `oras_ddm`, `ams`, `p3_static_cond`,
-    `ephi_low_freq`) through the unified plugin hub with shared accounting & certificate.
+    """Dispatch any EM sweep (`direct_anchor`, `febi`, `oras_ddm`, `ams`, `ephi_low_freq`)
+    through the unified plugin hub with shared accounting & certificate.
     """
     plugin = SWEEP_DISPATCH_REGISTRY.get(str(method))
     if plugin is None:

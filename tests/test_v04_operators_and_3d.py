@@ -17,12 +17,10 @@ from rfauto_helm.fem.ale_cbf import (
 from rfauto_helm.fem.devices import (
     build_combline_cavity_filter,
     build_differential_via_4port,
-    build_ferrite_circulator_3port,
     build_microstrip_filter_ds,
     build_patch_array_fss,
     build_wr90_cavity_3d,
 )
-from rfauto_helm.fem.fdfd_2p5d import _assemble_2p5d_system
 from rfauto_helm.fem.nedelec_p2_ref import (
     assemble_nedelec_p2_ref,
     extract_tet_p2_dofs,
@@ -127,8 +125,8 @@ def test_t25_ale_cbf_pullback_and_piecewise_affine_session() -> None:
     assert abs(dS_adj - dS_fd) / abs(dS_fd) <= 1e-6
 
 
-def test_t26_p2_nedelec_rust_matrix_free_and_wr90_3d() -> None:
-    """T-26: Rust p=2 Nedelec vs golden <=1e-12 & bit-exact; Matrix-Free <=1e-12; 3D WR-90 TE101."""
+def test_t26_p2_nedelec_rust_and_wr90_3d() -> None:
+    """T-26: Rust p=2 Nedelec vs golden <=1e-12 & bit-exact; 3D WR-90 TE101."""
     # Verify Duffy 27-pt quadrature integrates degree-4 monomials exactly
     bary, w_ref = tet_duffy_gauss_quadrature()
     assert abs(float(np.sum(w_ref)) - 1.0) <= 1e-14
@@ -190,72 +188,9 @@ def test_t26_p2_nedelec_rust_matrix_free_and_wr90_3d() -> None:
     rel_te101 = min(abs(f - wg2.f_te101_analytic_hz) / wg2.f_te101_analytic_hz for f in f_res)
     assert rel_te101 <= 0.02, f"3D p=2 WR-90 TE101 relative error={rel_te101:.4f}"
 
-    # Matrix-free 2.5D PML stencil vs CSR <= 1e-12
-    nz, nx, pml = 32, 12, 8
-    a_m, z_len = 0.02286, 0.09
-    eps_grid = np.ones((nz, nx), dtype=np.complex128)
-    eps_grid[14:18, 3:9] = 4.5 - 0.05j
-    sys_2d = _assemble_2p5d_system(
-        nz, nx, a_m, z_len, pml, 10, 21, eps_grid, pml_strength=5.0, symmetric_z=True
-    )
-    hz = z_len / float(nz + 1)
-    hx = a_m / float(nx + 1)
-    z_idx = np.arange(nz, dtype=np.float64)
-    sig = np.zeros(nz, dtype=np.float64)
-    sig[z_idx < pml] = 5.0 * ((pml - z_idx[z_idx < pml]) / pml) ** 3
-    sig[z_idx >= nz - pml] = 5.0 * ((z_idx[z_idx >= nz - pml] - (nz - pml - 1.0)) / pml) ** 3
-    sig = 0.5 * (sig + sig[::-1])
-    sz = 1.0 - 1j * sig
-    inv_sz_half = 1.0 / (0.5 * (sz[:-1] + sz[1:]))
-    f0 = 10.2e9
-    k0_sq = (2.0 * np.pi * f0 / 299792458.0) ** 2
-    x_rand = rng.standard_normal(nz * nx) + 1j * rng.standard_normal(nz * nx)
-    y_ref = sys_2d.assemble(f0) @ x_rand
-    yr, yi = _helm_core.apply_fdfd_2p5d_stencil_soa(
-        nz,
-        nx,
-        np.ascontiguousarray(sz.real),
-        np.ascontiguousarray(sz.imag),
-        np.ascontiguousarray(inv_sz_half.real),
-        np.ascontiguousarray(inv_sz_half.imag),
-        hz,
-        hx,
-        0.0,
-        k0_sq,
-        np.ascontiguousarray(eps_grid.ravel().real),
-        np.ascontiguousarray(eps_grid.ravel().imag),
-        np.ascontiguousarray(x_rand.real),
-        np.ascontiguousarray(x_rand.imag),
-    )
-    y_mf = yr + 1j * yi
-    assert float(np.linalg.norm(y_mf - y_ref) / np.linalg.norm(y_ref)) <= 1e-12
 
-    # Matrix-free 3D Helmholtz vs explicit Kronecker CSR <= 1e-12
-    nx3, ny3, nz3 = 5, 4, 6
-    hx3, hy3, hz3 = 0.005, 0.004, 0.006
-    def _l1(n: int, h: float) -> sparse.csr_matrix:
-        m = np.full(n, 2.0 / (h * h), dtype=np.complex128)
-        o = np.full(n - 1, -1.0 / (h * h), dtype=np.complex128)
-        return sparse.diags([o, m, o], offsets=[-1, 0, 1], shape=(n, n), format="csr")
-    Lx, Ly, Lz = _l1(nx3, hx3), _l1(ny3, hy3), _l1(nz3, hz3)
-    Ix, Iy, Iz = sparse.eye(nx3), sparse.eye(ny3), sparse.eye(nz3)
-    K3 = sparse.kron(sparse.kron(Lx, Iy), Iz) + sparse.kron(sparse.kron(Ix, Ly), Iz) + sparse.kron(
-        sparse.kron(Ix, Iy), Lz
-    )
-    eps3 = 2.0 - 0.1j * rng.random(nx3 * ny3 * nz3)
-    A3 = (K3 - k0_sq * sparse.diags([eps3], offsets=[0])).tocsr()
-    x3 = rng.standard_normal(nx3 * ny3 * nz3) + 1j * rng.standard_normal(nx3 * ny3 * nz3)
-    y3_ref = A3 @ x3
-    y3r, y3i = _helm_core.apply_helmholtz_3d_mf_soa(
-        nx3, ny3, nz3, hx3, hy3, hz3, k0_sq,
-        np.ascontiguousarray(eps3.real), np.ascontiguousarray(eps3.imag),
-        np.ascontiguousarray(x3.real), np.ascontiguousarray(x3.imag),
-    )
-    assert float(np.linalg.norm((y3r + 1j * y3i) - y3_ref) / np.linalg.norm(y3_ref)) <= 1e-12
-
-
-def test_t27_operators_and_six_rf_devices() -> None:
-    """T-27: All 5 universal EM operators & all 6 RF device testbeds pass physics checks."""
+def test_t27_operators_and_five_rf_devices() -> None:
+    """T-27: All 5 universal EM operators & all 5 RF device testbeds pass physics checks."""
     # 1. Dispersive analytic derivatives vs central FD
     f0 = 10.0e9
     df = 1.0e5
@@ -338,14 +273,7 @@ def test_t27_operators_and_six_rf_devices() -> None:
     assert float(np.max(np.abs(S_mm[:, 2:, :2]))) <= 1e-12
     assert float(np.max(np.abs(S_mm[:, :2, 2:]))) <= 1e-12
 
-    # (d) 3-port magnetized ferrite circulator (strictly non-reciprocal!)
-    fc = build_ferrite_circulator_3port(n_ring=12)
-    is_sym_fc, _ = check_complex_symmetry(fc.assemble(10.0e9), tol=1e-10)
-    assert not is_sym_fc
-    S_fc = fc.solve_sparam(freqs)
-    assert float(np.max(np.abs(S_fc[:, 1, 0] - S_fc[:, 0, 1]))) > 1e-2
-
-    # (e) Periodic FSS patch array (normal=symmetric, oblique=non-symmetric!)
+    # (d) Periodic FSS patch array (normal=symmetric, oblique=non-symmetric!)
     fss = build_patch_array_fss(nx=6, ny=6)
     is_sym_0, _ = check_complex_symmetry(fss.assemble(10.0e9, theta_rad=0.0), tol=1e-10)
     is_sym_obl, _ = check_complex_symmetry(fss.assemble(10.0e9, theta_rad=0.4), tol=1e-10)
@@ -378,7 +306,3 @@ def test_t27_operators_and_six_rf_devices() -> None:
     net_via, mask_via = network_from_rfauto(sp_via)
     rep_via = diagnose_network(net_via, origin="em_simulation", measured_mask=mask_via)
     assert rep_via.forensics_clean is True
-
-    # Non-reciprocal ferrite circulator must remain strictly passive (||S||_2 <= 1 + 1e-6)
-    max_sv_fc = max(float(np.linalg.norm(S_fc[fi], ord=2)) for fi in range(S_fc.shape[0]))
-    assert max_sv_fc <= 1.0 + 1e-6, f"Ferrite circulator passivity violated: {max_sv_fc:.6f}"

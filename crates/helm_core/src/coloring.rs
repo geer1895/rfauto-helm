@@ -5,9 +5,6 @@
 //! - Gather-by-DOF incidence lists are strictly sorted by ascending `elem_id` so parallel
 //!   `rayon` assembly produces bit-for-bit identical output across runs.
 
-use numpy::{PyArray1, PyReadonlyArray2};
-use pyo3::prelude::*;
-
 /// CSR-like Gather-by-DOF incidence map pointing each DOF to `(elem_id, local_pos)` pairs.
 #[derive(Debug, Clone)]
 pub struct GatherByDofMap {
@@ -132,76 +129,6 @@ pub fn color_elements_rs(
         color_offsets,
         colored_elems,
     }
-}
-
-/// PyO3 binding: return `(dof_ptr, elem_ids, local_pos)` for Gather-by-DOF assembly.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-pub fn build_gather_by_dof_map<'py>(
-    py: Python<'py>,
-    elem_dofs: PyReadonlyArray2<'py, i64>,
-    n_dofs: usize,
-) -> PyResult<(
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-)> {
-    let view = elem_dofs.as_array();
-    let n_elems = view.nrows();
-    let dpe = view.ncols();
-    let mut flat = Vec::with_capacity(n_elems * dpe);
-    for e in 0..n_elems {
-        for l in 0..dpe {
-            let v = view[[e, l]];
-            if v < 0 || (v as usize) >= n_dofs {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "elem_dofs[{e}, {l}]={v} out of bounds for n_dofs={n_dofs}"
-                )));
-            }
-            flat.push(v as usize);
-        }
-    }
-    let g = py.allow_threads(|| build_gather_by_dof_map_rs(&flat, n_elems, dpe, n_dofs));
-    Ok((
-        PyArray1::from_vec(py, g.dof_ptr.into_iter().map(|v| v as i64).collect()),
-        PyArray1::from_vec(py, g.elem_ids.into_iter().map(|v| v as i64).collect()),
-        PyArray1::from_vec(py, g.local_pos.into_iter().map(|v| v as i64).collect()),
-    ))
-}
-
-/// PyO3 binding: return `(color_ids, color_offsets, colored_elems)` conflict-free coloring.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-pub fn color_elements<'py>(
-    py: Python<'py>,
-    elem_dofs: PyReadonlyArray2<'py, i64>,
-    n_dofs: usize,
-) -> PyResult<(
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-    Bound<'py, PyArray1<i64>>,
-)> {
-    let view = elem_dofs.as_array();
-    let n_elems = view.nrows();
-    let dpe = view.ncols();
-    let mut flat = Vec::with_capacity(n_elems * dpe);
-    for e in 0..n_elems {
-        for l in 0..dpe {
-            let v = view[[e, l]];
-            if v < 0 || (v as usize) >= n_dofs {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "elem_dofs[{e}, {l}]={v} out of bounds for n_dofs={n_dofs}"
-                )));
-            }
-            flat.push(v as usize);
-        }
-    }
-    let res = py.allow_threads(|| color_elements_rs(&flat, n_elems, dpe, n_dofs));
-    Ok((
-        PyArray1::from_vec(py, res.color_ids.into_iter().map(|v| v as i64).collect()),
-        PyArray1::from_vec(py, res.color_offsets.into_iter().map(|v| v as i64).collect()),
-        PyArray1::from_vec(py, res.colored_elems.into_iter().map(|v| v as i64).collect()),
-    ))
 }
 
 #[cfg(test)]

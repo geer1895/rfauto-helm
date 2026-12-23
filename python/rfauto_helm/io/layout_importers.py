@@ -9,8 +9,8 @@ Zero third-party CAD / GPL dependencies:
   `(arc ...)`/`(gr_arc ...)` 3-point circular arcs, `(zone ... (filled_polygon ...))`,
   `(footprint ... (pad ...))` SMD/THT pads, and through/blind/buried `(via ... (layers ...))`.
 
-All imported geometries populate the neutral Apache-2.0 `LayoutDesignIR`, ready for either
-`spade` 2D CDT + Dompierre extrusion (`build_layout_3d_system`) or 3D `tet_wild_3d` meshing.
+All imported geometries populate the neutral Apache-2.0 `LayoutDesignIR`, ready for
+`spade` 2D CDT + Dompierre conforming extrusion (`build_layout_3d_system`).
 """
 
 from __future__ import annotations

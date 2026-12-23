@@ -403,29 +403,6 @@ pub fn assemble_nedelec_tet_csr<'py>(
     ))
 }
 
-/// PyO3 binding: parallel split-SoA complex128 CSR SpMV.
-#[pyfunction]
-#[allow(clippy::type_complexity)]
-pub fn csr_spmv_soa_complex128<'py>(
-    py: Python<'py>,
-    indptr: PyReadonlyArray1<'py, i64>,
-    indices: PyReadonlyArray1<'py, i64>,
-    val_re: PyReadonlyArray1<'py, f64>,
-    val_im: PyReadonlyArray1<'py, f64>,
-    x_re: PyReadonlyArray1<'py, f64>,
-    x_im: PyReadonlyArray1<'py, f64>,
-) -> PyResult<(Bound<'py, PyArray1<f64>>, Bound<'py, PyArray1<f64>>)> {
-    let ip = indptr.as_slice()?;
-    let ix = indices.as_slice()?;
-    let vr = val_re.as_slice()?;
-    let vi = val_im.as_slice()?;
-    let xr = x_re.as_slice()?;
-    let xi = x_im.as_slice()?;
-
-    let (yr, yi) = py.allow_threads(|| csr_spmv_soa_rs(ip, ix, vr, vi, xr, xi));
-    Ok((PyArray1::from_vec(py, yr), PyArray1::from_vec(py, yi)))
-}
-
 /// PyO3 binding: parallel split-SoA complex128 CSR SpMM for `(n, nrhs)` C-order matrices.
 #[pyfunction]
 #[allow(clippy::type_complexity)]

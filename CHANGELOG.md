@@ -2,6 +2,14 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.5.0] - 2026-12-24 — Surgical Debloat & Honest A-Tier Core Convergence (C-DB-HELM-150)
+
+### Surgical Debloat & Anti-Bloat Convergence (`python/rfauto_helm/`, `crates/helm_core/`, `pyproject.toml`)
+- **Honest A-Tier Core & Honest SemVer (`1.5.0` == Cargo `1.5.0`)**: removed 44 unwired side-quest/shell Python modules (+ 4 emptied subpackages `quantum/`, `timedomain/`, `active/`, `sipi/`), 12 unwired Rust `.rs` modules, 15 obsolete test files, and `docs/LEARNED_PRECOND_BENCHMARK.md`, plus pruned all 11 zero-caller Python wrappers from `crates/helm_core/src/lib.rs` (**`0` unused Rust exports remaining**; surviving core: `93` Python files + `24` Rust `.rs` files).
+- **Zero Dead Islands (`unreachable = 0`)**: wired pure-stdlib GDSII/OASIS/KiCad layout importers (`io/layout_importers.py`) directly into `rfauto-helm mesh-gen --layout-file` and `rfauto-helm solve-geom --layout-file`; added lazy `plugins_registry.load_plugin()` covering all 24 surviving plugins (`6` universal + `18` specialized) and lazy `rfauto_helm.load_session_api()` covering APF/cache/pool session APIs with zero eager GPU/MKL import tax.
+- **Packaging, `.rfpack.zip` & Sweep Hub Cleanup**: dropped fake extras (`[gpu-triton]`, `[gpu-wgpu]`, `[mpi]`, `[diff]`, `[data]`) and `warp-lang` from `pyproject.toml` (keeping `[cpu-mkl]`, `[gpu]`, `[mcp]`, `[dev]`); pruned the 10 deprecated fake v3 shell payload keys from `io/rfpack.py` (preserving 14 authentic v1/v2 payloads and `manifest.schema_version = "1.0"`, plus `AccuracyCertificate` `schema_version = "3.0"`); converged `sweep_engine.py` to 5 authentic methods (`direct_anchor`, `febi`, `oras_ddm`, `ams`, `ephi_low_freq`) and `fem/devices/` to 5 built-in devices.
+- **Full Documentation & Convergence Gate**: updated `docs/FIDELITY.md`, `docs/TECHNICAL_OVERVIEW*.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`, `llms.txt`, byte-identical `SKILL.md` mirrors, `README.md`, and `README_zh.md` (`v1.5.0`, `rfauto-contract@v1.0.0`, zero PyPI, zero banned marketing words) and added `tests/test_v150_debloat_convergence.py`.
+
 ## [4.0.0-rc.1] / Python `4.0.0rc1` - 2026-12-23 — Q6 Release Candidate Convergence, 8 Refreshed Dual-Theme Bilingual SVGs & Unified 18M Documentation (W22 / C-400-RC1)
 
 ### Q6 Release Candidate Version Convergence (`pyproject.toml`, `crates/helm_core/Cargo.toml`, `tests/test_v400rc1_w22_convergence.py`)
