@@ -1,17 +1,26 @@
-"""Opt-in pure-stdlib GDSII binary and KiCad `.kicad_pcb` S-expression Layout IR importers.
+"""Opt-in pure-stdlib GDSII (hierarchical), OASIS subset, and KiCad `.kicad_pcb` AST importers.
 
-Zero third-party CAD / GPL dependencies: parses rectangle boundaries from GDSII streams
-and `(segment ...)` / `(via ...)` primitives from KiCad `.kicad_pcb` text into the neutral
-Apache-2.0 `LayoutDesignIR`.
+Zero third-party CAD / GPL dependencies:
+- Hierarchical binary GDSII (`BOUNDARY`, `PATH`, `SREF` with mirror/mag/angle, `AREF` 2D arrays)
+  with cycle detection and instance-count guards;
+- SEMI P39 OASIS binary subset (`%SEMI-OASIS\\r\\n`, LEB128, `START`/`CELLNAME`/`CELL`/
+  `RECTANGLE`/`POLYGON`/`PATH`/`PLACEMENT`/`REPETITION`/`END`);
+- Full depth-guarded KiCad `.kicad_pcb` S-expression AST parser extracting `(segment ...)`,
+  `(arc ...)`/`(gr_arc ...)` 3-point circular arcs, `(zone ... (filled_polygon ...))`,
+  `(footprint ... (pad ...))` SMD/THT pads, and through/blind/buried `(via ... (layers ...))`.
+
+All imported geometries populate the neutral Apache-2.0 `LayoutDesignIR`, ready for either
+`spade` 2D CDT + Dompierre extrusion (`build_layout_3d_system`) or 3D `tet_wild_3d` meshing.
 """
 
 from __future__ import annotations
 
 import math
-import re
 import struct
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from rfauto_helm.io.layout_ir import (
     LayoutDesignIR,
@@ -20,6 +29,396 @@ from rfauto_helm.io.layout_ir import (
     TraceRect,
     ViaCyl,
 )
+
+# ---------------------------------------------------------------------------
+# Shared 2D affine transforms & polyline-to-polygon expansion helpers
+# ---------------------------------------------------------------------------
+
+# 2D affine matrix ((a, b), (c, d)) and translation (tx, ty)
+Affine2D = tuple[tuple[float, float, float, float], tuple[float, float]]
+_IDENTITY_AFFINE: Affine2D = ((1.0, 0.0, 0.0, 1.0), (0.0, 0.0))
+
+
+def _make_affine(
+    tx: float = 0.0,
+    ty: float = 0.0,
+    *,
+    reflect_x: bool = False,
+    mag: float = 1.0,
+    angle_deg: float = 0.0,
+) -> Affine2D:
+    """Build GDSII/OASIS 2D transform: reflect-X -> scale(mag) -> rotate-CCW(angle) -> translate."""
+    rad = math.radians(float(angle_deg))
+    c = math.cos(rad)
+    s = math.sin(rad)
+    m = float(mag)
+    sy = -m if reflect_x else m
+    # Apply [m 0; 0 sy] then [c -s; s c]
+    a00 = c * m
+    a01 = -s * sy
+    a10 = s * m
+    a11 = c * sy
+    return ((a00, a01, a10, a11), (float(tx), float(ty)))
+
+
+def _compose_affine(parent: Affine2D, child: Affine2D) -> Affine2D:
+    (p00, p01, p10, p11), (ptx, pty) = parent
+    (c00, c01, c10, c11), (ctx, cty) = child
+    a00 = p00 * c00 + p01 * c10
+    a01 = p00 * c01 + p01 * c11
+    a10 = p10 * c00 + p11 * c10
+    a11 = p10 * c01 + p11 * c11
+    tx = p00 * ctx + p01 * cty + ptx
+    ty = p10 * ctx + p11 * cty + pty
+    return ((a00, a01, a10, a11), (tx, ty))
+
+
+def _apply_affine_pts(
+    tf: Affine2D, pts: Sequence[tuple[float, float]]
+) -> list[tuple[float, float]]:
+    (a00, a01, a10, a11), (tx, ty) = tf
+    return [(a00 * x + a01 * y + tx, a10 * x + a11 * y + ty) for x, y in pts]
+
+
+def _affine_scale_factor(tf: Affine2D) -> float:
+    (a00, a01, a10, a11), _ = tf
+    det = abs(a00 * a11 - a01 * a10)
+    return math.sqrt(det) if det > 0.0 else 1.0
+
+
+def _is_axis_aligned_rect(pts: list[tuple[float, float]], tol: float = 1e-11) -> bool:
+    """Return True iff `pts` (open loop) is a 4-corner axis-aligned rectangle."""
+    if len(pts) != 4:
+        return False
+    for k in range(4):
+        x0, z0 = pts[k]
+        x1, z1 = pts[(k + 1) % 4]
+        if abs(x1 - x0) > tol and abs(z1 - z0) > tol:
+            return False
+    return True
+
+
+def _expand_polyline_to_polygon(
+    centerline: Sequence[tuple[float, float]],
+    width_m: float,
+    *,
+    pathtype: int = 0,
+    bgn_ext_m: float = 0.0,
+    end_ext_m: float = 0.0,
+    round_cap_segs: int = 6,
+) -> list[tuple[float, float]]:
+    """Expand a 2D centerline polyline with width into a closed simple polygon (open vertex ring).
+
+    Supports GDSII/OASIS `pathtype`:
+    - `0`: flush/butt ends
+    - `1`: semicircular rounded ends
+    - `2`: square half-width extended ends
+    - `4`: custom `bgn_ext_m` / `end_ext_m` extensions
+    """
+    hw = 0.5 * abs(float(width_m))
+    pts: list[tuple[float, float]] = []
+    for x, y in centerline:
+        xf, yf = float(x), float(y)
+        if not pts or math.hypot(xf - pts[-1][0], yf - pts[-1][1]) > 1e-13:
+            pts.append((xf, yf))
+    if len(pts) < 2 or hw <= 1e-13:
+        return []
+
+    # Unit tangents & left normals per segment
+    tangents: list[tuple[float, float]] = []
+    normals: list[tuple[float, float]] = []
+    for i in range(len(pts) - 1):
+        dx = pts[i + 1][0] - pts[i][0]
+        dy = pts[i + 1][1] - pts[i][1]
+        seg_l = math.hypot(dx, dy)
+        tx, ty = dx / seg_l, dy / seg_l
+        tangents.append((tx, ty))
+        normals.append((-ty, tx))
+
+    # Apply flush/square/custom start and end extensions
+    ext0 = hw if pathtype == 2 else (float(bgn_ext_m) if pathtype == 4 else 0.0)
+    ext1 = hw if pathtype == 2 else (float(end_ext_m) if pathtype == 4 else 0.0)
+    if ext0 != 0.0:
+        pts[0] = (pts[0][0] - ext0 * tangents[0][0], pts[0][1] - ext0 * tangents[0][1])
+    if ext1 != 0.0:
+        pts[-1] = (pts[-1][0] + ext1 * tangents[-1][0], pts[-1][1] + ext1 * tangents[-1][1])
+
+    left_chain: list[tuple[float, float]] = []
+    right_chain: list[tuple[float, float]] = []
+
+    # Start vertex offsets
+    left_chain.append((pts[0][0] + hw * normals[0][0], pts[0][1] + hw * normals[0][1]))
+    right_chain.append((pts[0][0] - hw * normals[0][0], pts[0][1] - hw * normals[0][1]))
+
+    # Interior miter joins (with bevel clamp against acute spikes)
+    miter_limit = 2.5
+    for i in range(1, len(pts) - 1):
+        n0 = normals[i - 1]
+        n1 = normals[i]
+        bx = n0[0] + n1[0]
+        by = n0[1] + n1[1]
+        blen = math.hypot(bx, by)
+        if blen <= 1e-9:
+            left_chain.append((pts[i][0] + hw * n0[0], pts[i][1] + hw * n0[1]))
+            left_chain.append((pts[i][0] + hw * n1[0], pts[i][1] + hw * n1[1]))
+            right_chain.append((pts[i][0] - hw * n0[0], pts[i][1] - hw * n0[1]))
+            right_chain.append((pts[i][0] - hw * n1[0], pts[i][1] - hw * n1[1]))
+            continue
+        ux, uy = bx / blen, by / blen
+        denom = ux * n0[0] + uy * n0[1]
+        if abs(denom) > 1.0 / miter_limit:
+            scale = hw / denom
+            left_chain.append((pts[i][0] + scale * ux, pts[i][1] + scale * uy))
+            right_chain.append((pts[i][0] - scale * ux, pts[i][1] - scale * uy))
+        else:
+            left_chain.append((pts[i][0] + hw * n0[0], pts[i][1] + hw * n0[1]))
+            left_chain.append((pts[i][0] + hw * n1[0], pts[i][1] + hw * n1[1]))
+            right_chain.append((pts[i][0] - hw * n0[0], pts[i][1] - hw * n0[1]))
+            right_chain.append((pts[i][0] - hw * n1[0], pts[i][1] - hw * n1[1]))
+
+    # End vertex offsets
+    left_chain.append((pts[-1][0] + hw * normals[-1][0], pts[-1][1] + hw * normals[-1][1]))
+    right_chain.append((pts[-1][0] - hw * normals[-1][0], pts[-1][1] - hw * normals[-1][1]))
+
+    ring: list[tuple[float, float]] = list(left_chain)
+    if pathtype == 1:
+        # Semicircular end cap around pts[-1] from +normal to -normal through +tangent
+        a_start = math.atan2(normals[-1][1], normals[-1][0])
+        for k in range(1, round_cap_segs):
+            ang = a_start - math.pi * (k / float(round_cap_segs))
+            ring.append((pts[-1][0] + hw * math.cos(ang), pts[-1][1] + hw * math.sin(ang)))
+    ring.extend(reversed(right_chain))
+    if pathtype == 1:
+        # Semicircular start cap around pts[0] from -normal to +normal through -tangent
+        a_start = math.atan2(-normals[0][1], -normals[0][0])
+        for k in range(1, round_cap_segs):
+            ang = a_start - math.pi * (k / float(round_cap_segs))
+            ring.append((pts[0][0] + hw * math.cos(ang), pts[0][1] + hw * math.sin(ang)))
+    return ring
+
+
+def _discretize_3pt_arc(
+    p0: tuple[float, float],
+    pm: tuple[float, float],
+    p1: tuple[float, float],
+    *,
+    max_step_deg: float = 15.0,
+) -> list[tuple[float, float]]:
+    """Discretize a 3-point circular arc `(start, mid, end)` into a polyline through `mid`."""
+    x0, y0 = float(p0[0]), float(p0[1])
+    xm, ym = float(pm[0]), float(pm[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    denom = 2.0 * (x0 * (ym - y1) + xm * (y1 - y0) + x1 * (y0 - ym))
+    if abs(denom) <= 1e-18:
+        return [(x0, y0), (xm, ym), (x1, y1)]
+    r0sq = x0 * x0 + y0 * y0
+    rmsq = xm * xm + ym * ym
+    r1sq = x1 * x1 + y1 * y1
+    ux = (r0sq * (ym - y1) + rmsq * (y1 - y0) + r1sq * (y0 - ym)) / denom
+    uy = (r0sq * (x1 - xm) + rmsq * (x0 - x1) + r1sq * (xm - x0)) / denom
+    rad = math.hypot(x0 - ux, y0 - uy)
+    if rad <= 1e-13 or not math.isfinite(rad):
+        return [(x0, y0), (xm, ym), (x1, y1)]
+
+    a0 = math.atan2(y0 - uy, x0 - ux)
+    am = math.atan2(ym - uy, xm - ux)
+    a1 = math.atan2(y1 - uy, x1 - ux)
+    two_pi = 2.0 * math.pi
+    dm_ccw = (am - a0) % two_pi
+    d1_ccw = (a1 - a0) % two_pi
+    sweep = d1_ccw if dm_ccw <= d1_ccw else -(two_pi - d1_ccw)
+    step_rad = math.radians(max(float(max_step_deg), 2.0))
+    n_seg = max(4, int(math.ceil(abs(sweep) / step_rad)))
+    pts: list[tuple[float, float]] = []
+    for k in range(n_seg + 1):
+        ang = a0 + sweep * (k / float(n_seg))
+        pts.append((ux + rad * math.cos(ang), uy + rad * math.sin(ang)))
+    return pts
+
+
+# ---------------------------------------------------------------------------
+# Unified hierarchical cell representation (shared by GDSII & OASIS expanders)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class _CellBoundary:
+    layer: int
+    pts: list[tuple[float, float]]
+    force_poly: bool = False
+
+
+@dataclass(slots=True)
+class _CellPath:
+    layer: int
+    pts: list[tuple[float, float]]
+    width_m: float
+    pathtype: int = 0
+    abs_width: bool = False
+    bgn_ext_m: float = 0.0
+    end_ext_m: float = 0.0
+
+
+@dataclass(slots=True)
+class _CellRef:
+    sname: str
+    tf: Affine2D
+
+
+@dataclass(slots=True)
+class _CellDef:
+    name: str
+    boundaries: list[_CellBoundary] = field(default_factory=list)
+    paths: list[_CellPath] = field(default_factory=list)
+    refs: list[_CellRef] = field(default_factory=list)
+
+
+def _expand_hierarchy_to_layout_ir(
+    cells: Mapping[str, _CellDef],
+    layer_y_map: Mapping[int, float],
+    layers: Sequence[StackupLayer],
+    *,
+    name: str,
+    prefix: str,
+    margin_x_m: float = 0.0,
+    top_cell: str | None = None,
+    max_hierarchy_depth: int = 32,
+    max_expanded_instances: int = 100_000,
+) -> LayoutDesignIR:
+    """Flatten a hierarchical cell library into `LayoutDesignIR` with cycle & bomb guards."""
+    if not cells:
+        return LayoutDesignIR(name=name, x_span_m=0.01, z_span_m=0.01, layers=list(layers))
+
+    if top_cell is not None:
+        if top_cell not in cells:
+            raise ValueError(f"Requested top_cell {top_cell!r} not found in library")
+        roots = [top_cell]
+    else:
+        referenced: set[str] = set()
+        for cdef in cells.values():
+            for ref in cdef.refs:
+                referenced.add(ref.sname)
+        roots = [cname for cname in cells if cname not in referenced]
+        if not roots:
+            raise ValueError("Cyclic cell hierarchy detected: no unreferenced root cell exists")
+
+    traces: list[TraceRect] = []
+    trace_polys: list[TracePoly] = []
+    xs: list[float] = []
+    zs: list[float] = []
+    state = {"instances": 0}
+
+    def _visit(cname: str, tf: Affine2D, depth: int, stack: set[str]) -> None:
+        if cname in stack:
+            raise ValueError(f"Cyclic cell reference detected involving {cname!r}")
+        if depth > max_hierarchy_depth:
+            raise ValueError(f"Hierarchy depth exceeds limit ({max_hierarchy_depth}) at {cname!r}")
+        state["instances"] += 1
+        if state["instances"] > max_expanded_instances:
+            raise ValueError(
+                f"Expanded cell instances exceed safety limit ({max_expanded_instances})"
+            )
+        cdef = cells.get(cname)
+        if cdef is None:
+            return
+        stack.add(cname)
+        try:
+            for bnd in cdef.boundaries:
+                if bnd.layer not in layer_y_map or len(bnd.pts) < 3:
+                    continue
+                ring = _apply_affine_pts(tf, bnd.pts)
+                if (
+                    len(ring) >= 2
+                    and abs(ring[0][0] - ring[-1][0]) + abs(ring[0][1] - ring[-1][1]) <= 1e-12
+                ):
+                    ring.pop()
+                if len(ring) < 3:
+                    continue
+                px = [p[0] for p in ring]
+                pz = [p[1] for p in ring]
+                x0, x1 = min(px), max(px)
+                z0, z1 = min(pz), max(pz)
+                if (not bnd.force_poly) and _is_axis_aligned_rect(ring):
+                    traces.append(
+                        TraceRect(
+                            name=f"{prefix}_L{bnd.layer}_{len(traces)}",
+                            x_min_m=x0,
+                            x_max_m=x1,
+                            z_min_m=z0,
+                            z_max_m=z1,
+                            y_m=float(layer_y_map[bnd.layer]),
+                        )
+                    )
+                else:
+                    trace_polys.append(
+                        TracePoly(
+                            name=f"{prefix}_poly_L{bnd.layer}_{len(trace_polys)}",
+                            vertices_xz_m=ring,
+                            y_m=float(layer_y_map[bnd.layer]),
+                        )
+                    )
+                xs.extend([x0, x1])
+                zs.extend([z0, z1])
+
+            for pth in cdef.paths:
+                if pth.layer not in layer_y_map or len(pth.pts) < 2:
+                    continue
+                scale = 1.0 if pth.abs_width else _affine_scale_factor(tf)
+                pts_tf = _apply_affine_pts(tf, pth.pts)
+                ring = _expand_polyline_to_polygon(
+                    pts_tf,
+                    pth.width_m * scale,
+                    pathtype=pth.pathtype,
+                    bgn_ext_m=pth.bgn_ext_m * scale,
+                    end_ext_m=pth.end_ext_m * scale,
+                )
+                if len(ring) < 3:
+                    continue
+                trace_polys.append(
+                    TracePoly(
+                        name=f"{prefix}_path_L{pth.layer}_{len(trace_polys)}",
+                        vertices_xz_m=ring,
+                        y_m=float(layer_y_map[pth.layer]),
+                    )
+                )
+                xs.extend(p[0] for p in ring)
+                zs.extend(p[1] for p in ring)
+
+            for ref in cdef.refs:
+                child_tf = _compose_affine(tf, ref.tf)
+                _visit(ref.sname, child_tf, depth + 1, stack)
+        finally:
+            stack.remove(cname)
+
+    for root in roots:
+        _visit(root, _IDENTITY_AFFINE, 0, set())
+
+    mx = max(float(margin_x_m), 0.0)
+    x_span = (max(xs) - min(xs) + 2.0 * mx) if xs else 0.01
+    z_span = (max(zs) - min(zs)) if zs else 0.01
+    x_off = (min(xs) - mx) if xs else 0.0
+    z_off = min(zs) if zs else 0.0
+    for tr in traces:
+        tr.x_min_m -= x_off
+        tr.x_max_m -= x_off
+        tr.z_min_m -= z_off
+        tr.z_max_m -= z_off
+    for tp in trace_polys:
+        tp.vertices_xz_m = [(vx - x_off, vz - z_off) for vx, vz in tp.vertices_xz_m]
+
+    return LayoutDesignIR(
+        name=name,
+        x_span_m=max(x_span, 1e-6),
+        z_span_m=max(z_span, 1e-6),
+        layers=list(layers),
+        traces=traces,
+        trace_polys=trace_polys,
+    )
+
+
+# ---------------------------------------------------------------------------
+# GDSII binary stream writer & hierarchical reader (BOUNDARY/PATH/SREF/AREF)
+# ---------------------------------------------------------------------------
 
 
 def _gds_record(rec_type: int, data_type: int, payload: bytes = b"") -> bytes:
@@ -32,6 +431,41 @@ def _gds_str(text: str) -> bytes:
     if len(raw) % 2 == 1:
         raw += b"\x00"
     return raw
+
+
+def _parse_gds_real8(raw8: bytes) -> float:
+    """Decode IBM/GDSII 8-byte floating-point value (base-16 exponent, bias 64)."""
+    b0 = raw8[0]
+    sign = -1.0 if (b0 & 0x80) else 1.0
+    exp = (b0 & 0x7F) - 64
+    mant = int.from_bytes(raw8[1:8], "big")
+    if mant == 0:
+        return 0.0
+    return sign * (mant / float(1 << 56)) * (16.0**exp)
+
+
+def _encode_gds_real8(val: float) -> bytes:
+    """Encode a Python float as standard IBM/GDSII 8-byte floating-point."""
+    v = float(val)
+    if v == 0.0:
+        return b"\x00" * 8
+    sign_bit = 0x80 if v < 0.0 else 0x00
+    av = abs(v)
+    exp = 0
+    while av >= 1.0:
+        av /= 16.0
+        exp += 1
+    while av < 1.0 / 16.0:
+        av *= 16.0
+        exp -= 1
+    biased = exp + 64
+    if biased < 0 or biased > 127:
+        raise ValueError(f"GDSII real8 exponent out of range for {val}")
+    mant = int(round(av * float(1 << 56)))
+    if mant >= (1 << 56):
+        mant >>= 4
+        biased += 1
+    return bytes([sign_bit | (biased & 0x7F)]) + mant.to_bytes(7, "big")
 
 
 def write_gdsii_rectangles(
@@ -117,27 +551,128 @@ def write_gdsii_polygons(
     return p
 
 
-def _is_axis_aligned_rect(pts: list[tuple[float, float]], tol: float = 1e-11) -> bool:
-    """Return True iff `pts` (open loop) is a 4-corner axis-aligned rectangle."""
-    if len(pts) != 4:
-        return False
-    for k in range(4):
-        x0, z0 = pts[k]
-        x1, z1 = pts[(k + 1) % 4]
-        if abs(x1 - x0) > tol and abs(z1 - z0) > tol:
-            return False
-    return True
+def write_gdsii_hierarchical(
+    out_path: str | Path,
+    cells: Mapping[str, Mapping[str, Any]],
+    *,
+    unit_m: float = 1e-6,
+    dbu_per_unit: float = 1000.0,
+) -> Path:
+    """Write a clean-room hierarchical GDSII binary stream supporting BOUNDARY/PATH/SREF/AREF.
 
-
-def _parse_gds_real8(raw8: bytes) -> float:
-    """Decode IBM/GDSII 8-byte floating-point value (base-16 exponent, bias 64)."""
-    b0 = raw8[0]
-    sign = -1.0 if (b0 & 0x80) else 1.0
-    exp = (b0 & 0x7F) - 64
-    mant = int.from_bytes(raw8[1:8], "big")
-    if mant == 0:
-        return 0.0
-    return sign * (mant / float(1 << 56)) * (16.0**exp)
+    Each entry `cells[cell_name]` accepts optional keys:
+    - `"boundaries"`: list of `(layer, [(x, z), ...])` in meters
+    - `"paths"`: list of dicts (`layer`, `pts`, `width_m`, optional `pathtype`)
+    - `"srefs"`: list of dicts (`sname`, `xy`, optional `reflect_x`, `mag`, `angle_deg`)
+    - `"arefs"`: list of dicts (`sname`, `cols`, `rows`, `p0`, `p1`, `p2`, transform keys)
+    """
+    dbu_m = unit_m / dbu_per_unit
+    chunks = [
+        _gds_record(0x00, 0x02, struct.pack(">H", 600)),
+        _gds_record(0x01, 0x02, struct.pack(">12H", *([2026, 1, 1, 0, 0, 0] * 2))),
+        _gds_record(0x02, 0x06, _gds_str("RFAUTO_HIER")),
+        _gds_record(
+            0x03,
+            0x05,
+            _encode_gds_real8(1.0 / dbu_per_unit) + _encode_gds_real8(dbu_m),
+        ),
+    ]
+    for cname, spec in cells.items():
+        chunks.extend(
+            [
+                _gds_record(0x05, 0x02, struct.pack(">12H", *([2026, 1, 1, 0, 0, 0] * 2))),
+                _gds_record(0x06, 0x06, _gds_str(cname)),
+            ]
+        )
+        for layer, poly in spec.get("boundaries", []):
+            if len(poly) < 3:
+                continue
+            pts_c = list(poly)
+            if pts_c[0] != pts_c[-1]:
+                pts_c.append(pts_c[0])
+            flat: list[int] = []
+            for xv, zv in pts_c:
+                flat.extend([int(round(float(xv) / dbu_m)), int(round(float(zv) / dbu_m))])
+            chunks.extend(
+                [
+                    _gds_record(0x08, 0x00),
+                    _gds_record(0x0D, 0x02, struct.pack(">H", int(layer))),
+                    _gds_record(0x0E, 0x02, struct.pack(">H", 0)),
+                    _gds_record(0x10, 0x03, struct.pack(f">{len(flat)}i", *flat)),
+                    _gds_record(0x11, 0x00),
+                ]
+            )
+        for pth in spec.get("paths", []):
+            pts_p = list(pth["pts"])
+            if len(pts_p) < 2:
+                continue
+            flat_p: list[int] = []
+            for xv, zv in pts_p:
+                flat_p.extend([int(round(float(xv) / dbu_m)), int(round(float(zv) / dbu_m))])
+            w_dbu = int(round(float(pth["width_m"]) / dbu_m))
+            pt_type = int(pth.get("pathtype", 0))
+            chunks.extend(
+                [
+                    _gds_record(0x09, 0x00),  # PATH
+                    _gds_record(0x0D, 0x02, struct.pack(">H", int(pth["layer"]))),
+                    _gds_record(0x0E, 0x02, struct.pack(">H", 0)),
+                    _gds_record(0x21, 0x02, struct.pack(">H", pt_type)),  # PATHTYPE
+                    _gds_record(0x0F, 0x03, struct.pack(">i", w_dbu)),  # WIDTH
+                    _gds_record(0x10, 0x03, struct.pack(f">{len(flat_p)}i", *flat_p)),
+                    _gds_record(0x11, 0x00),
+                ]
+            )
+        for sr in spec.get("srefs", []):
+            chunks.append(_gds_record(0x0A, 0x00))  # SREF
+            chunks.append(_gds_record(0x12, 0x06, _gds_str(str(sr["sname"]))))  # SNAME
+            strans = 0x8000 if bool(sr.get("reflect_x", False)) else 0
+            mag = float(sr.get("mag", 1.0))
+            ang = float(sr.get("angle_deg", 0.0))
+            if strans or mag != 1.0 or ang != 0.0:
+                chunks.append(_gds_record(0x1A, 0x01, struct.pack(">H", strans)))  # STRANS
+                if mag != 1.0:
+                    chunks.append(_gds_record(0x1B, 0x05, _encode_gds_real8(mag)))  # MAG
+                if ang != 0.0:
+                    chunks.append(_gds_record(0x1C, 0x05, _encode_gds_real8(ang)))  # ANGLE
+            tx, tz = sr.get("xy", (0.0, 0.0))
+            itx = int(round(float(tx) / dbu_m))
+            itz = int(round(float(tz) / dbu_m))
+            chunks.append(_gds_record(0x10, 0x03, struct.pack(">2i", itx, itz)))
+            chunks.append(_gds_record(0x11, 0x00))
+        for ar in spec.get("arefs", []):
+            chunks.append(_gds_record(0x0B, 0x00))  # AREF
+            chunks.append(_gds_record(0x12, 0x06, _gds_str(str(ar["sname"]))))
+            strans = 0x8000 if bool(ar.get("reflect_x", False)) else 0
+            mag = float(ar.get("mag", 1.0))
+            ang = float(ar.get("angle_deg", 0.0))
+            if strans or mag != 1.0 or ang != 0.0:
+                chunks.append(_gds_record(0x1A, 0x01, struct.pack(">H", strans)))
+                if mag != 1.0:
+                    chunks.append(_gds_record(0x1B, 0x05, _encode_gds_real8(mag)))
+                if ang != 0.0:
+                    chunks.append(_gds_record(0x1C, 0x05, _encode_gds_real8(ang)))
+            cols = int(ar["cols"])
+            rows = int(ar["rows"])
+            chunks.append(_gds_record(0x13, 0x02, struct.pack(">2H", cols, rows)))  # COLROW
+            p0 = ar["p0"]
+            p1 = ar["p1"]
+            p2 = ar["p2"]
+            xy6 = [
+                int(round(float(p0[0]) / dbu_m)),
+                int(round(float(p0[1]) / dbu_m)),
+                int(round(float(p1[0]) / dbu_m)),
+                int(round(float(p1[1]) / dbu_m)),
+                int(round(float(p2[0]) / dbu_m)),
+                int(round(float(p2[1]) / dbu_m)),
+            ]
+            chunks.append(_gds_record(0x10, 0x03, struct.pack(">6i", *xy6)))
+            chunks.append(_gds_record(0x11, 0x00))
+        chunks.append(_gds_record(0x07, 0x00))  # ENDSTR
+    chunks.append(_gds_record(0x04, 0x00))  # ENDLIB
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"".join(chunks))
+    return p
 
 
 def import_gdsii_to_layout_ir(
@@ -148,17 +683,44 @@ def import_gdsii_to_layout_ir(
     name: str = "gdsii_import",
     default_dbu_m: float = 1e-9,
     margin_x_m: float = 0.0,
+    top_cell: str | None = None,
+    max_hierarchy_depth: int = 32,
+    max_expanded_instances: int = 100_000,
 ) -> LayoutDesignIR:
-    """Parse binary GDSII `BOUNDARY` records into a clean-room `LayoutDesignIR`."""
+    """Parse hierarchical binary GDSII (`BOUNDARY`/`PATH`/`SREF`/`AREF`) into `LayoutDesignIR`."""
     raw = Path(gds_path).read_bytes()
     pos = 0
-    in_boundary = False
-    cur_layer = 0
     dbu_m = float(default_dbu_m)
-    traces: list[TraceRect] = []
-    trace_polys: list[TracePoly] = []
-    xs: list[float] = []
-    zs: list[float] = []
+    cells: dict[str, _CellDef] = {}
+    cur_cell: _CellDef | None = None
+    elem_kind: str | None = None
+    cur_layer = 0
+    cur_width_dbu = 0
+    cur_pathtype = 0
+    cur_bgn_ext_dbu = 0
+    cur_end_ext_dbu = 0
+    cur_sname = ""
+    cur_strans = 0
+    cur_mag = 1.0
+    cur_angle = 0.0
+    cur_colrow = (1, 1)
+    cur_xy: list[tuple[float, float]] = []
+
+    def _reset_elem(kind: str) -> None:
+        nonlocal elem_kind, cur_layer, cur_width_dbu, cur_pathtype, cur_bgn_ext_dbu
+        nonlocal cur_end_ext_dbu, cur_sname, cur_strans, cur_mag, cur_angle, cur_colrow, cur_xy
+        elem_kind = kind
+        cur_layer = 0
+        cur_width_dbu = 0
+        cur_pathtype = 0
+        cur_bgn_ext_dbu = 0
+        cur_end_ext_dbu = 0
+        cur_sname = ""
+        cur_strans = 0
+        cur_mag = 1.0
+        cur_angle = 0.0
+        cur_colrow = (1, 1)
+        cur_xy = []
 
     while pos + 4 <= len(raw):
         length, rec_type, data_type = struct.unpack(">HBB", raw[pos : pos + 4])
@@ -166,94 +728,757 @@ def import_gdsii_to_layout_ir(
             break
         payload = raw[pos + 4 : pos + length]
         pos += length
+
         if rec_type == 0x03 and data_type == 0x05 and len(payload) == 16:
             try:
-                cand = struct.unpack(">d", payload[8:16])[0]
-                if 1e-13 <= cand <= 1e-3:
-                    dbu_m = cand
-                else:
-                    cand_ibm = _parse_gds_real8(payload[8:16])
-                    if 1e-13 <= cand_ibm <= 1e-3:
-                        dbu_m = cand_ibm
+                cand_ibm = _parse_gds_real8(payload[8:16])
+                cand_ieee = struct.unpack(">d", payload[8:16])[0]
+                if 1e-13 <= cand_ieee <= 1e-3:
+                    dbu_m = cand_ieee
+                elif 1e-13 <= cand_ibm <= 1e-3:
+                    dbu_m = cand_ibm
             except struct.error:
                 pass
-        elif rec_type == 0x08:
-            in_boundary = True
-            cur_layer = 0
-        elif rec_type == 0x0D and in_boundary and len(payload) == 2:
+        elif rec_type == 0x05:  # BGNSTR
+            fallback_name = f"__CELL_{len(cells)}__"
+            cur_cell = _CellDef(name=fallback_name)
+        elif rec_type == 0x06 and cur_cell is not None:  # STRNAME
+            cname = payload.rstrip(b"\x00").decode("ascii", errors="replace")
+            if cname:
+                cur_cell.name = cname
+        elif rec_type == 0x07 and cur_cell is not None:  # ENDSTR
+            cells[cur_cell.name] = cur_cell
+            cur_cell = None
+        elif rec_type == 0x08:  # BOUNDARY
+            _reset_elem("BOUNDARY")
+        elif rec_type == 0x09:  # PATH
+            _reset_elem("PATH")
+        elif rec_type == 0x0A:  # SREF
+            _reset_elem("SREF")
+        elif rec_type == 0x0B:  # AREF
+            _reset_elem("AREF")
+        elif rec_type == 0x0D and elem_kind is not None and len(payload) == 2:  # LAYER
             cur_layer = int(struct.unpack(">H", payload)[0])
-        elif rec_type == 0x10 and in_boundary and len(payload) >= 16:
+        elif rec_type == 0x0F and elem_kind == "PATH" and len(payload) == 4:  # WIDTH
+            cur_width_dbu = int(struct.unpack(">i", payload)[0])
+        elif rec_type == 0x21 and elem_kind == "PATH" and len(payload) == 2:  # PATHTYPE
+            cur_pathtype = int(struct.unpack(">H", payload)[0])
+        elif rec_type == 0x30 and elem_kind == "PATH" and len(payload) == 4:  # BGNEXTN
+            cur_bgn_ext_dbu = int(struct.unpack(">i", payload)[0])
+        elif rec_type == 0x31 and elem_kind == "PATH" and len(payload) == 4:  # ENDEXTN
+            cur_end_ext_dbu = int(struct.unpack(">i", payload)[0])
+        elif rec_type == 0x12 and elem_kind in ("SREF", "AREF"):  # SNAME
+            cur_sname = payload.rstrip(b"\x00").decode("ascii", errors="replace")
+        elif rec_type == 0x1A and elem_kind in ("SREF", "AREF") and len(payload) == 2:  # STRANS
+            cur_strans = int(struct.unpack(">H", payload)[0])
+        elif rec_type == 0x1B and elem_kind in ("SREF", "AREF") and len(payload) == 8:  # MAG
+            cur_mag = _parse_gds_real8(payload)
+        elif rec_type == 0x1C and elem_kind in ("SREF", "AREF") and len(payload) == 8:  # ANGLE
+            cur_angle = _parse_gds_real8(payload)
+        elif rec_type == 0x13 and elem_kind == "AREF" and len(payload) == 4:  # COLROW
+            cols, rows = struct.unpack(">2H", payload)
+            cur_colrow = (max(int(cols), 1), max(int(rows), 1))
+        elif rec_type == 0x10 and elem_kind is not None and len(payload) >= 8:  # XY
             n_ints = len(payload) // 4
             ints = struct.unpack(f">{n_ints}i", payload[: n_ints * 4])
-            px = [ints[i] * dbu_m for i in range(0, n_ints, 2)]
-            pz = [ints[i] * dbu_m for i in range(1, n_ints, 2)]
-            if cur_layer in layer_y_map and px and pz:
-                ring = list(zip(px, pz, strict=True))
-                if (
-                    len(ring) >= 2
-                    and abs(ring[0][0] - ring[-1][0]) + abs(ring[0][1] - ring[-1][1]) <= 1e-12
-                ):
-                    ring.pop()
-                x0, x1 = min(px), max(px)
-                z0, z1 = min(pz), max(pz)
-                if _is_axis_aligned_rect(ring):
-                    traces.append(
-                        TraceRect(
-                            name=f"gds_L{cur_layer}_{len(traces)}",
-                            x_min_m=x0,
-                            x_max_m=x1,
-                            z_min_m=z0,
-                            z_max_m=z1,
-                            y_m=float(layer_y_map[cur_layer]),
+            cur_xy = [
+                (ints[i] * dbu_m, ints[i + 1] * dbu_m) for i in range(0, n_ints - 1, 2)
+            ]
+        elif rec_type == 0x11:  # ENDEL
+            if cur_cell is None and elem_kind is not None:
+                cur_cell = _CellDef(name="__TOP__")
+                cells[cur_cell.name] = cur_cell
+            if cur_cell is not None:
+                if elem_kind == "BOUNDARY" and len(cur_xy) >= 3:
+                    cur_cell.boundaries.append(_CellBoundary(layer=cur_layer, pts=list(cur_xy)))
+                elif elem_kind == "PATH" and len(cur_xy) >= 2 and cur_width_dbu != 0:
+                    cur_cell.paths.append(
+                        _CellPath(
+                            layer=cur_layer,
+                            pts=list(cur_xy),
+                            width_m=abs(cur_width_dbu) * dbu_m,
+                            pathtype=cur_pathtype,
+                            abs_width=cur_width_dbu < 0,
+                            bgn_ext_m=cur_bgn_ext_dbu * dbu_m,
+                            end_ext_m=cur_end_ext_dbu * dbu_m,
                         )
                     )
-                elif len(ring) >= 3:
-                    trace_polys.append(
-                        TracePoly(
-                            name=f"gds_poly_L{cur_layer}_{len(trace_polys)}",
-                            vertices_xz_m=ring,
-                            y_m=float(layer_y_map[cur_layer]),
-                        )
+                elif elem_kind == "SREF" and cur_sname and cur_xy:
+                    tx, tz = cur_xy[0]
+                    tf = _make_affine(
+                        tx,
+                        tz,
+                        reflect_x=bool(cur_strans & 0x8000),
+                        mag=cur_mag,
+                        angle_deg=cur_angle,
                     )
-                xs.extend([x0, x1])
-                zs.extend([z0, z1])
-        elif rec_type == 0x11:
-            in_boundary = False
+                    cur_cell.refs.append(_CellRef(sname=cur_sname, tf=tf))
+                elif elem_kind == "AREF" and cur_sname and len(cur_xy) >= 3:
+                    cols, rows = cur_colrow
+                    p0, p1, p2 = cur_xy[0], cur_xy[1], cur_xy[2]
+                    v_col = ((p1[0] - p0[0]) / float(cols), (p1[1] - p0[1]) / float(cols))
+                    v_row = ((p2[0] - p0[0]) / float(rows), (p2[1] - p0[1]) / float(rows))
+                    for ic in range(cols):
+                        for ir in range(rows):
+                            tx = p0[0] + ic * v_col[0] + ir * v_row[0]
+                            tz = p0[1] + ic * v_col[1] + ir * v_row[1]
+                            tf = _make_affine(
+                                tx,
+                                tz,
+                                reflect_x=bool(cur_strans & 0x8000),
+                                mag=cur_mag,
+                                angle_deg=cur_angle,
+                            )
+                            cur_cell.refs.append(_CellRef(sname=cur_sname, tf=tf))
+            elem_kind = None
 
-    mx = max(float(margin_x_m), 0.0)
-    x_span = (max(xs) - min(xs) + 2.0 * mx) if xs else 0.01
-    z_span = max(zs) - min(zs) if zs else 0.01
-    x_off = (min(xs) - mx) if xs else 0.0
-    z_off = min(zs) if zs else 0.0
-    for tr in traces:
-        tr.x_min_m -= x_off
-        tr.x_max_m -= x_off
-        tr.z_min_m -= z_off
-        tr.z_max_m -= z_off
-    for tp in trace_polys:
-        tp.vertices_xz_m = [(vx - x_off, vz - z_off) for vx, vz in tp.vertices_xz_m]
+    if cur_cell is not None and cur_cell.name not in cells:
+        cells[cur_cell.name] = cur_cell
 
-    return LayoutDesignIR(
+    return _expand_hierarchy_to_layout_ir(
+        cells,
+        layer_y_map,
+        layers,
         name=name,
-        x_span_m=max(x_span, 1e-6),
-        z_span_m=max(z_span, 1e-6),
-        layers=list(layers),
-        traces=traces,
-        trace_polys=trace_polys,
+        prefix="gds",
+        margin_x_m=margin_x_m,
+        top_cell=top_cell,
+        max_hierarchy_depth=max_hierarchy_depth,
+        max_expanded_instances=max_expanded_instances,
     )
 
 
-_SEG_RE = re.compile(
-    r"\(segment\s+\(start\s+([-\d.eE+]+)\s+([-\d.eE+]+)\)\s+"
-    r"\(end\s+([-\d.eE+]+)\s+([-\d.eE+]+)\)\s+"
-    r"\(width\s+([-\d.eE+]+)\)\s+\(layer\s+\"([^\"]+)\"\)",
-    re.DOTALL,
-)
-_VIA_RE = re.compile(
-    r"\(via\s+\(at\s+([-\d.eE+]+)\s+([-\d.eE+]+)\)\s+"
-    r"\(size\s+([-\d.eE+]+)\)\s+\(drill\s+([-\d.eE+]+)\)",
-    re.DOTALL,
-)
+# ---------------------------------------------------------------------------
+# SEMI P39 OASIS binary subset writer & reader (pure stdlib LEB128)
+# ---------------------------------------------------------------------------
+
+_OASIS_MAGIC = b"%SEMI-OASIS\r\n"
+
+
+def _write_oasis_uint(val: int) -> bytes:
+    v = int(val)
+    if v < 0:
+        raise ValueError(f"OASIS unsigned integer must be >= 0, got {v}")
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            break
+    return bytes(out)
+
+
+def _write_oasis_sint(val: int) -> bytes:
+    v = int(val)
+    if v < 0:
+        return _write_oasis_uint(((-v) << 1) | 1)
+    return _write_oasis_uint(v << 1)
+
+
+def _write_oasis_str(text: str) -> bytes:
+    raw = text.encode("ascii")
+    return _write_oasis_uint(len(raw)) + raw
+
+
+def _write_oasis_real(val: float) -> bytes:
+    # Type 7: IEEE 8-byte little-endian double
+    return bytes([7]) + struct.pack("<d", float(val))
+
+
+def _write_oasis_point_list(deltas: Sequence[tuple[int, int]]) -> bytes:
+    # Type 4: general signed (dx, dy) pairs
+    out = bytearray([4])
+    out.extend(_write_oasis_uint(len(deltas)))
+    for dx, dy in deltas:
+        out.extend(_write_oasis_sint(dx))
+        out.extend(_write_oasis_sint(dy))
+    return bytes(out)
+
+
+class _OasisReader:
+    def __init__(self, buf: bytes) -> None:
+        self.buf = buf
+        self.pos = 0
+
+    def eof(self) -> bool:
+        return self.pos >= len(self.buf)
+
+    def read_u8(self) -> int:
+        if self.pos >= len(self.buf):
+            raise ValueError("Unexpected EOF reading OASIS byte")
+        v = self.buf[self.pos]
+        self.pos += 1
+        return v
+
+    def read_uint(self) -> int:
+        val = 0
+        shift = 0
+        for _ in range(10):
+            b = self.read_u8()
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val
+            shift += 7
+        raise ValueError("OASIS LEB128 unsigned integer overflow (>10 bytes)")
+
+    def read_sint(self) -> int:
+        u = self.read_uint()
+        mag = u >> 1
+        return -mag if (u & 1) else mag
+
+    def read_str(self) -> str:
+        n = self.read_uint()
+        if self.pos + n > len(self.buf):
+            raise ValueError("Unexpected EOF reading OASIS string")
+        s = self.buf[self.pos : self.pos + n].decode("ascii", errors="replace")
+        self.pos += n
+        return s
+
+    def read_real(self) -> float:
+        rtype = self.read_u8()
+        if rtype == 0:
+            return float(self.read_uint())
+        if rtype == 1:
+            return -float(self.read_uint())
+        if rtype == 2:
+            d = self.read_uint()
+            return 1.0 / float(d) if d else 0.0
+        if rtype == 3:
+            d = self.read_uint()
+            return -1.0 / float(d) if d else 0.0
+        if rtype == 4:
+            n, d = self.read_uint(), self.read_uint()
+            return float(n) / float(d) if d else 0.0
+        if rtype == 5:
+            n, d = self.read_uint(), self.read_uint()
+            return -float(n) / float(d) if d else 0.0
+        if rtype == 6:
+            if self.pos + 4 > len(self.buf):
+                raise ValueError("Unexpected EOF reading OASIS float32")
+            val_f = struct.unpack("<f", self.buf[self.pos : self.pos + 4])[0]
+            self.pos += 4
+            return float(val_f)
+        if rtype == 7:
+            if self.pos + 8 > len(self.buf):
+                raise ValueError("Unexpected EOF reading OASIS float64")
+            val_d = struct.unpack("<d", self.buf[self.pos : self.pos + 8])[0]
+            self.pos += 8
+            return float(val_d)
+        raise ValueError(f"Unsupported OASIS real type {rtype}")
+
+    def read_point_list(self) -> list[tuple[int, int]]:
+        ptype = self.read_u8()
+        count = self.read_uint()
+        pts: list[tuple[int, int]] = [(0, 0)]
+        cx, cy = 0, 0
+        if ptype == 0:  # Manhattan horizontal-first
+            for i in range(count):
+                d = self.read_sint()
+                if i % 2 == 0:
+                    cx += d
+                else:
+                    cy += d
+                pts.append((cx, cy))
+        elif ptype == 1:  # Manhattan vertical-first
+            for i in range(count):
+                d = self.read_sint()
+                if i % 2 == 0:
+                    cy += d
+                else:
+                    cx += d
+                pts.append((cx, cy))
+        elif ptype == 4:  # General (dx, dy) signed deltas
+            for _ in range(count):
+                dx = self.read_sint()
+                dy = self.read_sint()
+                cx += dx
+                cy += dy
+                pts.append((cx, cy))
+        else:
+            raise ValueError(f"Unsupported OASIS point-list type {ptype}")
+        return pts
+
+    def read_repetition(self) -> list[tuple[int, int]]:
+        rtype = self.read_u8()
+        if rtype == 0:
+            return [(0, 0)]
+        if rtype == 1:  # Regular 2D grid
+            nx = self.read_uint() + 2
+            ny = self.read_uint() + 2
+            dx = self.read_uint()
+            dy = self.read_uint()
+            return [(ix * dx, iy * dy) for ix in range(nx) for iy in range(ny)]
+        if rtype == 2:  # X-row
+            nx = self.read_uint() + 2
+            dx = self.read_uint()
+            return [(ix * dx, 0) for ix in range(nx)]
+        if rtype == 3:  # Y-col
+            ny = self.read_uint() + 2
+            dy = self.read_uint()
+            return [(0, iy * dy) for iy in range(ny)]
+        raise ValueError(f"Unsupported OASIS repetition type {rtype}")
+
+
+def write_oasis_subset(
+    out_path: str | Path,
+    cells: Mapping[str, Mapping[str, Any]],
+    *,
+    dbu_per_um: float = 1000.0,
+) -> Path:
+    """Write a valid SEMI P39 OASIS binary subset stream for round-trip testing.
+
+    Each entry `cells[cell_name]` supports optional keys:
+    - `"rectangles"`: list of `(layer, x_m, z_m, width_m, height_m)`
+    - `"polygons"`: list of `(layer, [(x0, z0), ...])` in meters
+    - `"paths"`: list of dicts (`layer`, `pts`, `width_m`)
+    - `"placements"`: list of dicts (`cell`, `xy`, optional `reflect_x`, `mag`, `angle_deg`)
+    """
+    dbu_m = 1e-6 / float(dbu_per_um)
+    buf = bytearray(_OASIS_MAGIC)
+    # Record 1: START (version="1.0", unit=dbu_per_um, offset_flag=0 + 12 zero offsets)
+    buf.append(1)
+    buf.extend(_write_oasis_str("1.0"))
+    buf.extend(_write_oasis_real(float(dbu_per_um)))
+    buf.extend(_write_oasis_uint(0))
+    for _ in range(12):
+        buf.extend(_write_oasis_uint(0))
+
+    # Register CELLNAMEs (record 4: explicit ref_num)
+    cell_ids: dict[str, int] = {}
+    for idx, cname in enumerate(cells.keys()):
+        cell_ids[cname] = idx
+        buf.append(4)
+        buf.extend(_write_oasis_str(cname))
+        buf.extend(_write_oasis_uint(idx))
+
+    for cname, spec in cells.items():
+        # Record 13: CELL by ref-num
+        buf.append(13)
+        buf.extend(_write_oasis_uint(cell_ids[cname]))
+
+        for layer, xm, zm, wm, hm in spec.get("rectangles", []):
+            # Record 20: RECTANGLE (info: W, H, X, Y, D, L present -> 0b0111_1011 = 0x7B)
+            buf.append(20)
+            buf.append(0x7B)
+            buf.extend(_write_oasis_uint(int(layer)))
+            buf.extend(_write_oasis_uint(0))
+            buf.extend(_write_oasis_uint(max(int(round(float(wm) / dbu_m)), 1)))
+            buf.extend(_write_oasis_uint(max(int(round(float(hm) / dbu_m)), 1)))
+            buf.extend(_write_oasis_sint(int(round(float(xm) / dbu_m))))
+            buf.extend(_write_oasis_sint(int(round(float(zm) / dbu_m))))
+
+        for layer, poly in spec.get("polygons", []):
+            pts = list(poly)
+            if len(pts) < 3:
+                continue
+            if pts[0] == pts[-1]:
+                pts.pop()
+            ix0 = int(round(float(pts[0][0]) / dbu_m))
+            iz0 = int(round(float(pts[0][1]) / dbu_m))
+            deltas: list[tuple[int, int]] = []
+            px, pz = ix0, iz0
+            for xv, zv in pts[1:]:
+                nx_i, nz_i = int(round(float(xv) / dbu_m)), int(round(float(zv) / dbu_m))
+                deltas.append((nx_i - px, nz_i - pz))
+                px, pz = nx_i, nz_i
+            # Record 21: POLYGON (info: P, X, Y, D, L -> 0b0011_1011 = 0x3B)
+            buf.append(21)
+            buf.append(0x3B)
+            buf.extend(_write_oasis_uint(int(layer)))
+            buf.extend(_write_oasis_uint(0))
+            buf.extend(_write_oasis_point_list(deltas))
+            buf.extend(_write_oasis_sint(ix0))
+            buf.extend(_write_oasis_sint(iz0))
+
+        for pth in spec.get("paths", []):
+            pts_p = list(pth["pts"])
+            if len(pts_p) < 2:
+                continue
+            ix0 = int(round(float(pts_p[0][0]) / dbu_m))
+            iz0 = int(round(float(pts_p[0][1]) / dbu_m))
+            deltas_p: list[tuple[int, int]] = []
+            px, pz = ix0, iz0
+            for xv, zv in pts_p[1:]:
+                nx_i, nz_i = int(round(float(xv) / dbu_m)), int(round(float(zv) / dbu_m))
+                deltas_p.append((nx_i - px, nz_i - pz))
+                px, pz = nx_i, nz_i
+            hw_dbu = max(int(round(0.5 * float(pth["width_m"]) / dbu_m)), 1)
+            # Record 22: PATH (info: W, P, X, Y, D, L -> 0b0111_1011 = 0x7B)
+            buf.append(22)
+            buf.append(0x7B)
+            buf.extend(_write_oasis_uint(int(pth["layer"])))
+            buf.extend(_write_oasis_uint(0))
+            buf.extend(_write_oasis_uint(hw_dbu))
+            buf.extend(_write_oasis_point_list(deltas_p))
+            buf.extend(_write_oasis_sint(ix0))
+            buf.extend(_write_oasis_sint(iz0))
+
+        for pl in spec.get("placements", []):
+            target = str(pl["cell"])
+            tx, tz = pl.get("xy", (0.0, 0.0))
+            refl = bool(pl.get("reflect_x", False))
+            mag = float(pl.get("mag", 1.0))
+            ang = float(pl.get("angle_deg", 0.0))
+            # Record 18: PLACEMENT with arbitrary mag/angle
+            # info bits: 7=C(explicit cell), 6=N(0=ref_num, 1=str), 5=X, 4=Y, 3=R(0), 2=M, 1=A, 0=F
+            use_name = target not in cell_ids
+            info = 0x80 | (0x40 if use_name else 0) | 0x20 | 0x10
+            if mag != 1.0:
+                info |= 0x04
+            if ang != 0.0:
+                info |= 0x02
+            if refl:
+                info |= 0x01
+            buf.append(18)
+            buf.append(info)
+            if use_name:
+                buf.extend(_write_oasis_str(target))
+            else:
+                buf.extend(_write_oasis_uint(cell_ids[target]))
+            if mag != 1.0:
+                buf.extend(_write_oasis_real(mag))
+            if ang != 0.0:
+                buf.extend(_write_oasis_real(ang))
+            buf.extend(_write_oasis_sint(int(round(float(tx) / dbu_m))))
+            buf.extend(_write_oasis_sint(int(round(float(tz) / dbu_m))))
+
+    # Record 2: END (256-byte zero padding string, validation_scheme=0)
+    buf.append(2)
+    buf.extend(_write_oasis_uint(0))
+    buf.append(0)
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(bytes(buf))
+    return p
+
+
+def import_oasis_to_layout_ir(
+    oasis_path: str | Path,
+    layer_y_map: dict[int, float],
+    layers: list[StackupLayer],
+    *,
+    name: str = "oasis_import",
+    margin_x_m: float = 0.0,
+    top_cell: str | None = None,
+    max_hierarchy_depth: int = 32,
+    max_expanded_instances: int = 100_000,
+) -> LayoutDesignIR:
+    """Parse SEMI P39 OASIS binary subset (START/CELL/RECTANGLE/POLYGON/PATH/PLACEMENT/END)."""
+    raw = Path(oasis_path).read_bytes()
+    if not raw.startswith(_OASIS_MAGIC):
+        raise ValueError("Invalid OASIS file: missing %SEMI-OASIS\\r\\n magic header")
+    rd = _OasisReader(raw)
+    rd.pos = len(_OASIS_MAGIC)
+
+    dbu_m = 1e-9
+    cell_names: dict[int, str] = {}
+    implicit_cell_id = 0
+    cells: dict[str, _CellDef] = {}
+    cur_cell: _CellDef | None = None
+
+    # Modal variables reset at each CELL record
+    m_layer = 0
+    m_x = 0
+    m_y = 0
+    m_w = 0
+    m_h = 0
+    m_hw = 0
+    m_pts: list[tuple[int, int]] = [(0, 0)]
+    m_place_cell = ""
+    m_place_x = 0
+    m_place_y = 0
+
+    def _reset_modal() -> None:
+        nonlocal m_layer, m_x, m_y, m_w, m_h, m_hw, m_pts, m_place_cell, m_place_x, m_place_y
+        m_layer = 0
+        m_x = 0
+        m_y = 0
+        m_w = 0
+        m_h = 0
+        m_hw = 0
+        m_pts = [(0, 0)]
+        m_place_cell = ""
+        m_place_x = 0
+        m_place_y = 0
+
+    while not rd.eof():
+        rec_id = rd.read_u8()
+        if rec_id == 0:  # PAD
+            continue
+        if rec_id == 1:  # START
+            _ver = rd.read_str()
+            unit_per_um = rd.read_real()
+            if unit_per_um > 0.0:
+                dbu_m = 1e-6 / unit_per_um
+            off_flag = rd.read_uint()
+            if off_flag == 0:
+                for _ in range(12):
+                    _ = rd.read_uint()
+        elif rec_id == 2:  # END
+            break
+        elif rec_id == 3:  # CELLNAME implicit
+            cname = rd.read_str()
+            cell_names[implicit_cell_id] = cname
+            implicit_cell_id += 1
+        elif rec_id == 4:  # CELLNAME explicit
+            cname = rd.read_str()
+            ref_num = rd.read_uint()
+            cell_names[ref_num] = cname
+        elif rec_id == 13:  # CELL by ref-num
+            ref_num = rd.read_uint()
+            cname = cell_names.get(ref_num, f"CELL_{ref_num}")
+            cur_cell = cells.setdefault(cname, _CellDef(name=cname))
+            _reset_modal()
+        elif rec_id == 14:  # CELL by name
+            cname = rd.read_str()
+            cur_cell = cells.setdefault(cname, _CellDef(name=cname))
+            _reset_modal()
+        elif rec_id == 20 and cur_cell is not None:  # RECTANGLE
+            info = rd.read_u8()
+            if info & 0x01:
+                m_layer = rd.read_uint()
+            if info & 0x02:
+                _dt = rd.read_uint()
+            if info & 0x40:
+                m_w = rd.read_uint()
+            if info & 0x20:
+                m_h = rd.read_uint()
+            elif info & 0x80:
+                m_h = m_w
+            if info & 0x10:
+                m_x = rd.read_sint()
+            if info & 0x08:
+                m_y = rd.read_sint()
+            reps = rd.read_repetition() if (info & 0x04) else [(0, 0)]
+            for rdx, rdy in reps:
+                x0 = (m_x + rdx) * dbu_m
+                z0 = (m_y + rdy) * dbu_m
+                x1 = x0 + m_w * dbu_m
+                z1 = z0 + m_h * dbu_m
+                cur_cell.boundaries.append(
+                    _CellBoundary(layer=m_layer, pts=[(x0, z0), (x1, z0), (x1, z1), (x0, z1)])
+                )
+        elif rec_id == 21 and cur_cell is not None:  # POLYGON
+            info = rd.read_u8()
+            if info & 0x01:
+                m_layer = rd.read_uint()
+            if info & 0x02:
+                _dt = rd.read_uint()
+            if info & 0x20:
+                m_pts = rd.read_point_list()
+            if info & 0x10:
+                m_x = rd.read_sint()
+            if info & 0x08:
+                m_y = rd.read_sint()
+            reps = rd.read_repetition() if (info & 0x04) else [(0, 0)]
+            for rdx, rdy in reps:
+                pts_m = [((m_x + rdx + dx) * dbu_m, (m_y + rdy + dy) * dbu_m) for dx, dy in m_pts]
+                cur_cell.boundaries.append(_CellBoundary(layer=m_layer, pts=pts_m))
+        elif rec_id == 22 and cur_cell is not None:  # PATH
+            info = rd.read_u8()
+            if info & 0x01:
+                m_layer = rd.read_uint()
+            if info & 0x02:
+                _dt = rd.read_uint()
+            if info & 0x40:
+                m_hw = rd.read_uint()
+            ext_bgn = 0
+            ext_end = 0
+            pathtype = 0
+            if info & 0x80:
+                es = rd.read_u8()
+                s_code = (es >> 2) & 0x03
+                e_code = es & 0x03
+                if s_code == 3:
+                    ext_bgn = rd.read_sint()
+                    pathtype = 4
+                elif s_code == 2:
+                    ext_bgn = m_hw
+                    pathtype = 4
+                if e_code == 3:
+                    ext_end = rd.read_sint()
+                    pathtype = 4
+                elif e_code == 2:
+                    ext_end = m_hw
+                    pathtype = 4
+            if info & 0x20:
+                m_pts = rd.read_point_list()
+            if info & 0x10:
+                m_x = rd.read_sint()
+            if info & 0x08:
+                m_y = rd.read_sint()
+            reps = rd.read_repetition() if (info & 0x04) else [(0, 0)]
+            for rdx, rdy in reps:
+                pts_m = [((m_x + rdx + dx) * dbu_m, (m_y + rdy + dy) * dbu_m) for dx, dy in m_pts]
+                cur_cell.paths.append(
+                    _CellPath(
+                        layer=m_layer,
+                        pts=pts_m,
+                        width_m=2.0 * m_hw * dbu_m,
+                        pathtype=pathtype,
+                        bgn_ext_m=ext_bgn * dbu_m,
+                        end_ext_m=ext_end * dbu_m,
+                    )
+                )
+        elif rec_id in (17, 18) and cur_cell is not None:  # PLACEMENT
+            info = rd.read_u8()
+            if info & 0x80:
+                if info & 0x40:
+                    m_place_cell = rd.read_str()
+                else:
+                    ref_n = rd.read_uint()
+                    m_place_cell = cell_names.get(ref_n, f"CELL_{ref_n}")
+            mag = 1.0
+            angle_deg = 0.0
+            if rec_id == 17:
+                rot_idx = (info >> 1) & 0x03
+                angle_deg = 90.0 * rot_idx
+                refl = bool(info & 0x01)
+                if info & 0x20:
+                    m_place_x = rd.read_sint()
+                if info & 0x10:
+                    m_place_y = rd.read_sint()
+                reps = rd.read_repetition() if (info & 0x08) else [(0, 0)]
+            else:
+                if info & 0x04:
+                    mag = rd.read_real()
+                if info & 0x02:
+                    angle_deg = rd.read_real()
+                refl = bool(info & 0x01)
+                if info & 0x20:
+                    m_place_x = rd.read_sint()
+                if info & 0x10:
+                    m_place_y = rd.read_sint()
+                reps = rd.read_repetition() if (info & 0x08) else [(0, 0)]
+            for rdx, rdy in reps:
+                tf = _make_affine(
+                    (m_place_x + rdx) * dbu_m,
+                    (m_place_y + rdy) * dbu_m,
+                    reflect_x=refl,
+                    mag=mag,
+                    angle_deg=angle_deg,
+                )
+                cur_cell.refs.append(_CellRef(sname=m_place_cell, tf=tf))
+        else:
+            raise ValueError(f"Unsupported OASIS record ID {rec_id} at offset {rd.pos - 1}")
+
+    return _expand_hierarchy_to_layout_ir(
+        cells,
+        layer_y_map,
+        layers,
+        name=name,
+        prefix="oasis",
+        margin_x_m=margin_x_m,
+        top_cell=top_cell,
+        max_hierarchy_depth=max_hierarchy_depth,
+        max_expanded_instances=max_expanded_instances,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Full KiCad `.kicad_pcb` depth-guarded S-expression AST parser
+# ---------------------------------------------------------------------------
+
+
+def parse_kicad_sexpr(text: str, *, max_depth: int = 128) -> list[Any]:
+    """Iterative, depth-guarded pure-stdlib S-expression AST parser for KiCad files."""
+    n = len(text)
+    i = 0
+    stack: list[list[Any]] = [[]]
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == ";":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "(":
+            if len(stack) > max_depth:
+                raise ValueError(f"KiCad S-expression nesting depth exceeds limit ({max_depth})")
+            new_list: list[Any] = []
+            stack[-1].append(new_list)
+            stack.append(new_list)
+            i += 1
+            continue
+        if ch == ")":
+            if len(stack) <= 1:
+                raise ValueError("Unbalanced ')' in KiCad S-expression")
+            stack.pop()
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            chars: list[str] = []
+            closed = False
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    chars.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    closed = True
+                    break
+                chars.append(c)
+                i += 1
+            if not closed:
+                raise ValueError("Unterminated quoted string in KiCad S-expression")
+            stack[-1].append("".join(chars))
+            continue
+        start = i
+        while i < n and text[i] not in ' \t\r\n();"':
+            i += 1
+        stack[-1].append(text[start:i])
+
+    if len(stack) != 1:
+        raise ValueError("Unclosed '(' in KiCad S-expression")
+    return stack[0]
+
+
+def _sexpr_find(node: list[Any], tag: str) -> list[Any] | None:
+    for item in node[1:]:
+        if isinstance(item, list) and item and item[0] == tag:
+            return item
+    return None
+
+
+def _sexpr_find_all(node: list[Any], tag: str) -> list[list[Any]]:
+    return [item for item in node[1:] if isinstance(item, list) and item and item[0] == tag]
+
+
+def _match_kicad_layers(layer_tokens: Sequence[str], layer_y_map: Mapping[str, float]) -> list[str]:
+    matched: list[str] = []
+    for tok in layer_tokens:
+        if tok == "*.Cu":
+            for k in layer_y_map:
+                if k not in matched:
+                    matched.append(k)
+        elif tok in layer_y_map and tok not in matched:
+            matched.append(tok)
+    return matched
+
+
+def _pad_shape_polygon_local(
+    shape: str, sx: float, sy: float, n_circle: int = 16
+) -> list[tuple[float, float]]:
+    hx = 0.5 * sx
+    hy = 0.5 * sy
+    if shape in ("circle", "oval"):
+        return [
+            (
+                hx * math.cos(2.0 * math.pi * k / float(n_circle)),
+                hy * math.sin(2.0 * math.pi * k / float(n_circle)),
+            )
+            for k in range(n_circle)
+        ]
+    return [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)]
 
 
 def import_kicad_pcb_to_layout_ir(
@@ -264,9 +1489,30 @@ def import_kicad_pcb_to_layout_ir(
     name: str = "kicad_import",
     margin_x_m: float = 0.0,
     via_y_span: tuple[float, float] | None = None,
+    max_sexpr_depth: int = 128,
 ) -> LayoutDesignIR:
-    """Parse KiCad `.kicad_pcb` `(segment ...)` and `(via ...)` into `LayoutDesignIR`."""
+    """Parse KiCad `.kicad_pcb` S-expression AST into `LayoutDesignIR`.
+
+    Extracts:
+    - `(segment ...)` axis-aligned (`TraceRect`) and angled (`TracePoly`) tracks
+    - `(arc ...)` and `(gr_arc ...)` 3-point circular arcs (`TracePoly`)
+    - `(zone ... (filled_polygon (pts ...)))` poured copper regions (`TracePoly`)
+    - `(footprint ... (pad ...))` / `(module ... (pad ...))` SMD & THT pads -> traces/vias
+    - `(via ... (layers l1 l2))` through, blind, and buried vias (`ViaCyl`)
+    """
     text = Path(pcb_path).read_text(encoding="utf-8")
+    ast_roots = parse_kicad_sexpr(text, max_depth=max_sexpr_depth)
+    if not ast_roots:
+        return LayoutDesignIR(name=name, x_span_m=0.01, z_span_m=0.01, layers=list(layers))
+
+    # Locate top-level (kicad_pcb ...) node or treat roots directly as body nodes
+    body: list[Any] = []
+    for node in ast_roots:
+        if isinstance(node, list) and node and node[0] == "kicad_pcb":
+            body.extend(node[1:])
+        else:
+            body.append(node)
+
     traces: list[TraceRect] = []
     trace_polys: list[TracePoly] = []
     vias: list[ViaCyl] = []
@@ -275,69 +1521,255 @@ def import_kicad_pcb_to_layout_ir(
 
     y_lo = min(ly.y_bot_m for ly in layers)
     y_hi = max(ly.y_top_m for ly in layers)
-    via_y0 = float(via_y_span[0]) if via_y_span is not None else y_lo
-    via_y1 = float(via_y_span[1]) if via_y_span is not None else y_hi
+    default_via_y0 = float(via_y_span[0]) if via_y_span is not None else y_lo
+    default_via_y1 = float(via_y_span[1]) if via_y_span is not None else y_hi
 
-    for m in _SEG_RE.finditer(text):
-        x0, z0, x1, z1, width = (float(m.group(i)) * 1e-3 for i in range(1, 6))
-        layer_nm = m.group(6)
-        if layer_nm not in layer_y_map:
+    for item in body:
+        if not isinstance(item, list) or not item:
             continue
-        hw = 0.5 * width
-        dx = x1 - x0
-        dz = z1 - z0
-        seg_len = math.hypot(dx, dz)
-        if abs(dx) <= 1e-12 or abs(dz) <= 1e-12 or seg_len <= 1e-12:
-            xmin, xmax = min(x0, x1) - hw, max(x0, x1) + hw
-            zmin, zmax = min(z0, z1) - hw, max(z0, z1) + hw
-            traces.append(
-                TraceRect(
-                    name=f"seg_{layer_nm}_{len(traces)}",
-                    x_min_m=xmin,
-                    x_max_m=xmax,
-                    z_min_m=zmin,
-                    z_max_m=zmax,
-                    y_m=float(layer_y_map[layer_nm]),
-                )
-            )
-            xs.extend([xmin, xmax])
-            zs.extend([zmin, zmax])
-        else:
-            # Angled trace segment (e.g. 45-deg mitered bend) -> oriented 4-corner TracePoly
-            tx, tz = dx / seg_len, dz / seg_len
-            nx_v, nz_v = -tz, tx
-            corners = [
-                (x0 - hw * tx - hw * nx_v, z0 - hw * tz - hw * nz_v),
-                (x1 + hw * tx - hw * nx_v, z1 + hw * tz - hw * nz_v),
-                (x1 + hw * tx + hw * nx_v, z1 + hw * tz + hw * nz_v),
-                (x0 - hw * tx + hw * nx_v, z0 - hw * tz + hw * nz_v),
-            ]
-            trace_polys.append(
-                TracePoly(
-                    name=f"seg_poly_{layer_nm}_{len(trace_polys)}",
-                    vertices_xz_m=corners,
-                    y_m=float(layer_y_map[layer_nm]),
-                )
-            )
-            xs.extend(c[0] for c in corners)
-            zs.extend(c[1] for c in corners)
+        head = item[0]
 
-    for m in _VIA_RE.finditer(text):
-        xv, zv, size_m, drill_m = (float(m.group(i)) * 1e-3 for i in range(1, 5))
-        rad = 0.5 * max(drill_m, 0.5 * size_m)
-        vias.append(
-            ViaCyl(
-                name=f"via_{len(vias)}",
-                x_m=xv,
-                z_m=zv,
-                y_bot_m=via_y0,
-                y_top_m=via_y1,
-                radius_m=rad,
-                n_sides=16,
+        if head == "segment":
+            st = _sexpr_find(item, "start")
+            en = _sexpr_find(item, "end")
+            wd = _sexpr_find(item, "width")
+            ly = _sexpr_find(item, "layer")
+            if (
+                not (st and en and wd and ly)
+                or len(st) < 3
+                or len(en) < 3
+                or len(wd) < 2
+                or len(ly) < 2
+            ):
+                continue
+            layer_nm = str(ly[1])
+            if layer_nm not in layer_y_map:
+                continue
+            x0, z0 = float(st[1]) * 1e-3, float(st[2]) * 1e-3
+            x1, z1 = float(en[1]) * 1e-3, float(en[2]) * 1e-3
+            width = float(wd[1]) * 1e-3
+            hw = 0.5 * width
+            dx, dz = x1 - x0, z1 - z0
+            seg_len = math.hypot(dx, dz)
+            if abs(dx) <= 1e-12 or abs(dz) <= 1e-12 or seg_len <= 1e-12:
+                xmin, xmax = min(x0, x1) - hw, max(x0, x1) + hw
+                zmin, zmax = min(z0, z1) - hw, max(z0, z1) + hw
+                traces.append(
+                    TraceRect(
+                        name=f"seg_{layer_nm}_{len(traces)}",
+                        x_min_m=xmin,
+                        x_max_m=xmax,
+                        z_min_m=zmin,
+                        z_max_m=zmax,
+                        y_m=float(layer_y_map[layer_nm]),
+                    )
+                )
+                xs.extend([xmin, xmax])
+                zs.extend([zmin, zmax])
+            else:
+                tx, tz = dx / seg_len, dz / seg_len
+                nx_v, nz_v = -tz, tx
+                corners = [
+                    (x0 - hw * tx - hw * nx_v, z0 - hw * tz - hw * nz_v),
+                    (x1 + hw * tx - hw * nx_v, z1 + hw * tz - hw * nz_v),
+                    (x1 + hw * tx + hw * nx_v, z1 + hw * tz + hw * nz_v),
+                    (x0 - hw * tx + hw * nx_v, z0 - hw * tz + hw * nz_v),
+                ]
+                trace_polys.append(
+                    TracePoly(
+                        name=f"seg_poly_{layer_nm}_{len(trace_polys)}",
+                        vertices_xz_m=corners,
+                        y_m=float(layer_y_map[layer_nm]),
+                    )
+                )
+                xs.extend(c[0] for c in corners)
+                zs.extend(c[1] for c in corners)
+
+        elif head in ("arc", "gr_arc"):
+            st = _sexpr_find(item, "start")
+            md = _sexpr_find(item, "mid")
+            en = _sexpr_find(item, "end")
+            ly = _sexpr_find(item, "layer")
+            wd = _sexpr_find(item, "width")
+            if wd is None:
+                stroke = _sexpr_find(item, "stroke")
+                if stroke is not None:
+                    wd = _sexpr_find(stroke, "width")
+            if not (st and md and en and ly and wd):
+                continue
+            layer_nm = str(ly[1])
+            if layer_nm not in layer_y_map:
+                continue
+            p0 = (float(st[1]) * 1e-3, float(st[2]) * 1e-3)
+            pm = (float(md[1]) * 1e-3, float(md[2]) * 1e-3)
+            p1 = (float(en[1]) * 1e-3, float(en[2]) * 1e-3)
+            width = float(wd[1]) * 1e-3
+            arc_pts = _discretize_3pt_arc(p0, pm, p1)
+            ring = _expand_polyline_to_polygon(arc_pts, width, pathtype=0)
+            if len(ring) >= 3:
+                trace_polys.append(
+                    TracePoly(
+                        name=f"arc_{layer_nm}_{len(trace_polys)}",
+                        vertices_xz_m=ring,
+                        y_m=float(layer_y_map[layer_nm]),
+                    )
+                )
+                xs.extend(c[0] for c in ring)
+                zs.extend(c[1] for c in ring)
+
+        elif head == "zone":
+            z_layer_node = _sexpr_find(item, "layer")
+            z_default_layer = (
+                str(z_layer_node[1]) if (z_layer_node and len(z_layer_node) >= 2) else ""
             )
-        )
-        xs.extend([xv - rad, xv + rad])
-        zs.extend([zv - rad, zv + rad])
+            for fp in _sexpr_find_all(item, "filled_polygon"):
+                fp_ly = _sexpr_find(fp, "layer")
+                layer_nm = str(fp_ly[1]) if (fp_ly and len(fp_ly) >= 2) else z_default_layer
+                if layer_nm not in layer_y_map:
+                    continue
+                pts_node = _sexpr_find(fp, "pts")
+                if pts_node is None:
+                    continue
+                ring_z: list[tuple[float, float]] = []
+                for xy in _sexpr_find_all(pts_node, "xy"):
+                    if len(xy) >= 3:
+                        ring_z.append((float(xy[1]) * 1e-3, float(xy[2]) * 1e-3))
+                if len(ring_z) >= 3:
+                    trace_polys.append(
+                        TracePoly(
+                            name=f"zone_{layer_nm}_{len(trace_polys)}",
+                            vertices_xz_m=ring_z,
+                            y_m=float(layer_y_map[layer_nm]),
+                        )
+                    )
+                    xs.extend(c[0] for c in ring_z)
+                    zs.extend(c[1] for c in ring_z)
+
+        elif head in ("footprint", "module"):
+            fp_at = _sexpr_find(item, "at")
+            fx = float(fp_at[1]) * 1e-3 if (fp_at and len(fp_at) >= 3) else 0.0
+            fz = float(fp_at[2]) * 1e-3 if (fp_at and len(fp_at) >= 3) else 0.0
+            frot = float(fp_at[3]) if (fp_at and len(fp_at) >= 4) else 0.0
+            fp_tf = _make_affine(fx, fz, angle_deg=frot)
+
+            for pad in _sexpr_find_all(item, "pad"):
+                if len(pad) < 4:
+                    continue
+                pad_num = str(pad[1])
+                pad_type = str(pad[2])
+                pad_shape = str(pad[3])
+                p_at = _sexpr_find(pad, "at")
+                p_sz = _sexpr_find(pad, "size")
+                p_ly = _sexpr_find(pad, "layers")
+                if not (p_at and p_sz) or len(p_at) < 3 or len(p_sz) < 3:
+                    continue
+                px_l = float(p_at[1]) * 1e-3
+                pz_l = float(p_at[2]) * 1e-3
+                prot = float(p_at[3]) if len(p_at) >= 4 else frot
+                sx = float(p_sz[1]) * 1e-3
+                sy = float(p_sz[2]) * 1e-3
+                gx, gz = _apply_affine_pts(fp_tf, [(px_l, pz_l)])[0]
+
+                ly_tokens = [str(tok) for tok in p_ly[1:]] if p_ly is not None else []
+                matched_layers = _match_kicad_layers(ly_tokens, layer_y_map)
+                local_ring = _pad_shape_polygon_local(pad_shape, sx, sy)
+                pad_tf = _make_affine(gx, gz, angle_deg=prot)
+                glob_ring = _apply_affine_pts(pad_tf, local_ring)
+
+                for lm in matched_layers:
+                    if _is_axis_aligned_rect(glob_ring):
+                        rx = [c[0] for c in glob_ring]
+                        rz = [c[1] for c in glob_ring]
+                        traces.append(
+                            TraceRect(
+                                name=f"pad_{pad_num}_{lm}_{len(traces)}",
+                                x_min_m=min(rx),
+                                x_max_m=max(rx),
+                                z_min_m=min(rz),
+                                z_max_m=max(rz),
+                                y_m=float(layer_y_map[lm]),
+                            )
+                        )
+                    else:
+                        trace_polys.append(
+                            TracePoly(
+                                name=f"pad_{pad_num}_{lm}_{len(trace_polys)}",
+                                vertices_xz_m=list(glob_ring),
+                                y_m=float(layer_y_map[lm]),
+                            )
+                        )
+                    xs.extend(c[0] for c in glob_ring)
+                    zs.extend(c[1] for c in glob_ring)
+
+                # Plated through-hole pad barrel -> ViaCyl
+                if pad_type == "thru_hole":
+                    drill_node = _sexpr_find(pad, "drill")
+                    drill_m = 0.0
+                    if drill_node and len(drill_node) >= 2:
+                        if str(drill_node[1]) == "oval" and len(drill_node) >= 4:
+                            drill_m = min(float(drill_node[2]), float(drill_node[3])) * 1e-3
+                        else:
+                            try:
+                                drill_m = float(drill_node[1]) * 1e-3
+                            except ValueError:
+                                drill_m = 0.0
+                    if drill_m > 1e-9:
+                        rad_d = 0.5 * drill_m
+                        ly_ys = [float(layer_y_map[lm]) for lm in matched_layers]
+                        vy0 = min(ly_ys) if len(set(ly_ys)) >= 2 else default_via_y0
+                        vy1 = max(ly_ys) if len(set(ly_ys)) >= 2 else default_via_y1
+                        vias.append(
+                            ViaCyl(
+                                name=f"pad_via_{pad_num}_{len(vias)}",
+                                x_m=gx,
+                                z_m=gz,
+                                y_bot_m=vy0,
+                                y_top_m=vy1,
+                                radius_m=rad_d,
+                                n_sides=16,
+                            )
+                        )
+                        xs.extend([gx - rad_d, gx + rad_d])
+                        zs.extend([gz - rad_d, gz + rad_d])
+
+        elif head == "via":
+            v_at = _sexpr_find(item, "at")
+            v_sz = _sexpr_find(item, "size")
+            v_dr = _sexpr_find(item, "drill")
+            v_ly = _sexpr_find(item, "layers")
+            if not (v_at and v_sz and v_dr) or len(v_at) < 3:
+                continue
+            xv = float(v_at[1]) * 1e-3
+            zv = float(v_at[2]) * 1e-3
+            size_m = float(v_sz[1]) * 1e-3
+            drill_m = float(v_dr[1]) * 1e-3
+            rad = 0.5 * max(drill_m, 0.5 * size_m)
+
+            # Support blind / buried / through vias via explicit (layers "L1" "L2")
+            vy0, vy1 = default_via_y0, default_via_y1
+            if v_ly is not None and len(v_ly) >= 3:
+                matched_ys = [
+                    float(layer_y_map[str(tok)])
+                    for tok in v_ly[1:]
+                    if str(tok) in layer_y_map
+                ]
+                if len(matched_ys) >= 2 and (max(matched_ys) - min(matched_ys)) > 1e-12:
+                    vy0 = min(matched_ys)
+                    vy1 = max(matched_ys)
+
+            vias.append(
+                ViaCyl(
+                    name=f"via_{len(vias)}",
+                    x_m=xv,
+                    z_m=zv,
+                    y_bot_m=vy0,
+                    y_top_m=vy1,
+                    radius_m=rad,
+                    n_sides=16,
+                )
+            )
+            xs.extend([xv - rad, xv + rad])
+            zs.extend([zv - rad, zv + rad])
 
     mx = max(float(margin_x_m), 0.0)
     x_off = (min(xs) - mx) if xs else 0.0
@@ -369,6 +1801,10 @@ def import_kicad_pcb_to_layout_ir(
 __all__ = [
     "import_gdsii_to_layout_ir",
     "import_kicad_pcb_to_layout_ir",
+    "import_oasis_to_layout_ir",
+    "parse_kicad_sexpr",
+    "write_gdsii_hierarchical",
     "write_gdsii_polygons",
     "write_gdsii_rectangles",
+    "write_oasis_subset",
 ]

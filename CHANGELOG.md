@@ -2,6 +2,22 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.4.0] - 2026-12-23 — Clean-Room `tet_wild_3d.rs` (GWN + Envelope 3D Mesher) & Hierarchical GDSII / OASIS / Full KiCad S-Expr AST Importers
+
+### Clean-Room Apache-2.0 Robust 3D Tetrahedralizer (`crates/helm_core/src/tet_wild_3d.rs`, `fem/tet_wild_3d.py`)
+- **Exact `rayon`-Parallel Generalized Winding Numbers (`compute_gwn_rs`)**: implemented 100% original Apache-2.0 Van Oosterom-Strackee (1983) analytic solid-angle GWN in pure Rust `rayon` (zero MPL/GPL code, zero OpenMP). Verified against pure-NumPy FP64 golden reference `compute_gwn_gold_ref`: max abs error **`2.220e-16`** (watertight box), **`5.329e-15`** (cylinder), and **`3.331e-16`** (non-watertight open gap + self-intersecting surface), all `<< 1e-13`.
+- **Floating-Point Envelope-Constrained Conforming Tetrahedralization (`tetrahedralize_surface_wild_rs`)**: combines a conforming Kuhn/Freudenthal background grid, pure-Rust AABB BVH with exact Voronoi closest-point-on-triangle queries, adaptive Bey (1995) Red-Green conforming refinement (`amr_nvb`), multi-material GWN boolean classification (`union_priority`, `difference`, `intersection`), and envelope vertex snapping + quality-guarded interior Laplacian smoothing enforced by hard `det(J) > 0`, minimum dihedral angle, and boundary self-contact T-junction guards (`n_inverted == 0`, `n_hanging_nodes == 0`).
+- **Three Mandatory 3D Geometry + Passive EM Benchmarks**:
+  - *Watertight WR-90 box*: `192` tets, `n_inverted=0, n_hanging=0`, `min_dih=38.22°`, 3D `p=2` solve `sigma_max(S)=1.000000`, `min|S21|=1.000000`;
+  - *Non-watertight missing-face gap + self-intersecting baffle*: `1,534` tets, `n_inverted=0, n_hanging=0`, `min_dih=10.02°`, `24` snapped vertices, 3D `p=2` solve `sigma_max(S)=1.000000`;
+  - *Multi-material outer box (`tag=1`) + embedded dielectric cylinder (`tag=2`, $\varepsilon_r=6.0, \tan\delta=0.002$)*: `1,920` tets (`1,780` + `140`), `n_inverted=0, n_hanging=0`, `min_dih=14.05°`, `36` snapped vertices, 3D `p=2` solve `sigma_max(S)=0.997701 <= 1.0`, reciprocity `2.07e-14`, `max|S11|=0.4223`.
+
+### Hierarchical GDSII, OASIS Subset & Full KiCad S-Expr AST (`io/layout_importers.py`, `io/layout_ir.py`)
+- **Hierarchical GDSII (`import_gdsii_to_layout_ir`, `write_gdsii_hierarchical`)**: pure-stdlib support for nested `SREF` (`STRANS` X-mirror, `MAG`, `ANGLE`, recursive flattening), `AREF` (`COLROW` 2D array pitch vectors), and `PATH` (`WIDTH` + `PATHTYPE 0/1/2/4` expanded to closed `TracePoly`), protected by explicit cycle detection and max-depth / max-expanded-instance anti-bomb guards.
+- **SEMI P39 OASIS Binary Subset (`import_oasis_to_layout_ir`, `write_oasis_subset`)**: pure-stdlib `%SEMI-OASIS\r\n` magic verification, unsigned/signed LEB128 decoding, reals (`0..7`), point-lists (`0/1/4`), and `START`/`CELLNAME`/`CELL`/`RECTANGLE`/`POLYGON`/`PATH`/`PLACEMENT`/`REPETITION`/`END` records with lossless round-trip testing.
+- **Full KiCad `.kicad_pcb` S-Expression AST (`parse_kicad_sexpr`, `import_kicad_pcb_to_layout_ir`)**: replaced regex parsing with an iterative depth-guarded S-expression AST parser extracting `(segment ...)`, 3-point circular `(arc ...)`/`(gr_arc ...)`, `(zone ... (filled_polygon ...))`, `(footprint ... (pad ...))` SMD/THT pads, and through/blind/buried `(via ... (layers ...))` stackup spans.
+- **Dual Mesher Routing (`build_layout_3d_system(..., mesher="spade" | "tet_wild_3d")`)**: all three imported formats route directly to both `spade` 2D CDT + Dompierre extrusion and `tet_wild_3d` (`mesh_layout_ir_tet_wild`) with `n_inverted=0`, `n_hanging_nodes=0`, and strictly passive 3D `p=2` EM solves.
+
 ## [2.2.0] - 2026-12-23 — Clean-Room Sparse Tensor IR (`CSR`/`BCSR`/`SELL-C-σ`), Mosaic Cost-Model Binder, Unified 6-Method Sweep Dispatch, `pardiso_64` + OOC & `.rfpack.zip v3`
 
 ### Clean-Room Format-Agnostic Sparse Tensor IR (`crates/helm_core/src/sparse_tensor_ir.rs`, `solver/sparse_tensor_ir.py`)

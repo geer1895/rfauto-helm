@@ -27,6 +27,7 @@ pub mod sparse_lu_faer;
 pub mod sparse_tensor_ir;
 pub mod surface_asm;
 pub mod symmetry;
+pub mod tet_wild_3d;
 pub mod thermal_cpu;
 pub mod topology_p2;
 
@@ -153,5 +154,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rf_mesher::extrude_tri_mesh_dompierre_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::generate_coax_ogrid_tet_mesh_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::audit_tet_mesh_quality_rs, m)?)?;
+
+    // v2.4 W8: clean-room GWN + floating-point envelope-constrained 3D tetrahedralizer
+    m.add_function(wrap_pyfunction!(tet_wild_3d::compute_gwn_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        tet_wild_3d::tetrahedralize_surface_wild_rs,
+        m
+    )?)?;
     Ok(())
 }

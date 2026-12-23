@@ -84,8 +84,8 @@ def _build_lossy_p2_fem_matrix() -> tuple[sparse.csr_matrix, dict[str, Any]]:
 
 def test_w7_sparse_tensor_ir_csr_bcsr_sell_parity_and_autoselect() -> None:
     """Verify CSR/BCSR/SELL-C-sigma lossless round-trip, <=1e-13 parity & auto-selection."""
-    assert __version__ == "2.2.0"
-    assert str(_helm_core.core_version()) == "2.2.0"
+    assert tuple(int(p) for p in __version__.split(".")[:2]) >= (2, 2)
+    assert str(_helm_core.core_version()) == __version__
 
     A_fem, _ = _build_lossy_p2_fem_matrix()
     n = int(A_fem.shape[0])

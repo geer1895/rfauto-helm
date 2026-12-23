@@ -746,21 +746,38 @@ def build_layout_3d_system(
     mode_freq_hz: float = 5.0e9,
     port_freq_range_hz: tuple[float, float] | None = None,
     sibc_sigma: float | None = None,
+    mesher: str = "spade",
 ) -> tuple[Any, dict[str, Any]]:
-    """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR` via `rf_mesher`."""
+    """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR`.
+
+    Supports `mesher="spade"` (default 2D CDT + Dompierre extrusion) and `mesher="tet_wild_3d"`
+    (clean-room 3D GWN + floating-point envelope tetrahedralization).
+    """
     from rfauto_helm.fem.mesh_solver_3d import (
         BoundarySpec,
         MaterialSpec,
         build_general_3d_fem_from_tagged_mesh,
     )
 
-    mesh = extrude_layout_ir_to_3d_tagged_mesh(
-        ir,
-        copper_thickness_um=copper_thickness_um,
-        nx=nx,
-        nz=nz,
-        ny_per_layer=ny_per_layer,
-    )
+    if mesher == "tet_wild_3d":
+        from rfauto_helm.fem.tet_wild_3d import mesh_layout_ir_tet_wild
+
+        mesh = mesh_layout_ir_tet_wild(
+            ir,
+            nx=nx,
+            nz=nz,
+            ny_per_layer=ny_per_layer,
+        )
+    elif mesher == "spade":
+        mesh = extrude_layout_ir_to_3d_tagged_mesh(
+            ir,
+            copper_thickness_um=copper_thickness_um,
+            nx=nx,
+            nz=nz,
+            ny_per_layer=ny_per_layer,
+        )
+    else:
+        raise ValueError(f"Unsupported mesher {mesher!r}; expected 'spade' or 'tet_wild_3d'")
     mats = {
         int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))
         for ly in ir.layers
