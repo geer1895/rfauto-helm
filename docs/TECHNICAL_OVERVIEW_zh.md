@@ -37,6 +37,7 @@
 
 核心算力模块采用净室 Rust（`PyO3` + `rayon` + `faer`）编写，**严禁 C/C++ OpenMP**（杜绝 Windows 上 `libiomp5md.dll` 冲突），也**不绑定 `-C target-cpu=native`**（兼容 Intel、AMD、ARM64 与 Apple Silicon）：
 
+- **Q6 候选版总收敛与 18M 图文文档大一统（`v4.0.0rc1` / Cargo `4.0.0-rc.1`）**：将 Python PEP 440（`4.0.0rc1`）与 Cargo SemVer（`4.0.0-rc.1`）统一收敛至完整的 18 个月净室算力栈（`p=2..6`、DGTD/LTS、SBR-PO/UTD、多物理场、量子 EPR、STEP AP214 B-Rep 与 13 族双账本），全量刷新 8 张零外链双语双主题 SVG（4 张生态图与家族公开仓逐字节一致），并由 `tests/test_v400rc1_w22_convergence.py` 锁定全部收敛不变量。
 - **Q5 全面卫生清零、资源句柄零泄漏与核心回归计时守卫（`v3.9.0`）**：`tests/test_v390_w21_hygiene_and_perf_guard.py` 永久固化全仓 `137` 个 Python 与 `36` 个 Rust 文件的静态 AST 与构建卫生红线（`0` 处可执行 `.vdot` 调用、`0` 处 `with` 外裸 `open()`、`0` 盘符字面量、`0` `-C target-cpu=native`、`0` OpenMP、`STRAY_PYDS=0`、SuiteSparse AST `137` 文件 `0` 违规），在严格 `ResourceWarning` 监控下实证 `PDSessionPool` 零残留 OS `SharedMemory`、`MKLPardiso64Backend` OOC 零污染工作目录、`.rfpack.zip v3` 零句柄锁（`0` 告警），并锁定核心性能回归快照（`cavity_2p5d 51f`: `118.36 ms` / 峰值 `8.54 MB` / `max_sv=0.999211`；`SparseTensorIR 512×512`: `0.32 ms` / 误差 `0.00`；Kirby-Logg `p=2` `576` 四面体: `7.30 ms` / 误差 `<= 1.53e-15`）。
 - **端到端 13 大能力族精度-速度双账本与防漂移 CI 守卫（`v3.8.0`）**：`docs/FIDELITY.md` 清零滞后的 `v3.2.0` 标题并结构化汇总 `W7–W19` 全部 13 大能力族（`F01`–`F13`）的真实源码路径、实测 FP64/解析误差、速度/内存/CPU 回退口径（对离散 GPU 与多节点 MPI 严守诚实披露绝不虚报）及明确盲区边界，由 `tests/test_v380_w20_fidelity_double_ledger.py` 在每次 CI 自动校验文档防漂移并执行代表性内核活体数值核验（`SparseTensorIR`、非互易转置伴随守卫、`superconducting_epr`、`sbr_po_utd` 渐近有效告警与全仓 SuiteSparse AST `violations = 0`）。
 - **净室 ISO-10303-21 STEP AP214 B-Rep 拓扑导入与多材料曲边 3D 一键直通管线（`v3.7.0`）**：`io/step_brep_importer.py` 新增零 GPL `CGAL`/零 LGPL `OpenCASCADE` 的 ISO-10303-21 STEP AP214/AP203 实体图解析器（支持 `MANIFOLD_SOLID_BREP`、`CLOSED_SHELL`、`ADVANCED_FACE`、`PLANE`、`CYLINDRICAL_SURFACE`、`SPHERICAL_SURFACE`），往返 W18 `.step` 误差 `v_err=0.0`、`vol_err=1.96e-16`（`watertight=True, chi=2`），解析圆柱面半径提取误差 `0.0`，对悬空引用/非闭合壳硬抛 `StepImportError`；`fem/unified_cad_pipeline.py` 将 `多材料 CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 曲边 3D p=2 求解` 串联为一键直通管线（配套升级 `crates/helm_core/src/curved_snap.rs` 多轮不动点安全回退保障跨共享中点零反转），在 WR-90 + 介质柱多材料算例（`1,920` 四面体 / `11,494` 自由度）实测 `n_materials=2`、`n_inverted=0, n_hanging_nodes=0, mixed_hcurl_sym_err=0.0`、`n_snapped=108/104`、`n_invalid_curved_tets=0`、`min_det_keast11=6.01e-11/1.09e-10 > 0`、严格无源 `max_sv=0.998967/0.998785 <= 1.0`、互易 `<= 2.89e-14` 并直出 `.rfpack.zip v3`（全仓 SuiteSparse AST 审查 `137` 文件 `0` 违规）。
@@ -65,5 +66,5 @@
 
 - 导出为**原始物理 S 参数**，绝不静默做无源强制或互易修正。
 - 每次求解均附带冻结的 `AccuracyCertificate`（`schema_version: "3.0"`），并遵守 `#314` `measured_mask` 部分激励纪律；中性 `.rfpack.zip v3` 包完整注册 24 项可选载荷键并严格保持 `manifest.schema_version = "1.0"`。
-- 发布版本严格对齐 Python（`3.9.0`）与 Cargo（`3.9.0`），并在 `rfauto-helm self-test --json` 中自动核验两端一致性。
+- 发布版本严格对齐 Python（`4.0.0rc1`，PEP 440）与 Cargo（`4.0.0-rc.1`，SemVer），并在 `rfauto-helm self-test --json` 中自动归约核验两端一致性。
 - 始终保持**纯确定性全波物理求解器**定位（不退化为黑盒正向代理、零大模型运行期依赖、零 GPL/AGPL 代码）。

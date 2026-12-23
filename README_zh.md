@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.9.0" src="https://img.shields.io/badge/Version-3.9.0-EA580C?style=flat-square" />
+  <img alt="Version: 4.0.0rc1" src="https://img.shields.io/badge/Version-4.0.0rc1-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v3.9.0 核心能力
+## v4.0.0rc1 核心能力
+- **Q6 候选版总收敛与 8 张 18M 双语双主题 SVG 刷新（`v4.0.0rc1` / Cargo `4.0.0-rc.1`）**：将 `W7–W21` 全部 18 个月净室算力栈（稀疏张量 IR、`tet_wild_3d`、黎曼各向异性重剖、曲边 P2 贴体、混合 `H(curl)`、9 标量非互易铁氧体、Floquet/TFSF/RWG CMA、因果色散与 Gradient SIBC、6 链全伴随、3D `P2` 热弹 FEA、微放电/巴申、超导量子 EPR/Q3D PDN、DGTD/LTS、SBR-PO/UTD、`hp`-DWR、`p=2..6` 和因子分解/LOR、GPU 常驻/`wgpu`/`[mpi]`、`[diff]` 隐式 AD/包络·ISF/3D 拓扑·ILT·STEP/`[data]` 工厂、STEP AP214 B-Rep 统一管线、13 族精度双账本与 Q5 零泄漏卫生门禁）统一收敛至 Python PEP 440（`4.0.0rc1`）↔ Cargo SemVer（`4.0.0-rc.1`），全量刷新 8 张零外链双语双主题 SVG（4 张生态图与家族公开仓逐字节一致），并新增 `tests/test_v400rc1_w22_convergence.py` 守护全部收敛不变量。
 - **Q5 里程碑：全仓卫生与告警清零、资源句柄零泄漏与核心性能回归快照（`v3.9.0`）**：新增 **`tests/test_v390_w21_hygiene_and_perf_guard.py`** 审计全部 `137` 个 Python + `36` 个 Rust 源码文件（**`0`** 处可执行 `.vdot` 调用、**`0`** 处 `with` 外裸 `open()`、**`0`** 盘符字面量、**`0`** `-C target-cpu=native`、**`0`** OpenMP、**`STRAY_PYDS=0`**、SuiteSparse GPL AST **`137` 文件 `0` 违规**），实证 `PDSessionPool` 零残留 OS `SharedMemory`、`MKLPardiso64Backend` OOC 零污染工作目录、`.rfpack.zip v3` 零句柄锁且 **`0` `ResourceWarning`**，并记录实测 CPU 核心性能回归快照（`cavity_2p5d 51f`: **`118.36 ms`**、峰值 **`8.54 MB`**、`max_sv=0.999211`；`SparseTensorIR 512×512`: **`0.32 ms`**、误差 `0.00`；Kirby-Logg `p=2` `576` 四面体: **`7.30 ms`**、`err_K=1.40e-15`、`err_M=1.53e-15`）。
 - **端到端 13 大能力族精度-速度-内存-盲区双账本与防漂移门禁（`v3.8.0`）**：升级 [`docs/FIDELITY.md`](docs/FIDELITY.md)，清零全部滞后 `v3.2.0` 标题并结构化固化 `W7–W19` 全部 13 大能力族（`F01`–`F13`）的真实仓内 `.py`/`.rs` 模块路径、实测定量误差、速度/内存/CPU 回退诚实披露（离散 GPU 与多节点 MPI 绝不虚报加速比）及明确盲区边界；新增 `tests/test_v380_w20_fidelity_double_ledger.py` 实现每次 CI 自动文档防漂移与代表性内核活体数值核验（`SparseTensorIR <= 1e-13`、非互易转置伴随守卫 `<= 1e-8`、BCS `T -> 0+` 与单模 Transmon `|alpha| = E_C/h <= 1e-14`、`sbr_po_utd` 亚波长 `OUT_OF_ASYMPTOTIC_REGIME_WARNING` 及全仓 SuiteSparse AST `violations = 0`）。
 - **净室 ISO-10303-21 STEP AP214 B-Rep 拓扑导入与多材料曲边 3D 一键直通管线（`v3.7.0`）**：新增 100% Apache-2.0 净室 **`io/step_brep_importer.py`**（零 GPL `CGAL`/零 LGPL `OpenCASCADE`），解析 ISO-10303-21 `MANIFOLD_SOLID_BREP` / `CLOSED_SHELL` / `ADVANCED_FACE` / `PLANE` / `CYLINDRICAL_SURFACE` / `SPHERICAL_SURFACE`，往返 W18 `.step` 误差 **`v_err=0.0`**、**`vol_err=1.96e-16`**（`watertight=True, chi=2`），精确提取解析圆柱半径（误差 `0.0`），对悬空引用或非闭合壳抛 `StepImportError`；新增 **`fem/unified_cad_pipeline.py`**（`run_csg_to_curved_3d_solve_pipeline`）并加固 `crates/helm_core/src/curved_snap.rs` 多轮不动点安全曲率回退，端到端贯通 `多材料 CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 曲边 3D p=2 求解`（`1,920` 四面体 / `11,494` 自由度、`n_materials=2`、**`n_inverted=0, n_hanging_nodes=0, mixed_hcurl_sym_err=0.0`**、`n_snapped=108/104`、**`n_invalid_curved_tets=0, min_det_keast11=6.01e-11/1.09e-10 > 0`**、严格无源 **`max_sv=0.998967/0.998785 <= 1.0`**、互易 `<= 2.89e-14` 并导出 `.rfpack.zip v3`；全仓 SuiteSparse AST 审查 **`137` 文件 `0` 违规**）。
@@ -186,7 +187,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.9.0/rfauto_helm-3.9.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v4.0.0rc1/rfauto_helm-4.0.0rc1-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -211,7 +212,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.9.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v3.0.0rc1"
 ```
 
 ## 文档索引
@@ -224,4 +225,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了 Q5 里程碑全仓卫生、句柄零泄漏与性能回归守护测试 `tests/test_v390_w21_hygiene_and_perf_guard.py`（审计全部 `137` 个 Python 与 `36` 个 Rust 文件实现 `0` 可执行 `.vdot`、`0` 裸 `open()`、`0` 盘符字面量、`0` `-C target-cpu=native`、`0` OpenMP、`STRAY_PYDS=0` 与 SuiteSparse AST `137` 文件 `0` 违规，并在严格 `ResourceWarning` 监控下实证 `PDSessionPool` 零残留 `SharedMemory`、`pardiso_64` OOC 零污染工作目录、`.rfpack.zip v3` 零句柄锁）以及 `docs/FIDELITY.md` 与 `CHANGELOG.md` 中的实测 CPU 核心性能回归快照（`cavity_2p5d 51f`: `118.36 ms` / 峰值 `8.54 MB` / `max_sv=0.999211`、`SparseTensorIR 512×512`: `0.32 ms` / `0.00` 误差、Kirby-Logg `p=2` `576` 四面体: `7.30 ms` / 误差 `<= 1.53e-15`）；优化了 `tests/test_v380_w20_fidelity_double_ledger.py` 动态 PEP 440 版本一致性校验以实现跨版本零漂移；以及对于 Python/Cargo `3.9.0` 版本号、跨仓 `rfauto-contract@v2.9.0` 引用与全套中英文技术文档、Agent 技能卡双镜像实现了更改（继续保持 `.github/workflows/ci.yml` `@v0.6.0` 锁定、`AccuracyCertificate 3.0` 与 `.rfpack.zip v3 1.0` 兼容）。目前版本 v3.9.0。
+更新日志：本次更新了 Q6 候选版收敛守护单测 `tests/test_v400rc1_w22_convergence.py` 与全部 8 张刷新后的 18M 双语双主题零外链 SVG 资产（4 张生态图 `rfauto-ecosystem{,-zh}-{light,dark}.svg` 逐字节对齐家族公开仓权威 SHA-256，4 张架构图 `helm-architecture{,-zh}-{light,dark}.svg` 同步呈现全栈算力）；优化了 `tests/test_v390_w21_hygiene_and_perf_guard.py` 经 `_normalize_version_pep440` 兼容预发布版归约并完整保留 `docs/FIDELITY.md` 13 族双账本与 Q5 零泄漏基准；以及对于 Python PEP 440（`4.0.0rc1`）↔ Cargo SemVer（`4.0.0-rc.1`）版本锁、`rfauto-contract@v3.0.0rc1` 引用以及全套中英文技术文档、`AGENTS.md`、`llms.txt` 与逐字节双镜像 `SKILL.md` 实现了更改（保持零 PyPI、`.github/workflows/ci.yml` `@v0.6.0` 锁定与 `AccuracyCertificate 3.0` / `.rfpack.zip v3 1.0` 兼容）。目前版本 v4.0.0rc1。

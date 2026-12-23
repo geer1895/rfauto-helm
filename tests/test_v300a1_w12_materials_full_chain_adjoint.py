@@ -995,7 +995,7 @@ def test_w12_version_alignment_and_static_hygiene() -> None:
     py_ver = cli._normalize_version_pep440(rfauto_helm.__version__)
     rust_ver = cli._normalize_version_pep440(str(_helm_core.core_version()))
     assert py_ver == rust_ver
-    assert py_ver.startswith("3.")
+    assert int(py_ver.split(".")[0]) >= 3
 
     repo_root = Path(__file__).resolve().parents[1]
     audit_files = [

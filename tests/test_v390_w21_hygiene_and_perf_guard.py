@@ -353,17 +353,20 @@ def test_w21_core_perf_memory_regression_snapshot() -> None:
 
 
 def test_w21_version_390_lock_skill_mirrors_and_ci_pin() -> None:
-    """Verify 3.9.0 Python/Cargo parity, ci.yml @v0.6.0 pin & byte-identical SKILL.md mirrors."""
-    assert rfauto_helm.__version__ == "3.9.0"
-    assert _helm_core.core_version() == "3.9.0"
+    """Verify synchronized Python/Cargo PEP 440 parity, ci.yml @v0.6.0 pin & SKILL.md mirrors."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    py_ver = _normalize_version_pep440(rfauto_helm.__version__)
+    rs_ver = _normalize_version_pep440(_helm_core.core_version())
+    assert py_ver == rs_ver
 
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproj["project"]["version"] == "3.9.0"
+    assert _normalize_version_pep440(str(pyproj["project"]["version"])) == py_ver
     core_deps = [str(d).lower() for d in pyproj["project"]["dependencies"]]
     assert len(core_deps) == 2 and all(k in " ".join(core_deps) for k in ("numpy", "scipy"))
 
     cargo_text = (REPO_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
-    assert 'version = "3.9.0"' in cargo_text
+    assert f'version = "{_helm_core.core_version()}"' in cargo_text
 
     ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
     assert "@v0.6.0" in ci_text

@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.9.0" src="https://img.shields.io/badge/Version-3.9.0-EA580C?style=flat-square" />
+  <img alt="Version: 4.0.0rc1" src="https://img.shields.io/badge/Version-4.0.0rc1-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,8 @@ Universal optimizations run by default for every device (mathematically lossless
 
 *Additional v2.3.0 plugin timings*: **Heaviside pixel continuation (`16 px`, `4/11` anc)**: `loss_cont=0.1318`, `loss_disc=0.2921` (vs `7.4458` without continuation); **Two-Tone HB (`max_order=3`)**: `8.47 ms` (`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`); **1,000-sample adjoint MC yield**: `2.10 ms`; **Floquet 3D (10 k-pts)**: `8.7 ms`; **Hybrid `p=1/p=2` (`63.0%` DOF cut)**: `18.4 ms`; **MultiAxisALE `dA/dsz`**: `113.5 ms`.
 
-## Key Capabilities in v3.9.0
+## Key Capabilities in v4.0.0rc1
+- **Q6 Release Candidate Convergence & 8 Refreshed 18M SVGs (`v4.0.0rc1` / Cargo `4.0.0-rc.1`)**: unifies the complete 18-month compute stack (`W7–W21`: Sparse Tensor IR, `tet_wild_3d`, Riemannian anisotropic remeshing, curved P2 snapping, mixed `H(curl)`, 9-scalar non-reciprocal Polder ferrite, Floquet/TFSF/RWG CMA, causal dispersion & Gradient SIBC, 6-link adjoints, 3D `P2` thermo-elastic FEA, multipactor/Paschen, quantum EPR/Q3D PDN, DGTD/LTS, SBR-PO/UTD, `hp`-DWR, `p=2..6` sum-factorization/LOR, GPU-resident/`wgpu`/`[mpi]`, `[diff]` implicit AD/envelope·ISF/3D topo·ILT·STEP/`[data]` factory, STEP AP214 B-Rep unified pipeline, 13-family double ledger, and Q5 zero-leak hygiene) under a PEP 440 (`4.0.0rc1`) ↔ Cargo SemVer (`4.0.0-rc.1`) version lock with 8 refreshed zero-external-link dual-theme bilingual SVGs (4 ecosystem SVGs byte-identical across public family repos) and `tests/test_v400rc1_w22_convergence.py`.
 - **Q5 Milestone: Full-Repo Hygiene, Resource-Leak Zeroing & Core Regression Snapshot (`v3.9.0`)**: added **`tests/test_v390_w21_hygiene_and_perf_guard.py`** auditing all `137` Python + `36` Rust files (**`0`** executable `.vdot` calls, **`0`** bare `open()` outside `with`, **`0`** Windows drive letters, **`0`** `-C target-cpu=native`, **`0`** OpenMP, **`STRAY_PYDS=0`**, SuiteSparse GPL AST **`137` files / `0` violations**), verifying zero leaked OS `SharedMemory` (`PDSessionPool`), zero OOC CWD pollution (`MKLPardiso64Backend`), zero `.rfpack.zip` handle locks, and **`0` `ResourceWarning`s**, plus recording the measured CPU regression snapshot (`cavity_2p5d 51f`: **`118.36 ms`**, peak **`8.54 MB`**, `max_sv=0.999211`; `SparseTensorIR 512×512`: **`0.32 ms`**, `0.00` err; Kirby-Logg `p=2` `576` tets: **`7.30 ms`**, `err_K=1.40e-15`, `err_M=1.53e-15`).
 - **End-to-End 13-Family Fidelity Double Ledger & Anti-Drift Verification Gate (`v3.8.0`)**: upgraded [`docs/FIDELITY.md`](docs/FIDELITY.md) to eliminate stale `v3.2.0` headings and consolidate all 13 `W7–W19` capability families (`F01`–`F13`) into a structured Accuracy–Speed–Memory–Blind-Spot Double Ledger citing verified repo-relative `.py`/`.rs` paths, measured quantitative errors, explicit CPU-fallback disclosure for unmeasured discrete GPU/multi-node MPI paths, and honest scope boundaries; added `tests/test_v380_w20_fidelity_double_ledger.py` enforcing continuous documentation-to-code anti-drift plus fast live numerical checks (`SparseTensorIR` `<= 1e-13`, non-reciprocal transposed adjoint guard `<= 1e-8`, BCS `T -> 0+` & Transmon `|alpha| = E_C/h` `<= 1e-14`, `sbr_po_utd` `OUT_OF_ASYMPTOTIC_REGIME_WARNING`, and full-repo SuiteSparse GPL AST `violations = 0`).
 - **Clean-Room ISO-10303-21 STEP AP214 B-Rep Importer & One-Shot Multi-Material Curved 3D Pipeline (`v3.7.0`)**: added **`io/step_brep_importer.py`** (100% clean-room Apache-2.0, zero GPL `CGAL` / zero LGPL `OpenCASCADE`) parsing ISO-10303-21 `MANIFOLD_SOLID_BREP` / `CLOSED_SHELL` / `ADVANCED_FACE` / `PLANE` / `CYLINDRICAL_SURFACE` / `SPHERICAL_SURFACE` with exact W18 `.step` round-trip (**`v_err=0.0`**, **`vol_err=1.96e-16`**, `watertight=True, chi=2`), analytic cylinder radius extraction (`0.0` err), and `StepImportError` guards on dangling/open shells; and added **`fem/unified_cad_pipeline.py`** (`run_csg_to_curved_3d_solve_pipeline`) + multi-pass safe curvature backoff in `crates/helm_core/src/curved_snap.rs`, executing `multi-material CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> curved 3D p=2 solve` end-to-end (`1,920` tets / `11,494` DOFs, `n_materials=2`, **`n_inverted=0, n_hanging_nodes=0, mixed_hcurl_sym_err=0.0`**, `n_snapped=108/104`, **`n_invalid_curved_tets=0, min_det_keast11=6.01e-11/1.09e-10 > 0`**, strictly passive **`max_sv=0.998967/0.998785 <= 1.0`**, recip `<= 2.89e-14`, `.rfpack.zip v3` export; SuiteSparse AST audit **`137` files / `0` violations**).
@@ -186,7 +187,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.9.0/rfauto_helm-3.9.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v4.0.0rc1/rfauto_helm-4.0.0rc1-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -211,7 +212,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.9.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v3.0.0rc1"
 ```
 
 ## Documentation
@@ -224,4 +225,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v3.9.0` (Q5 Milestone) completes a full-repo hygiene, warning-zeroing, resource-leak, and regression-baseline pass via `tests/test_v390_w21_hygiene_and_perf_guard.py`, auditing all `137` Python + `36` Rust files (`0` executable `.vdot`, `0` bare `open()`, `0` Windows drive letters, `0` `-C target-cpu=native`, `0` OpenMP, `STRAY_PYDS=0`, SuiteSparse AST `137` files / `0` violations), proving zero leaked OS `SharedMemory`/OOC CWD files/`.rfpack.zip` locks (`0` `ResourceWarning`s), recording measured CPU regression baselines (`cavity_2p5d 51f`: `118.36 ms`, `8.54 MB` peak, `max_sv=0.999211`; `SparseTensorIR 512×512`: `0.32 ms`, `0.00` err; Kirby-Logg `p=2` `576` tets: `7.30 ms`, `<= 1.53e-15`) in `docs/FIDELITY.md` and `CHANGELOG.md`, and synchronizing Python/Cargo `3.9.0` packaging, `rfauto-contract@v2.9.0` references, and bilingual docs/Agent skill cards while preserving `.github/workflows/ci.yml` `@v0.6.0`, `AccuracyCertificate` `3.0`, and `.rfpack.zip v3` `1.0`. Current version: `v3.9.0`.
+Release Notes: `rfauto-helm v4.0.0rc1` (Cargo `4.0.0-rc.1`, Q6 Release Candidate Convergence) unifies the full 18-month clean-room EM & multiphysics stack under a PEP 440 (`4.0.0rc1`) ↔ Cargo SemVer (`4.0.0-rc.1`) version lock verified via `_normalize_version_pep440` and `rfauto-helm self-test --json`, refreshes all 8 zero-external-link dual-theme bilingual SVGs (`rfauto-ecosystem*` byte-identical across all 3 public RFAuto repositories + `helm-architecture*`), adds `tests/test_v400rc1_w22_convergence.py` locking version parity, canonical SVG SHA-256 checksums, 13-family `docs/FIDELITY.md` double-ledger integrity, SuiteSparse AST (`0` violations), and zero-`.vdot`/zero-drive-letter hygiene, and unifies all bilingual docs, `AGENTS.md`, `llms.txt`, and byte-identical `SKILL.md` mirrors (`rfauto-contract@v3.0.0rc1`, zero PyPI, preserving `.github/workflows/ci.yml` `@v0.6.0`, `AccuracyCertificate` `3.0`, and `.rfpack.zip v3` `1.0`). Current version: `v4.0.0rc1`.

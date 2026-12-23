@@ -2,6 +2,16 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [4.0.0-rc.1] / Python `4.0.0rc1` - 2026-12-23 — Q6 Release Candidate Convergence, 8 Refreshed Dual-Theme Bilingual SVGs & Unified 18M Documentation (W22 / C-400-RC1)
+
+### Q6 Release Candidate Version Convergence (`pyproject.toml`, `crates/helm_core/Cargo.toml`, `tests/test_v400rc1_w22_convergence.py`)
+- **PEP 440 ↔ Cargo SemVer Pre-Release Lock**: converged Python packaging (`4.0.0rc1`) and the Rust `helm_core` crate (`4.0.0-rc.1`), normalized identically to `"4.0.0rc1"` via `rfauto_helm.cli._normalize_version_pep440` and verified automatically in `rfauto-helm self-test --json`; preserved `AccuracyCertificate` (`schema_version = "3.0"`), `.rfpack.zip v3` (`manifest.schema_version = "1.0"`), and `.github/workflows/ci.yml` `@v0.6.0` pin.
+- **Pre-Release Compatibility Across Historical Tests**: upgraded `tests/test_v390_w21_hygiene_and_perf_guard.py` to PEP 440 normalized comparison and added `tests/test_v400rc1_w22_convergence.py` guarding `4.0.0rc1` ↔ `4.0.0-rc.1` parity, all 8 SVG assets, dual `SKILL.md` mirrors, SuiteSparse AST (`0` violations), zero drive letters, and zero executable `.vdot`.
+
+### 8 Refreshed Dual-Theme Bilingual SVGs & Unified Documentation (`assets/*.svg`, `docs/`, `README*.md`, `AGENTS.md`, `SKILL.md`, `llms.txt`)
+- **8 Zero-External-Link 18M SVGs**: refreshed all 4 ecosystem SVGs (`rfauto-ecosystem{,-zh}-{light,dark}.svg`, byte-identical across all 3 public RFAuto repositories per §30 canonical SHA-256 checksums) and all 4 architecture SVGs (`helm-architecture{,-zh}-{light,dark}.svg`) reflecting the full 18-month compute stack (`p=2..6`, DGTD/LTS, SBR-PO/UTD, 13-family fidelity double ledger, `.rfpack.zip v3`, and 9-topology tapeout signoff).
+- **Full Documentation & Agent Toolkit Unification**: synchronized `AGENTS.md`, byte-identical dual `SKILL.md` mirrors, `llms.txt`, `docs/TECHNICAL_OVERVIEW.md`, `docs/TECHNICAL_OVERVIEW_zh.md`, `docs/FIDELITY.md` (preserving `## Verified Physical Domains (v3.8.0)` and `F01`–`F13`), `README.md`, and `README_zh.md` (`v4.0.0rc1`, `rfauto-contract@v3.0.0rc1`, zero PyPI commands).
+
 ## [3.9.0] - 2026-12-23 — Q5 Milestone: Full-Repo Hygiene, Resource-Leak Zeroing & Core Performance Regression Snapshot (W21 / C-390-1)
 
 ### Full-Repo Static AST, Warning & Compliance Zeroing (`tests/test_v390_w21_hygiene_and_perf_guard.py`)
