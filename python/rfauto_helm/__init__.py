@@ -11,7 +11,7 @@ from rfauto_helm.solver.roussopoulos_gate import (
     evaluate_roussopoulos_gate,
 )
 
-__version__ = "3.0.0a1"
+__version__ = "3.1.0"
 
 __all__ = [
     "GateConfig",

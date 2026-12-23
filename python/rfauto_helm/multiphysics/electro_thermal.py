@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 from scipy import sparse
@@ -22,6 +22,17 @@ from rfauto_helm.fem.ale_cbf import ale_cbf_morph_vertices
 
 EPS0_F_PER_M = 8.8541878128e-12
 MU0_H_PER_M = 4.0 * np.pi * 1e-7
+STEFAN_BOLTZMANN_W_PER_M2K4 = 5.670374419e-8
+
+
+class CHTFluxHook(Protocol):
+    """Conjugate Heat Transfer (CHT) surface heat-flux callback protocol.
+
+    Given nodal temperatures `T_nodes_c`, returns `(q_loss_nodal_w, dq_dT_diag_w_per_c)`
+    where positive `q_loss_nodal_w` extracts heat from the solid into the fluid domain.
+    """
+
+    def __call__(self, t_nodes_c: np.ndarray) -> tuple[np.ndarray, np.ndarray]: ...
 
 
 class ThermalStressHook(Protocol):
@@ -238,6 +249,247 @@ def solve_steady_state_thermal(
     return T_node, T_tet
 
 
+def assemble_thermal_mass_p1(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    rho_cp: float | np.ndarray,
+) -> sparse.csr_matrix:
+    """Assemble consistent `P1` thermal capacity matrix `C_ij = int rho*cp psi_i psi_j dV`."""
+    verts = np.asarray(vertices, dtype=np.float64)
+    t = np.asarray(tets, dtype=np.int64)
+    n_v = int(verts.shape[0])
+    n_t = int(t.shape[0])
+    rcp = (
+        np.full(n_t, float(rho_cp), dtype=np.float64)
+        if np.ndim(rho_cp) == 0
+        else np.asarray(rho_cp, dtype=np.float64).ravel()
+    )
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    for e in range(n_t):
+        nd = t[e]
+        vs = verts[nd]
+        mat = np.ones((4, 4), dtype=np.float64)
+        mat[:, 1:] = vs
+        vol = abs(float(np.linalg.det(mat))) / 6.0
+        c_off = float(rcp[e]) * vol / 20.0
+        c_diag = 2.0 * c_off
+        for i in range(4):
+            gi = int(nd[i])
+            for j in range(4):
+                rows.append(gi)
+                cols.append(int(nd[j]))
+                vals.append(c_diag if i == j else c_off)
+    C_th = sparse.csr_matrix((vals, (rows, cols)), shape=(n_v, n_v), dtype=np.float64)
+    C_th.sum_duplicates()
+    return C_th
+
+
+def solve_transient_thermal(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    k_thermal: np.ndarray,
+    rho_cp: float | np.ndarray,
+    q_vol: np.ndarray,
+    dt_s: float,
+    n_steps: int,
+    *,
+    t_init_c: float | np.ndarray | None = None,
+    dirichlet_nodes: np.ndarray | None = None,
+    t_ambient_c: float = 25.0,
+    conv_tris: np.ndarray | None = None,
+    h_conv: float | np.ndarray = 0.0,
+    q_surface_rhs: np.ndarray | None = None,
+    use_rust: bool = True,
+) -> dict[str, Any]:
+    """Solve transient heat equation `rho*cp dT/dt - div(k grad T) = q` via Backward-Euler."""
+    dt = float(dt_s)
+    steps = max(int(n_steps), 1)
+    if dt <= 0.0:
+        raise ValueError(f"dt_s must be > 0, got {dt}")
+    n_v = int(np.asarray(vertices).shape[0])
+    K, rhs = assemble_thermal_tet_p1(vertices, tets, k_thermal, q_vol)
+    C_th = assemble_thermal_mass_p1(vertices, tets, rho_cp)
+    rhs_tot = rhs.copy()
+    if q_surface_rhs is not None:
+        rhs_tot += np.asarray(q_surface_rhs, dtype=np.float64).ravel()
+
+    if conv_tris is not None and np.asarray(conv_tris).shape[0] > 0:
+        K_rob, _ = assemble_thermal_robin_bc_p1(
+            vertices, conv_tris, h_conv, t_ambient_c=t_ambient_c, use_rust=use_rust
+        )
+        K = (K + K_rob).tocsr()
+
+    d_mask = np.zeros(n_v, dtype=bool)
+    if dirichlet_nodes is not None and np.asarray(dirichlet_nodes).size > 0:
+        d_mask[np.asarray(dirichlet_nodes, dtype=np.int64).ravel()] = True
+    free = np.flatnonzero(~d_mask)
+
+    if t_init_c is None:
+        dT = np.zeros(n_v, dtype=np.float64)
+    elif np.ndim(t_init_c) == 0:
+        dT = np.full(n_v, float(t_init_c) - float(t_ambient_c), dtype=np.float64)
+    else:
+        dT = np.asarray(t_init_c, dtype=np.float64).ravel() - float(t_ambient_c)
+    dT[d_mask] = 0.0
+
+    times_s = np.arange(steps + 1, dtype=np.float64) * dt
+    t_max_hist = np.empty(steps + 1, dtype=np.float64)
+    t_mean_hist = np.empty(steps + 1, dtype=np.float64)
+    t_max_hist[0] = float(t_ambient_c + np.max(dT))
+    t_mean_hist[0] = float(t_ambient_c + np.mean(dT))
+
+    if free.size > 0:
+        C_ff = C_th[free, :][:, free].tocsr()
+        K_ff = K[free, :][:, free].tocsr()
+        lu_be = spla.splu((C_ff + dt * K_ff).tocsc())
+        q_f = dt * rhs_tot[free]
+        dT_f = dT[free].copy()
+        for s in range(1, steps + 1):
+            dT_f = np.asarray(lu_be.solve(C_ff @ dT_f + q_f), dtype=np.float64)
+            dT[free] = dT_f
+            t_max_hist[s] = float(t_ambient_c + np.max(dT))
+            t_mean_hist[s] = float(t_ambient_c + np.mean(dT))
+
+    T_final = float(t_ambient_c) + dT
+    return {
+        "times_s": times_s,
+        "t_nodes_final_c": T_final,
+        "t_max_history_c": t_max_hist,
+        "t_mean_history_c": t_mean_hist,
+        "thermal_mode": "transient",
+    }
+
+
+def solve_radiation_thermal(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    k_thermal: np.ndarray,
+    q_vol: np.ndarray,
+    *,
+    rad_tris: np.ndarray | None = None,
+    emissivity: float = 0.85,
+    t_ambient_c: float = 25.0,
+    dirichlet_nodes: np.ndarray | None = None,
+    conv_tris: np.ndarray | None = None,
+    h_conv: float | np.ndarray = 0.0,
+    q_surface_rhs: np.ndarray | None = None,
+    cht_flux_hook: CHTFluxHook | None = None,
+    max_iters: int = 30,
+    tol_c: float = 1e-8,
+    use_rust: bool = True,
+) -> dict[str, Any]:
+    """Solve nonlinear steady-state conduction + convection + Stefan-Boltzmann radiation + CHT.
+
+    Uses damped Newton-Raphson on:
+        `K_lin (T - T_amb) + A_rad * eps * sigma_SB * (T_K^4 - T_amb_K^4) + q_cht(T) = Q`
+    """
+    verts = np.asarray(vertices, dtype=np.float64)
+    n_v = int(verts.shape[0])
+    K_lin, rhs = assemble_thermal_tet_p1(verts, tets, k_thermal, q_vol)
+    rhs_tot = rhs.copy()
+    if q_surface_rhs is not None:
+        rhs_tot += np.asarray(q_surface_rhs, dtype=np.float64).ravel()
+    if conv_tris is not None and np.asarray(conv_tris).shape[0] > 0:
+        K_rob, _ = assemble_thermal_robin_bc_p1(
+            verts, conv_tris, h_conv, t_ambient_c=t_ambient_c, use_rust=use_rust
+        )
+        K_lin = (K_lin + K_rob).tocsr()
+
+    # Lumped nodal radiating surface area A_i = sum_{t ni i} area_t / 3
+    rad_area_node = np.zeros(n_v, dtype=np.float64)
+    if rad_tris is not None and np.asarray(rad_tris).shape[0] > 0:
+        rt = np.asarray(rad_tris, dtype=np.int64)
+        for ti in range(rt.shape[0]):
+            p0, p1, p2 = verts[rt[ti, 0]], verts[rt[ti, 1]], verts[rt[ti, 2]]
+            area = 0.5 * float(np.linalg.norm(np.cross(p1 - p0, p2 - p0)))
+            a3 = area / 3.0
+            rad_area_node[rt[ti, 0]] += a3
+            rad_area_node[rt[ti, 1]] += a3
+            rad_area_node[rt[ti, 2]] += a3
+
+    d_mask = np.zeros(n_v, dtype=bool)
+    if dirichlet_nodes is not None and np.asarray(dirichlet_nodes).size > 0:
+        d_mask[np.asarray(dirichlet_nodes, dtype=np.int64).ravel()] = True
+    free = np.flatnonzero(~d_mask)
+
+    t_amb_k = float(t_ambient_c) + 273.15
+    eps_sb = max(float(emissivity), 0.0) * STEFAN_BOLTZMANN_W_PER_M2K4
+    rad_coeff = eps_sb * rad_area_node
+
+    # Linear initial guess (linearized radiation conductance 4 * eps * sigma * T_amb^3)
+    T_node = np.full(n_v, float(t_ambient_c), dtype=np.float64)
+    converged = False
+    n_iters = 0
+    step_inf = 0.0
+    if free.size > 0:
+        K_ff = K_lin[free, :][:, free].tocsr()
+        rad_f = rad_coeff[free]
+        rhs_f = rhs_tot[free]
+        dT_f = np.zeros(free.size, dtype=np.float64)
+
+        for it in range(1, max(int(max_iters), 1) + 1):
+            n_iters = it
+            T_cur_f = float(t_ambient_c) + dT_f
+            T_k_f = np.maximum(T_cur_f + 273.15, 1.0)
+            q_rad_f = rad_f * (T_k_f**4 - t_amb_k**4)
+            h_rad_f = 4.0 * rad_f * (T_k_f**3)
+
+            q_cht_f = np.zeros(free.size, dtype=np.float64)
+            h_cht_f = np.zeros(free.size, dtype=np.float64)
+            if cht_flux_hook is not None:
+                T_full_try = np.full(n_v, float(t_ambient_c), dtype=np.float64)
+                T_full_try[free] = T_cur_f
+                q_c, h_c = cht_flux_hook(T_full_try)
+                q_cht_f = np.asarray(q_c, dtype=np.float64).ravel()[free]
+                h_cht_f = np.asarray(h_c, dtype=np.float64).ravel()[free]
+
+            res_f = (K_ff @ dT_f) + q_rad_f + q_cht_f - rhs_f
+            J_ff = (K_ff + sparse.diags(h_rad_f + h_cht_f, format="csr")).tocsc()
+            delta = np.asarray(spla.spsolve(J_ff, -res_f), dtype=np.float64)
+
+            # Safeguarded damping keeping T_K > 1 K and monotone residual decrease
+            alpha = 1.0
+            res_nrm = float(np.linalg.norm(res_f))
+            for _ in range(8):
+                cand = dT_f + alpha * delta
+                T_k_c = float(t_ambient_c) + cand + 273.15
+                if float(np.min(T_k_c)) <= 1.0:
+                    alpha *= 0.5
+                    continue
+                q_r_c = rad_f * (T_k_c**4 - t_amb_k**4)
+                q_c_c = np.zeros(free.size, dtype=np.float64)
+                if cht_flux_hook is not None:
+                    T_fc = np.full(n_v, float(t_ambient_c), dtype=np.float64)
+                    T_fc[free] = float(t_ambient_c) + cand
+                    q_c_c = np.asarray(cht_flux_hook(T_fc)[0], dtype=np.float64).ravel()[free]
+                res_try = float(np.linalg.norm((K_ff @ cand) + q_r_c + q_c_c - rhs_f))
+                if res_try <= res_nrm * (1.0 + 1e-12) or res_try <= 1e-14:
+                    break
+                alpha *= 0.5
+            dT_f = dT_f + alpha * delta
+            step_inf = float(np.max(np.abs(alpha * delta)))
+            if step_inf <= float(tol_c):
+                converged = True
+                break
+        T_node[free] = float(t_ambient_c) + dT_f
+    else:
+        converged = True
+
+    T_tet = T_node[np.asarray(tets, dtype=np.int64)].mean(axis=1)
+    mode_lbl: Literal["radiation", "cht"] = "cht" if cht_flux_hook is not None else "radiation"
+    return {
+        "t_nodes_c": T_node,
+        "t_tets_c": T_tet,
+        "t_max_c": float(np.max(T_node)),
+        "converged": converged,
+        "n_iters": n_iters,
+        "final_step_c": step_inf,
+        "thermal_mode": mode_lbl,
+    }
+
+
 def compute_waveport_field_power_scale(
     p_in_watts: float,
     freq_hz: float,
@@ -440,6 +692,32 @@ class EMThermalFixedPointResult:
             "history": list(self.history),
         }
 
+    def to_multiphysics_stress_payload(
+        self,
+        *,
+        thermal_mode: Literal["steady", "transient", "radiation", "cht"] = "steady",
+    ) -> dict[str, Any]:
+        """Serialize to §15.1 + W13 `.rfpack.zip` `multiphysics_stress.json` contract payload."""
+        ss = self.stress_summary
+        vm = float(ss.get("von_mises_max_mpa", ss.get("von_mises_proxy_mpa", 0.0)))
+        ym = float(ss.get("yield_strength_mpa", 210.0))
+        sf = float(ss.get("safety_factor", min(ym / max(vm, 1e-12), 1.0e6)))
+        t_max = float(np.max(self.t_nodes_c)) if self.t_nodes_c.size > 0 else self.t_ambient_c
+        return {
+            "schema_version": "1.0",
+            "t_max_c": t_max,
+            "von_mises_max_mpa": vm,
+            "max_displacement_um": float(ss.get("max_displacement_um", 0.0)),
+            "surface_rms_um": float(ss.get("surface_rms_um", 0.0)),
+            "delta_f0_hz": float(self.delta_f0_hz),
+            "converged": bool(self.converged),
+            "freq_hz": float(self.f0_cold_hz),
+            "yield_strength_mpa": ym,
+            "safety_factor": sf,
+            "thermal_mode": str(ss.get("thermal_mode", thermal_mode)),
+            "source": str(ss.get("source", "3d_p2_thermo_elastic_fea")),
+        }
+
 
 class ElectroThermalCoupler:
     """Same-mesh electro-thermal-mechanical coupling with guaranteed positive ALE Jacobians."""
@@ -451,19 +729,57 @@ class ElectroThermalCoupler:
         tau_eps_per_c: float = -4.0e-5,
         t_ambient_c: float = 25.0,
         youngs_modulus_gpa: float = 117.0,
+        poisson_ratio: float = 0.34,
+        yield_strength_mpa: float = 210.0,
+        use_3d_p2_fea: bool = True,
         stress_hook: ThermalStressHook | None = None,
     ) -> None:
         self.alpha_cte = float(alpha_cte_per_c)
         self.tau_eps = float(tau_eps_per_c)
         self.t_ambient_c = float(t_ambient_c)
         self.youngs_modulus_gpa = float(youngs_modulus_gpa)
+        self.poisson_ratio = float(poisson_ratio)
+        self.yield_strength_mpa = float(yield_strength_mpa)
+        self.use_3d_p2_fea = bool(use_3d_p2_fea)
         self.stress_hook = stress_hook
 
     def _eval_stress(
-        self, v0: np.ndarray, v_new: np.ndarray, dT_node: np.ndarray
+        self,
+        v0: np.ndarray,
+        v_new: np.ndarray,
+        dT_node: np.ndarray,
+        *,
+        tets: np.ndarray | None = None,
+        fixed_nodes: np.ndarray | None = None,
+        surface_tris: np.ndarray | None = None,
+        freq_hz: float = 10.0e9,
+        delta_f0_hz: float = 0.0,
     ) -> dict[str, Any]:
         if self.stress_hook is not None:
             return dict(self.stress_hook(v0, v_new, dT_node))
+        if self.use_3d_p2_fea and tets is not None and np.asarray(tets).shape[0] > 0:
+            from rfauto_helm.multiphysics.thermo_elastic_p2 import solve_thermo_elastic_p2
+
+            fea = solve_thermo_elastic_p2(
+                v0,
+                tets,
+                dT_node,
+                youngs_modulus_pa=self.youngs_modulus_gpa * 1.0e9,
+                poisson_ratio=self.poisson_ratio,
+                alpha_cte_per_c=self.alpha_cte,
+                yield_strength_mpa=self.yield_strength_mpa,
+                fixed_nodes=fixed_nodes,
+                surface_tris=surface_tris,
+                t_ambient_c=self.t_ambient_c,
+                freq_hz=freq_hz,
+                delta_f0_hz=delta_f0_hz,
+            )
+            max_dt = float(np.max(np.abs(dT_node))) if dT_node.size > 0 else 0.0
+            payload = fea.to_multiphysics_stress_payload()
+            payload["max_thermal_strain"] = abs(self.alpha_cte) * max_dt
+            payload["von_mises_proxy_mpa"] = float(fea.von_mises_max_mpa)
+            payload["youngs_modulus_gpa"] = self.youngs_modulus_gpa
+            return payload
         max_dt = float(np.max(np.abs(dT_node))) if dT_node.size > 0 else 0.0
         strain = abs(self.alpha_cte) * max_dt
         vm_mpa = self.youngs_modulus_gpa * 1e3 * strain
@@ -509,7 +825,9 @@ class ElectroThermalCoupler:
             v0, tets, raw_disp, rigid_mask=None, min_det_ratio=min_det_ratio
         )
         eps_shift = np.asarray(eps_r_ref, dtype=np.complex128) * (1.0 + self.tau_eps * dT_tet)
-        stress = self._eval_stress(v0, v_new, dT_node)
+        stress = self._eval_stress(
+            v0, v_new, dT_node, tets=tets, fixed_nodes=dirichlet_nodes, surface_tris=conv_tris
+        )
         return ElectroThermalResult(
             t_nodes_c=T_node,
             t_tets_c=T_tet,
@@ -635,7 +953,16 @@ class ElectroThermalCoupler:
         cold_predist = -delta_f0
         cold_target = float(f0_cold + cold_predist)
         cold_scale = float(f0_cold / max(f0_cold + delta_f0, 1.0))
-        stress = self._eval_stress(v0, v_cur, dT_nodes)
+        stress = self._eval_stress(
+            v0,
+            v_cur,
+            dT_nodes,
+            tets=tets,
+            fixed_nodes=dirichlet_nodes,
+            surface_tris=conv_tris,
+            freq_hz=float(f0_cold),
+            delta_f0_hz=delta_f0,
+        )
         return EMThermalFixedPointResult(
             converged=converged,
             n_iters=len(history),
@@ -660,16 +987,21 @@ class ElectroThermalCoupler:
 
 
 __all__ = [
+    "CHTFluxHook",
     "EMThermalFixedPointResult",
     "ElectroThermalCoupler",
     "ElectroThermalResult",
+    "STEFAN_BOLTZMANN_W_PER_M2K4",
     "ThermalStressHook",
     "ThermoElasticStressSummary",
+    "assemble_thermal_mass_p1",
     "assemble_thermal_robin_bc_p1",
     "assemble_thermal_robin_bc_p1_reference",
     "assemble_thermal_tet_p1",
     "assemble_thermal_tet_p1_reference",
     "compute_waveport_field_power_scale",
     "project_em_losses_p2_to_thermal",
+    "solve_radiation_thermal",
     "solve_steady_state_thermal",
+    "solve_transient_thermal",
 ]

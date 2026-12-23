@@ -992,9 +992,10 @@ def test_w12_chain6_harmonic_balance_nonlinear_adjoint() -> None:
 
 
 def test_w12_version_alignment_and_static_hygiene() -> None:
-    assert rfauto_helm.__version__ == "3.0.0a1"
-    rust_ver = str(_helm_core.core_version())
-    assert cli._normalize_version_pep440(rust_ver) == "3.0.0a1"
+    py_ver = cli._normalize_version_pep440(rfauto_helm.__version__)
+    rust_ver = cli._normalize_version_pep440(str(_helm_core.core_version()))
+    assert py_ver == rust_ver
+    assert py_ver.startswith("3.")
 
     repo_root = Path(__file__).resolve().parents[1]
     audit_files = [

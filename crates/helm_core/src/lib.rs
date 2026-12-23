@@ -33,6 +33,7 @@ pub mod surface_asm;
 pub mod symmetry;
 pub mod tet_wild_3d;
 pub mod thermal_cpu;
+pub mod thermo_elastic_p2;
 pub mod topology_p2;
 
 use pyo3::prelude::*;
@@ -208,6 +209,16 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // v2.9 W11: clean-room 3D RWG EFIE impedance assembler for Characteristic Mode Analysis (CMA)
     m.add_function(wrap_pyfunction!(
         rwg_cma::assemble_rwg_efie_impedance_rs,
+        m
+    )?)?;
+
+    // v3.1 W13: clean-room 3D 10-node P2 linear thermo-elastic structural FEA & stress evaluation
+    m.add_function(wrap_pyfunction!(
+        thermo_elastic_p2::assemble_thermo_elastic_p2_csr_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        thermo_elastic_p2::eval_thermo_elastic_p2_stress_rs,
         m
     )?)?;
     Ok(())
