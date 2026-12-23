@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rfauto-helm"
-version = "3.5.0"
+version = "3.6.0"
 description = "Apache-2.0 clean-room frequency-domain Maxwell/Helmholtz electromagnetic acceleration engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -43,6 +43,14 @@ gpu-wgpu = [
 ]
 mpi = [
     "mpi4py>=3.1",
+]
+diff = [
+    "jax>=0.4.28",
+    "torch>=2.2",
+]
+data = [
+    "zarr>=2.18",
+    "pyarrow>=16.0",
 ]
 io = [
     "h5py>=3.10",

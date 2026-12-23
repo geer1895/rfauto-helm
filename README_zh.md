@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.5.0" src="https://img.shields.io/badge/Version-3.5.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.6.0" src="https://img.shields.io/badge/Version-3.6.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v3.5.0 核心能力
+## v3.6.0 核心能力
+- **可选 `[diff]` 隐式 AD 桥、包络瞬态与 ISF 相噪、3D 多材料拓扑/ILT/悬垂 DRC/STEP 与 Zarr·Parquet 物理数据工厂（`v3.6.0`）**：新增可选 **`[diff]`**（`fem/diff_bridge.py`：`jax.custom_vjp`、`torch.autograd.Function` 与连续伴随 RK4 ODE 钩子，严格封装非共轭双线性伴随，对照中心有限差分误差：对称 **`2.55e-10`**、非互易 **`2.19e-10`**、ODE **`5.74e-9`**，零 `.vdot`、零新增必选依赖，硬门控红牌 #19 拒绝展开 Krylov/LU 与 `wp.Tape`）；新增 **`active/envelope_phase_noise.py`**（Crank–Nicolson/BDF2 慢变复包络瞬态对照失谐 RLC 阶跃解析解误差 **`5.79e-6`**，非线性 PA 检出 ACPR `-85.45 -> -21.60 dBc`，以及 Poincaré-Floquet Hajimiri–Lee ISF **`gamma_rms_sq=0.500030`**、`corr=0.999963`、精确 Leeson 斜率 **`-20.0000 dB/dec`**）；新增 **`fem/volume_topology_ilt.py`**（3D 多材料 SIMP 非共轭伴随误差 **`2.99e-9`**、L-BFGS-B `loss: 6.86 -> 5.05`、曲边 ILT `R_min=18.42 µm / MFS=120.0 µm`、`>= 45°` 悬垂 DRC 检出 `0.0°` 悬臂、零 OpenCASCADE 净室 ISO-10303-21 STEP AP214 导出 `255` 实体 `chi=2`）；新增可选 **`[data]`**（`io/physics_data_factory.py`：中性 `rfauto.physics_factory.v1` Zarr v3 + JSONL/Parquet 数据工厂与 SHA-256 防篡改守卫，直连 `rfauto-kb 2.6.0`，配良构 `.vtu`、零外链 glTF 2.0 `.gltf` 与局部/1g/10g SAR `1.076923 W/kg` 精确误差 `<= 1e-12`；全仓 SuiteSparse AST 审查 **`135` 文件 `0` 违规**）。
 - **零 PCIe 往返 GPU 常驻扫频、`wgpu`/Metal 跨平台原型与可选 `[mpi]` 分布式 DDM（`v3.5.0`）**：新增 **`backends/gpu_resident_backend.py`**（`DeviceBuffer`、`GpuResidentWorkspace`、`run_gpu_resident_sweep`），将预上传、零扫频期主机-设备搬运（`h2d=11`、`host_device_transfers_in_sweep=0`、`d2h=1`，非法搬运立即抛 `RuntimeError`）、严格非共轭 `B^T X` 端口提取与确定性 `cpu_resident_mirror` 回退融为一体，对照 SciPy FP64 黄金参考误差 **`rel_y=5.16e-14`**、**`rel_s=2.45e-17`**、严格无源 **`max_sv=0.999723 <= 1.0`**（零钳位、零 `.vdot`）；新增可选 **`[gpu-wgpu]`**（`backends/wgpu_metal_backend.py`，面向 Metal/Vulkan/DX12 的净室 WGSL 分离 SoA SpMV 与非共轭双线性点积着色器，含诚实 FP64 探测与 Rust/NumPy CPU 透明回退：**`spmv=0.00`**、**`dot=2.61e-16`** vs 错误 `.vdot` **`2.076`**）；新增可选 **`[mpi]`**（`backends/distributed_ddm.py`，内置宽松 BSD/MIT/Apache-2.0 白名单 `local_rayon_ddm`/`petsc`/`slepc`/`hypre`/`trilinos`/`scalapack` 与硬性 GPL 拦截 `DistributedDDMLicenseError`，经 `LocalMPICommunicator` 封装纯 Rust `rayon` `ORASDDMSolver3D`：**`n_ranks=2` 误差 `1.32e-14`**、**`n_ranks=4` 误差 `1.08e-14`**；全仓 SuiteSparse AST 审查 **`131` 文件 `0` 违规**）。
 - **高阶 `p=2..6` $H(\text{curl})$ 和因子分解 + LOR、可选 `[gpu-triton]` 融合核与 SuiteSparse 许可铁墙（`v3.4.0`）**：新增纯 Rust `rayon` 六面体 $Q_p^{\text{curl}}$（`p=2..6`）和因子分解（`matrix_free.rs`、`fem/matrix_free_hcurl.py`：对照显式 FP64 CSR 黄金误差 **`3.56e-16`–`7.86e-16`**，LOR `p=1` 预条件将 `p=4` 损耗 GMRES 迭代由 **`874` 压至 `30`**，`p=5/6` 省内存 **`389.6×` / `625.2×`**）、可选 **`[gpu-triton]`** 分离 SoA 核（`backends/triton_kernels.py`，CPU 回退 `<= 3.21e-17`，零 `.vdot`）及 SuiteSparse 许可隔离墙（`backends/suitesparse_adapter.py`：仅允许 Apache-2.0 `graphblas` 与 BSD-3 `amd`/`colamd`，运行期与 AST 硬拒 GPL `umfpack`/`spqr`/`cholmod`）。
 - **3D 节点 DGTD + 多速率 LTS + 匹配 UPML、电大尺寸 SBR-PO + UTD 与目标导向 `hp`-DWR AMR（`v3.3.0`）**：新增纯 Rust `rayon` 3D `p=1/p=2` 节点 DGTD + 两级 LTS（`dgtd_lts.rs`、`timedomain/dgtd_lts.py`：对照 FP64 黄金 `<= 2.11e-16`，PEC 腔能量 `1.000000000000`，LTS `2.18e-5` / 粗单元 RHS 减半 `50.0%`，X 波段 WR-90 宽带脉冲 `max|dS|=0.00356`、`max_sv=1.000338`）、净室 AABB BVH 多跳 SBR-PO + Kouyoumjian–Pathak UTD（`radiation/sbr_po_utd.py`：$6\lambda$ 平板与 90° 二面角误差 `0.0000 dB`，UTD `F(X)` `7.53e-15`，强制附带诚实 `asymptotic_validity` 提示）及严格非共轭双线性 `hp`-DWR 自适应加密（`dwr_hp_amr.rs`、`fem/dwr_hp_amr.py`：对照黄金 `2.08e-16`，10 GHz WR-90 膜片腔以 `3.09×` 更少自由度超越均匀 `p=1`，曲面 P2 `n_invalid_curved_tets=0`）。
@@ -182,7 +183,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.5.0/rfauto_helm-3.5.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.6.0/rfauto_helm-3.6.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -207,7 +208,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.5.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.6.0"
 ```
 
 ## 文档索引
@@ -220,4 +221,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了零 PCIe 往返 GPU 常驻扫频流水线（`backends/gpu_resident_backend.py`：单次预上传 `h2d=11`、扫频期零主机-设备搬运 `host_device_transfers_in_sweep=0`、单次后下载 `d2h=1`，非法扫频期搬运硬抛 `RuntimeError`，无 CUDA 环境下经确定性 `cpu_resident_mirror` 回退对照 SciPy FP64 黄金误差 `rel_y=5.16e-14`、`rel_s=2.45e-17`、严格无源 `max_sv=0.999723 <= 1.0`、零 `.vdot`）、可选 `[gpu-wgpu]` 跨平台 WebGPU/Metal/Vulkan/DX12 原型（`backends/wgpu_metal_backend.py`：净室 WGSL 分离 SoA SpMV 与非共轭双线性点积着色器，含诚实 FP64 探测与 Rust/NumPy CPU 透明回退 `spmv=0.00`、`dot=2.61e-16` vs 错误 `.vdot` `2.076`）以及可选 `[mpi]` 分布式 DDM 后端（`backends/distributed_ddm.py`：宽松 BSD/MIT/Apache-2.0 白名单 `local_rayon_ddm`/`petsc`/`slepc`/`hypre`/`trilinos`/`scalapack` 与硬性 GPL 拦截 `DistributedDDMLicenseError`，基于零依赖 `LocalMPICommunicator` 封装纯 Rust `rayon` `ORASDDMSolver3D`，`n_ranks=2/4` 对照单域直接 FP64 误差 `1.32e-14` / `1.08e-14`，全仓 SuiteSparse AST 审查保持 `131` 文件 `0` 违规）；优化了 `tests/test_v340` 版本动态归一化断言并补齐 `README*.md` `v3.3.0–v3.5.0` 核心能力汇总；以及对于 Python/Cargo `3.5.0` 版本号、`pyproject.toml` `[gpu-wgpu]` / `[mpi]` 可选扩展、跨仓 `rfauto-contract@v2.5.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.5.0。
+更新日志：本次更新了可选 `[diff]` 隐式自动微分桥接（`fem/diff_bridge.py`：以 `jax.custom_vjp`、`torch.autograd.Function` 与连续伴随 RK4 ODE 钩子封装严格非共轭双线性伴随，对称 `2.55e-10`、非互易 `2.19e-10`、ODE `5.74e-9` 对照中心有限差分，零 `.vdot` 并硬门控红牌 #19 拒绝展开 Krylov/LU 与 `wp.Tape`）、包络瞬态与振荡器 ISF 相噪求解器（`active/envelope_phase_noise.py`：Crank–Nicolson 失谐 RLC 阶跃解析误差 `5.79e-6`，非线性 PA ACPR `-85.45 -> -21.60 dBc`，Hajimiri–Lee ISF `gamma_rms_sq=0.500030`、`corr=0.999963`、Leeson 斜率 `-20.0000 dB/dec`）、3D 多材料体拓扑优化/曲边 ILT/悬垂 DRC/净室 ISO-10303-21 STEP AP214 导出（`fem/volume_topology_ilt.py`：非共轭伴随 `2.99e-9`，零 OpenCASCADE、`255` 实体 `chi=2`）以及可选 `[data]` Zarr v3·Parquet 物理数据工厂与 VTU/glTF 2.0/SAR 导出器（`io/physics_data_factory.py`：`rfauto.physics_factory.v1` + SHA-256 防篡改、零外链 glTF 2.0 与 1g/10g SAR，全仓 SuiteSparse AST 保持 `135` 文件 `0` 违规）；优化了 `tests/test_v350` 版本动态归一化断言与无外库 NumPy/Zarr v3 透明回退路径；以及对于 Python/Cargo `3.6.0` 版本号、`pyproject.toml` `[diff]` / `[data]` 可选扩展、跨仓 `rfauto-contract@v2.6.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.6.0。

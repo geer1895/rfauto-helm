@@ -231,9 +231,12 @@ def test_w17_distributed_ddm_license_firewall_and_multirank_accuracy() -> None:
 
 
 def test_w17_version_350_optional_extras_and_static_hygiene() -> None:
-    """Verify v3.5.0 parity, optional [gpu-wgpu]/[mpi] extras, SuiteSparse AST & zero .vdot."""
-    assert rfauto_helm.__version__ == "3.5.0"
-    assert _helm_core.core_version() == "3.5.0"
+    """Verify >=3.5.0 parity, optional [gpu-wgpu]/[mpi] extras, SuiteSparse AST & zero .vdot."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    assert _normalize_version_pep440(rfauto_helm.__version__) == _normalize_version_pep440(
+        _helm_core.core_version()
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))

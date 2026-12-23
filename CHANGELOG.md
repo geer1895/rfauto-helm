@@ -2,6 +2,27 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [3.6.0] - 2026-12-23 — Optional `[diff]` Implicit AD Bridge, Envelope Transient & ISF Phase Noise, 3D Multi-Material Topology/ILT/Overhang DRC/STEP & Zarr/Parquet Physics Data Factory (W18 / C-360-1)
+
+### Optional `[diff]` Implicit Automatic Differentiation Bridge (`fem/diff_bridge.py`, `pyproject.toml`)
+- **Implicit Non-Conjugate Adjoint Core & Red-Card #19 Hard Guard (`RED_CARD_19_NO_UNROLLED_SOLVER`, `ImplicitDiffViolationError`, `assert_no_unrolled_solver_trace`, `ImplicitHelmholtzOperator`)**: added strictly optional `diff = ["jax>=0.4.28", "torch>=2.2"]` (zero new core dependencies) wrapping exact non-conjugate bilinear adjoints (`bilin_dot`, zero `.vdot(`) behind `make_jax_custom_vjp_solver` (`jax.custom_vjp`), `make_torch_autograd_solver` (`torch.autograd.Function`), and `make_ode_adjoint_hook` (`Diffrax`/`torchdiffeq`-compatible continuous adjoint RK4) with transparent zero-dependency NumPy/SciPy fallback. Hard-vetoes `unroll_solver=True`, `unroll_ode=True`, `wp.Tape`, raw AD tracing over Krylov/LU, and `.vdot(`.
+- **Verified Gradient Parity (`<= 1e-7`)**: complex-symmetric lossy 2-port Helmholtz VJP **`2.55e-10`** vs centered FD (reusing primal LU); non-reciprocal gyrotropic Helmholtz (`rel_asym=0.478`) automatically switches to explicit non-conjugate transpose $A^T \lambda = g_x$ at **`2.19e-10`** vs FD; continuous adjoint RK4 ODE hook **`5.74e-9`** vs FD.
+
+### Envelope Transient & Oscillator ISF Phase Noise (`active/envelope_phase_noise.py`)
+- **Slow-Varying Complex-Envelope Solver (`solve_envelope_transient`, `analytical_rlc_envelope_step`)**: unconditionally stable Crank–Nicolson and variable-step BDF2 with exact 2×2 real damped Newton nonlinear step (`i_nl = (g3 + j b3) |v|^2 v`), reporting AM-AM compression, AM-PM phase distortion, ACPR (dBc), and EVM (%). Verified against exact closed-form detuned RLC envelope step at **`5.79e-6`** (CN, `<= 1e-5`) and **`2.31e-5`** (BDF2); two-tone modulated cubic PA honestly lifts ACPR **`-85.45 dBc -> -21.60 dBc`** (`AM-AM=5.41 dB`, `EVM=12.47%`, `finite_ok=True`).
+- **Hajimiri–Lee ISF & Leeson SSB Phase Noise (`compute_oscillator_isf_phase_noise`)**: Poincaré-section shooting Newton + variational monodromy + backward adjoint Floquet integration $-\dot{v}_1 = J(t)^T v_1$ normalized strictly via `bilin_dot` (`max_ppv_invariant_err = 3.39e-11`). On a weakly nonlinear 1 GHz LC/VdP tank (`Q=50`, `mu=0.02`), matches analytical $-\sin(\phi)$ with **`gamma_rms_sq = 0.500030`** (`|err| = 3.01e-5 <= 1e-2`), **`corr = 0.999963`** (`>= 0.999`), and exact Leeson thermal slope **`-20.0000 dB/dec`** (`L(100 kHz) = -122.78 dBc/Hz`).
+
+### 3D Multi-Material Volume Topology, Curvilinear ILT, Overhang DRC & Clean-Room STEP AP214 (`fem/volume_topology_ilt.py`)
+- **3D Multi-Material SIMP Adjoint Optimization (`compute_multimaterial_adjoint_grad`, `optimize_multimaterial_volume_topology`)**: multi-phase SIMP permittivity interpolation on 3D voxel grids with strictly non-conjugate bilinear adjoints verified at **`2.99e-9`** (`<= 1e-6`) vs centered FD and L-BFGS-B descent (`loss: 6.859 -> 5.049`).
+- **Curvilinear ILT, Overhang DRC & Clean-Room ISO-10303-21 STEP AP214 (`apply_curvilinear_ilt_guard`, `audit_overhang_drc`, `export_step_ap214_prototype`)**: Gaussian conic filter + Heaviside + clean-room marching-squares contour extraction (`min_radius = 18.42 µm >= 15 µm`, `MFS = 120.0 µm >= 40 µm`); 3D additive overhang DRC (`>= 45 deg`) passes vertical pillar (`0` violations) and flags unsupported horizontal cantilever (`passed=False`, `6` violations, `worst_angle_deg=0.0°`); zero-GPL/zero-OpenCASCADE ISO-10303-21 STEP AP214 ASCII B-Rep exporter verified valid (`255` entities, Euler `chi = 2`, `watertight = True`, `dangling_refs = []`).
+
+### Optional `[data]` Zarr/Parquet Physics Data Factory & VTU/glTF/SAR Exporters (`io/physics_data_factory.py`, `pyproject.toml`)
+- **Neutral `rfauto.physics_factory.v1` Store (`PhysicsDataFactory`, `write_physics_dataset`, `read_physics_dataset_manifest`)**: added strictly optional `data = ["zarr>=2.18", "pyarrow>=16.0"]` (zero new core dependencies), writing spec-compliant Zarr v3 `zarr.json` + little-endian chunks, pure-stdlib `records_index.jsonl`, optional native `.parquet`, and `dataset_manifest.json` (`schema_version="1.0"`, `derived=False`, `sha256_tree` tamper guard, `allow_nan=False`) for direct `rfauto-kb 2.6.0` meta-indexing.
+- **Scientific Field & Safety Exporters (`export_vtu_unstructured`, `export_gltf_mesh`, `compute_and_export_sar_field`)**: well-formed `.vtu` XML (`699 B`), self-contained zero-external-link glTF 2.0 `.gltf` (`2,268 B`, embedded base64 buffer, zero `http://`/`https://`), and local + 1g/10g mass-averaged SAR (`sigma * |E|^2 / (2 * rho)`, exact `1.076923 W/kg` match `<= 1e-12`, honest limit check with VTU/JSON output).
+
+### Version & Compliance Continuity
+- **Version Lock (`3.6.0`) & SuiteSparse AST Compliance**: synchronized Python (`3.6.0`) and Cargo (`3.6.0`), preserving `AccuracyCertificate` (`schema_version = "3.0"`) and `.rfpack.zip v3` (`manifest.schema_version = "1.0"`). Full-repo SuiteSparse GPL AST audit verified **`compliant=True, files_scanned=135, violations=0`**.
+
 ## [3.5.0] - 2026-12-23 — Zero-PCIe-Ping-Pong GPU-Resident Sweep Pipeline, Cross-Platform `wgpu`/Metal Prototype & Optional `[mpi]` Distributed DDM (W17 / C-350-1)
 
 ### Zero-PCIe-Ping-Pong GPU-Resident Sweep Pipeline (`backends/gpu_resident_backend.py`)
