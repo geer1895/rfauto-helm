@@ -400,9 +400,13 @@ def test_mixed_hcurl_17um_thin_copper_microstrip_vs_pure_tet_benchmark() -> None
 
 def test_v260_version_alignment_and_w9_hygiene() -> None:
     """Verify Python/Rust >= 2.6 alignment, zero .vdot(, and zero Windows drive literals in W9."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
     parts = [int(p) for p in rfauto_helm.__version__.split(".")[:2]]
     assert tuple(parts) >= (2, 6)
-    assert _helm_core.core_version() == rfauto_helm.__version__
+    assert _normalize_version_pep440(str(_helm_core.core_version())) == _normalize_version_pep440(
+        rfauto_helm.__version__
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     w9_files = [

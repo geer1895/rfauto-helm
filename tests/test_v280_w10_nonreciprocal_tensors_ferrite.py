@@ -404,9 +404,13 @@ def test_ferrite_circulator_3d_nonreciprocal_transposed_adjoint_vs_fd() -> None:
 
 def test_v280_version_alignment_and_w10_hygiene() -> None:
     """Verify Python/Rust >= 2.8 alignment, zero .vdot(, and zero Windows drive literals in W10."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
     parts = [int(p) for p in rfauto_helm.__version__.split(".")[:2]]
     assert tuple(parts) >= (2, 8)
-    assert _helm_core.core_version() == rfauto_helm.__version__
+    assert _normalize_version_pep440(str(_helm_core.core_version())) == _normalize_version_pep440(
+        rfauto_helm.__version__
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     w10_files = [

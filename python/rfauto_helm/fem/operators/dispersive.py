@@ -57,6 +57,10 @@ class DjordjevicSarkarModel:
             d2_dw2 += -2j * self.sigma_dc / ((w**3) * eps0)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
 
+    def eval_eps_r(self, freq_hz: float) -> complex:
+        """Return passive complex relative permittivity `eps_r(freq_hz)`."""
+        return self.eval_with_derivs(freq_hz)[0]
+
 
 @dataclass(slots=True, frozen=True)
 class DebyeModel:
@@ -74,6 +78,10 @@ class DebyeModel:
         d_dw = -1j * self.delta_eps * self.tau_s / (denom**2)
         d2_dw2 = -2.0 * self.delta_eps * (self.tau_s**2) / (denom**3)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
+
+    def eval_eps_r(self, freq_hz: float) -> complex:
+        """Return passive complex relative permittivity `eps_r(freq_hz)`."""
+        return self.eval_with_derivs(freq_hz)[0]
 
 
 @dataclass(slots=True, frozen=True)
@@ -99,6 +107,10 @@ class LorentzModel:
         d2_dw2 = -num * (dpp * den - 2.0 * (dp**2)) / (den**3)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
 
+    def eval_eps_r(self, freq_hz: float) -> complex:
+        """Return passive complex relative permittivity `eps_r(freq_hz)`."""
+        return self.eval_with_derivs(freq_hz)[0]
+
 
 @dataclass(slots=True, frozen=True)
 class DrudeModel:
@@ -120,6 +132,10 @@ class DrudeModel:
         d_dw = (wp**2) * dp / (den**2)
         d2_dw2 = (wp**2) * (dpp * den - 2.0 * (dp**2)) / (den**3)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
+
+    def eval_eps_r(self, freq_hz: float) -> complex:
+        """Return passive complex relative permittivity `eps_r(freq_hz)`."""
+        return self.eval_with_derivs(freq_hz)[0]
 
 
 __all__ = [

@@ -27,6 +27,8 @@ from rfauto_helm.fem.materials import (
     EPS0_F_PER_M,
     CausalHurayConductor,
     build_eim_affine_decomposition,
+    resolve_dispersion_model,
+    resolve_roughness_model,
 )
 from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES, extract_tet_p2_dofs
 from rfauto_helm.fem.nedelec_ref import LOCAL_EDGES, build_graded_tet_box
@@ -100,8 +102,32 @@ class MaterialSpec:
     upml_cfs_alpha: float = 0.05
     upml_mode: Literal["legacy", "cfs_eim"] = "cfs_eim"
     # Optional causal dispersive dielectric model
-    # (DjordjevicSarkarMaterial / MultiPoleDebyeMaterial)
+    # (DjordjevicSarkar / Debye / Lorentz / Drude instance or spec dict)
     dispersive_model: Any | None = None
+    dispersion_model: Any | None = None
+    # Optional conductor surface-roughness SIBC model
+    # (CausalHurayConductor / GradientRoughnessConductor / LeontovichSIBC / HuraySIBC or dict)
+    roughness_model: Any | None = None
+
+    def active_dispersion_model(self) -> Any | None:
+        raw = self.dispersion_model if self.dispersion_model is not None else self.dispersive_model
+        return resolve_dispersion_model(raw)
+
+    def eval_eps_r(self, freq_hz: float) -> complex:
+        """Evaluate passive complex relative permittivity `eps_r(freq_hz)`."""
+        dmod = self.active_dispersion_model()
+        if dmod is not None:
+            if hasattr(dmod, "eval_eps_r"):
+                return complex(dmod.eval_eps_r(float(freq_hz)))
+            return complex(dmod.eval_with_derivs(float(freq_hz))[0])
+        return complex(float(self.eps_r), -float(self.eps_r) * float(self.tan_delta))
+
+    def eval_sibc_coeff(self, freq_hz: float) -> complex:
+        """Evaluate SIBC weak-form coefficient `j * omega * mu0 / Z_s(freq_hz)`."""
+        rmod = resolve_roughness_model(self.roughness_model)
+        if rmod is None:
+            rmod = CausalHurayConductor()
+        return complex(rmod.eval_sibc_coeff(float(freq_hz)))
 
 
 @dataclass(slots=True)
@@ -123,6 +149,8 @@ class BoundarySpec:
     huray_n_spheres: float = 0.0
     huray_tile_area_m2: float = 1.0
     double_sided: bool = False
+    # Optional explicit conductor roughness/SIBC model (Huray / Gradient / Leontovich or spec dict)
+    roughness_model: Any | None = None
     # Optional full-vector RWG FE-BI ACA/H2 parameters (`kind == "febi"`)
     febi_tol: float = 1e-5
     febi_eta: float = 0.8
@@ -1127,8 +1155,9 @@ def build_general_3d_fem_from_tagged_mesh(
     for e in range(n_tets):
         ttag = int(tet_tags[e])
         spec = materials_by_tag.get(ttag, def_mat)
-        if spec.dispersive_model is not None:
-            disp_tags[ttag] = spec.dispersive_model
+        dmod_e = spec.active_dispersion_model()
+        if dmod_e is not None:
+            disp_tags[ttag] = dmod_e
             # Exclude dispersive mass from baseline static M (added per group with eps_r(f))
             eps_diag[e] = 0.0
             imu_diag[e] = 1.0 / complex(float(spec.mu_r), 0.0)
@@ -1314,7 +1343,7 @@ def build_general_3d_fem_from_tagged_mesh(
     febi_tris_parts: list[np.ndarray] = []
     febi_params: tuple[float, float, int] = (1e-5, 0.8, 24)
     M_sibc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
-    sibc_groups_raw: dict[tuple[object, ...], tuple[CausalHurayConductor, sparse.csr_matrix]] = {}
+    sibc_groups_raw: dict[tuple[object, ...], tuple[Any, sparse.csr_matrix]] = {}
     sibc_sigma = 5.8e7
 
     port_entries: list[
@@ -1481,14 +1510,42 @@ def build_general_3d_fem_from_tagged_mesh(
                 )
             M_febi_surf = (M_febi_surf + Mf).tocsr()
         elif bspec.kind == "sibc":
-            cond = CausalHurayConductor(
-                sigma_s_per_m=float(bspec.sigma_s_per_m),
-                thickness_m=bspec.thickness_m,
-                huray_radius_m=float(bspec.huray_radius_m),
-                huray_n_spheres=float(bspec.huray_n_spheres),
-                huray_tile_area_m2=float(bspec.huray_tile_area_m2),
-                double_sided=bool(bspec.double_sided),
-            )
+            if bspec.roughness_model is not None:
+                cond: Any = resolve_roughness_model(bspec.roughness_model)
+            elif (
+                bspec.huray_radius_m > 0.0
+                or bspec.thickness_m is not None
+                or bspec.double_sided
+            ):
+                cond = CausalHurayConductor(
+                    sigma_s_per_m=float(bspec.sigma_s_per_m),
+                    thickness_m=bspec.thickness_m,
+                    huray_radius_m=float(bspec.huray_radius_m),
+                    huray_n_spheres=float(bspec.huray_n_spheres),
+                    huray_tile_area_m2=float(bspec.huray_tile_area_m2),
+                    double_sided=bool(bspec.double_sided),
+                )
+            else:
+                mat_rmod: Any = None
+                for ti in range(t_sel.shape[0]):
+                    sg = sorted((int(t_sel[ti, 0]), int(t_sel[ti, 1]), int(t_sel[ti, 2])))
+                    e_own = tri_to_tet.get((sg[0], sg[1], sg[2]))
+                    if e_own is not None:
+                        spec_s = materials_by_tag.get(int(tet_tags[e_own]), def_mat)
+                        if spec_s.roughness_model is not None:
+                            mat_rmod = resolve_roughness_model(spec_s.roughness_model)
+                            break
+                if mat_rmod is not None:
+                    cond = mat_rmod
+                else:
+                    cond = CausalHurayConductor(
+                        sigma_s_per_m=float(bspec.sigma_s_per_m),
+                        thickness_m=bspec.thickness_m,
+                        huray_radius_m=float(bspec.huray_radius_m),
+                        huray_n_spheres=float(bspec.huray_n_spheres),
+                        huray_tile_area_m2=float(bspec.huray_tile_area_m2),
+                        double_sided=bool(bspec.double_sided),
+                    )
             if curved_geometry and verts10 is not None and tets10 is not None:
                 Ms, _, _ = assemble_curved_surface_mass_p2(
                     verts10, tets10, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
