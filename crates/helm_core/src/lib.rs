@@ -24,6 +24,7 @@ pub mod nedelec_p3;
 pub mod oras_ddm;
 pub mod rf_mesher;
 pub mod roofline_fsm;
+pub mod rwg_cma;
 pub mod simd_kernels;
 pub mod small_dense;
 pub mod sparse_lu_faer;
@@ -201,6 +202,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(
         mixed_hcurl::assemble_mixed_hcurl_csr_rs,
+        m
+    )?)?;
+
+    // v2.9 W11: clean-room 3D RWG EFIE impedance assembler for Characteristic Mode Analysis (CMA)
+    m.add_function(wrap_pyfunction!(
+        rwg_cma::assemble_rwg_efie_impedance_rs,
         m
     )?)?;
     Ok(())
