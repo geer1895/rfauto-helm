@@ -676,26 +676,20 @@ class General3DPortSystem:
         tol: float = 1e-10,
         maxiter: int = 80,
     ) -> tuple[np.ndarray, dict[str, Any]]:
-        """Run wideband full-vector FE-BI frequency sweep via sparse-ABC-preconditioned GMRES."""
-        freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
-        s_all = np.empty((freqs.size, self.n_ports, self.n_ports), dtype=np.complex128)
-        total_iters = 0
-        max_res = 0.0
-        last_aca: dict[str, Any] = {}
-        for fi, fh in enumerate(freqs):
-            _, s_f, info_f = self.solve_febi_at_freq(float(fh), tol=tol, maxiter=maxiter)
-            s_all[fi] = s_f
-            total_iters += int(sum(info_f.get("gmres_iters", [])))
-            max_res = max(max_res, float(info_f.get("max_rel_res", 0.0)))
-            if info_f.get("aca_stats"):
-                last_aca = dict(info_f["aca_stats"])
-        return s_all, {
-            "n_freqs": int(freqs.size),
-            "total_gmres_iters": total_iters,
-            "mean_gmres_iters": total_iters / max(int(freqs.size) * max(self.n_ports, 1), 1),
-            "max_rel_res": max_res,
-            "aca_stats": last_aca,
-        }
+        """Run wideband full-vector FE-BI sweep via unified `sweep_engine` dispatch (`v2.2.0`)."""
+        from rfauto_helm.solver.sweep_engine import run_unified_frequency_sweep
+
+        receipt, _ = run_unified_frequency_sweep(
+            "febi",
+            freqs_hz,
+            self,
+            tol=float(tol),
+            maxiter=int(maxiter),
+        )
+        febi_meta = dict(receipt.artifacts.get("febi_meta", {}))
+        febi_meta["unified_dispatch"] = True
+        febi_meta["accuracy_certificate"] = receipt.convergence.get("accuracy_certificate")
+        return receipt.s_params.s_matrix, febi_meta
 
     def s_error_scale(self, freq_hz: float) -> float:
         betas = self._port_betas_at(freq_hz)

@@ -24,6 +24,7 @@ pub mod roofline_fsm;
 pub mod simd_kernels;
 pub mod small_dense;
 pub mod sparse_lu_faer;
+pub mod sparse_tensor_ir;
 pub mod surface_asm;
 pub mod symmetry;
 pub mod thermal_cpu;
@@ -80,7 +81,16 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Zero-FFI dynamic Rust bridge to Intel oneMKL PARDISO (libloading, zero static OpenMP)
     m.add_class::<mkl_bridge::RustMklSymbolicPool>()?;
+    m.add_class::<mkl_bridge::RustMklSymbolicPool64>()?;
+    m.add_function(wrap_pyfunction!(mkl_bridge::has_pardiso_64, m)?)?;
     m.add_function(wrap_pyfunction!(mkl_bridge::set_mkl_threads_local, m)?)?;
+
+    // v2.2 W7: clean-room format-agnostic Sparse Tensor IR (CSR / BCSR / SELL-C-sigma)
+    m.add_class::<sparse_tensor_ir::SparseTensorIrRs>()?;
+    m.add_function(wrap_pyfunction!(
+        sparse_tensor_ir::choose_optimal_sparse_format_rs,
+        m
+    )?)?;
 
     // v3.0 fused Rust 2D p=2 waveport, v1.1 3D p=2 surface mass, v1.2 RHS/Huygens/EPR offloading
     m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_rs, m)?)?;

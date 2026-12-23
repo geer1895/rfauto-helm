@@ -5,7 +5,7 @@ from __future__ import annotations
 from rfauto_helm.backends.base import LinearBackend, assert_fortran_rhs
 from rfauto_helm.backends.cudss_backend import CuDSSBackend
 from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
-from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
+from rfauto_helm.backends.mkl_pardiso_backend import MKLPardiso64Backend, MKLPardisoBackend
 from rfauto_helm.backends.rocm_backend import ROCmBackend
 from rfauto_helm.backends.scipy_fallback import SciPyFallbackBackend
 
@@ -20,6 +20,10 @@ def select_backend(name: str = "auto") -> LinearBackend:
         if not ROCmBackend.is_available():
             raise RuntimeError("Requested backend 'rocm' is not available in this environment.")
         return ROCmBackend()
+    if name == "mkl_pardiso_64":
+        return MKLPardiso64Backend()
+    if name == "mkl_pardiso_64_ooc":
+        return MKLPardiso64Backend(ooc_mode=2)
     if name == "mkl_pardiso":
         if not MKLPardisoBackend.is_available():
             raise RuntimeError(
@@ -49,6 +53,7 @@ __all__ = [
     "CuDSSBackend",
     "FaerSparseBackend",
     "LinearBackend",
+    "MKLPardiso64Backend",
     "MKLPardisoBackend",
     "ROCmBackend",
     "SciPyFallbackBackend",

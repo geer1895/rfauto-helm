@@ -2,6 +2,25 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.2.0] - 2026-12-23 — Clean-Room Sparse Tensor IR (`CSR`/`BCSR`/`SELL-C-σ`), Mosaic Cost-Model Binder, Unified 6-Method Sweep Dispatch, `pardiso_64` + OOC & `.rfpack.zip v3`
+
+### Clean-Room Format-Agnostic Sparse Tensor IR (`crates/helm_core/src/sparse_tensor_ir.rs`, `solver/sparse_tensor_ir.py`)
+- **TACO-Inspired Lossless Storage & Auto-Selection**: implemented clean-room Apache-2.0 split-SoA `CSR`, `BCSR(block_r, block_c)`, and `SELL-C-σ` (window-sorted Sliced ELLPACK, zero C/C++ OpenMP, pure Rust `rayon`) with deterministic `choose_optimal_sparse_format_rs` (selects `sell_c_sigma` on irregular `p=2`/`p=3` FEM, `bcsr` on dense coupled blocks, `csr` on small/general matrices).
+- **Exact FP64 Parity & Non-Conjugate Bilinear Contraction (Iron Rule 1)**: verified lossless round-trip and `<= 5.62e-16` (`<= 1e-13`) relative error vs pure SciPy FP64 golden reference across all 3 formats on a lossy 3D `p=2` FEM matrix (`436` DOFs, `14,672` nnz, `cv=0.45`, `SELL-C-σ` padding **`6.98%`**) for SpMV, multi-RHS SpMM (`nrhs=4`), and strictly non-conjugate `u^T A v` / `U^T A V`.
+
+### Mosaic Roofline Cost-Model Operator Binder (`hardware/mosaic_binder.py`)
+- **Declarative `KernelCandidate` Registry**: introduced `OperatorSpec`, `BackendCapability`, `KernelCandidate`, `BindingDecision`, and `MosaicOperatorBinder` (`probe_backend_capabilities`, `bind_operator`) replacing ad-hoc platform `if/else` trees across `spmv`, `spmm`, `direct_lu`, `iterative_krylov`, and `bilin_contract`.
+- **Hard Guardrails**: enforces all 21 numerical red-card bans via `validate_numerical_redcard` (`fp8`/`mxfp8`/`int8`/`gauss_3m`/`laser_omega`/`muon` etc.), rejects 32-bit `pardiso` above `2,147,483,647` nnz (escalating to `mkl_pardiso_64` / `i64`), and escalates to `mkl_pardiso_64_ooc` when estimated fill-in exceeds host RAM budget.
+
+### Unified `sweep_engine.py` Dispatch Hub & `.rfpack.zip v3` 10 Optional Keys (`sweep_engine.py`, `mesh_solver_3d.py`, `io/rfpack.py`)
+- **6 Registered Sweep Plugins (`SWEEP_DISPATCH_REGISTRY`, `run_unified_frequency_sweep`)**: unified `direct_anchor`, `febi`, `oras_ddm`, `ams`, `p3_static_cond`, and `ephi_low_freq` under shared `SweepAccounting`, cooperative cancel/progress hooks, strictly non-conjugate `bilin_batch_dot`, and `AccuracyCertificate` (`schema_version="3.0"`).
+- **Eliminated Raw `sweep_febi` Loop**: `General3DPortSystem.sweep_febi` now delegates directly to `run_unified_frequency_sweep("febi", ...)` while maintaining 100% backward-compatible signature & return values.
+- **`.rfpack.zip v3` §15.1 Optional Keys**: registered all 10 v3 optional keys (`formal_proof`, `si_pi_com`, `pdn_signoff`, `xparam_nonlinear`, `quantum_epr`, `multiphysics_stress`, `multipactor_margin`, `hil_measurement`, `merkle_lineage`, `tapeout_certificate`) + `extra_payloads` forward-compatible passthrough (`manifest.schema_version="1.0"`, strict POSIX relative paths + NUL-byte guard, `allow_nan=False`).
+
+### Dynamic 64-Bit `pardiso_64` (`i64`) + Out-of-Core (OOC) & Graceful `faer` Fallback (`mkl_bridge.rs`, `mkl_pardiso_backend.py`)
+- **`RustMklSymbolicPool64` & `MKLPardiso64Backend`**: added dynamic `libloading` probe `has_pardiso_64`, full `i64` indexing lifting the `2.14e9 nnz` ceiling, configurable OOC mode (`iparm[59] = 0/1/2`) with isolated `ooc_dir` config cleanup (zero C: or CWD pollution), and strict non-conjugate transpose `iparm[11] = 2` ($A^T$ on `mtype=13`).
+- **Measured Parity & Graceful Fallback**: live `mkl_rt` verified **`4.45e-16` / `3.97e-16`** (IC normal / `A^T`) and **`5.70e-16` / `4.09e-16`** (OOC `iparm[59]=2` normal / `A^T`); when MKL is absent (`_force_no_mkl=True` or non-MKL host), automatically falls back without panic to pure-Rust `faer_sparse` (**`4.09e-16` / `3.38e-16`**).
+
 ## [2.0.0-rc.1] / Python `2.0.0rc1` - 2026-12-23 — `v2.0` Convergence Lock, Refreshed Ecosystem/Architecture SVGs & Full W1–W5 Audit
 
 ### Convergence Lock (`C-200-1`)

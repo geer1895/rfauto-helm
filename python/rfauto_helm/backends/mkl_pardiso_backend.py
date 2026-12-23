@@ -37,13 +37,14 @@ from scipy import sparse
 from rfauto_helm.backends.base import assert_fortran_rhs
 
 _CACHED_LIB: Any = None
+_CACHED_LIB_PATH: str | None = None
 _PROBE_DONE: bool = False
 _PROBE_LOCK = threading.Lock()
 
 
 def _load_mkl_rt() -> Any:
     """Dynamically locate and load `mkl_rt` shared library without failing when absent."""
-    global _CACHED_LIB, _PROBE_DONE
+    global _CACHED_LIB, _CACHED_LIB_PATH, _PROBE_DONE
     if _PROBE_DONE:
         return _CACHED_LIB
     with _PROBE_LOCK:
@@ -75,12 +76,19 @@ def _load_mkl_rt() -> Any:
                     if hasattr(lib, "pardiso") and hasattr(lib, "pardisoinit"):
                         _setup_signatures(lib)
                         _CACHED_LIB = lib
+                        _CACHED_LIB_PATH = str(path)
                         return lib
                 except OSError:
                     continue
             return None
         finally:
             _PROBE_DONE = True
+
+
+def get_mkl_rt_path() -> str | None:
+    """Return the resolved path of the loaded `mkl_rt` shared library, or None if absent."""
+    _load_mkl_rt()
+    return _CACHED_LIB_PATH
 
 
 @contextlib.contextmanager
@@ -236,6 +244,24 @@ class MKLPardisoBackend:
     @staticmethod
     def is_available() -> bool:
         return _load_mkl_rt() is not None
+
+    @staticmethod
+    def has_pardiso_64() -> bool:
+        """Probe whether `mkl_rt` exports 64-bit `pardiso_64` (never raises)."""
+        lib = _load_mkl_rt()
+        if lib is None:
+            return False
+        path = _CACHED_LIB_PATH
+        if path:
+            try:
+                from rfauto_helm import _helm_core
+
+                fn = getattr(_helm_core, "has_pardiso_64", None)
+                if fn is not None:
+                    return bool(fn(path))
+            except ImportError:
+                pass
+        return bool(hasattr(lib, "pardiso_64") and hasattr(lib, "pardisoinit"))
 
     def close(self) -> None:
         """Release internal PARDISO memory handle (`phase = -1`)."""
@@ -907,11 +933,199 @@ class MKLPardisoBorderedSchur:
             self.close()
 
 
+class MKLPardiso64Backend:
+    """64-bit (`i64` index) Intel oneMKL `pardiso_64` + Out-of-Core (OOC) backend (`v2.2.0`).
+
+    Lifts the 32-bit `2.14e9 nnz` indexing ceiling and supports OOC scratch spilling
+    (`ooc_mode = 0` in-core, `1` auto IC/OOC, `2` forced OOC) into an isolated `ooc_dir`.
+    Gracefully falls back to pure-Rust `FaerSparseBackend` (or `SciPyFallbackBackend`) when
+    oneMKL or `pardiso_64` is unavailable — NEVER panics.
+
+    Strictly honors Iron Rule 1: non-reciprocal `mtype = 13` with `transpose=True` solves
+    strict non-conjugate `A^T x = b` (`iparm[11] = 2`, NEVER Hermitian `A^H`).
+    """
+
+    name: str = "mkl_pardiso_64"
+
+    def __init__(
+        self,
+        *,
+        ooc_mode: int = 0,
+        ooc_dir: str | Path | None = None,
+        ooc_max_core_mb: int = 2000,
+        allow_faer_fallback: bool = True,
+        _force_no_mkl: bool = False,
+    ) -> None:
+        if int(ooc_mode) not in (0, 1, 2):
+            raise ValueError(
+                f"ooc_mode must be 0 (in-core), 1 (auto IC/OOC), or 2 (forced OOC); got {ooc_mode}"
+            )
+        self._ooc_mode = int(ooc_mode)
+        self._ooc_dir = str(Path(ooc_dir)) if ooc_dir is not None else None
+        self._ooc_max_core_mb = max(16, int(ooc_max_core_mb))
+        self._allow_faer_fallback = bool(allow_faer_fallback)
+        self._force_no_mkl = bool(_force_no_mkl)
+        self._pool64: Any = None
+        self._slot: int | None = None
+        self._fallback: Any = None
+        self._active_backend: str = "uninitialized"
+        self._fallback_used: bool = False
+        self._n: int = 0
+        self._is_complex_symmetric: bool = True
+
+    @staticmethod
+    def is_available() -> bool:
+        return MKLPardisoBackend.has_pardiso_64()
+
+    @property
+    def active_backend(self) -> str:
+        return self._active_backend
+
+    @property
+    def fallback_used(self) -> bool:
+        return self._fallback_used
+
+    @property
+    def uses_i64(self) -> bool:
+        return self._pool64 is not None
+
+    @property
+    def ooc_mode(self) -> int:
+        return self._ooc_mode
+
+    @property
+    def peak_mem_kb(self) -> int:
+        if self._pool64 is not None:
+            return int(self._pool64.peak_mem_kb())
+        return 0
+
+    def close(self) -> None:
+        if self._pool64 is not None:
+            with contextlib.suppress(Exception):
+                self._pool64.close()
+            self._pool64 = None
+            self._slot = None
+        if self._fallback is not None:
+            close_fn = getattr(self._fallback, "close", None)
+            if callable(close_fn):
+                with contextlib.suppress(Exception):
+                    close_fn()
+            self._fallback = None
+
+    def __enter__(self) -> MKLPardiso64Backend:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
+    def factorize(
+        self,
+        A: sparse.spmatrix,
+        *,
+        is_complex_symmetric: bool = True,
+        precision: str = "complex128",
+    ) -> None:
+        from rfauto_helm.config import validate_numerical_redcard
+
+        validate_numerical_redcard(precision, context="MKLPardiso64Backend.precision")
+        if precision not in ("complex64", "complex128"):
+            raise ValueError(f"Unsupported precision {precision!r}")
+        self.close()
+        self._is_complex_symmetric = bool(is_complex_symmetric)
+
+        mkl_path = None if self._force_no_mkl else get_mkl_rt_path()
+        pool64_cls: Any = None
+        if mkl_path is not None:
+            try:
+                from rfauto_helm import _helm_core
+
+                has_fn = getattr(_helm_core, "has_pardiso_64", None)
+                if has_fn is not None and bool(has_fn(mkl_path)):
+                    pool64_cls = getattr(_helm_core, "RustMklSymbolicPool64", None)
+            except ImportError:
+                pool64_cls = None
+
+        if pool64_cls is not None and mkl_path is not None:
+            if self._is_complex_symmetric:
+                A_csr = _prepare_upper_csr_with_explicit_diag(A)
+            else:
+                A_csr = A.tocsr()
+                A_csr.sum_duplicates()
+                A_csr.sort_indices()
+            self._n = int(A_csr.shape[0])
+            ia64 = np.ascontiguousarray(A_csr.indptr, dtype=np.int64)
+            ja64 = np.ascontiguousarray(A_csr.indices, dtype=np.int64)
+            vr = np.ascontiguousarray(A_csr.data.real, dtype=np.float64)
+            vi = np.ascontiguousarray(A_csr.data.imag, dtype=np.float64)
+            pool = pool64_cls(
+                mkl_path,
+                self._n,
+                ia64,
+                ja64,
+                self._is_complex_symmetric,
+                str(precision),
+                1,
+                self._ooc_mode,
+                self._ooc_dir,
+                self._ooc_max_core_mb,
+            )
+            slot = int(pool.factorize_values(vr, vi))
+            self._pool64 = pool
+            self._slot = slot
+            self._fallback_used = False
+            self._active_backend = "mkl_pardiso_64_ooc" if self._ooc_mode > 0 else "mkl_pardiso_64"
+            return
+
+        if not self._allow_faer_fallback:
+            raise RuntimeError("Intel oneMKL pardiso_64 is unavailable and fallback is disabled.")
+
+        from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+        from rfauto_helm.backends.scipy_fallback import SciPyFallbackBackend
+
+        if FaerSparseBackend.is_available():
+            fb: Any = FaerSparseBackend()
+            self._active_backend = "faer_sparse"
+        else:
+            fb = SciPyFallbackBackend()
+            self._active_backend = "scipy"
+        fb.factorize(A, is_complex_symmetric=self._is_complex_symmetric, precision=precision)
+        self._n = int(A.shape[0])
+        self._fallback = fb
+        self._fallback_used = True
+
+    def solve(self, B: np.ndarray, *, transpose: bool = False) -> np.ndarray:
+        if self._fallback is not None:
+            return np.asarray(self._fallback.solve(B, transpose=transpose), dtype=np.complex128)
+        if self._pool64 is None or self._slot is None:
+            raise RuntimeError("factorize() must be called before solve().")
+
+        is_1d = np.ndim(B) == 1
+        if is_1d:
+            B2 = np.asarray(B, dtype=np.complex128).reshape(self._n, 1)
+        else:
+            assert_fortran_rhs(B)
+            B2 = np.asarray(B, dtype=np.complex128)
+        xr, xi = self._pool64.solve_slot_f(
+            self._slot,
+            np.ascontiguousarray(B2.real, dtype=np.float64),
+            np.ascontiguousarray(B2.imag, dtype=np.float64),
+            bool(transpose),
+        )
+        out = np.asarray(xr, dtype=np.float64) + 1j * np.asarray(xi, dtype=np.float64)
+        return out[:, 0] if is_1d else np.asfortranarray(out)
+
+
 __all__ = [
+    "MKLPardiso64Backend",
     "MKLPardisoBackend",
     "MKLPardisoBorderedSchur",
     "MKLPardisoPoolSlot",
     "MKLPardisoSymbolicPool",
     "_align_csr_values_to_pattern",
     "_prepare_upper_csr_with_explicit_diag",
+    "get_mkl_rt_path",
 ]

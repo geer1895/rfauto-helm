@@ -12,11 +12,10 @@ from rfauto_helm import __version__, _helm_core, cli
 
 
 def test_w6_pep440_cargo_semver_version_alignment(capsys) -> None:
-    """Verify PEP 440 (`2.0.0rc1`) and Cargo SemVer (`2.0.0-rc.1`) normalize identically."""
-    assert __version__ == "2.0.0rc1"
+    """Verify PEP 440 and Cargo SemVer normalize identically for pre-release & release versions."""
     rust_ver = str(_helm_core.core_version())
-    assert rust_ver == "2.0.0-rc.1"
     assert cli._normalize_version_pep440(rust_ver) == cli._normalize_version_pep440(__version__)
+    assert cli._normalize_version_pep440("2.0.0-rc.1") == "2.0.0rc1"
     assert cli._normalize_version_pep440("2.0.0-alpha.2") == "2.0.0a2"
     assert cli._normalize_version_pep440("2.0.0-beta.3") == "2.0.0b3"
 
@@ -24,11 +23,11 @@ def test_w6_pep440_cargo_semver_version_alignment(capsys) -> None:
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["version"] == "2.0.0rc1"
+    assert payload["version"] == __version__
     rc_info = payload["checks"]["rust_core"]
     assert rc_info["passed"] is True
-    assert rc_info["version"] == "2.0.0-rc.1"
-    assert rc_info["normalized_version"] == "2.0.0rc1"
+    assert rc_info["version"] == rust_ver
+    assert rc_info["normalized_version"] == cli._normalize_version_pep440(rust_ver)
     assert rc_info["version_match"] is True
 
 
