@@ -372,8 +372,9 @@ def test_w14_planar_dc_ir_drop_1d_exact_and_broadband_pdn_rfpack(tmp_path: Path)
 def test_w14_version_320_and_static_hygiene() -> None:
     from rfauto_helm.cli import _normalize_version_pep440
 
-    assert rfauto_helm.__version__ == "3.2.0"
-    assert _normalize_version_pep440(str(_helm_core.core_version())) == "3.2.0"
+    assert _normalize_version_pep440(rfauto_helm.__version__) == _normalize_version_pep440(
+        str(_helm_core.core_version())
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     audit_files = [

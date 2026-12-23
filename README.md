@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.2.0" src="https://img.shields.io/badge/Version-3.2.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.3.0" src="https://img.shields.io/badge/Version-3.3.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -179,7 +179,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.2.0/rfauto_helm-3.2.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.3.0/rfauto_helm-3.3.0-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -204,7 +204,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.2.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.3.0"
 ```
 
 ## Documentation
@@ -217,4 +217,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v3.2.0` adds clean-room cryogenic superconducting & quantum circuit physics (`quantum/superconducting_epr.py`: BCS/Mattis–Bardeen kinetic inductance exact `T->0+` limit `0.00` err + strictly passive `Z_s(T,f)` across `Al`/`Nb`/`Ta`/`NbTiN`, 3-interface `MS`/`MA`/`SA` TLS EPR from 3D `p=2` FEM or CPW boundary continuity `sum_p=1.0`, EPR/BBQ Josephson Kerr & Transmon `|\alpha|=E_C/h` at `2.35e-16`, Purcell `T1`/`n_crit`, exporting §15.1 `quantum_epr.json`) and pure-Rust `rayon` 3D quasi-static Q3D panel BEM RLCG + 2D planar DC IR-Drop & broadband PDN (`crates/helm_core/src/q3d_pdn.rs`, `sipi/q3d_pdn.py`: Wilton 1984 static potentials + exact image ground plane `<= 1.01e-15` vs FP64 gold, coupled traces `Z0=53.22 Ω`, 1D IR-Drop `4.69e-15`, strictly passive 2-port Shunt-Thru `.s2p` `max_sv=1.000000000000`, exporting §15.1 `pdn_signoff.json`). Current version: `v3.2.0`.
+Release Notes: `rfauto-helm v3.3.0` adds pure-Rust `rayon` 3D nodal DGTD + conservative 2-tier multi-rate LTS + matched UPML (`crates/helm_core/src/dgtd_lts.rs`, `timedomain/dgtd_lts.py`: Hesthaven–Warburton Eq. 10.5 upwind parity `<= 2.11e-16` vs FP64 gold, PEC cavity energy non-increasing `1.000000000000` & `f101` `0.087%`, `2.62:1` LTS `2.18e-5` with 50% coarse RHS savings, WR-90 `8.2–12.4 GHz` single-run Gaussian pulse `max|dS|=0.00356`, `max_sv=1.000338`, exporting `.s2p` & `.rfpack.zip v3`), clean-room electrically-large SBR-PO + Kouyoumjian–Pathak UTD (`radiation/sbr_po_utd.py`: AABB BVH + Gordon PO + multi-bounce SBR + dielectric radome Fresnel hitting `0.0000 dB` on $6\lambda$ plate & $5\lambda\times 4\lambda$ 90° dihedral / `+40.03 dB` over 1-bounce PO, UTD `F(X)` `7.53e-15` vs `quad` + continuous ISB/RSB, mandatory `asymptotic_validity`), and goal-oriented non-conjugate bilinear `hp`-DWR adaptive meshing (`crates/helm_core/src/dwr_hp_amr.rs`, `fem/dwr_hp_amr.py`: zero `.vdot`, strictly $A^T z = c$, `2.08e-16` vs FP64 gold, outperforming uniform `p=1` on a 10 GHz WR-90 iris cavity at `3.09×` fewer DOFs with curved P2 `n_invalid_curved_tets=0` & `.rfpack.zip` `mesh_quality.json`), plus aligns single-mode Koch (2007) dispersive shift sign in `superconducting_epr.py` with `rfauto-contract@v2.3.0`. Current version: `v3.3.0`.

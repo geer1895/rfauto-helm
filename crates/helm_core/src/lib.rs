@@ -12,6 +12,8 @@ pub mod batch_r2;
 pub mod coloring;
 pub mod curved_p2;
 pub mod curved_snap;
+pub mod dgtd_lts;
+pub mod dwr_hp_amr;
 pub mod ephi_asm;
 pub mod error_est;
 pub mod febi_aca;
@@ -234,6 +236,14 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?)?;
     m.add_function(wrap_pyfunction!(
         q3d_pdn::assemble_planar_ir_drop_csr_rs,
+        m
+    )?)?;
+
+    // v3.3 W15: clean-room 3D DGTD+LTS+CFS-UPML time-domain & goal-oriented hp-DWR AMR kernels
+    m.add_function(wrap_pyfunction!(dgtd_lts::dgtd_eval_rhs_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(dgtd_lts::dgtd_run_lts_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        dwr_hp_amr::compute_dwr_hp_indicators_rs,
         m
     )?)?;
     Ok(())

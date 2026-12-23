@@ -838,14 +838,15 @@ def compute_quantum_epr_bbq(
     purcell_t1_us = ((delta_mhz / g_val) ** 2 / (2.0 * math.pi * kappa_val)) * fp_val
     n_crit = (delta_mhz * delta_mhz) / (4.0 * g_val * g_val)
 
-    # Primary signed qubit-readout dispersive shift chi_mhz (negative when f_q < f_r and alpha < 0)
+    # Primary signed qubit-readout dispersive shift chi_mhz (Koch et al. 2007 Eq. 3.12:
+    # chi = +g^2 * alpha / (Delta * (Delta + alpha)), negative when f_q < f_r and alpha < 0)
     if n_modes >= 2:
         chi_primary_mhz = -float(chi_mat_mhz[0, 1]) if delta_mhz < 0.0 else float(chi_mat_mhz[0, 1])
     else:
         alpha_q = float(alpha_mhz[0])
         denom_disp = delta_mhz * (delta_mhz + alpha_q)
         chi_primary_mhz = (
-            -(g_val * g_val * alpha_q) / denom_disp if abs(denom_disp) > 1.0e-12 else 0.0
+            (g_val * g_val * alpha_q) / denom_disp if abs(denom_disp) > 1.0e-12 else 0.0
         )
 
     temp_k = float(temperature_mk) * 1.0e-3
