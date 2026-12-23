@@ -5,17 +5,20 @@
 
 pub mod ale_cbf;
 pub mod amr_nvb;
+pub mod aniso_remesh_3d;
 pub mod assembly_cpu;
 pub mod assembly_p2;
 pub mod batch_r2;
 pub mod coloring;
 pub mod curved_p2;
+pub mod curved_snap;
 pub mod ephi_asm;
 pub mod error_est;
 pub mod febi_aca;
 pub mod hilbert;
 pub mod matrix_free;
 pub mod mesh_io;
+pub mod mixed_hcurl;
 pub mod mkl_bridge;
 pub mod nedelec_p3;
 pub mod oras_ddm;
@@ -159,6 +162,33 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tet_wild_3d::compute_gwn_rs, m)?)?;
     m.add_function(wrap_pyfunction!(
         tet_wild_3d::tetrahedralize_surface_wild_rs,
+        m
+    )?)?;
+
+    // v2.6 W9 (Q1 Milestone): Riemannian anisotropic 3D remesher, Barrier/Winslow curved P2
+    // snapping & untangling, and conformal mixed H(curl) element family (Tet/Hex/Prism/Pyramid)
+    m.add_function(wrap_pyfunction!(
+        aniso_remesh_3d::compute_metric_edge_lengths_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        aniso_remesh_3d::anisotropic_remesh_3d_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        curved_snap::eval_curved_p2_jacobians_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        curved_snap::snap_and_untangle_curved_p2_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        mixed_hcurl::assemble_mixed_hcurl_local_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        mixed_hcurl::assemble_mixed_hcurl_csr_rs,
         m
     )?)?;
     Ok(())

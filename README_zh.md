@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.4.0" src="https://img.shields.io/badge/Version-2.4.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.6.0" src="https://img.shields.io/badge/Version-2.6.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -80,7 +80,7 @@
 | 24×16 35 µm 实体铜像素 SISL BPF（`10–30 GHz`, `41f`） | **`rfauto-helm` v3.0.0（`67,662` DOFs, `5/41` 锚点）** | **`1.41 + 5.28 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.849 dB`（`max=1.702 dB`） | `passive=True`, `KK=0.999` |
 | | **`rfauto-helm` v3.0.0（`105,762` DOFs, `5/41` 锚点）** | **`16.11 + 9.91 s`**（挖除 `846` 铜四面体） | — | vs HFSS 8-pass 通带 `mean\|dS21\|=0.815 dB`（`max=1.665 dB`） | `recip=5.66e-13`, `KK=0.999` |
 
-*其他 v2.4.0 专项实测亮点*：
+*其他 v2.6.0 专项实测亮点*：
 - **50 组 3D 像素化 SISL 重构扫频（`LocalPatchSchur3D`，`2,384` DOFs, `16` 像素, `21f`）**：预计算 `693.4 ms` + **50 组完整 21 频点全波扫频总计 `882.8 ms`（`17.66 ms/设计`）**，与单体 3D FEM 精确误差 **`2.563e-15`**。
 - **外部 `Gmsh` 闭环 AMR（WR-90 膜片滤波器）**：严格单调加密 `1,814 → 2,020 → 2,802 → 4,052` 四面体（`rel_eta: 0.216 → 0.169`，`max|dS vs HFSS|: 0.273 → 0.237`，每轮均仅 `3` 锚点）。
 - **3D `SubdomainSchur3D`（`9,932` DOFs, `gamma=1,693`）**：初始化精确误差 `2.941e-14`，单子域局部修改精确误差 `5.363e-15`。
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v2.4.0 核心能力
+## v2.6.0 核心能力
+- **净室黎曼度量各向异性 3D 重剖、Barrier/Winslow 曲边 P2 贴体与共形混合 $H(\text{curl})$ 单元族（`v2.6.0`）**：新增 100% Apache-2.0 纯 Rust `rayon` **`aniso_remesh_3d.rs`**（零 LGPL `MMG3D`/GPL `Gmsh`/`CGAL` 拷码；3×3 SPD 度量校验、对数-欧氏插值、防抵消 `L_M(e)` 误差 **`2.84e-16`**，分裂/塌缩/2-3 翻转/松弛循环使 20:1 边界层 `L_M_max` 由 `7.76` 收敛至 `3.63`、`L_M_mean` 由 `2.77` 收敛至 `1.03` 且 `n_inverted=0, n_hanging_nodes=0`）；新增 **`curved_snap.rs`**（圆柱/球面/环面端点匹配 P2 边中点投影 + Winslow 扩散 + Garanzha-Kaporin Log-Barrier 解缠 + 安全回退，确保全部 11 个 Keast 积分点 $\det(J) > 0$ 且误差 **`3.08e-15`**，强行缠结的 P2 网格由 `3` 反转解缠至 `0` 反转，曲边同轴直通 `curved_p2.rs` 10 GHz 求解达到严格无源 **`sigma_max=0.999698`**、`|S11|=-62.7 dB`、互易 `8.08e-16`）；新增 **`mixed_hcurl.rs`**（Tet + Hex + Prism + Pyramid 四类一阶共形 $H(\text{curl})$ 单元组装相对纯 NumPy FP64 高斯积分黄金参考误差 **`4.65e-16`–`2.38e-15`**、位精确复对称 `0.0`、零 `.vdot(`；在 `17 µm` 薄铜微带强制对比基准中相对同网格纯 Tet 削减 **`-46.4%`** 自由度（`120` vs `224`）、降低最大纵横比 **`145.32 -> 117.65`**、改善条件数 **`2.72×`**（`3.41e4` vs `9.25e4`），零反转零悬空节点且严格无源 `sigma_max=0.999639`、互易 `4.16e-17`）。
 - **净室 3D `tet_wild_3d.rs`（GWN + 浮点包络四面体化）与层次化 GDSII / OASIS / 完整 KiCad S-expr AST（`v2.4.0`）**：新增 100% Apache-2.0 净室纯 Rust `rayon` 稳健 3D 四面体网格生成器 `tet_wild_3d.rs`（零 MPL/GPL 拷码），集成 Van Oosterom-Strackee 解析立体角广义缠绕数 GWN（对照 FP64 黄金参考误差 `<= 5.33e-15`）、纯 Rust AABB BVH 精确最近点查询、Bey Red-Green 协调细化、多材料布尔分类（`union_priority`/`difference`/`intersection`）及带 `det(J) > 0` / 最小二面角 / 边界自接触 T-junction 硬守卫的包络贴合——在水密盒（`192` 四面体，`sigma_max=1.000000`）、缺面裂口+自交非水密表面（`1,534` 四面体，`sigma_max=1.000000`）与多材料盒+嵌入式介质圆柱布尔域（`1,920` 四面体，`sigma_max=0.997701`，互易 `2.07e-14`）三类基准上全部实现 `n_inverted=0, n_hanging_nodes=0` 并直通无源 3D `p=2` 求解；全面升级纯 stdlib `io/layout_importers.py`，支持层次化 GDSII（`SREF` 镜像/缩放/旋转、`AREF` 二维阵列、`PATH` 转闭合 `TracePoly` + 循环引用/炸弹守卫）、SEMI P39 OASIS 二进制子集（`%SEMI-OASIS` + LEB128）及带深度守卫的完整 KiCad `.kicad_pcb` S-expr AST（`segment`、三点圆弧 `arc`/`gr_arc`、`zone` `filled_polygon`、SMD/THT `pad` 与通孔/盲孔/埋孔 `via`），全部支持直通 `spade` CDT 与 `tet_wild_3d`（`build_layout_3d_system(..., mesher=...)`）。
 - **净室格式无关稀疏张量 IR、Mosaic 代价模型绑定器、统一 6 路扫频中心、`pardiso_64` + OOC 与 `.rfpack.zip v3`（`v2.2.0`）**：新增借鉴 TACO 思想的纯 Rust `rayon` 格式无关稀疏张量 IR（`sparse_tensor_ir.rs`，无损支持 `CSR`/`BCSR`/`SELL-C-σ` 自动切换，不规则 `p=2` FEM 上 `SELL-C-σ` 零填充仅 `6.98%`，三格式 SpMV/SpMM/严格非共轭双线性缩并 $u^T A v$ 相对 SciPy FP64 黄金参考误差 `<= 5.62e-16`）；新增屋顶线代价模型算子绑定器 `hardware/mosaic_binder.py`（声明式 `KernelCandidate` 注册表，拦截全部 21 项数值红牌，超 `2.14e9 nnz` 自动切 `i64`、内存吃紧自动切 OOC）；在 `sweep_engine.py` 建立统一 6 路扫频调度中心（`direct_anchor`/`febi`/`oras_ddm`/`ams`/`p3_static_cond`/`ephi_low_freq`）并将 `mesh_solver_3d.sweep_febi` 直接委托接入；升级 `mkl_bridge.rs` 支持 64 位 `pardiso_64`（`i64`）+ 核外 OOC（`iparm[59]=0/1/2`，可控隔离临时目录，实测 IC/OOC 与严格非共轭转置 $A^T$ 误差 `<= 5.70e-16`，缺 MKL 无痛回退纯 Rust `faer` 误差 `<= 4.09e-16`）；并完整注册 `.rfpack.zip v3` §15.1 全部 10 项可选载荷键与未知键透传（保持 `manifest.schema_version="1.0"`）。
 - **`v2.0` 候选版总收敛封板（`v2.0.0-rc.1` / Python `2.0.0rc1`）**：将 W1–W5 全系列求解、多物理场、全矢量 FE-BI、高阶 `p=3`/`hp`、场-路解析 HB 与 SI/PI 宏模型能力统一收敛至 Python PEP 440（`2.0.0rc1`）↔ Cargo SemVer（`2.0.0-rc.1`）版本锁，在 `self-test --json` 中通过 PEP 440 归一化自动核验双端版本一致性，刷新全部 8 张零外链双语双主题生态/架构 SVG（4 张生态图与家族公开仓逐字节一致，且 8 张均收录入 sdist），持续保持 `AccuracyCertificate`（`schema_version: "3.0"`）与 `.rfpack.zip v2`（`schema_version: "1.0"`）向后兼容，并同步完善 Agent 工具包（`AGENTS.md`、逐字节双镜像 `SKILL.md`、`llms.txt`）。
@@ -173,7 +174,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.4.0/rfauto_helm-2.4.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.6.0/rfauto_helm-2.6.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -198,7 +199,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.6.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.8.0"
 ```
 
 ## 文档索引
@@ -211,4 +212,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了 100% Apache-2.0 净室纯 Rust `rayon` 稳健 3D 四面体网格内核 `tet_wild_3d.rs`（含 Van Oosterom-Strackee 解析 GWN 误差 `<= 5.33e-15`、浮点包络顶点贴合与边界自接触守卫，水密/缺面自交/多材料盒+圆柱三类几何全 `n_inverted=0, n_hanging_nodes=0` 且直通无源 3D `p=2` 求解）以及纯 stdlib 层次化 GDSII（`SREF`/`AREF`/`PATH` + 循环与炸弹守卫）、SEMI P39 OASIS 二进制子集与完整 KiCad `.kicad_pcb` S-expr AST（`segment`/三点 `arc`/`zone` `filled_polygon`/`pad`/盲埋通孔 `via`）导入器；优化了版图 3D 网格化管线（`build_layout_3d_system` 与 `rf_mesher` 同时支持 `spade` 2D CDT 挤出与 `tet_wild_3d` 3D 四面体双路直通）；以及对于包/Crate 版本号与全套 `v2.4.0` 中英文文档、Agent 技能卡及测试基线实现了更改。目前版本 v2.4.0。
+更新日志：本次更新了 100% Apache-2.0 净室纯 Rust `rayon` 黎曼度量各向异性 3D 重剖内核 `aniso_remesh_3d.rs`（3×3 SPD 校验、对数-欧氏插值、防抵消 `L_M(e)` 误差 `2.84e-16`、20:1 边界层收敛且 `n_inverted=0, n_hanging_nodes=0`）、Barrier/Winslow 高阶曲边 P2 贴体与解缠内核 `curved_snap.rs`（圆柱/球面/环面端点匹配投影与全部 11 点 Keast `det(J) > 0` 硬守卫，误差 `3.08e-15`，曲边同轴直通 `curved_p2.rs` 无源求解 `sigma_max=0.999698`）以及共形混合 $H(\text{curl})$ 单元族 `mixed_hcurl.rs`（Tet+Hex+Prism+Pyramid 四类单元相对 FP64 黄金参考误差 `<= 2.38e-15`、精确复对称 `0.0`、零 `.vdot(`）；优化了 `17 µm` 薄铜微带等薄层高纵横比网格离散效率（混合网格相对纯 Tet 削减 `-46.4%` 自由度、降低最大纵横比 `145.32 -> 117.65`、改善矩阵条件数 `2.72×` 且零悬空节点严格无源 `sigma_max=0.999639`）；以及对于包/Crate 版本号与全套 `v2.6.0` 中英文文档、Agent 技能卡及测试基线实现了更改。目前版本 v2.6.0。
