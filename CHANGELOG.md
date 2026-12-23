@@ -2,6 +2,22 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [3.7.0] - 2026-12-23 — Clean-Room ISO-10303-21 STEP AP214 B-Rep Importer & One-Shot Multi-Material `CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 3D Solve` Pipeline (W19 / C-370-1)
+
+### Clean-Room 3D B-Rep / STEP AP214 Topology Importer (`io/step_brep_importer.py`)
+- **Zero-GPL/Zero-OpenCASCADE ISO-10303-21 Parser (`parse_step_entities`, `import_step_brep`, `import_step_brep_file`, `StepImportError`)**: parses `CARTESIAN_POINT`, `DIRECTION`, `AXIS2_PLACEMENT_3D`, `VERTEX_POINT`, `LINE`, `VECTOR`, `CIRCLE`, `EDGE_CURVE`, `ORIENTED_EDGE`, `EDGE_LOOP`, `FACE_OUTER_BOUND`, `PLANE`, `CYLINDRICAL_SURFACE`, `SPHERICAL_SURFACE`, `ADVANCED_FACE`, `CLOSED_SHELL`, and `MANIFOLD_SOLID_BREP` with automatic `SI_UNIT` metric scaling and analytic `curved_snap_specs` extraction.
+- **Exact Round-Trip & Structural Guardrails**: round-tripping W18 `export_step_ap214_prototype` (`22.86 × 10.16 × 20.0 mm` WR-90 box, `255` entities) yields **`max_vertex_err = 0.0`**, **`vol_rel_err = 1.96e-16`** (`<= 1e-12`), **`watertight = True`, `n_open_edges = 0`, `euler_characteristic = 2`, `dangling_refs = []`**; analytic `CYLINDRICAL_SURFACE` (`r = 3.2 mm`) extracts radius at **`0.0`** error; dangling refs, open non-watertight shells, and malformed STEP text raise `StepImportError`.
+
+### Unified Multi-Material CAD/STEP Curved 3D Pipeline (`fem/unified_cad_pipeline.py`, `crates/helm_core/src/curved_snap.rs`)
+- **One-Shot 5-Stage Pipeline (`run_csg_to_curved_3d_solve_pipeline`)**: connects `geometry_ingest (CSG/STEP) -> tet_wild_3d (GWN multi-material) -> mixed_hcurl (conformity + non-conjugate CSR) -> curved_snap (10-node P2 exterior + interior curved interface snapping + 11-pt Keast gate) -> curved_p2_solve` and optional `.rfpack.zip v3` export.
+- **Multi-Pass Safe Curvature Backoff Hardening (`crates/helm_core/src/curved_snap.rs`)**: upgraded Step 4 per-element curvature backoff to a multi-pass fixed-point loop so shared mid-edge displacements between adjacent curved tetrahedra unconditionally satisfy `min_det_keast11 > 0` across every tetrahedron.
+- **End-to-End Verified Results**:
+  - Multi-material CSG WR-90 + embedded `eps_r = 6.0` dielectric post (`9–11 GHz`): **`1,920` tets / `11,494` curved `p=2` free DOFs**, `n_materials = 2`, **`n_inverted = 0, n_hanging_nodes = 0, is_conformal = True`**, **`mixed_hcurl_sym_err = 0.0`**, **`n_snapped = 108` (`88` interior curved targets), `n_invalid_curved_tets = 0`, `min_det_keast11 = 6.01e-11 > 0`**, strictly passive **`max_sv = 0.998967 <= 1.0`** (zero clamping), reciprocity **`2.89e-14`**, SHA-256 verified `.rfpack.zip v3`.
+  - Direct `.step` AP214 housing + embedded `eps_r = 5.5` dielectric post (`10 GHz`): **`1,920` tets / `11,494` DOFs**, `n_materials = 2`, `n_inverted = 0, n_hanging_nodes = 0`, `n_snapped = 104`, `n_invalid_curved_tets = 0`, **`min_det_keast11 = 1.09e-10 > 0`**, **`max_sv = 0.998785 <= 1.0`**, reciprocity **`1.46e-14`**.
+
+### Version & Compliance Continuity
+- **Version Lock (`3.7.0`) & SuiteSparse AST Compliance**: synchronized Python (`3.7.0`) and Cargo (`3.7.0`), preserving `AccuracyCertificate` (`schema_version = "3.0"`) and `.rfpack.zip v3` (`manifest.schema_version = "1.0"`). Full-repo SuiteSparse GPL AST audit verified **`compliant=True, files_scanned=137, violations=0`**.
+
 ## [3.6.0] - 2026-12-23 — Optional `[diff]` Implicit AD Bridge, Envelope Transient & ISF Phase Noise, 3D Multi-Material Topology/ILT/Overhang DRC/STEP & Zarr/Parquet Physics Data Factory (W18 / C-360-1)
 
 ### Optional `[diff]` Implicit Automatic Differentiation Bridge (`fem/diff_bridge.py`, `pyproject.toml`)

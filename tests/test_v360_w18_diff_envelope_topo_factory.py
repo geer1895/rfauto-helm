@@ -456,9 +456,12 @@ def test_w18_physics_data_factory_vtu_gltf_and_sar_exporters(tmp_path: Path) -> 
 
 
 def test_w18_version_360_optional_extras_and_static_hygiene() -> None:
-    """Verify v3.6.0 parity, optional [diff]/[data] extras, SuiteSparse AST & zero .vdot."""
-    assert rfauto_helm.__version__ == "3.6.0"
-    assert _helm_core.core_version() == "3.6.0"
+    """Verify >=3.6.0 parity, optional [diff]/[data] extras, SuiteSparse AST & zero .vdot."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    assert _normalize_version_pep440(rfauto_helm.__version__) == _normalize_version_pep440(
+        _helm_core.core_version()
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))

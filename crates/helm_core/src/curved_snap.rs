@@ -657,58 +657,68 @@ pub fn snap_and_untangle_curved_p2_core(
         }
     }
 
-    // Step 4: Hard per-element safe curvature backoff guarantee so EVERY tet has det > 0 at all 11 Keast pts
+    // Step 4: Multi-pass per-element safe curvature backoff guarantee so EVERY tet has det > 0
+    // at all 11 Keast pts even when neighboring tets share displaced mid-edge nodes.
     let mut n_backoff_tets = 0usize;
     let mut min_backoff_alpha = 1.0_f64;
     let kref = keast11_snap();
-    for (e, &nd) in tets10.iter().enumerate() {
-        let req_det = (ratio_req * tet_lin_dets[e].abs()).max(1e-30);
-        let min_q_now = (0..11)
-            .map(|q| det_and_cofactor_3x3(eval_tet_jacobian_at_q(&verts, nd, &kref.dn[q])).0)
-            .fold(f64::INFINITY, f64::min);
-        if min_q_now > req_det {
-            continue;
-        }
-        // Binary-search max safe alpha in [0, 1] scaling this tet's mid-edge displacements
-        let orig_mids: [[f64; 3]; 6] = [
-            verts[nd[4] as usize],
-            verts[nd[5] as usize],
-            verts[nd[6] as usize],
-            verts[nd[7] as usize],
-            verts[nd[8] as usize],
-            verts[nd[9] as usize],
-        ];
-        let mut lo_a = 0.0_f64;
-        let mut hi_a = 1.0_f64;
-        for _ in 0..24 {
-            let mid_a = 0.5 * (lo_a + hi_a);
+    for _pass in 0..8 {
+        let mut pass_backoffs = 0usize;
+        for (e, &nd) in tets10.iter().enumerate() {
+            let req_det = (ratio_req * tet_lin_dets[e].abs()).max(1e-30);
+            let min_q_now = (0..11)
+                .map(|q| det_and_cofactor_3x3(eval_tet_jacobian_at_q(&verts, nd, &kref.dn[q])).0)
+                .fold(f64::INFINITY, f64::min);
+            if min_q_now > req_det {
+                continue;
+            }
+            // Binary-search max safe alpha in [0, 1] scaling this tet's mid-edge displacements
+            let orig_mids: [[f64; 3]; 6] = [
+                verts[nd[4] as usize],
+                verts[nd[5] as usize],
+                verts[nd[6] as usize],
+                verts[nd[7] as usize],
+                verts[nd[8] as usize],
+                verts[nd[9] as usize],
+            ];
+            let mut lo_a = 0.0_f64;
+            let mut hi_a = 1.0_f64;
+            for _ in 0..24 {
+                let mid_a = 0.5 * (lo_a + hi_a);
+                for loc in 0..6 {
+                    let id = nd[4 + loc] as usize;
+                    verts[id] = [
+                        lin_verts[id][0] + mid_a * (orig_mids[loc][0] - lin_verts[id][0]),
+                        lin_verts[id][1] + mid_a * (orig_mids[loc][1] - lin_verts[id][1]),
+                        lin_verts[id][2] + mid_a * (orig_mids[loc][2] - lin_verts[id][2]),
+                    ];
+                }
+                let min_q_try = (0..11)
+                    .map(|q| {
+                        det_and_cofactor_3x3(eval_tet_jacobian_at_q(&verts, nd, &kref.dn[q])).0
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                if min_q_try > req_det {
+                    lo_a = mid_a;
+                } else {
+                    hi_a = mid_a;
+                }
+            }
             for loc in 0..6 {
                 let id = nd[4 + loc] as usize;
                 verts[id] = [
-                    lin_verts[id][0] + mid_a * (orig_mids[loc][0] - lin_verts[id][0]),
-                    lin_verts[id][1] + mid_a * (orig_mids[loc][1] - lin_verts[id][1]),
-                    lin_verts[id][2] + mid_a * (orig_mids[loc][2] - lin_verts[id][2]),
+                    lin_verts[id][0] + lo_a * (orig_mids[loc][0] - lin_verts[id][0]),
+                    lin_verts[id][1] + lo_a * (orig_mids[loc][1] - lin_verts[id][1]),
+                    lin_verts[id][2] + lo_a * (orig_mids[loc][2] - lin_verts[id][2]),
                 ];
             }
-            let min_q_try = (0..11)
-                .map(|q| det_and_cofactor_3x3(eval_tet_jacobian_at_q(&verts, nd, &kref.dn[q])).0)
-                .fold(f64::INFINITY, f64::min);
-            if min_q_try > req_det {
-                lo_a = mid_a;
-            } else {
-                hi_a = mid_a;
-            }
+            pass_backoffs += 1;
+            n_backoff_tets += 1;
+            min_backoff_alpha = min_backoff_alpha.min(lo_a);
         }
-        for loc in 0..6 {
-            let id = nd[4 + loc] as usize;
-            verts[id] = [
-                lin_verts[id][0] + lo_a * (orig_mids[loc][0] - lin_verts[id][0]),
-                lin_verts[id][1] + lo_a * (orig_mids[loc][1] - lin_verts[id][1]),
-                lin_verts[id][2] + lo_a * (orig_mids[loc][2] - lin_verts[id][2]),
-            ];
+        if pass_backoffs == 0 {
+            break;
         }
-        n_backoff_tets += 1;
-        min_backoff_alpha = min_backoff_alpha.min(lo_a);
     }
 
     let (_, min_det_after, n_invalid_after) = eval_curved_p2_jacobians_core(&verts, tets10)?;

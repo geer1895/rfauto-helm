@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 3.6.0" src="https://img.shields.io/badge/Version-3.6.0-EA580C?style=flat-square" />
+  <img alt="Version: 3.7.0" src="https://img.shields.io/badge/Version-3.7.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -146,7 +146,8 @@
 
 *v2.3.0 扩展插件实测*：**Heaviside 像素延拓（`16 px`, `4/11` 锚点）**：`loss_cont=0.1318`, `loss_disc=0.2921`（无延拓基线 `7.4458`）；**双音 HB（`max_order=3`）**：`8.47 ms`（`res=5.72e-14`, `IM3=-25.85 dBc`, `OIP3=23.17 dBm`）；**1,000 次伴随良率 MC**：`2.10 ms`；**Floquet 3D（10 k 点）**：`8.7 ms`；**混合 `p=1/p=2`（砍掉 `63.0%` DOFs）**：`18.4 ms`；**MultiAxisALE `dA/dsz`**：`113.5 ms`。
 
-## v3.6.0 核心能力
+## v3.7.0 核心能力
+- **净室 ISO-10303-21 STEP AP214 B-Rep 拓扑导入与多材料曲边 3D 一键直通管线（`v3.7.0`）**：新增 100% Apache-2.0 净室 **`io/step_brep_importer.py`**（零 GPL `CGAL`/零 LGPL `OpenCASCADE`），解析 ISO-10303-21 `MANIFOLD_SOLID_BREP` / `CLOSED_SHELL` / `ADVANCED_FACE` / `PLANE` / `CYLINDRICAL_SURFACE` / `SPHERICAL_SURFACE`，往返 W18 `.step` 误差 **`v_err=0.0`**、**`vol_err=1.96e-16`**（`watertight=True, chi=2`），精确提取解析圆柱半径（误差 `0.0`），对悬空引用或非闭合壳抛 `StepImportError`；新增 **`fem/unified_cad_pipeline.py`**（`run_csg_to_curved_3d_solve_pipeline`）并加固 `crates/helm_core/src/curved_snap.rs` 多轮不动点安全曲率回退，端到端贯通 `多材料 CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 曲边 3D p=2 求解`（`1,920` 四面体 / `11,494` 自由度、`n_materials=2`、**`n_inverted=0, n_hanging_nodes=0, mixed_hcurl_sym_err=0.0`**、`n_snapped=108/104`、**`n_invalid_curved_tets=0, min_det_keast11=6.01e-11/1.09e-10 > 0`**、严格无源 **`max_sv=0.998967/0.998785 <= 1.0`**、互易 `<= 2.89e-14` 并导出 `.rfpack.zip v3`；全仓 SuiteSparse AST 审查 **`137` 文件 `0` 违规**）。
 - **可选 `[diff]` 隐式 AD 桥、包络瞬态与 ISF 相噪、3D 多材料拓扑/ILT/悬垂 DRC/STEP 与 Zarr·Parquet 物理数据工厂（`v3.6.0`）**：新增可选 **`[diff]`**（`fem/diff_bridge.py`：`jax.custom_vjp`、`torch.autograd.Function` 与连续伴随 RK4 ODE 钩子，严格封装非共轭双线性伴随，对照中心有限差分误差：对称 **`2.55e-10`**、非互易 **`2.19e-10`**、ODE **`5.74e-9`**，零 `.vdot`、零新增必选依赖，硬门控红牌 #19 拒绝展开 Krylov/LU 与 `wp.Tape`）；新增 **`active/envelope_phase_noise.py`**（Crank–Nicolson/BDF2 慢变复包络瞬态对照失谐 RLC 阶跃解析解误差 **`5.79e-6`**，非线性 PA 检出 ACPR `-85.45 -> -21.60 dBc`，以及 Poincaré-Floquet Hajimiri–Lee ISF **`gamma_rms_sq=0.500030`**、`corr=0.999963`、精确 Leeson 斜率 **`-20.0000 dB/dec`**）；新增 **`fem/volume_topology_ilt.py`**（3D 多材料 SIMP 非共轭伴随误差 **`2.99e-9`**、L-BFGS-B `loss: 6.86 -> 5.05`、曲边 ILT `R_min=18.42 µm / MFS=120.0 µm`、`>= 45°` 悬垂 DRC 检出 `0.0°` 悬臂、零 OpenCASCADE 净室 ISO-10303-21 STEP AP214 导出 `255` 实体 `chi=2`）；新增可选 **`[data]`**（`io/physics_data_factory.py`：中性 `rfauto.physics_factory.v1` Zarr v3 + JSONL/Parquet 数据工厂与 SHA-256 防篡改守卫，直连 `rfauto-kb 2.6.0`，配良构 `.vtu`、零外链 glTF 2.0 `.gltf` 与局部/1g/10g SAR `1.076923 W/kg` 精确误差 `<= 1e-12`；全仓 SuiteSparse AST 审查 **`135` 文件 `0` 违规**）。
 - **零 PCIe 往返 GPU 常驻扫频、`wgpu`/Metal 跨平台原型与可选 `[mpi]` 分布式 DDM（`v3.5.0`）**：新增 **`backends/gpu_resident_backend.py`**（`DeviceBuffer`、`GpuResidentWorkspace`、`run_gpu_resident_sweep`），将预上传、零扫频期主机-设备搬运（`h2d=11`、`host_device_transfers_in_sweep=0`、`d2h=1`，非法搬运立即抛 `RuntimeError`）、严格非共轭 `B^T X` 端口提取与确定性 `cpu_resident_mirror` 回退融为一体，对照 SciPy FP64 黄金参考误差 **`rel_y=5.16e-14`**、**`rel_s=2.45e-17`**、严格无源 **`max_sv=0.999723 <= 1.0`**（零钳位、零 `.vdot`）；新增可选 **`[gpu-wgpu]`**（`backends/wgpu_metal_backend.py`，面向 Metal/Vulkan/DX12 的净室 WGSL 分离 SoA SpMV 与非共轭双线性点积着色器，含诚实 FP64 探测与 Rust/NumPy CPU 透明回退：**`spmv=0.00`**、**`dot=2.61e-16`** vs 错误 `.vdot` **`2.076`**）；新增可选 **`[mpi]`**（`backends/distributed_ddm.py`，内置宽松 BSD/MIT/Apache-2.0 白名单 `local_rayon_ddm`/`petsc`/`slepc`/`hypre`/`trilinos`/`scalapack` 与硬性 GPL 拦截 `DistributedDDMLicenseError`，经 `LocalMPICommunicator` 封装纯 Rust `rayon` `ORASDDMSolver3D`：**`n_ranks=2` 误差 `1.32e-14`**、**`n_ranks=4` 误差 `1.08e-14`**；全仓 SuiteSparse AST 审查 **`131` 文件 `0` 违规**）。
 - **高阶 `p=2..6` $H(\text{curl})$ 和因子分解 + LOR、可选 `[gpu-triton]` 融合核与 SuiteSparse 许可铁墙（`v3.4.0`）**：新增纯 Rust `rayon` 六面体 $Q_p^{\text{curl}}$（`p=2..6`）和因子分解（`matrix_free.rs`、`fem/matrix_free_hcurl.py`：对照显式 FP64 CSR 黄金误差 **`3.56e-16`–`7.86e-16`**，LOR `p=1` 预条件将 `p=4` 损耗 GMRES 迭代由 **`874` 压至 `30`**，`p=5/6` 省内存 **`389.6×` / `625.2×`**）、可选 **`[gpu-triton]`** 分离 SoA 核（`backends/triton_kernels.py`，CPU 回退 `<= 3.21e-17`，零 `.vdot`）及 SuiteSparse 许可隔离墙（`backends/suitesparse_adapter.py`：仅允许 Apache-2.0 `graphblas` 与 BSD-3 `amd`/`colamd`，运行期与 AST 硬拒 GPL `umfpack`/`spqr`/`cholmod`）。
@@ -183,7 +184,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.6.0/rfauto_helm-3.6.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v3.7.0/rfauto_helm-3.7.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -208,7 +209,7 @@ python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.6.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v2.7.0"
 ```
 
 ## 文档索引
@@ -221,4 +222,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了可选 `[diff]` 隐式自动微分桥接（`fem/diff_bridge.py`：以 `jax.custom_vjp`、`torch.autograd.Function` 与连续伴随 RK4 ODE 钩子封装严格非共轭双线性伴随，对称 `2.55e-10`、非互易 `2.19e-10`、ODE `5.74e-9` 对照中心有限差分，零 `.vdot` 并硬门控红牌 #19 拒绝展开 Krylov/LU 与 `wp.Tape`）、包络瞬态与振荡器 ISF 相噪求解器（`active/envelope_phase_noise.py`：Crank–Nicolson 失谐 RLC 阶跃解析误差 `5.79e-6`，非线性 PA ACPR `-85.45 -> -21.60 dBc`，Hajimiri–Lee ISF `gamma_rms_sq=0.500030`、`corr=0.999963`、Leeson 斜率 `-20.0000 dB/dec`）、3D 多材料体拓扑优化/曲边 ILT/悬垂 DRC/净室 ISO-10303-21 STEP AP214 导出（`fem/volume_topology_ilt.py`：非共轭伴随 `2.99e-9`，零 OpenCASCADE、`255` 实体 `chi=2`）以及可选 `[data]` Zarr v3·Parquet 物理数据工厂与 VTU/glTF 2.0/SAR 导出器（`io/physics_data_factory.py`：`rfauto.physics_factory.v1` + SHA-256 防篡改、零外链 glTF 2.0 与 1g/10g SAR，全仓 SuiteSparse AST 保持 `135` 文件 `0` 违规）；优化了 `tests/test_v350` 版本动态归一化断言与无外库 NumPy/Zarr v3 透明回退路径；以及对于 Python/Cargo `3.6.0` 版本号、`pyproject.toml` `[diff]` / `[data]` 可选扩展、跨仓 `rfauto-contract@v2.6.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改。目前版本 v3.6.0。
+更新日志：本次更新了净室 ISO-10303-21 STEP AP214/AP203 B-Rep 拓扑导入边界（`io/step_brep_importer.py`：零 GPL `CGAL`/零 LGPL `OpenCASCADE`，完整解析 `MANIFOLD_SOLID_BREP`/`CLOSED_SHELL`/`ADVANCED_FACE`/`PLANE`/`CYLINDRICAL_SURFACE`/`SPHERICAL_SURFACE`，往返 W18 `.step` 误差 `v_err=0.0`、`vol_err=1.96e-16`、`watertight=True, chi=2`，解析柱面半径误差 `0.0`，悬空引用与非闭合壳硬抛 `StepImportError`）以及多材料 `CSG/STEP -> tet_wild_3d -> mixed_hcurl -> curved_snap -> 曲边 3D p=2 求解` 一键直通管线（`fem/unified_cad_pipeline.py`：`1,920` 四面体 / `11,494` 自由度、`n_materials=2`、`n_inverted=0, n_hanging_nodes=0, mixed_hcurl_sym_err=0.0`、`n_snapped=108/104`、`n_invalid_curved_tets=0, min_det_keast11=6.01e-11/1.09e-10 > 0`、严格无源 `max_sv=0.998967/0.998785 <= 1.0`、互易 `<= 2.89e-14` 并直出 `.rfpack.zip v3`）；优化了 `crates/helm_core/src/curved_snap.rs` 步 4 多轮不动点安全曲率回退算法以彻底保障跨共享中点四面体全 11 点 Keast 雅可比严格为正，并同步 `tests/test_v360` 动态版本断言；以及对于 Python/Cargo `3.7.0` 版本号、跨仓 `rfauto-contract@v2.7.0` 引用与全套中英文技术文档、Agent 技能卡及测试基线实现了更改（全仓 SuiteSparse AST 保持 `137` 文件 `0` 违规）。目前版本 v3.7.0。
