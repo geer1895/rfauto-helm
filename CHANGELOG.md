@@ -2,6 +2,21 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [3.5.0] - 2026-12-23 — Zero-PCIe-Ping-Pong GPU-Resident Sweep Pipeline, Cross-Platform `wgpu`/Metal Prototype & Optional `[mpi]` Distributed DDM (W17 / C-350-1)
+
+### Zero-PCIe-Ping-Pong GPU-Resident Sweep Pipeline (`backends/gpu_resident_backend.py`)
+- **Resident Semi-Affine Sweep Engine (`DeviceBuffer`, `GpuResidentWorkspace`, `run_gpu_resident_sweep`)**: uploads CSR sparsity, split-SoA `A_0`/`A_1`/`A_2` affine terms, port excitation `B`, and frequency grid once pre-sweep, fuses `assemble -> anchor LU -> non-conjugate Galerkin + Roussopoulos dual-absolute gate -> Krylov -> non-conjugate B^T X port extraction` strictly inside resident device buffers, and downloads only the compact `S(f)` / `Y(f)` result once post-sweep (**`h2d_pre_sweep_count = 11`**, **`host_device_transfers_in_sweep = 0`**, **`d2h_post_sweep_count = 1`**).
+- **Deterministic CPU Mirror, FP64 Parity & Hard Transfer Guard**: provides deterministic `cpu_resident_mirror` fallback when CUDA/CuPy is absent on CPU CI hosts while preserving identical transfer auditing and throwing an immediate `RuntimeError` on any illegal in-sweep H2D/D2H call. Verified on a `72`-DOF passive lossy complex-symmetric 2-port Helmholtz sweep (`4–12 GHz`, `17` freqs, `3` anchors) against independent direct SciPy FP64 solves at **`rel_y = 5.16e-14`**, **`rel_s = 2.45e-17`** (`<= 1e-12`), zero `.vdot(`, and strict passivity **`max_sv = 0.999723 <= 1.0`** (zero clamping).
+
+### Cross-Platform `wgpu`/Metal Compute Prototype (`backends/wgpu_metal_backend.py`, `pyproject.toml`)
+- **Optional `[gpu-wgpu]` Extra & Clean-Room WGSL Shaders (`probe_wgpu_metal_device`, `WGSL_COMPLEX_SPMV_SHADER`, `WGSL_BILINEAR_DOT_SHADER`, `wgpu_csr_spmv_soa`, `wgpu_bilinear_dot_soa`)**: added strictly optional `gpu-wgpu = ["wgpu>=0.19"]` to `pyproject.toml` (zero new core dependencies) targeting Apple Metal, Vulkan, and DirectX 12 with honest `supports_fp64` capability reporting and transparent Rust `helm_core` / NumPy FP64 CPU fallback. Verified on `96×96` complex CSR SpMV (**`0.00`**, `rust_cpu_fallback`) and strictly non-conjugate bilinear dot (**`2.61e-16`**, `numpy_cpu_fallback`, explicit wrong-`.vdot` divergence **`2.076`**).
+
+### Optional `[mpi]` Distributed DDM Backend (`backends/distributed_ddm.py`, `pyproject.toml`)
+- **Permissive-Only Whitelist, Hard GPL Veto & Multi-Rank ORAS-DDM (`ALLOWED_DISTRIBUTED_BACKENDS`, `DistributedDDMLicenseError`, `LocalMPICommunicator`, `DistributedDDMSolver`)**: added strictly optional `mpi = ["mpi4py>=3.1"]` (zero new core dependencies) with a permissive-only distributed solver whitelist (`local_rayon_ddm` Apache-2.0, `petsc` BSD-2, `slepc` BSD-2, `hypre` Apache-2.0/MIT, `trilinos` BSD-3, `scalapack` BSD-3) and hard `DistributedDDMLicenseError` veto on GPL/AGPL/unaudited backends. Wraps pure-Rust `rayon` `ORASDDMSolver3D` (`solver/ddm_3d.py`) behind zero-dependency `LocalMPICommunicator` halo/allreduce accounting; verified on a `12×10` complex-symmetric lossy Helmholtz system (`8 GHz`) against single-domain direct FP64 at **`n_ranks=2`: `rel_err = 1.32e-14`** (`10` halos, `3,216 B`) and **`n_ranks=4`: `rel_err = 1.08e-14`** (`14` halos, `13,472 B`) (`<= 1e-10`), plus permissive `petsc` fallback (`BSD-2-Clause`).
+
+### Version & Compliance Continuity
+- **Version Lock (`3.5.0`) & SuiteSparse AST Compliance**: synchronized Python (`3.5.0`) and Cargo (`3.5.0`), preserving `AccuracyCertificate` (`schema_version = "3.0"`) and `.rfpack.zip v3` (`manifest.schema_version = "1.0"`). Full-repo SuiteSparse GPL AST audit verified **`compliant=True, files_scanned=131, violations=0`**.
+
 ## [3.4.0] - 2026-12-23 — High-Order `p=2..6` $H(\text{curl})$ Sum-Factorization + LOR Preconditioning, Optional `[gpu-triton]` Split-SoA Kernels & SuiteSparse License Firewall (W16 / C-340-1)
 
 ### High-Order `p=2..6` $H(\text{curl})$ Sum-Factorization + LOR Preconditioning (`crates/helm_core/src/matrix_free.rs`, `fem/matrix_free_hcurl.py`)

@@ -209,9 +209,12 @@ def test_w16_suitesparse_license_firewall_and_full_repo_ast_audit() -> None:
 
 
 def test_w16_version_340_optional_extra_and_static_hygiene() -> None:
-    """Verify v3.4.0 parity, optional gpu-triton extra, zero `.vdot` & zero drive letters."""
-    assert rfauto_helm.__version__ == "3.4.0"
-    assert _helm_core.core_version() == "3.4.0"
+    """Verify Python/Cargo parity, optional gpu-triton extra, zero `.vdot` & zero drive letters."""
+    from rfauto_helm.cli import _normalize_version_pep440
+
+    assert _normalize_version_pep440(_helm_core.core_version()) == _normalize_version_pep440(
+        rfauto_helm.__version__
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
