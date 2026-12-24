@@ -83,6 +83,7 @@ def _cmd_info(args: argparse.Namespace) -> int:
                 "rfpack_v2_optional_keys",
                 "corners_v1",
                 "deembed_phase",
+                "cli_schema_v1",
                 "mcp_optional",
             ],
         },
@@ -292,15 +293,23 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     loaded_mask: dict[str, Any] | None = None
     tau_abs_per_freq: np.ndarray | None = None
     if getattr(args, "contract_mask", None):
-        loaded_mask = load_contract_mask(args.contract_mask)
-        tau_abs_per_freq = compute_band_tau_abs(
-            freqs, loaded_mask, default_tau_abs=cfg.gate.tau_abs
-        )
+        try:
+            loaded_mask = load_contract_mask(args.contract_mask)
+            tau_abs_per_freq = compute_band_tau_abs(
+                freqs, loaded_mask, default_tau_abs=cfg.gate.tau_abs
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error loading --contract-mask {args.contract_mask!r}: {exc}", file=sys.stderr)
+            return 2
 
     seed_indices: list[int] | None = None
     hints_meta: dict[str, Any] | None = None
     if getattr(args, "solver_hints", None):
-        seed_indices, cfg, hints_meta = apply_solver_hints(args.solver_hints, freqs, cfg)
+        try:
+            seed_indices, cfg, hints_meta = apply_solver_hints(args.solver_hints, freqs, cfg)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error loading --solver-hints {args.solver_hints!r}: {exc}", file=sys.stderr)
+            return 2
 
     rec, acc = run_frequency_sweep(
         freqs,
@@ -1754,6 +1763,417 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
+    """Build exact Draft 2020-12 JSON Schemas and minimal runnable examples for CLI `--spec`."""
+    schema_uri = "https://json-schema.org/draft/2020-12/schema"
+    board_example: dict[str, Any] = {
+        "case": "microstrip_50ohm",
+        "board_width_m": 0.006,
+        "trace_width_m": 0.0011,
+        "sub_height_m": 0.000508,
+        "air_height_m": 0.0025,
+        "length_m": 0.008,
+        "eps_r": 3.48,
+        "tan_delta": 0.0037,
+        "copper_thickness_m": 1.8e-05,
+        "sigma_s_per_m": 58000000.0,
+    }
+    board_schema: dict[str, Any] = {
+        "$schema": schema_uri,
+        "title": "rfauto-helm solve-board --spec",
+        "description": (
+            "JSON specification overrides consumed by `rfauto-helm solve-board --spec` "
+            "and `rfauto_helm.fem.prism_board_solver.run_board_case`."
+        ),
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "case": {
+                "type": "string",
+                "enum": [
+                    "microstrip_50ohm",
+                    "stripline_50ohm",
+                    "coupled_filter",
+                    "waveguide_prism",
+                ],
+                "default": "microstrip_50ohm",
+            },
+            "board_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "trace_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "coupling_gap_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "sub_height_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "air_height_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "width_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "height_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "a_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "b_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "length_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "eps_r": {"type": "number", "exclusiveMinimum": 0.0},
+            "tan_delta": {"type": "number", "minimum": 0.0},
+            "copper_thickness_m": {"type": "number", "minimum": 0.0},
+            "sigma_s_per_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "use_gstc_copper": {"type": "boolean"},
+            "rough_top_area_ratio": {"type": "number", "minimum": 0.0},
+            "rough_bot_area_ratio": {"type": "number", "minimum": 0.0},
+            "pml_sigma_z": {"type": "number", "minimum": 0.0},
+            "pml_thickness_m": {"type": "number", "minimum": 0.0},
+            "eps_snap_m": {"type": "number", "minimum": 0.0},
+            "use_snap_cdt": {"type": "boolean"},
+            "use_voronoi_lfs": {"type": "boolean"},
+            "lfs_scale": {"type": "number", "exclusiveMinimum": 0.0},
+            "nx": {"type": "integer", "minimum": 2},
+            "ny": {"type": "integer", "minimum": 2},
+            "p_z": {"type": "integer", "enum": [1, 2]},
+        },
+        "x-allowed-keys-by-case": {
+            "microstrip_50ohm": [
+                "board_width_m",
+                "trace_width_m",
+                "sub_height_m",
+                "air_height_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+                "copper_thickness_m",
+                "sigma_s_per_m",
+                "rough_top_area_ratio",
+                "rough_bot_area_ratio",
+                "pml_sigma_z",
+                "pml_thickness_m",
+                "eps_snap_m",
+                "use_snap_cdt",
+                "use_voronoi_lfs",
+                "lfs_scale",
+            ],
+            "stripline_50ohm": [
+                "width_m",
+                "height_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+                "nx",
+                "ny",
+                "copper_thickness_m",
+                "sigma_s_per_m",
+                "use_gstc_copper",
+                "rough_top_area_ratio",
+                "rough_bot_area_ratio",
+            ],
+            "coupled_filter": [
+                "board_width_m",
+                "trace_width_m",
+                "coupling_gap_m",
+                "sub_height_m",
+                "air_height_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+            ],
+            "waveguide_prism": ["a_m", "b_m", "length_m", "eps_r", "tan_delta", "nx", "ny", "p_z"],
+        },
+    }
+
+    hb_example: dict[str, Any] = {
+        "name": "diode_2p4ghz_min",
+        "device_kind": "shockley_diode",
+        "f0_hz": 2400000000.0,
+        "n_harmonics": 3,
+        "pin_dbm": 0.0,
+        "z0_ohm": 50.0,
+        "v_bias_dc": 0.35,
+        "r_series": [4.0],
+        "y_em_re": [[[0.02]], [[0.02]], [[0.02]], [[0.02]]],
+        "y_em_im": [[[0.0]], [[0.0]], [[0.0]], [[0.0]]],
+    }
+    mat_3d_schema: dict[str, Any] = {
+        "type": "array",
+        "description": "3D array of shape [K, P, P] with K = n_harmonics + 1 (k=0 DC mandatory).",
+        "items": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+    }
+    hb_schema: dict[str, Any] = {
+        "$schema": schema_uri,
+        "title": "rfauto-helm solve-hb --spec",
+        "description": (
+            "JSON specification consumed by `rfauto-helm solve-hb --spec` and "
+            "`rfauto_helm.solver.piecewise_hb.run_hb_case`. Supports built-in EM-coupled cases "
+            "or direct custom `y_em_re`/`s_em_re` harmonic network matrices."
+        ),
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "case": {
+                "type": "string",
+                "enum": ["diode_mixer_match", "hemt_pa_match"],
+                "description": "Built-in PrismBoardModel case when y_em_re/s_em_re are omitted.",
+            },
+            "device_kind": {
+                "type": "string",
+                "enum": ["shockley_diode", "angelov_hemt"],
+                "default": "angelov_hemt",
+                "description": "Built-in analytical device model (1-port diode or 2-port HEMT).",
+            },
+            "f0_hz": {"type": "number", "exclusiveMinimum": 0.0},
+            "f0_ghz": {"type": "number", "exclusiveMinimum": 0.0},
+            "n_harmonics": {"type": "integer", "minimum": 1, "default": 5},
+            "pin_dbm": {"type": "number"},
+            "z0_ohm": {"type": "number", "exclusiveMinimum": 0.0, "default": 50.0},
+            "r_series": {
+                "type": "array",
+                "items": {"type": "number", "minimum": 0.0},
+                "description": "Per-port series resistance in Ohms (length P).",
+            },
+            "v_bias_dc": {"type": "number", "description": "DC bias for shockley_diode (V)."},
+            "v_gg_dc": {"type": "number", "description": "Gate DC bias for angelov_hemt (V)."},
+            "v_dd_dc": {"type": "number", "description": "Drain DC bias for angelov_hemt (V)."},
+            "device_params": {"type": "object", "additionalProperties": {"type": "number"}},
+            "y_em_re": mat_3d_schema,
+            "y_em_im": mat_3d_schema,
+            "s_em_re": mat_3d_schema,
+            "s_em_im": mat_3d_schema,
+            "i_src_re": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "number"}},
+                "description": "Optional [K, P] real Norton source current vector.",
+            },
+            "i_src_im": {
+                "type": "array",
+                "items": {"type": "array", "items": {"type": "number"}},
+                "description": "Optional [K, P] imag Norton source current vector.",
+            },
+            "h_load_re": {"type": "array", "items": {"type": "number"}},
+            "h_load_im": {"type": "array", "items": {"type": "number"}},
+            "g_load_s": {"type": "array", "items": {"type": "number"}},
+            "load_port": {"type": "integer", "minimum": 0},
+            "d_y_em_dp": {"type": "object"},
+            "d_i_src_dp": {"type": "object"},
+            "d_h_load_dp": {"type": "object"},
+        },
+    }
+
+    geom_example: dict[str, Any] = {
+        "archetype": "rect_waveguide_iris",
+        "name": "wr90_waveguide_min",
+        "a_m": 0.02286,
+        "b_m": 0.01016,
+        "length_m": 0.03,
+        "eps_r": 1.0,
+        "tan_delta": 0.0,
+        "iris_positions_z_m": [],
+        "nx": 4,
+        "ny": 2,
+        "nz": 6,
+    }
+    geom_schema: dict[str, Any] = {
+        "$schema": schema_uri,
+        "title": "rfauto-helm solve-geom / mesh-gen --spec",
+        "description": (
+            "Parametric 3D RF archetype or neutral LayoutDesignIR JSON consumed by "
+            "`rfauto-helm mesh-gen --spec` and `rfauto-helm solve-geom --spec`."
+        ),
+        "oneOf": [
+            {"$ref": "#/$defs/rect_waveguide_iris"},
+            {"$ref": "#/$defs/multilayer_microstrip"},
+            {"$ref": "#/$defs/coax_ogrid"},
+            {"$ref": "#/$defs/patch_antenna"},
+            {"$ref": "#/$defs/layout_ir"},
+        ],
+        "$defs": {
+            "rect_waveguide_iris": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "archetype": {"const": "rect_waveguide_iris"},
+                    "name": {"type": "string"},
+                    "a_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.02286},
+                    "b_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.01016},
+                    "length_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.04},
+                    "eps_r": {"type": "number", "exclusiveMinimum": 0.0, "default": 1.0},
+                    "tan_delta": {"type": "number", "minimum": 0.0, "default": 0.0},
+                    "iris_positions_z_m": {"type": "array", "items": {"type": "number"}},
+                    "iris_gap_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.01},
+                    "nx": {"type": "integer", "minimum": 2, "default": 4},
+                    "ny": {"type": "integer", "minimum": 2, "default": 2},
+                    "nz": {"type": "integer", "minimum": 2, "default": 8},
+                    "sibc_sigma": {"type": ["number", "null"]},
+                },
+            },
+            "multilayer_microstrip": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "archetype": {"const": "multilayer_microstrip"},
+                    "name": {"type": "string"},
+                    "w_trace_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "sub_h_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "length_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "copper_thickness_m": {"type": "number", "minimum": 0.0},
+                    "eps_r_sub": {"type": "number", "exclusiveMinimum": 0.0},
+                    "tan_delta_sub": {"type": "number", "minimum": 0.0},
+                    "x_half_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "air_h_top_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "air_h_bot_m": {"type": "number", "minimum": 0.0},
+                    "nx_side": {"type": "integer", "minimum": 1},
+                    "nx_trace": {"type": "integer", "minimum": 1},
+                    "ny_sub": {"type": "integer", "minimum": 1},
+                    "ny_air_top": {"type": "integer", "minimum": 1},
+                    "ny_air_bot": {"type": "integer", "minimum": 1},
+                    "nz": {"type": "integer", "minimum": 2},
+                    "side_top_bc": {"type": "string", "enum": ["pec", "abc"]},
+                    "sibc_sigma": {"type": ["number", "null"]},
+                    "extra_sub_layers": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+            "coax_ogrid": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "archetype": {"const": "coax_ogrid"},
+                    "name": {"type": "string"},
+                    "r_inner_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "r_outer_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "length_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "eps_r": {"type": "number", "exclusiveMinimum": 0.0},
+                    "tan_delta": {"type": "number", "minimum": 0.0},
+                    "n_radial": {"type": "integer", "minimum": 1},
+                    "n_theta_per_quad": {"type": "integer", "minimum": 2},
+                    "n_z": {"type": "integer", "minimum": 2},
+                    "radial_grading": {"type": "number", "minimum": 1.0},
+                    "include_center_post": {"type": "boolean"},
+                    "r_core_frac": {"type": "number", "exclusiveMinimum": 0.0},
+                    "sibc_sigma": {"type": ["number", "null"]},
+                },
+            },
+            "patch_antenna": {
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "archetype": {"enum": ["patch_antenna", "rect_patch_antenna"]},
+                    "name": {"type": "string"},
+                    "patch_length_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "patch_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "sub_h_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "eps_r": {"type": "number", "exclusiveMinimum": 0.0},
+                    "tan_delta": {"type": "number", "minimum": 0.0},
+                    "sub_margin_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "air_margin_xy_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "air_top_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "air_bot_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "feed_inset_from_edge_m": {"type": ["number", "null"]},
+                    "feed_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "z_ref_ohm": {"type": "number", "exclusiveMinimum": 0.0},
+                    "copper_thickness_m": {"type": "number", "minimum": 0.0},
+                    "sibc_sigma": {"type": ["number", "null"]},
+                    "enclosure_kind": {"type": "string", "enum": ["abc", "upml", "cavity", "febi"]},
+                    "n_patch_x": {"type": "integer", "minimum": 2},
+                    "n_patch_y": {"type": "integer", "minimum": 2},
+                    "n_sub_z": {"type": "integer", "minimum": 1},
+                    "n_air_xy": {"type": "integer", "minimum": 1},
+                    "n_air_top": {"type": "integer", "minimum": 1},
+                    "n_air_bot": {"type": "integer", "minimum": 1},
+                },
+            },
+            "layout_ir": {
+                "type": "object",
+                "required": ["name", "x_span_m", "z_span_m", "layers"],
+                "properties": {
+                    "archetype": {"const": "layout_ir"},
+                    "name": {"type": "string"},
+                    "x_span_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "z_span_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "layers": {"type": "array", "items": {"type": "object"}},
+                    "traces": {"type": "array", "items": {"type": "object"}},
+                    "vias": {"type": "array", "items": {"type": "object"}},
+                    "trace_polys": {"type": "array", "items": {"type": "object"}},
+                    "antipads": {"type": "array", "items": {"type": "object"}},
+                },
+            },
+        },
+    }
+
+    return {
+        "board": {
+            "cli_command": (
+                "rfauto-helm solve-board --spec examples/specs/board_microstrip_min.json "
+                "--f-start 0 --f-stop 10e9 --n-freqs 11 --json"
+            ),
+            "example_file": "examples/specs/board_microstrip_min.json",
+            "json_schema": board_schema,
+            "example": board_example,
+            "notes": [
+                "All length units are SI meters (m); conductivity is S/m.",
+                "Optional 'case' inside --spec overrides the --case CLI default.",
+            ],
+        },
+        "hb": {
+            "cli_command": (
+                "rfauto-helm solve-hb --spec examples/specs/hb_diode_min.json --json"
+            ),
+            "example_file": "examples/specs/hb_diode_min.json",
+            "json_schema": hb_schema,
+            "example": hb_example,
+            "notes": [
+                "Built-in analytical models only (Shockley Schottky diode and 2-port Angelov "
+                "tanh RF HEMT); Verilog-A / OSDI compact-model compilation is not supported yet.",
+                "Omitting --f0-ghz and --n-harmonics preserves f0_hz / n_harmonics from --spec.",
+                "Custom y_em_re / s_em_re arrays MUST include the k=0 DC harmonic at index 0.",
+            ],
+        },
+        "geom": {
+            "cli_command": (
+                "rfauto-helm solve-geom --spec examples/specs/geom_waveguide_min.json "
+                "--n-freqs 9 --json"
+            ),
+            "example_file": "examples/specs/geom_waveguide_min.json",
+            "json_schema": geom_schema,
+            "example": geom_example,
+            "notes": [
+                "Works identically with both `rfauto-helm mesh-gen --spec` and "
+                "`rfauto-helm solve-geom --spec`.",
+                "All length units are SI meters (m); for external STEP/IGES CAD use Gmsh .msh "
+                "with `rfauto-helm solve-mesh`.",
+            ],
+        },
+    }
+
+
+def _cmd_schema(args: argparse.Namespace) -> int:
+    schemas = _build_cli_spec_schemas()
+    target = str(args.target)
+    if target == "all":
+        payload: dict[str, Any] = {
+            "schema_version": "3.0",
+            "engine_version": __version__,
+            "target": "all",
+            "targets": schemas,
+        }
+    elif target in schemas:
+        entry = schemas[target]
+        payload = {
+            "schema_version": "3.0",
+            "engine_version": __version__,
+            "target": target,
+            "cli_command": entry["cli_command"],
+            "example_file": entry["example_file"],
+            "json_schema": entry["json_schema"],
+            "example": entry["example"],
+            "notes": entry["notes"],
+        }
+    else:
+        print(
+            f"Unknown schema target {target!r}; expected one of board, hb, geom, all",
+            file=sys.stderr,
+        )
+        return 2
+
+    rendered = json.dumps(payload, allow_nan=False, indent=2) + "\n"
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rendered, encoding="utf-8")
+    print(rendered, end="")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rfauto-helm", description="Clean-room EM sweep engine")
     sub = p.add_subparsers(dest="command", required=True)
@@ -1846,7 +2266,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         default=None,
     )
-    p_mg.add_argument("--spec", type=str, default=None, help="Optional JSON spec or LayoutDesignIR")
+    p_mg.add_argument(
+        "--spec",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON spec or LayoutDesignIR "
+            "(run `rfauto-helm schema --target geom` or see examples/specs/geom_waveguide_min.json)"
+        ),
+    )
     p_mg.add_argument(
         "--layout-file",
         type=str,
@@ -1879,7 +2307,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         default=None,
     )
-    p_sg.add_argument("--spec", type=str, default=None, help="Optional JSON spec or LayoutDesignIR")
+    p_sg.add_argument(
+        "--spec",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON spec or LayoutDesignIR "
+            "(run `rfauto-helm schema --target geom` or see examples/specs/geom_waveguide_min.json)"
+        ),
+    )
     p_sg.add_argument(
         "--layout-file",
         type=str,
@@ -1914,7 +2350,15 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("microstrip_50ohm", "stripline_50ohm", "coupled_filter", "waveguide_prism"),
         default="microstrip_50ohm",
     )
-    p_sb.add_argument("--spec", type=str, default=None, help="Optional JSON board spec overrides")
+    p_sb.add_argument(
+        "--spec",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON board spec overrides (run `rfauto-helm schema --target board` "
+            "or see examples/specs/board_microstrip_min.json)"
+        ),
+    )
     p_sb.add_argument("--f-start", type=float, default=0.0)
     p_sb.add_argument("--f-stop", type=float, default=20.0e9)
     p_sb.add_argument("--n-freqs", type=int, default=51)
@@ -1966,14 +2410,25 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_hb = sub.add_parser(
         "solve-hb",
-        help="Clean-room multi-port Piecewise Harmonic Balance + end-to-end EM layout adjoint",
+        help=(
+            "Clean-room multi-port Piecewise Harmonic Balance (built-in analytical Shockley diode "
+            "/ Angelov HEMT; no Verilog-A/OSDI yet) + 1-solve EM layout adjoint"
+        ),
     )
     p_hb.add_argument(
         "--case",
         choices=("diode_mixer_match", "hemt_pa_match"),
         default="hemt_pa_match",
     )
-    p_hb.add_argument("--spec", type=str, default=None, help="Optional JSON spec with Y_EM/S_EM")
+    p_hb.add_argument(
+        "--spec",
+        type=str,
+        default=None,
+        help=(
+            "Optional JSON spec with Y_EM/S_EM "
+            "(run `rfauto-helm schema --target hb` or see examples/specs/hb_diode_min.json)"
+        ),
+    )
     p_hb.add_argument(
         "--f0-ghz",
         type=float,
@@ -2002,6 +2457,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb.add_argument("--adjoint", action="store_true")
     p_hb.add_argument("--rfpack", type=str, default=None)
     p_hb.add_argument("--json", action="store_true")
+
+    p_sch = sub.add_parser(
+        "schema",
+        help="Emit machine-readable JSON Schemas + minimal runnable examples for CLI --spec inputs",
+    )
+    p_sch.add_argument(
+        "--target",
+        choices=("board", "hb", "geom", "all"),
+        default="all",
+        help="Spec target to emit JSON Schema + example for (default: all)",
+    )
+    p_sch.add_argument(
+        "--out",
+        type=str,
+        default=None,
+        help="Optional output path to write the JSON schema document",
+    )
+    p_sch.add_argument(
+        "--json", action="store_true", help="Always emits JSON (accepted for parity)"
+    )
 
     sub.add_parser("mcp", help="Run optional stdio MCP server (requires mcp>=1.2.0)")
     return p
@@ -2055,6 +2530,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_solve_board(args)
     if args.command == "solve-hb":
         return _cmd_solve_hb(args)
+    if args.command == "schema":
+        return _cmd_schema(args)
     if args.command == "mcp":
         return _cmd_mcp(args)
     return 2

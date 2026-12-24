@@ -1,0 +1,12 @@
+{
+  "case": "microstrip_50ohm",
+  "board_width_m": 0.006,
+  "trace_width_m": 0.0011,
+  "sub_height_m": 0.000508,
+  "air_height_m": 0.0025,
+  "length_m": 0.008,
+  "eps_r": 3.48,
+  "tan_delta": 0.0037,
+  "copper_thickness_m": 1.8e-05,
+  "sigma_s_per_m": 58000000.0
+}

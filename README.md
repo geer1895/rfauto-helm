@@ -37,7 +37,7 @@ Think of **`rfauto-helm`** as **a fast, license-free frequency-domain EM sweep e
 | `rfauto-contract` (`rf-contract`) | Verification | Checks physics limits, `.sNp` health, and spec rules | Yes (zero solver, zero LLM) |
 | **`rfauto-helm`** | **Compute** | **This Repo** — Fast open-source frequency-domain EM sweep engine | **Yes (zero LLM, zero GPL)** |
 
-> **Using an AI coding agent?** Point it to [AGENTS.md](AGENTS.md), [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md), and [llms.txt](llms.txt) for commands, exit codes, and guardrails.
+> **Using an AI coding agent?** Point it to [AGENTS.md](AGENTS.md), [skills/rfauto-helm/SKILL.md](skills/rfauto-helm/SKILL.md), [llms.txt](llms.txt), `rfauto-helm schema --target all`, and the runnable templates under `examples/specs/` for exact `--spec` schemas, exit codes, and guardrails.
 
 ---
 
@@ -134,11 +134,11 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `broadband_ephi_p2_gauge` | OFF | Order-2 mixed `E-phi` + Augmented-Lagrangian Block-Schur (`4–10` GMRES iters across `1 Hz–1 GHz`) |
 | Specialized | `prism_2p5d_board_solver` | OFF | Board-level 2.5D conforming prism FEM with Snap-Rounding (`2 µm`), dual-sided GSTC thin copper, Ruiz `c32`/`c64` GMRES-IR, and Woodbury/Schur hotbox |
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
-| Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (Shockley diode + Angelov HEMT) + 1-solve layout adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`) |
+| Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (built-in analytical Shockley diode & Angelov HEMT; no Verilog-A/OSDI yet) + 1-solve layout adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`) |
 
 ## Key Capabilities in v1.8.1
 - **Pure-Rust Tree-Cotree Spanning Forest & Discrete Cohomology `beta_1` Cuts (`v1.8.1`, Wave 3 / `ABS-001b`, `ephi_asm.rs`, `low_freq_ephi.py`, `affine_rational_krylov.py`)**: clean-room `compute_tree_cotree_gauge_rs` (`64th` active PyO3 export, zero Gmsh/GPL/OpenMP) constructs a deterministic PEC-anchored spanning forest $T$ via Union-Find and extracts an exact signed integer 1-cocycle basis of relative discrete cohomology $H^1(K, K_{\text{PEC}})$ via sparse Markowitz elimination over $\mathbb{F}_p$ ($p = 10^9 + 7$, rational-reconstruction fallback + exact `i128` $d_1 h_k = 0$ verification + negative-index guards). Wired lazily into `LowFreqEPhiSystem` (zero overhead on `direct`/`schur_gmres`; dense SVDs strictly opt-in via `compute_diagnostics=True`), separating pure $E$-only curl-curl conditioning (`1 kHz` box `beta_1 = 0`, `0.102 ms`, `k_cc_nullspace_dim = 0`, **`4.12e10×`** drop `3.07e15 → 7.45e4`; coax `n_pec_components = 2`, `beta_1 = 1`, `0.232 ms`, `||K_f @ h|| / (||K_f|| ||h||) = 7.49e-18`, **`4.00e6×`** drop, `k_cc_nullspace_dim = 1`) from augmented `E-phi` saddle-point conditioning (`4.89e5 → 1.54e5` = `3.19×` on box; `2.07e9 → 6.92e9` on coax), verifying `beta_1 = 2` on 2-hole slabs, and emitting `dc_topology` in CLI `rfauto-helm solve-board --json` and MCP `helm_solve_board` (`stripline_50ohm`: `0.046 ms`).
-- **Clean-Room Multi-Port Piecewise Harmonic Balance & 1-Solve Layout Adjoint (`v1.8.0`, Wave 2 / `C-180-HB`, `hb_kernel.rs`, `piecewise_hb.py`)**: couples DC-anchored `Y_EM(k*omega_0)` (`k = 0..H` single-tone & genuine 2-tone quasi-periodic `k1*f1 + k2*f2`, strictly enforcing `k = 0`) from live `PrismBoardModel` matching networks (`dc_s_matrix()` direct DC) or `--spec <json>` to clean-room Shockley Schottky diode (SPICE-identical depletion `C_j`, `R_s`) and 2-port Angelov tanh RF HEMT (exact-charge nonlinear `C_gs`/`C_gd`, gate clamp, `R_s`) models via joint Source Stepping + Damped Newton + Residual-Guarded Anderson acceleration (`<= 1e-11`, analytical Jacobian `3.15e-11` vs 5-pt FD; `hemt_pa_match` `0.62 ms`, `diode_mixer_match` `0.14 ms`; X-band PA `Gain = 15.16 dB`, `PAE = 27.62%`, `P1dB = 17.48 dBm`), backpropagating exact 1-solve transpose layout adjoints (`dPout/dp = 1.97e-8`, `dPAE/dp = 1.93e-8`, `dP1dB/dp = 2.08e-8`, `dIMD3/dp = 2.33e-8` vs 5-pt FD, guarded against non-finite singular LU) through CLI `rfauto-helm solve-hb`, 7th MCP tool `helm_solve_hb`, and `.rfpack.zip` `hb_receipt.json` (`manifest.schema_version = "1.0"`).
+- **Clean-Room Multi-Port Piecewise Harmonic Balance & 1-Solve Layout Adjoint (`v1.8.0`, Wave 2 / `C-180-HB`, `hb_kernel.rs`, `piecewise_hb.py`)**: couples DC-anchored `Y_EM(k*omega_0)` (`k = 0..H` single-tone & genuine 2-tone quasi-periodic `k1*f1 + k2*f2`, strictly enforcing `k = 0`) from live `PrismBoardModel` matching networks (`dc_s_matrix()` direct DC) or `--spec <json>` to built-in analytical Shockley Schottky diode (SPICE-identical depletion `C_j`, `R_s`) and 2-port Angelov tanh RF HEMT (exact-charge nonlinear `C_gs`/`C_gd`, gate clamp, `R_s`) compact models *(note: built-in analytical diode/HEMT only — Verilog-A / OSDI compact-model compilation is not included yet)* via joint Source Stepping + Damped Newton + Residual-Guarded Anderson acceleration (`<= 1e-11`, analytical Jacobian `3.15e-11` vs 5-pt FD; `hemt_pa_match` `0.62 ms`, `diode_mixer_match` `0.14 ms`; X-band PA `Gain = 15.16 dB`, `PAE = 27.62%`, `P1dB = 17.48 dBm`), backpropagating exact 1-solve transpose layout adjoints (`dPout/dp = 1.97e-8`, `dPAE/dp = 1.93e-8`, `dP1dB/dp = 2.08e-8`, `dIMD3/dp = 2.33e-8` vs 5-pt FD, guarded against non-finite singular LU) through CLI `rfauto-helm solve-hb`, 7th MCP tool `helm_solve_hb`, and `.rfpack.zip` `hb_receipt.json` (`manifest.schema_version = "1.0"`).
 - **Pure-Math & Geometry Convergence Acceleration (`v1.7.0`, Wave 1; audited in `v1.8.1`)**: `O(N^2)` half-gap + incident-circumradius Step-0 sizing (`compute_voronoi_lfs_sizing_rs`, `0.283 ms`, `44.3×` slit/far contrast, far/slit area `117.95× → 143.80×` with `min_ang = 22.12°`, NOT Amenta-Bern medial axis; `ABS-013` electrostatic prior pruned in `v1.8.1` due to zero solver consumer), cascadic `p=1→p=2` Reciprocal DWR + Rust NVB (`extra_adjoint_lu_count = 0` via $A^T=A$, strict `bilin_dot`, skips coarse `p=2` LU while assembling coarse `p=2` for lifted residual, **`2.47–2.72×`** speedup vs uniform fine `p=2` with **`-73.4%`** DOFs and `max|dS| = 0.0211` vs coarse `0.0821` = `3.89×` error drop), exact `r×r` Gram/QR full-order residual (**`20.69×`** vs SpMM, `2.87e-12 < 1e-11`) + Loewner/passivity-breach anchor selection + pre-flight-probed fixed-topology `prefix_v_real` reuse (**`2.54×`** stripline; `70%` hit / `1 vs 4` facs on `[V(p0),V(p1)]` archive; stale high-Dk Si prefix discarded cleanly at `1.13×` vs cold instead of `5.45×`), zero-extra-solve reciprocal adjoint region sensitivity attribution ranking (`89.06 ms` across 12 regions, sum err `5.60e-14`, 5-pt FD `3.64e-8`), complex-frequency artificial damping homotopy (`alpha → 0.0` with consistent damped gradient + mandatory real-axis Poynting signoff `7.63e-13`, `|S11|^2: 0.7308 → 0.2417`), 2.5D DRC + Rust ALE-CBF barrier guard (`det_ratio >= 0.25`), `±15 µm` 3-corner etch Minimax verified on `3` independently rebuilt meshes (`0.9702 → 0.9683`, `corner_manifest.json`), and `solver_hints.json` + wide-window FSI early-kill wired into `solve-board`, `solve-geom`, `mesh-gen`, MCP `helm_solve_board`, and `sweep_engine.py`.
 - **Board-Level 2.5D Triangular Prism FEM, Dual-Sided GSTC, Ruiz `c32`/`c64` GMRES-IR & Schur Hotbox (`prism_2p5d.rs`, `gstc_thin_copper.rs`, `csc_ruiz.rs`, `schur_hotbox.rs`, `prism_board_solver.py`, `T01`–`T10`)**: cross-layer 2D Snap-Rounding (`2 µm` snapping `0.8 µm` misalignment -> `min_angle = 22.74° >= 22°`, `q = 1.8` grading) extruded into conforming `(p_xy=2, p_z=1)`/`(p_xy=2, p_z=2)` prisms with exact slit-manifold de Rham (`2.19e-16`), cancellation-free `1e-3 Hz..100 GHz` odd/even GSTC thin copper + asymmetric causal Huray roughness (`1.99e-14`), exact upper-CSC complex symmetry (`||A - A^T||_inf == 0.0`), symmetric Ruiz equilibration + `c32`/`c64` GMRES-IR (`1` step, `3.13e-25` on `cond = 1.06e22`), analytic phase accuracy (`0.157%` stripline / `0.255%` WR-90 `< 0.3%`), zero-extra-solve buffer-ring reciprocal gradients (`3.65e-8` vs 5-pt FD), Woodbury (`1.43e-14`) & `mkl_pardiso_iparm35`/`faer_sparse_schur` hotbox (`<= 3.71e-14`), `0 Hz..20 GHz` Djordjevic-Sarkar (`f_a = 1 kHz`) DC-anchored Krylov (`6` factorizations, `31.8 ms` online, `2.98e-14` midpoint error), online Complex Poynting audit (`7.17e-15`, `poynting_audit.json`, catching thin-PML leakage `0.185`), and strictly opt-in half-size Hamiltonian certified passive `G-C` SPICE `.subckt` (`fit = 1.01%`, `0` crossings, `max_sv = 0.9963`, diode transient stable; never mutates `.sNp`). Wired into `rfauto-helm solve-board`, MCP `helm_solve_board`, and `sweep_engine.py` (`prism_krylov`).
 - **Kirby-Logg Reference-Tensor `p=2` Contraction & 9-Scalar Non-Reciprocal Rust Assemblers (`assembly_p2.rs`, `curved_p2.rs`, `surface_asm.rs`)**: L1-resident reference tensors (`T_mass` `6×210`, `T_curl` `6×105`, plus full 9-scalar asymmetric complex $3\times 3$ tensors at `<= 5.43e-16`) with stack arrays and runtime AVX-512/AVX2+FMA/NEON dispatch deliver **59.2×** speedup vs the Python 36-pt Duffy reference (`18.29 ms` MT vs `1082.19 ms`, `<= 1e-13`), paired with analytic 6-scalar 3D `p=2` shape derivatives, 11-pt Keast curved isoparametric tets (`21.3×`, `155.0×` cylindrical cavity `TM010` error reduction), and `rayon` offloading for 3D surface mass, 2D waveport modal RHS (**57.2×**), 7-pt Dunavant Huygens extraction (**168.2×**), and 4-pt Keast EPR (**3,103.5×**).
@@ -155,31 +155,37 @@ Universal optimizations run by default for every device (mathematically lossless
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
-# 1. Check detected hardware/backends, plugins, and run built-in self-test
+# 1. Check detected hardware/backends, plugins, CLI --spec JSON schemas, and built-in self-test
 rfauto-helm info --json
 rfauto-helm plugins --json
+rfauto-helm schema --target all
 rfauto-helm self-test --json
 
 # 2. Board-level 2.5D prism sweep (0 Hz..20 GHz DC-anchored Krylov + Poynting audit + opt-in SPICE)
 rfauto-helm solve-board --case stripline_50ohm --f-start 0 --f-stop 20e9 --n-freqs 51 --out board.s2p --poynting-out poynting_audit.json --spice-out board.subckt --adjoint --rfpack board.rfpack.zip --json
+# Or run from a JSON spec template (examples/specs/board_microstrip_min.json):
+rfauto-helm solve-board --spec examples/specs/board_microstrip_min.json --f-start 0 --f-stop 10e9 --n-freqs 11 --json
 
-# 3. Clean-room multi-port Piecewise Harmonic Balance + 1-solve layout adjoint (dPAE/dp, dP1dB/dp, dIMD3/dp)
+# 3. Clean-room multi-port Piecewise Harmonic Balance (built-in analytical diode / Angelov HEMT; no Verilog-A/OSDI yet) + 1-solve layout adjoint
 rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --pin-sweep -16:18:4 --two-tone-df-mhz 10 --adjoint --rfpack hb.rfpack.zip --json
+# Or run from a minimal custom Y_EM spec (examples/specs/hb_diode_min.json):
+rfauto-helm solve-hb --spec examples/specs/hb_diode_min.json --json
 
-# 3. Generate clean-room 3D RF mesh, import a GDSII/KiCad layout, or solve a 10 GHz 3D patch antenna
+# 4. Generate clean-room 3D RF mesh, import a GDSII/KiCad layout, or solve a 3D geometry / 10 GHz patch antenna
 rfauto-helm mesh-gen --archetype coax_ogrid --out coax.msh --quality-out qa.json --json
 rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out board_qa.json --json
+rfauto-helm solve-geom --spec examples/specs/geom_waveguide_min.json --n-freqs 9 --json
 rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json
 
-# 3. Run a 101-frequency high-Q sweep with .s2p, adjoint gradients, rfpack & HTML report
+# 5. Run a 101-frequency high-Q sweep with .s2p, adjoint gradients, rfpack & HTML report
 rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json
 
-# 4. Solve an external Gmsh v4.1 mesh, generate corners, or phase de-embed
+# 6. Solve an external Gmsh v4.1 mesh, generate corners, or phase de-embed
 rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out mesh.s2p --json
 rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json
 rfauto-helm deembed out.s2p --delay-ps 12.5 --out out_deembed.s2p --json
 
-# 5. Run 60s public arena benchmark or out-of-process benchmark harness
+# 7. Run 60s public arena benchmark or out-of-process benchmark harness
 python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 

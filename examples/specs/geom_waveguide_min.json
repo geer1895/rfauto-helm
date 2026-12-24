@@ -1,0 +1,13 @@
+{
+  "archetype": "rect_waveguide_iris",
+  "name": "wr90_waveguide_min",
+  "a_m": 0.02286,
+  "b_m": 0.01016,
+  "length_m": 0.03,
+  "eps_r": 1.0,
+  "tan_delta": 0.0,
+  "iris_positions_z_m": [],
+  "nx": 4,
+  "ny": 2,
+  "nz": 6
+}

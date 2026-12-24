@@ -1,0 +1,22 @@
+{
+  "name": "diode_2p4ghz_min",
+  "device_kind": "shockley_diode",
+  "f0_hz": 2400000000.0,
+  "n_harmonics": 3,
+  "pin_dbm": 0.0,
+  "z0_ohm": 50.0,
+  "v_bias_dc": 0.35,
+  "r_series": [4.0],
+  "y_em_re": [
+    [[0.02]],
+    [[0.02]],
+    [[0.02]],
+    [[0.02]]
+  ],
+  "y_em_im": [
+    [[0.0]],
+    [[0.0]],
+    [[0.0]],
+    [[0.0]]
+  ]
+}
