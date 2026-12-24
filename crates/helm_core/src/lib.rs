@@ -20,6 +20,7 @@ pub mod hilbert;
 pub mod mesh_io;
 pub mod mkl_bridge;
 pub mod oras_ddm;
+pub mod osdi_ffi;
 pub mod prism_2p5d;
 pub mod rf_mesher;
 pub mod roofline_fsm;
@@ -147,6 +148,7 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
         csc_ruiz::ruiz_equilibrate_and_solve_sym_csc_rs,
         m
     )?)?;
+    m.add_class::<csc_ruiz::RuizFaerSymbolicPool>()?;
     m.add_function(wrap_pyfunction!(csc_ruiz::list_sparse_direct_backends_rs, m)?)?;
     m.add_function(wrap_pyfunction!(
         prism_2p5d::snap_round_and_triangulate_2d_rs,
@@ -165,9 +167,11 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(schur_hotbox::extract_dense_schur_sym_rs, m)?)?;
     m.add_function(wrap_pyfunction!(schur_hotbox::solve_schur_hotbox_rs, m)?)?;
 
-    // v1.8.0 Clean-room multi-port Piecewise Harmonic Balance & transpose adjoint
+    // v1.8.0 / v2.0 Clean-room multi-port Piecewise HB, OSDI dynamic loader, Load-Pull & adjoint
+    m.add_function(wrap_pyfunction!(osdi_ffi::inspect_osdi_library_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_piecewise_hb_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::eval_hb_residual_and_jacobian_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_adjoint_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_load_pull_rs, m)?)?;
     Ok(())
 }

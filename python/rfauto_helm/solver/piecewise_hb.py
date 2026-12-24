@@ -535,8 +535,129 @@ class HBResult:
     wall_time_ms: float
     continuation_strategy: str
     has_dc_anchor: bool = True
+    max_abs_lim_rhs: float = 0.0
+    n_internal_nodes: int = 0
     metrics: dict[str, Any] = field(default_factory=dict)
     layout_adjoint_gradients: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+def inspect_osdi_library(lib_path: str | Path) -> dict[str, Any]:
+    """Inspect an OSDI v0.3/v0.4 shared library's ABI version, descriptor size, and models."""
+    return dict(_helm_core.inspect_osdi_library_rs(str(lib_path)))
+
+
+def parse_osdi_params_arg(spec: str | Mapping[str, float] | None) -> dict[str, float]:
+    """Parse `--osdi-params` from a JSON object string, `k=v,k2=v2` string, or mapping."""
+    if spec is None:
+        return {}
+    if isinstance(spec, Mapping):
+        return {str(k): float(v) for k, v in spec.items()}
+    text = str(spec).strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        parsed = json.loads(text)
+        if not isinstance(parsed, Mapping):
+            raise ValueError(
+                "--osdi-params JSON must be an object mapping parameter names to floats"
+            )
+        return {str(k): float(v) for k, v in parsed.items()}
+    out: dict[str, float] = {}
+    for item in text.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "=" not in tok:
+            raise ValueError(f"Invalid --osdi-params token {tok!r}; expected key=value or JSON")
+        k, v = tok.split("=", 1)
+        out[k.strip()] = float(v.strip())
+    return out
+
+
+def resolve_osdi_terminal_mapping(
+    lib_path: str | Path,
+    n_ext_ports: int,
+    *,
+    model_name: str | None = None,
+    port_terminals: Sequence[int] | None = None,
+    grounded_terminals: Sequence[int] | None = None,
+    self_heating: bool = False,
+) -> tuple[list[int], list[int], dict[str, Any]]:
+    """Resolve deterministic OSDI terminal-to-HB-port and ground assignments."""
+    info = inspect_osdi_library(lib_path)
+    models = info["models"]
+    chosen = models[0]
+    if model_name:
+        low = str(model_name).lower()
+        matches = [m for m in models if str(m["name"]).lower() == low]
+        if not matches:
+            avail = [m["name"] for m in models]
+            raise ValueError(f"OSDI model {model_name!r} not found; available: {avail}")
+        chosen = matches[0]
+
+    n_terms = int(chosen["num_terminals"])
+    tnames = [str(t).lower() for t in chosen["terminal_names"]]
+    thermal_names = {"t", "dt", "temp", "tj"}
+
+    if port_terminals is not None:
+        p_list = [int(t) for t in port_terminals]
+    elif n_terms == 2:
+        p_list = [0] if n_ext_ports == 1 else [0, 1]
+    elif n_terms >= 3 and n_ext_ports == 2 and "g" in tnames and "d" in tnames:
+        # Common-source RF convention: HB port 0 = gate, HB port 1 = drain
+        p_list = [tnames.index("g"), tnames.index("d")]
+    else:
+        p_list = list(range(min(n_ext_ports, n_terms)))
+
+    if len(p_list) != n_ext_ports:
+        raise ValueError(
+            f"OSDI model {chosen['name']!r} has {n_terms} terminals; "
+            f"cannot map {n_ext_ports} HB ports"
+        )
+
+    if grounded_terminals is not None:
+        g_list = [int(t) for t in grounded_terminals]
+    else:
+        used = set(p_list)
+        g_list = []
+        for idx in range(n_terms):
+            if idx in used:
+                continue
+            if self_heating and idx < len(tnames) and tnames[idx] in thermal_names:
+                continue
+            g_list.append(idx)
+    return p_list, g_list, chosen
+
+
+def load_em_network_from_touchstone(
+    snp_path: str | Path,
+    freqs_hz: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float, bool]:
+    """Load external Touchstone `.sNp` network and interpolate `S(f)` & `Y(f)` onto `freqs_hz`."""
+    from rfauto_helm.io.neutral_contract import read_touchstone
+
+    sp = read_touchstone(snp_path)
+    src_f = np.asarray(sp.freqs_hz, dtype=np.float64)
+    src_s = np.asarray(sp.s_matrix, dtype=np.complex128)
+    n_ports = int(src_s.shape[1])
+    z0_ohm = float(np.real(sp.port_z[0])) if sp.port_z.size > 0 else 50.0
+    target_f = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    k_freqs = int(target_f.size)
+
+    s_interp = np.zeros((k_freqs, n_ports, n_ports), dtype=np.complex128)
+    for r in range(n_ports):
+        for c in range(n_ports):
+            re_v = np.interp(target_f, src_f, src_s[:, r, c].real)
+            im_v = np.interp(target_f, src_f, src_s[:, r, c].imag)
+            s_interp[:, r, c] = re_v + 1j * im_v
+
+    dc_extrapolated = bool(src_f.size > 0 and src_f[0] > 0.0)
+    if k_freqs > 0 and abs(float(target_f[0])) == 0.0:
+        # Enforce strictly real passive DC scattering matrix at k=0
+        s_interp[0] = np.real(s_interp[0]).astype(np.complex128)
+
+    y_interp = sparam_to_yparam(s_interp, z0_ohm=z0_ohm)
+    return y_interp, s_interp, z0_ohm, dc_extrapolated
 
 
 def solve_piecewise_hb(
@@ -555,6 +676,12 @@ def solve_piecewise_hb(
     use_anderson: bool = True,
     anderson_m: int = 5,
     n_source_steps: int = 0,
+    osdi_lib: str | Path | None = None,
+    osdi_model: str | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    osdi_self_heating: bool = False,
 ) -> HBResult:
     """Invoke pure-Rust `hb_kernel.solve_piecewise_hb_rs` with mandatory `k=0` DC anchor."""
     f_arr = np.ascontiguousarray(freqs_hz, dtype=np.float64).ravel()
@@ -567,11 +694,25 @@ def solve_piecewise_hb(
     s_c = np.asarray(i_src, dtype=np.complex128)
     n_ports = int(y_c.shape[1])
 
-    base_params = (
-        dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
-        if device_kind == "shockley_diode"
-        else dict(DEFAULT_ANGELOV_HEMT_PARAMS)
-    )
+    osdi_lib_str = str(osdi_lib) if osdi_lib is not None else None
+    p_terms: list[int] | None = None
+    g_terms: list[int] | None = None
+    if osdi_lib_str:
+        p_terms, g_terms, _meta = resolve_osdi_terminal_mapping(
+            osdi_lib_str,
+            n_ports,
+            model_name=osdi_model,
+            port_terminals=osdi_port_terminals,
+            grounded_terminals=osdi_grounded_terminals,
+            self_heating=osdi_self_heating,
+        )
+        base_params: dict[str, float] = {}
+    else:
+        base_params = (
+            dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
+            if device_kind == "shockley_diode"
+            else dict(DEFAULT_ANGELOV_HEMT_PARAMS)
+        )
     if device_params:
         for k, v in device_params.items():
             base_params[str(k)] = float(v)
@@ -587,7 +728,7 @@ def solve_piecewise_hb(
         np.ascontiguousarray(y_c.imag, dtype=np.float64),
         np.ascontiguousarray(s_c.real, dtype=np.float64),
         np.ascontiguousarray(s_c.imag, dtype=np.float64),
-        str(device_kind),
+        "osdi" if osdi_lib_str else str(device_kind),
         base_params,
         rs_list,
         vi_re,
@@ -598,6 +739,11 @@ def solve_piecewise_hb(
         bool(use_anderson),
         int(anderson_m),
         int(n_source_steps),
+        osdi_lib_str,
+        osdi_model,
+        p_terms,
+        g_terms,
+        float(osdi_temp_k),
     )
 
     v_ext = np.asarray(raw["v_ext_re"], dtype=np.float64) + 1j * np.asarray(
@@ -628,6 +774,8 @@ def solve_piecewise_hb(
         wall_time_ms=float(raw["wall_time_ms"]),
         continuation_strategy=str(raw["continuation_strategy"]),
         has_dc_anchor=True,
+        max_abs_lim_rhs=float(raw.get("max_abs_lim_rhs", 0.0)),
+        n_internal_nodes=int(raw.get("n_internal_nodes", 0)),
     )
 
 
@@ -641,6 +789,12 @@ def eval_hb_residual_and_jacobian(
     device_kind: str = "angelov_hemt",
     device_params: Mapping[str, float] | None = None,
     r_series: Sequence[float] | None = None,
+    osdi_lib: str | Path | None = None,
+    osdi_model: str | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    osdi_self_heating: bool = False,
 ) -> dict[str, np.ndarray]:
     """Evaluate HB residual & exact analytical Jacobian at arbitrary state `x_vec`."""
     f_arr = np.ascontiguousarray(freqs_hz, dtype=np.float64).ravel()
@@ -648,11 +802,25 @@ def eval_hb_residual_and_jacobian(
     y_c = np.asarray(y_em, dtype=np.complex128)
     s_c = np.asarray(i_src, dtype=np.complex128)
     n_ports = int(y_c.shape[1])
-    base_params = (
-        dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
-        if device_kind == "shockley_diode"
-        else dict(DEFAULT_ANGELOV_HEMT_PARAMS)
-    )
+    osdi_lib_str = str(osdi_lib) if osdi_lib is not None else None
+    p_terms: list[int] | None = None
+    g_terms: list[int] | None = None
+    if osdi_lib_str:
+        p_terms, g_terms, _meta = resolve_osdi_terminal_mapping(
+            osdi_lib_str,
+            n_ports,
+            model_name=osdi_model,
+            port_terminals=osdi_port_terminals,
+            grounded_terminals=osdi_grounded_terminals,
+            self_heating=osdi_self_heating,
+        )
+        base_params: dict[str, float] = {}
+    else:
+        base_params = (
+            dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
+            if device_kind == "shockley_diode"
+            else dict(DEFAULT_ANGELOV_HEMT_PARAMS)
+        )
     if device_params:
         for k, v in device_params.items():
             base_params[str(k)] = float(v)
@@ -665,10 +833,15 @@ def eval_hb_residual_and_jacobian(
         np.ascontiguousarray(y_c.imag, dtype=np.float64),
         np.ascontiguousarray(s_c.real, dtype=np.float64),
         np.ascontiguousarray(s_c.imag, dtype=np.float64),
-        str(device_kind),
+        "osdi" if osdi_lib_str else str(device_kind),
         base_params,
         rs_list,
         np.ascontiguousarray(x_vec, dtype=np.float64).ravel(),
+        osdi_lib_str,
+        osdi_model,
+        p_terms,
+        g_terms,
+        float(osdi_temp_k),
     )
     return {
         "residual_vec": np.asarray(raw["residual_vec"], dtype=np.float64),
@@ -681,11 +854,14 @@ def _pack_df_dp_vec(
     v_ext: np.ndarray,
     dy_em: np.ndarray,
     di_src: np.ndarray,
+    *,
+    n_tot: int | None = None,
 ) -> np.ndarray:
-    """Pack `dF/dp = dY_EM * V_ext - dI_src` into real HB state order `(P * N_u,)`."""
+    """Pack `dF/dp = [dY_EM * V_ext - dI_src ; 0_int]` into real HB state order `(N_tot,)`."""
     k_freqs, n_ports = v_ext.shape
     n_u = 1 + 2 * (k_freqs - 1)
-    out = np.zeros(n_ports * n_u, dtype=np.float64)
+    size = n_ports * n_u if n_tot is None else int(n_tot)
+    out = np.zeros(size, dtype=np.float64)
     # k = 0 DC (strictly real)
     dc_vec = np.real(dy_em[0] @ v_ext[0] - di_src[0])
     for p in range(n_ports):
@@ -704,11 +880,15 @@ def _map_dg_dvext_to_dg_dx(
     r_series: np.ndarray,
     k_freqs: int,
 ) -> np.ndarray:
-    """Pull back gradient from `V_ext` to intrinsic `X` via `(I + diag(R_s) * J_nl)^T`."""
+    """Pull back gradient from `V_ext` to intrinsic `X` via `(I + diag(R_s_full) * J_nl)^T`."""
     if not np.any(r_series != 0.0):
         return dg_dvext
     n_u = 1 + 2 * (k_freqs - 1)
-    rs_diag = np.repeat(r_series, n_u)
+    n_tot = int(dg_dvext.shape[0])
+    n_nodes = n_tot // n_u
+    rs_full = np.zeros(n_nodes, dtype=np.float64)
+    rs_full[: r_series.size] = r_series
+    rs_diag = np.repeat(rs_full, n_u)
     return np.asarray(dg_dvext + j_nl.T @ (rs_diag[:, np.newaxis] * dg_dvext), dtype=np.float64)
 
 
@@ -719,10 +899,17 @@ def _tone_power_and_grad(
     load_port: int,
     bin_idx: int,
     d_h_load_dp: Mapping[str, np.ndarray],
+    d_g_load_dp: Mapping[str, np.ndarray] | None = None,
+    *,
+    n_tot: int | None = None,
 ) -> tuple[float, np.ndarray, dict[str, float]]:
-    """Compute RF load power `0.5 * G_L * |H_L * V_ext|^2`, `dP_k/dV_ext`, and `dP_k/dp`."""
+    """Compute RF load power `0.5 * G_L * |H_L * V_ext|^2`, `dP_k/dV_ext`, and exact `dP_k/dp`.
+
+    Explicitly includes both `d|H_L|^2/dp` and `dG_L/dp` (essential for Load-Pull `grad_{Gamma_L}`).
+    """
     k_freqs, n_ports = v_ext.shape
     n_u = 1 + 2 * (k_freqs - 1)
+    size = n_ports * n_u if n_tot is None else int(n_tot)
     v_k = complex(v_ext[bin_idx, load_port])
     hl = complex(h_load[bin_idx])
     gl = float(g_load[bin_idx])
@@ -730,16 +917,24 @@ def _tone_power_and_grad(
     v_sq = v_k.real * v_k.real + v_k.imag * v_k.imag
     p_w = 0.5 * gl * hl_sq * v_sq
 
-    dg = np.zeros(n_ports * n_u, dtype=np.float64)
+    dg = np.zeros(size, dtype=np.float64)
     base = load_port * n_u
     dg[base + 2 * bin_idx - 1] = gl * hl_sq * v_k.real
     dg[base + 2 * bin_idx] = gl * hl_sq * v_k.imag
 
+    pnames: set[str] = set(d_h_load_dp.keys())
+    if d_g_load_dp:
+        pnames.update(d_g_load_dp.keys())
     exp_dp: dict[str, float] = {}
-    for pname, dhl_arr in d_h_load_dp.items():
-        dhl = complex(dhl_arr[bin_idx])
-        # d(|H_L|^2)/dp = 2 * (H_L.re * dH_L.re + H_L.im * dH_L.im)
-        exp_dp[pname] = gl * v_sq * (hl.real * dhl.real + hl.imag * dhl.imag)
+    for pname in pnames:
+        acc = 0.0
+        if pname in d_h_load_dp:
+            dhl = complex(d_h_load_dp[pname][bin_idx])
+            acc += gl * v_sq * (hl.real * dhl.real + hl.imag * dhl.imag)
+        if d_g_load_dp and pname in d_g_load_dp:
+            dgl = float(d_g_load_dp[pname][bin_idx])
+            acc += 0.5 * dgl * hl_sq * v_sq
+        exp_dp[pname] = acc
     return p_w, dg, exp_dp
 
 
@@ -749,25 +944,27 @@ def compute_single_tone_metrics_and_adjoint(
     *,
     compute_adjoint: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, float]], np.ndarray | None]:
-    """Compute Pout, Gain, PAE, H2/H3 and exact 1-solve transpose layout adjoints."""
+    """Compute Pout, Gain, PAE, H2/H3 and exact 1-solve transpose layout/load-pull adjoints."""
     k_freqs, n_ports = res.v_ext.shape
     n_u = 1 + 2 * (k_freqs - 1)
+    n_tot = int(res.j_hb.shape[0])
     load_port = int(embed["load_port"])
     h_load = np.asarray(embed["h_load"], dtype=np.complex128)
     g_load = np.asarray(embed["g_load"], dtype=np.float64)
     d_h_load: Mapping[str, np.ndarray] = embed.get("d_h_load", {})
+    d_g_load: Mapping[str, np.ndarray] = embed.get("d_g_load", {})
     p_in_w = float(embed["p_in_tone_w"])
 
     p1_w, dg_p1_dv, exp_p1 = _tone_power_and_grad(
-        res.v_ext, h_load, g_load, load_port, 1, d_h_load
+        res.v_ext, h_load, g_load, load_port, 1, d_h_load, d_g_load, n_tot=n_tot
     )
     h2_w = (
-        _tone_power_and_grad(res.v_ext, h_load, g_load, load_port, 2, {})[0]
+        _tone_power_and_grad(res.v_ext, h_load, g_load, load_port, 2, {}, None, n_tot=n_tot)[0]
         if k_freqs > 2
         else 0.0
     )
     h3_w = (
-        _tone_power_and_grad(res.v_ext, h_load, g_load, load_port, 3, {})[0]
+        _tone_power_and_grad(res.v_ext, h_load, g_load, load_port, 3, {}, None, n_tot=n_tot)[0]
         if k_freqs > 3
         else 0.0
     )
@@ -775,7 +972,7 @@ def compute_single_tone_metrics_and_adjoint(
     p_dc_const = float(embed.get("p_dc_const", 0.0))
     p_dc_v_coeff = float(embed.get("p_dc_v_coeff", 0.0))
     p_dc_w = p_dc_const + p_dc_v_coeff * float(res.v_ext[0, load_port].real)
-    dg_pdc_dv = np.zeros(n_ports * n_u, dtype=np.float64)
+    dg_pdc_dv = np.zeros(n_tot, dtype=np.float64)
     if p_dc_v_coeff != 0.0:
         dg_pdc_dv[load_port * n_u] = p_dc_v_coeff
 
@@ -806,6 +1003,11 @@ def compute_single_tone_metrics_and_adjoint(
     d_y_em: Mapping[str, np.ndarray] = embed.get("d_y_em", {})
     d_i_src: Mapping[str, np.ndarray] = embed.get("d_i_src", {})
     if compute_adjoint:
+        if abs(res.max_abs_lim_rhs) > 1.0e-15:
+            raise RuntimeError(
+                f"OSDI limiting residual non-zero ({res.max_abs_lim_rhs:.3e}) at convergence; "
+                "refusing to compute inconsistent adjoint."
+            )
         dg_cols_dv = np.column_stack([dg_p1_dv, dg_pdc_dv])
         dg_cols_dx = _map_dg_dvext_to_dg_dx(dg_cols_dv, res.j_nl, res.r_series, k_freqs)
         # Single faer LU factorization of J_HB^T for ALL single-tone metrics simultaneously!
@@ -822,7 +1024,7 @@ def compute_single_tone_metrics_and_adjoint(
         dp_dc_coeff: Mapping[str, float] = embed.get("dp_dc_v_coeff_dp", {})
 
         for pname in sorted(d_y_em):
-            df_dp = _pack_df_dp_vec(res.v_ext, d_y_em[pname], d_i_src[pname])
+            df_dp = _pack_df_dp_vec(res.v_ext, d_y_em[pname], d_i_src[pname], n_tot=n_tot)
             # Strictly real dot product (zero .vdot)
             dp1_dp = float(exp_p1.get(pname, 0.0) - np.sum(lam_p1 * df_dp))
             dpdc_exp = float(
@@ -852,22 +1054,24 @@ def compute_two_tone_imd3_and_adjoint(
 ) -> tuple[dict[str, float], dict[str, float]]:
     """Compute genuine 2-tone `IMD3_dbc` (`2f1-f2`, `2f2-f1`) and exact 1-solve `dIMD3/dp`."""
     k_freqs, _n_ports = res.v_ext.shape
+    n_tot = int(res.j_hb.shape[0])
     load_port = int(embed["load_port"])
     h_load = np.asarray(embed["h_load"], dtype=np.complex128)
     g_load = np.asarray(embed["g_load"], dtype=np.float64)
     d_h_load: Mapping[str, np.ndarray] = embed.get("d_h_load", {})
+    d_g_load: Mapping[str, np.ndarray] = embed.get("d_g_load", {})
 
     pf1, dg_f1, exp_f1 = _tone_power_and_grad(
-        res.v_ext, h_load, g_load, load_port, idx_map["f1"], d_h_load
+        res.v_ext, h_load, g_load, load_port, idx_map["f1"], d_h_load, d_g_load, n_tot=n_tot
     )
     pf2, dg_f2, exp_f2 = _tone_power_and_grad(
-        res.v_ext, h_load, g_load, load_port, idx_map["f2"], d_h_load
+        res.v_ext, h_load, g_load, load_port, idx_map["f2"], d_h_load, d_g_load, n_tot=n_tot
     )
     pim_lo, dg_lo, exp_lo = _tone_power_and_grad(
-        res.v_ext, h_load, g_load, load_port, idx_map["im3_lo"], d_h_load
+        res.v_ext, h_load, g_load, load_port, idx_map["im3_lo"], d_h_load, d_g_load, n_tot=n_tot
     )
     pim_hi, dg_hi, exp_hi = _tone_power_and_grad(
-        res.v_ext, h_load, g_load, load_port, idx_map["im3_hi"], d_h_load
+        res.v_ext, h_load, g_load, load_port, idx_map["im3_hi"], d_h_load, d_g_load, n_tot=n_tot
     )
 
     p_fund = 0.5 * (pf1 + pf2)
@@ -888,6 +1092,11 @@ def compute_two_tone_imd3_and_adjoint(
     d_y_em: Mapping[str, np.ndarray] = embed.get("d_y_em", {})
     d_i_src: Mapping[str, np.ndarray] = embed.get("d_i_src", {})
     if compute_adjoint and d_y_em:
+        if abs(res.max_abs_lim_rhs) > 1.0e-15:
+            raise RuntimeError(
+                f"OSDI limiting residual non-zero ({res.max_abs_lim_rhs:.3e}) at convergence; "
+                "refusing to compute inconsistent IMD3 adjoint."
+            )
         dg_fund_dv = 0.5 * (dg_f1 + dg_f2)
         dg_im3_dv = 0.5 * (dg_lo + dg_hi)
         dg_cols_dx = _map_dg_dvext_to_dg_dx(
@@ -903,7 +1112,7 @@ def compute_two_tone_imd3_and_adjoint(
         lam_f = lam_cols[:, 0]
         lam_im = lam_cols[:, 1]
         for pname in sorted(d_y_em):
-            df_dp = _pack_df_dp_vec(res.v_ext, d_y_em[pname], d_i_src[pname])
+            df_dp = _pack_df_dp_vec(res.v_ext, d_y_em[pname], d_i_src[pname], n_tot=n_tot)
             exp_f = 0.5 * (exp_f1.get(pname, 0.0) + exp_f2.get(pname, 0.0))
             exp_i = 0.5 * (exp_lo.get(pname, 0.0) + exp_hi.get(pname, 0.0))
             dpf_dp = float(exp_f - np.sum(lam_f * df_dp))
@@ -958,11 +1167,12 @@ def _eval_prism_y_and_dy(
     return y_mats, dy_map, s_mats
 
 
-def _pack_rf_source_vec(i_src: np.ndarray) -> np.ndarray:
-    """Pack ONLY the RF (`k >= 1`) part of `i_src` into real HB state order (DC = 0)."""
+def _pack_rf_source_vec(i_src: np.ndarray, *, n_tot: int | None = None) -> np.ndarray:
+    """Pack ONLY the RF (`k >= 1`) part of `i_src` into real HB state order (DC & int = 0)."""
     k_freqs, n_ports = i_src.shape
     n_u = 1 + 2 * (k_freqs - 1)
-    out = np.zeros(n_ports * n_u, dtype=np.float64)
+    size = n_ports * n_u if n_tot is None else int(n_tot)
+    out = np.zeros(size, dtype=np.float64)
     for k in range(1, k_freqs):
         for p in range(n_ports):
             out[p * n_u + 2 * k - 1] = float(i_src[k, p].real)
@@ -981,8 +1191,22 @@ def compute_pin_sweep_and_p1db(
     pin_sweep_dbm: Sequence[float],
     compute_adjoint: bool = False,
     tol_rel: float = 1.0e-11,
+    osdi_lib: str | Path | None = None,
+    osdi_model: str | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    osdi_self_heating: bool = False,
 ) -> dict[str, Any]:
     """Sweep `Pin` with warm starts, locate exact `P1dB` via Brent root, & compute `dP1dB/dp`."""
+    osdi_kw: dict[str, Any] = {
+        "osdi_lib": osdi_lib,
+        "osdi_model": osdi_model,
+        "osdi_port_terminals": osdi_port_terminals,
+        "osdi_grounded_terminals": osdi_grounded_terminals,
+        "osdi_temp_k": osdi_temp_k,
+        "osdi_self_heating": osdi_self_heating,
+    }
     # 1. Small-signal reference gain G0 at Pin_small = -35 dBm
     p_small = -35.0
     emb0 = embed_at_pin_fn(p_small)
@@ -995,6 +1219,7 @@ def compute_pin_sweep_and_p1db(
         device_params=device_params,
         r_series=r_series,
         tol_rel=tol_rel,
+        **osdi_kw,
     )
     m0, g0_grads, _ = compute_single_tone_metrics_and_adjoint(
         res0, emb0, compute_adjoint=compute_adjoint
@@ -1002,8 +1227,6 @@ def compute_pin_sweep_and_p1db(
     g0_db = float(m0["gain_db"])
 
     # 2. Power sweep with warm starts
-    # P0-28: Seed bracket tracking with small-signal baseline (p_small, phi=+1.0 dB) so if
-    # the very first sweep point is already compressed (phi <= 0), P1dB is still bracketed!
     sweep_rows: list[dict[str, float]] = []
     v_warm: np.ndarray | None = res0.v_int
     bracket: tuple[float, float] | None = None
@@ -1022,6 +1245,7 @@ def compute_pin_sweep_and_p1db(
             r_series=r_series,
             v_init=v_warm,
             tol_rel=tol_rel,
+            **osdi_kw,
         )
         v_warm = res.v_int
         mm, _, _ = compute_single_tone_metrics_and_adjoint(res, emb, compute_adjoint=False)
@@ -1067,6 +1291,7 @@ def compute_pin_sweep_and_p1db(
                 r_series=r_series,
                 v_init=v_cache[0],
                 tol_rel=min(tol_rel, 1.0e-12),
+                **osdi_kw,
             )
             v_cache[0] = res_b.v_int
             mb, _, _ = compute_single_tone_metrics_and_adjoint(res_b, emb_b, compute_adjoint=False)
@@ -1088,13 +1313,14 @@ def compute_pin_sweep_and_p1db(
                 r_series=r_series,
                 v_init=v_cache[0],
                 tol_rel=min(tol_rel, 1.0e-12),
+                **osdi_kw,
             )
             m_star, g_star, lam_p1 = compute_single_tone_metrics_and_adjoint(
                 res_star, emb_star, compute_adjoint=True
             )
             assert lam_p1 is not None
             p1_w_star = float(m_star["p_out_w"])
-            i_rf_vec = _pack_rf_source_vec(emb_star["i_src"])
+            i_rf_vec = _pack_rf_source_vec(emb_star["i_src"], n_tot=int(res_star.j_hb.shape[0]))
             # Exact analytic dG/dPin = (lam_p1^T * I_src_rf) / (2 * P_out) - 1.0
             dg_dpin = float(np.sum(lam_p1 * i_rf_vec)) / (2.0 * max(p1_w_star, 1.0e-30)) - 1.0
             for pname, dg_dp_star in g_star["d_gain_db_dp"].items():
@@ -1203,10 +1429,31 @@ def _run_custom_spec(
     tol_rel: float = 1.0e-11,
     use_source_stepping: bool = True,
     use_anderson: bool = True,
+    osdi_lib: str | Path | None = None,
+    osdi_model: str | None = None,
+    osdi_params: Mapping[str, float] | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    osdi_self_heating: bool = False,
 ) -> dict[str, Any]:
     """Run Piecewise HB from an explicit JSON/dict spec (ideal for external blind checks)."""
-    device_kind = str(spec.get("device_kind", "angelov_hemt"))
+    eff_osdi_lib = osdi_lib if osdi_lib is not None else spec.get("osdi_lib")
+    eff_osdi_model = osdi_model if osdi_model is not None else spec.get("osdi_model")
+    eff_p_terms = (
+        osdi_port_terminals if osdi_port_terminals is not None else spec.get("osdi_port_terminals")
+    )
+    eff_g_terms = (
+        osdi_grounded_terminals
+        if osdi_grounded_terminals is not None
+        else spec.get("osdi_grounded_terminals")
+    )
+    eff_temp_k = float(spec.get("osdi_temp_k", osdi_temp_k))
+    eff_sh = bool(spec.get("osdi_self_heating", osdi_self_heating))
+    device_kind = "osdi" if eff_osdi_lib else str(spec.get("device_kind", "angelov_hemt"))
     device_params = dict(spec.get("device_params") or {})
+    if osdi_params:
+        device_params.update({str(k): float(v) for k, v in osdi_params.items()})
     f0_hz = float(
         f0_hz_override
         if f0_hz_override is not None
@@ -1219,11 +1466,10 @@ def _run_custom_spec(
         pin_dbm_override if pin_dbm_override is not None else spec.get("pin_dbm", 10.0)
     )
     z0_ohm = float(spec.get("z0_ohm", 50.0))
-    n_ports = 1 if device_kind == "shockley_diode" else 2
-    r_series = [float(x) for x in spec.get("r_series", [0.0] * n_ports)]
 
     freqs_hz, phase_angles = build_single_tone_grid(f0_hz, n_harm)
     k_freqs = int(freqs_hz.size)
+    s_em_nom: np.ndarray | None = None
 
     if "y_em_re" in spec:
         y_re = np.asarray(spec["y_em_re"], dtype=np.float64)
@@ -1232,12 +1478,35 @@ def _run_custom_spec(
     elif "s_em_re" in spec:
         s_re = np.asarray(spec["s_em_re"], dtype=np.float64)
         s_im = np.asarray(spec.get("s_em_im", np.zeros_like(s_re)), dtype=np.float64)
-        y_em = sparam_to_yparam(s_re + 1j * s_im, z0_ohm=z0_ohm)
+        s_em_nom = s_re + 1j * s_im
+        y_em = sparam_to_yparam(s_em_nom, z0_ohm=z0_ohm)
     else:
         raise ValueError("Custom HB spec must provide 'y_em_re' or 's_em_re' of shape (K, P, P)")
 
-    if y_em.shape != (k_freqs, n_ports, n_ports):
-        raise ValueError(f"Expected y_em shape ({k_freqs}, {n_ports}, {n_ports}), got {y_em.shape}")
+    if y_em.ndim != 3 or y_em.shape[0] != k_freqs or y_em.shape[1] != y_em.shape[2]:
+        raise ValueError(f"Expected y_em shape ({k_freqs}, P, P), got {y_em.shape}")
+    n_ports = int(y_em.shape[1])
+    r_series = [float(x) for x in spec.get("r_series", [0.0] * n_ports)]
+
+    osdi_kw: dict[str, Any] = {
+        "osdi_lib": eff_osdi_lib,
+        "osdi_model": eff_osdi_model,
+        "osdi_port_terminals": eff_p_terms,
+        "osdi_grounded_terminals": eff_g_terms,
+        "osdi_temp_k": eff_temp_k,
+        "osdi_self_heating": eff_sh,
+    }
+    resolved_dev_kind = device_kind
+    if eff_osdi_lib:
+        _pt, _gt, meta = resolve_osdi_terminal_mapping(
+            eff_osdi_lib,
+            n_ports,
+            model_name=eff_osdi_model,
+            port_terminals=eff_p_terms,
+            grounded_terminals=eff_g_terms,
+            self_heating=eff_sh,
+        )
+        resolved_dev_kind = f"osdi:{meta['name']}"
 
     def _build_direct_embed(p_dbm: float) -> dict[str, Any]:
         p_w = _power_dbm_to_watts(p_dbm)
@@ -1250,13 +1519,12 @@ def _run_custom_spec(
                 raise ValueError(
                     f"Expected i_src shape ({k_freqs}, {n_ports}), got {i_src.shape}"
                 )
-            # P0-28: Preserve DC bias and scale RF harmonics smoothly across pin_sweep
             if k_freqs > 1 and p_dbm != pin_dbm:
                 amp_scale = 10.0 ** ((float(p_dbm) - float(pin_dbm)) / 20.0)
                 i_src[1:, :] *= amp_scale
         else:
             i_src = np.zeros((k_freqs, n_ports), dtype=np.complex128)
-            if device_kind == "shockley_diode":
+            if n_ports == 1:
                 v_bias = float(spec.get("v_bias_dc", 0.25))
                 i_src[0, 0] = v_bias * float(y_em[0, 0, 0].real)
                 i_src[1, 0] = math.sqrt(8.0 * p_w / z0_ohm)
@@ -1279,17 +1547,14 @@ def _run_custom_spec(
             else np.full(k_freqs, 1.0 / z0_ohm, dtype=np.float64)
         )
         load_port = int(spec.get("load_port", n_ports - 1))
-        g_dc_eff = (
-            float(y_em[0, 1, 1].real)
-            if (device_kind == "angelov_hemt" and n_ports >= 2)
-            else 0.0
-        )
+        has_drain_supply = n_ports >= 2 and float(y_em[0, 1, 1].real) > 1.0e-12
+        g_dc_eff = float(y_em[0, 1, 1].real) if has_drain_supply else 0.0
         v_dd_eff = (
             float(i_src[0, 1].real) / g_dc_eff
-            if (device_kind == "angelov_hemt" and g_dc_eff > 1.0e-12)
+            if has_drain_supply
             else float(spec.get("v_dd_dc", 5.0))
         )
-        if device_kind == "angelov_hemt":
+        if has_drain_supply:
             p_dc_const = v_dd_eff * float(i_src[0, 1].real)
             p_dc_v_coeff = -v_dd_eff * g_dc_eff
         else:
@@ -1299,12 +1564,15 @@ def _run_custom_spec(
         d_y_map: dict[str, np.ndarray] = {}
         d_i_map: dict[str, np.ndarray] = {}
         d_h_map: dict[str, np.ndarray] = {}
+        d_g_map: dict[str, np.ndarray] = {}
         dp_dc_const_map: dict[str, float] = {}
         dp_dc_v_coeff_map: dict[str, float] = {}
         raw_di = spec.get("d_i_src_dp")
         custom_di_spec: Mapping[str, Any] = raw_di if isinstance(raw_di, Mapping) else {}
         raw_dh = spec.get("d_h_load_dp")
         custom_dh_spec: Mapping[str, Any] = raw_dh if isinstance(raw_dh, Mapping) else {}
+        raw_dg = spec.get("d_g_load_dp")
+        custom_dg_spec: Mapping[str, Any] = raw_dg if isinstance(raw_dg, Mapping) else {}
         if "d_y_em_dp" in spec and isinstance(spec["d_y_em_dp"], Mapping):
             for pname_raw, entry in spec["d_y_em_dp"].items():
                 pname = str(pname_raw)
@@ -1322,7 +1590,7 @@ def _run_custom_spec(
                 else:
                     di_mat = np.zeros((k_freqs, n_ports), dtype=np.complex128)
                     if not has_custom_i_src:
-                        if device_kind == "shockley_diode":
+                        if n_ports == 1:
                             v_bias = float(spec.get("v_bias_dc", 0.25))
                             di_mat[0, 0] = v_bias * float(dy_mat[0, 0, 0].real)
                         else:
@@ -1341,18 +1609,18 @@ def _run_custom_spec(
                 else:
                     d_h_map[pname] = np.zeros(k_freqs, dtype=np.complex128)
 
-                # P0-28: Propagate exact quotient-rule DC power derivatives for dPAE/dp
-                if device_kind == "angelov_hemt" and n_ports >= 2:
+                if pname in custom_dg_spec:
+                    d_g_map[pname] = np.asarray(custom_dg_spec[pname], dtype=np.float64)
+                else:
+                    d_g_map[pname] = np.zeros(k_freqs, dtype=np.float64)
+
+                if has_drain_supply:
                     dg_dc = float(dy_mat[0, 1, 1].real)
                     di_dc = float(di_mat[0, 1].real)
-                    if g_dc_eff > 1.0e-12:
-                        dp_dc_const_map[pname] = (
-                            2.0 * v_dd_eff * di_dc - (v_dd_eff * v_dd_eff) * dg_dc
-                        )
-                        dp_dc_v_coeff_map[pname] = -di_dc
-                    else:
-                        dp_dc_const_map[pname] = v_dd_eff * di_dc
-                        dp_dc_v_coeff_map[pname] = -v_dd_eff * dg_dc
+                    dp_dc_const_map[pname] = (
+                        2.0 * v_dd_eff * di_dc - (v_dd_eff * v_dd_eff) * dg_dc
+                    )
+                    dp_dc_v_coeff_map[pname] = -di_dc
 
         return {
             "y_em": y_em,
@@ -1363,6 +1631,7 @@ def _run_custom_spec(
             "d_y_em": d_y_map,
             "d_i_src": d_i_map,
             "d_h_load": d_h_map,
+            "d_g_load": d_g_map,
             "p_in_tone_w": p_w,
             "p_dc_const": p_dc_const,
             "p_dc_v_coeff": p_dc_v_coeff,
@@ -1382,6 +1651,7 @@ def _run_custom_spec(
         tol_rel=tol_rel,
         use_source_stepping=use_source_stepping,
         use_anderson=use_anderson,
+        **osdi_kw,
     )
     metrics, grads, _ = compute_single_tone_metrics_and_adjoint(
         res, emb, compute_adjoint=compute_adjoint
@@ -1398,6 +1668,7 @@ def _run_custom_spec(
             pin_sweep_dbm=pin_sweep,
             compute_adjoint=compute_adjoint,
             tol_rel=tol_rel,
+            **osdi_kw,
         )
         metrics["p1db_dbm"] = pin_sweep_out["p_out_1db_dbm"]
         metrics["p_in_1db_dbm"] = pin_sweep_out["p_in_1db_dbm"]
@@ -1410,10 +1681,8 @@ def _run_custom_spec(
     metrics["imd3_dbc"] = None
     grads["d_imd3_dp"] = {}
 
-    # Optional 2-tone on constant/interpolated Y_EM from spec
     if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
         f2, ph2, _pairs, imap = build_two_tone_grid(f0_hz, float(two_tone_df_hz), max_order=3)
-        # Nearest-harmonic admittance evaluation for explicit spec arrays
         k2 = int(f2.size)
         y2 = np.zeros((k2, n_ports, n_ports), dtype=np.complex128)
         for i, fk in enumerate(f2):
@@ -1433,6 +1702,7 @@ def _run_custom_spec(
             "d_y_em": {},
             "d_i_src": {},
             "d_h_load": {},
+            "d_g_load": {},
         }
         res2 = solve_piecewise_hb(
             f2,
@@ -1445,26 +1715,29 @@ def _run_custom_spec(
             tol_rel=tol_rel,
             use_source_stepping=use_source_stepping,
             use_anderson=use_anderson,
+            **osdi_kw,
         )
         m2, _g2 = compute_two_tone_imd3_and_adjoint(res2, emb2, imap, compute_adjoint=False)
         metrics["imd3_dbc"] = m2["imd3_dbc"]
 
     out: dict[str, Any] = {
         "case": str(spec.get("name", "custom_spec")),
-        "device_kind": device_kind,
+        "device_kind": resolved_dev_kind,
         "f0_hz": f0_hz,
         "n_harmonics": n_harm,
         "has_dc_anchor": True,
         "converged": res.converged,
         "residual_norm": res.residual_norm,
         "rel_residual": res.rel_residual,
+        "max_abs_lim_rhs": res.max_abs_lim_rhs,
+        "n_internal_nodes": res.n_internal_nodes,
         "newton_iters": res.newton_iters,
         "anderson_accepts": res.anderson_accepts,
         "source_steps_taken": res.source_steps_taken,
         "wall_time_ms": res.wall_time_ms,
         "continuation_strategy": res.continuation_strategy,
         "freqs_hz": freqs_hz,
-        "s_em_nominal": None,
+        "s_em_nominal": s_em_nom,
         "z0_ohm": z0_ohm,
         "result": res,
         "metrics": metrics,
@@ -1490,8 +1763,16 @@ def run_hb_case(
     use_anderson: bool = True,
     model_override: PrismBoardModel | None = None,
     vel_override: np.ndarray | None = None,
+    osdi_lib: str | Path | None = None,
+    osdi_model: str | None = None,
+    osdi_params: str | Mapping[str, float] | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    osdi_self_heating: bool = False,
+    em_snp: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Run an end-to-end EM-coupled Piecewise Harmonic Balance case (`PrismBoardModel` or spec)."""
+    """Run an end-to-end EM-coupled Piecewise Harmonic Balance case (built-in, `.sNp`, or OSDI)."""
     spec_dict: dict[str, Any] | None = None
     if isinstance(spec, (str, Path)):
         spec_dict = json.loads(Path(spec).read_text(encoding="utf-8"))
@@ -1499,6 +1780,34 @@ def run_hb_case(
         spec_dict = dict(spec)
 
     pin_sweep_list = parse_pin_sweep_arg(pin_sweep)
+    parsed_osdi_params = parse_osdi_params_arg(osdi_params)
+    eff_osdi_lib = (
+        osdi_lib if osdi_lib is not None else (spec_dict.get("osdi_lib") if spec_dict else None)
+    )
+    eff_osdi_model = (
+        osdi_model
+        if osdi_model is not None
+        else (spec_dict.get("osdi_model") if spec_dict else None)
+    )
+    eff_em_snp = em_snp if em_snp is not None else (spec_dict.get("em_snp") if spec_dict else None)
+    eff_p_terms = (
+        osdi_port_terminals
+        if osdi_port_terminals is not None
+        else (spec_dict.get("osdi_port_terminals") if spec_dict else None)
+    )
+    eff_g_terms = (
+        osdi_grounded_terminals
+        if osdi_grounded_terminals is not None
+        else (spec_dict.get("osdi_grounded_terminals") if spec_dict else None)
+    )
+    eff_temp_k = (
+        float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
+    )
+    eff_sh = (
+        bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
+        if spec_dict
+        else bool(osdi_self_heating)
+    )
 
     if spec_dict is not None and ("y_em_re" in spec_dict or "s_em_re" in spec_dict):
         return _run_custom_spec(
@@ -1512,6 +1821,13 @@ def run_hb_case(
             tol_rel=tol_rel,
             use_source_stepping=use_source_stepping,
             use_anderson=use_anderson,
+            osdi_lib=eff_osdi_lib,
+            osdi_model=eff_osdi_model,
+            osdi_params=parsed_osdi_params,
+            osdi_port_terminals=eff_p_terms,
+            osdi_grounded_terminals=eff_g_terms,
+            osdi_temp_k=eff_temp_k,
+            osdi_self_heating=eff_sh,
         )
 
     eff_case = str(spec_dict.get("case", case)) if spec_dict else str(case)
@@ -1537,38 +1853,107 @@ def run_hb_case(
         else (spec_dict.get("pin_dbm", default_pin) if spec_dict else default_pin)
     )
     dev_overrides = dict(spec_dict.get("device_params") or {}) if spec_dict else {}
+    dev_overrides.update(parsed_osdi_params)
 
     freqs_hz, phase_angles = build_single_tone_grid(eff_f0, eff_h)
 
-    if model_override is not None:
-        m_cf = model_override
-        vel_cf = vel_override
-    else:
-        m_cf, vel_cf = build_prism_coupled_filter()
+    osdi_kw: dict[str, Any] = {
+        "osdi_lib": eff_osdi_lib,
+        "osdi_model": eff_osdi_model,
+        "osdi_port_terminals": eff_p_terms,
+        "osdi_grounded_terminals": eff_g_terms,
+        "osdi_temp_k": eff_temp_k,
+        "osdi_self_heating": eff_sh,
+    }
 
-    param_name = "coupled_filter_gap_m"
-    y_cf, dy_cf, s_cf = _eval_prism_y_and_dy(
-        m_cf,
-        freqs_hz,
-        vel=vel_cf if compute_adjoint else None,
-        param_name=param_name,
-    )
+    # Resolve linear EM network: external Touchstone `.sNp` (ENH-02) OR built-in PrismBoardModel
+    snp_dc_extrap = False
+    if eff_em_snp is not None:
+        y_cf, s_cf, z0_em, snp_dc_extrap = load_em_network_from_touchstone(eff_em_snp, freqs_hz)
+        dy_cf: dict[str, np.ndarray] = {}
+        m_cf: PrismBoardModel | None = None
+        vel_cf: np.ndarray | None = None
+    else:
+        if model_override is not None:
+            m_cf = model_override
+            vel_cf = vel_override
+        else:
+            m_cf, vel_cf = build_prism_coupled_filter()
+        z0_em = float(m_cf.z0_ohms)
+        param_name = "coupled_filter_gap_m"
+        y_cf, dy_cf, s_cf = _eval_prism_y_and_dy(
+            m_cf,
+            freqs_hz,
+            vel=vel_cf if compute_adjoint else None,
+            param_name=param_name,
+        )
 
     if eff_case == "diode_mixer_match":
-        device_kind = "shockley_diode"
-        device_params = {**DEFAULT_SHOCKLEY_DIODE_PARAMS, **dev_overrides}
-        r_series = [float(spec_dict.get("r_s", 4.0)) if spec_dict else 4.0]
+        n_ext = 1
+        if eff_osdi_lib:
+            _pt, _gt, meta = resolve_osdi_terminal_mapping(
+                eff_osdi_lib,
+                n_ext,
+                model_name=eff_osdi_model,
+                port_terminals=eff_p_terms,
+                grounded_terminals=eff_g_terms,
+                self_heating=eff_sh,
+            )
+            device_kind = f"osdi:{meta['name']}"
+            device_params = dict(dev_overrides)
+            r_series = [float(spec_dict.get("r_s", 0.0)) if spec_dict else 0.0]
+        else:
+            device_kind = "shockley_diode"
+            device_params = {**DEFAULT_SHOCKLEY_DIODE_PARAMS, **dev_overrides}
+            r_series = [float(spec_dict.get("r_s", 4.0)) if spec_dict else 4.0]
         v_bias = float(spec_dict.get("v_bias_dc", 0.35)) if spec_dict else 0.35
 
-        def _embed_diode(p_val: float) -> dict[str, Any]:
+        def _embed_diode_grid(
+            f_grid: np.ndarray,
+            y_net_g: np.ndarray,
+            p_val: float,
+            drive_bins: Sequence[int],
+            dy_net_g: Mapping[str, np.ndarray] | None,
+        ) -> dict[str, Any]:
+            if y_net_g.shape[1] == 1:
+                k_g = int(f_grid.size)
+                p_w = _power_dbm_to_watts(p_val)
+                y_l_g = np.full(k_g, 1.0 / z0_em, dtype=np.complex128)
+                y_eq = y_net_g.copy()
+                y_eq[:, 0, 0] += y_l_g
+                i_eq = np.zeros((k_g, 1), dtype=np.complex128)
+                i_eq[0, 0] = v_bias * float(y_eq[0, 0, 0].real)
+                for b in drive_bins:
+                    i_eq[int(b), 0] = math.sqrt(8.0 * p_w / z0_em)
+                return {
+                    "y_em": y_eq,
+                    "i_src": i_eq,
+                    "h_load": np.ones(k_g, dtype=np.complex128),
+                    "g_load": np.real(y_l_g).astype(np.float64),
+                    "load_port": 0,
+                    "d_y_em": {},
+                    "d_i_src": {},
+                    "d_h_load": {},
+                    "d_g_load": {},
+                    "p_in_tone_w": p_w,
+                    "p_dc_const": 0.0,
+                    "p_dc_v_coeff": 0.0,
+                    "dp_dc_const_dp": {},
+                    "dp_dc_v_coeff_dp": {},
+                }
             return embed_2port_em_for_1port_diode(
-                freqs_hz,
-                y_cf,
+                f_grid,
+                y_net_g,
                 pin_dbm=p_val,
-                drive_bins=(1,),
+                drive_bins=drive_bins,
                 v_bias_dc=v_bias,
-                z0_ohm=m_cf.z0_ohms,
-                dy_net_dp=dy_cf if compute_adjoint else None,
+                z0_ohm=z0_em,
+                dy_net_dp=dy_net_g,
+            )
+
+        def _embed_diode(p_val: float) -> dict[str, Any]:
+            return _embed_diode_grid(
+                freqs_hz, y_cf, p_val, (1,), dy_cf if (compute_adjoint and dy_cf) else None
             )
 
         emb_nom = _embed_diode(eff_pin)
@@ -1577,12 +1962,13 @@ def run_hb_case(
             phase_angles,
             emb_nom["y_em"],
             emb_nom["i_src"],
-            device_kind=device_kind,
+            device_kind="osdi" if eff_osdi_lib else device_kind,
             device_params=device_params,
             r_series=r_series,
             tol_rel=tol_rel,
             use_source_stepping=use_source_stepping,
             use_anderson=use_anderson,
+            **osdi_kw,
         )
         metrics, grads, _ = compute_single_tone_metrics_and_adjoint(
             res_nom, emb_nom, compute_adjoint=compute_adjoint
@@ -1593,12 +1979,13 @@ def run_hb_case(
                 freqs_hz,
                 phase_angles,
                 _embed_diode,
-                device_kind=device_kind,
+                device_kind="osdi" if eff_osdi_lib else device_kind,
                 device_params=device_params,
                 r_series=r_series,
                 pin_sweep_dbm=pin_sweep_list,
                 compute_adjoint=compute_adjoint,
                 tol_rel=tol_rel,
+                **osdi_kw,
             )
             metrics["p1db_dbm"] = pin_sweep_out["p_out_1db_dbm"]
             metrics["p_in_1db_dbm"] = pin_sweep_out["p_in_1db_dbm"]
@@ -1613,29 +2000,36 @@ def run_hb_case(
         two_tone_out: dict[str, Any] | None = None
         if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
             f2, ph2, _pairs, imap = build_two_tone_grid(eff_f0, float(two_tone_df_hz), max_order=3)
-            y_cf2, dy_cf2, _ = _eval_prism_y_and_dy(
-                m_cf, f2, vel=vel_cf if compute_adjoint else None, param_name=param_name
-            )
-            emb2 = embed_2port_em_for_1port_diode(
+            if eff_em_snp is not None:
+                y_cf2, _, _, _ = load_em_network_from_touchstone(eff_em_snp, f2)
+                dy_cf2: dict[str, np.ndarray] = {}
+            else:
+                assert m_cf is not None
+                y_cf2, dy_cf2, _ = _eval_prism_y_and_dy(
+                    m_cf,
+                    f2,
+                    vel=vel_cf if compute_adjoint else None,
+                    param_name="coupled_filter_gap_m",
+                )
+            emb2 = _embed_diode_grid(
                 f2,
                 y_cf2,
-                pin_dbm=eff_pin,
-                drive_bins=(imap["f1"], imap["f2"]),
-                v_bias_dc=v_bias,
-                z0_ohm=m_cf.z0_ohms,
-                dy_net_dp=dy_cf2 if compute_adjoint else None,
+                eff_pin,
+                (imap["f1"], imap["f2"]),
+                dy_cf2 if (compute_adjoint and dy_cf2) else None,
             )
             res2 = solve_piecewise_hb(
                 f2,
                 ph2,
                 emb2["y_em"],
                 emb2["i_src"],
-                device_kind=device_kind,
+                device_kind="osdi" if eff_osdi_lib else device_kind,
                 device_params=device_params,
                 r_series=r_series,
                 tol_rel=tol_rel,
                 use_source_stepping=use_source_stepping,
                 use_anderson=use_anderson,
+                **osdi_kw,
             )
             m2, g2 = compute_two_tone_imd3_and_adjoint(
                 res2, emb2, imap, compute_adjoint=compute_adjoint
@@ -1657,6 +2051,8 @@ def run_hb_case(
             "converged": res_nom.converged,
             "residual_norm": res_nom.residual_norm,
             "rel_residual": res_nom.rel_residual,
+            "max_abs_lim_rhs": res_nom.max_abs_lim_rhs,
+            "n_internal_nodes": res_nom.n_internal_nodes,
             "newton_iters": res_nom.newton_iters,
             "anderson_accepts": res_nom.anderson_accepts,
             "source_steps_taken": res_nom.source_steps_taken,
@@ -1664,7 +2060,8 @@ def run_hb_case(
             "continuation_strategy": res_nom.continuation_strategy,
             "freqs_hz": freqs_hz,
             "s_em_nominal": s_cf,
-            "z0_ohm": m_cf.z0_ohms,
+            "z0_ohm": z0_em,
+            "em_snp_dc_extrapolated": snp_dc_extrap,
             "result": res_nom,
             "metrics": metrics,
             "layout_adjoint_gradients": grads,
@@ -1674,20 +2071,40 @@ def run_hb_case(
         out_d["hb_receipt"] = build_hb_receipt(out_d)
         return out_d
 
-    # Case 2: hemt_pa_match (Angelov HEMT between stripline input & coupled-filter output EM)
-    device_kind = "angelov_hemt"
-    device_params = {**DEFAULT_ANGELOV_HEMT_PARAMS, **dev_overrides}
-    r_series = (
-        [float(x) for x in spec_dict["r_series"]]
-        if spec_dict and "r_series" in spec_dict
-        else [1.0, 0.5]
-    )
+    # Case 2: hemt_pa_match (Angelov HEMT or 2-port OSDI transistor with input & output EM)
+    n_ext = 2
+    if eff_osdi_lib:
+        _pt, _gt, meta = resolve_osdi_terminal_mapping(
+            eff_osdi_lib,
+            n_ext,
+            model_name=eff_osdi_model,
+            port_terminals=eff_p_terms,
+            grounded_terminals=eff_g_terms,
+            self_heating=eff_sh,
+        )
+        device_kind = f"osdi:{meta['name']}"
+        device_params = dict(dev_overrides)
+        r_series = (
+            [float(x) for x in spec_dict["r_series"]]
+            if spec_dict and "r_series" in spec_dict
+            else [0.0, 0.0]
+        )
+    else:
+        device_kind = "angelov_hemt"
+        device_params = {**DEFAULT_ANGELOV_HEMT_PARAMS, **dev_overrides}
+        r_series = (
+            [float(x) for x in spec_dict["r_series"]]
+            if spec_dict and "r_series" in spec_dict
+            else [1.0, 0.5]
+        )
     v_gg = float(spec_dict.get("v_gg_dc", -0.30)) if spec_dict else -0.30
     v_dd = float(spec_dict.get("v_dd_dc", 5.00)) if spec_dict else 5.00
     r_dc_feed = float(spec_dict.get("r_dc_feed", 2.0)) if spec_dict else 2.0
 
     m_in = build_prism_stripline_50ohm()
     y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
+    if y_cf.shape[1] != 2:
+        raise ValueError(f"hemt_pa_match requires a 2-port EM network, got {y_cf.shape[1]}-port")
 
     def _embed_hemt(p_val: float) -> dict[str, Any]:
         return embed_2port_em_networks_for_hemt(
@@ -1698,9 +2115,9 @@ def run_hb_case(
             drive_bins=(1,),
             v_gg_dc=v_gg,
             v_dd_dc=v_dd,
-            z0_ohm=m_cf.z0_ohms,
+            z0_ohm=z0_em,
             r_dc_feed=r_dc_feed,
-            dy_out_dp=dy_cf if compute_adjoint else None,
+            dy_out_dp=dy_cf if (compute_adjoint and dy_cf) else None,
         )
 
     emb_nom = _embed_hemt(eff_pin)
@@ -1709,12 +2126,13 @@ def run_hb_case(
         phase_angles,
         emb_nom["y_em"],
         emb_nom["i_src"],
-        device_kind=device_kind,
+        device_kind="osdi" if eff_osdi_lib else device_kind,
         device_params=device_params,
         r_series=r_series,
         tol_rel=tol_rel,
         use_source_stepping=use_source_stepping,
         use_anderson=use_anderson,
+        **osdi_kw,
     )
     metrics, grads, _ = compute_single_tone_metrics_and_adjoint(
         res_nom, emb_nom, compute_adjoint=compute_adjoint
@@ -1726,12 +2144,13 @@ def run_hb_case(
             freqs_hz,
             phase_angles,
             _embed_hemt,
-            device_kind=device_kind,
+            device_kind="osdi" if eff_osdi_lib else device_kind,
             device_params=device_params,
             r_series=r_series,
             pin_sweep_dbm=pin_sweep_list,
             compute_adjoint=compute_adjoint,
             tol_rel=tol_rel,
+            **osdi_kw,
         )
         metrics["p1db_dbm"] = pin_sweep_out["p_out_1db_dbm"]
         metrics["p_in_1db_dbm"] = pin_sweep_out["p_in_1db_dbm"]
@@ -1747,9 +2166,14 @@ def run_hb_case(
     if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
         f2, ph2, _pairs, imap = build_two_tone_grid(eff_f0, float(two_tone_df_hz), max_order=3)
         y_in2, _, _ = _eval_prism_y_and_dy(m_in, f2, vel=None)
-        y_cf2, dy_cf2, _ = _eval_prism_y_and_dy(
-            m_cf, f2, vel=vel_cf if compute_adjoint else None, param_name=param_name
-        )
+        if eff_em_snp is not None:
+            y_cf2, _, _, _ = load_em_network_from_touchstone(eff_em_snp, f2)
+            dy_cf2 = {}
+        else:
+            assert m_cf is not None
+            y_cf2, dy_cf2, _ = _eval_prism_y_and_dy(
+                m_cf, f2, vel=vel_cf if compute_adjoint else None, param_name="coupled_filter_gap_m"
+            )
         emb2 = embed_2port_em_networks_for_hemt(
             f2,
             y_in2,
@@ -1758,21 +2182,22 @@ def run_hb_case(
             drive_bins=(imap["f1"], imap["f2"]),
             v_gg_dc=v_gg,
             v_dd_dc=v_dd,
-            z0_ohm=m_cf.z0_ohms,
+            z0_ohm=z0_em,
             r_dc_feed=r_dc_feed,
-            dy_out_dp=dy_cf2 if compute_adjoint else None,
+            dy_out_dp=dy_cf2 if (compute_adjoint and dy_cf2) else None,
         )
         res2 = solve_piecewise_hb(
             f2,
             ph2,
             emb2["y_em"],
             emb2["i_src"],
-            device_kind=device_kind,
+            device_kind="osdi" if eff_osdi_lib else device_kind,
             device_params=device_params,
             r_series=r_series,
             tol_rel=tol_rel,
             use_source_stepping=use_source_stepping,
             use_anderson=use_anderson,
+            **osdi_kw,
         )
         m2, g2 = compute_two_tone_imd3_and_adjoint(
             res2, emb2, imap, compute_adjoint=compute_adjoint
@@ -1796,6 +2221,8 @@ def run_hb_case(
         "converged": res_nom.converged,
         "residual_norm": res_nom.residual_norm,
         "rel_residual": res_nom.rel_residual,
+        "max_abs_lim_rhs": res_nom.max_abs_lim_rhs,
+        "n_internal_nodes": res_nom.n_internal_nodes,
         "newton_iters": res_nom.newton_iters,
         "anderson_accepts": res_nom.anderson_accepts,
         "source_steps_taken": res_nom.source_steps_taken,
@@ -1803,7 +2230,8 @@ def run_hb_case(
         "continuation_strategy": res_nom.continuation_strategy,
         "freqs_hz": freqs_hz,
         "s_em_nominal": s_cf,
-        "z0_ohm": m_cf.z0_ohms,
+        "z0_ohm": z0_em,
+        "em_snp_dc_extrapolated": snp_dc_extrap,
         "result": res_nom,
         "metrics": metrics,
         "layout_adjoint_gradients": grads,
@@ -1814,11 +2242,878 @@ def run_hb_case(
     return out_h
 
 
+# ---------------------------------------------------------------------------
+# V2-02: Smith-Chart Load-Pull / Source-Pull with Tangent Continuation & Exact Adjoint
+# ---------------------------------------------------------------------------
+
+
+def gamma_to_admittance(gamma: complex, z0_ohm: float = 50.0) -> tuple[complex, complex, complex]:
+    """Return `(Y, dY/d(Re Gamma), dY/d(Im Gamma))` for `Y = (1/Z0)*(1 - Gamma)/(1 + Gamma)`."""
+    g = complex(gamma)
+    denom = 1.0 + g
+    if abs(denom) < 1.0e-12:
+        raise ValueError(f"Singular reflection coefficient Gamma={g!r} near -1")
+    inv_z0 = 1.0 / float(z0_ohm)
+    y_val = inv_z0 * (1.0 - g) / denom
+    dy_dre = (-2.0 * inv_z0) / (denom * denom)
+    dy_dim = 1j * dy_dre
+    return y_val, dy_dre, dy_dim
+
+
+def gamma_to_impedance(gamma: complex, z0_ohm: float = 50.0) -> complex:
+    """Convert reflection coefficient `Gamma` to load impedance `Z = Z0*(1+Gamma)/(1-Gamma)`."""
+    g = complex(gamma)
+    denom = 1.0 - g
+    if abs(denom) < 1.0e-12:
+        return complex(1.0e12, 0.0)
+    return float(z0_ohm) * (1.0 + g) / denom
+
+
+def generate_smith_grid(
+    gamma_max: float = 0.90,
+    n_rings: int = 6,
+    n_angles: int = 16,
+) -> np.ndarray:
+    """Generate concentric Smith-chart reflection grid centered at `Gamma = 0`."""
+    gmax = float(gamma_max)
+    if not (0.0 < gmax < 0.995):
+        raise ValueError(f"gamma_max must lie in (0, 0.995), got {gmax}")
+    nr = max(1, int(n_rings))
+    na = max(4, int(n_angles))
+    pts: list[complex] = [0.0 + 0.0j]
+    angles = np.linspace(0.0, 2.0 * math.pi, na, endpoint=False, dtype=np.float64)
+    for ring in range(1, nr + 1):
+        r = gmax * (float(ring) / float(nr))
+        for th in angles:
+            pts.append(complex(r * math.cos(float(th)), r * math.sin(float(th))))
+    return np.asarray(pts, dtype=np.complex128)
+
+
+def embed_load_pull_point(
+    freqs_hz: np.ndarray,
+    gamma: complex,
+    *,
+    y_in: np.ndarray | None = None,
+    y_out: np.ndarray | None = None,
+    pin_dbm: float = 6.0,
+    drive_bins: Sequence[int] = (1,),
+    tuned_bins: Sequence[int] = (1,),
+    pull_mode: str = "load",
+    v_gg_dc: float = -0.30,
+    v_dd_dc: float = 5.00,
+    z0_ohm: float = 50.0,
+    r_gate_bias: float = 50.0,
+    r_dc_feed: float = 2.0,
+    n_ports: int = 2,
+    v_bias_dc: float = 0.35,
+) -> dict[str, Any]:
+    """Build exact single-point Load-Pull / Source-Pull embedding with `(gamma_re, gamma_im)`
+    derivatives (`d_y_em`, `d_i_src`, `d_h_load`, `d_g_load`) for 1-solve `solve_hb_adjoint_rs`."""
+    if pull_mode not in ("load", "source"):
+        raise ValueError(f"Unsupported pull_mode {pull_mode!r}; expected 'load' or 'source'")
+    k_freqs = int(freqs_hz.size)
+    p_tone_w = _power_dbm_to_watts(pin_dbm)
+    y_g, dy_g_dre, dy_g_dim = gamma_to_admittance(gamma, z0_ohm=z0_ohm)
+    g_g = float(y_g.real)
+    dg_g_dre = float(dy_g_dre.real)
+    dg_g_dim = float(dy_g_dim.real)
+    if g_g <= 0.0:
+        raise ValueError(f"Termination Gamma={gamma!r} has non-positive conductance G={g_g:.3e}")
+
+    tuned_set = {int(b) for b in tuned_bins}
+    drive_set = {int(b) for b in drive_bins}
+
+    # Source admittance & available-power Norton current I_S = sqrt(8 * P_av * G_S)
+    y_s = np.full(k_freqs, 1.0 / float(z0_ohm), dtype=np.complex128)
+    y_s[0] = 1.0 / float(r_gate_bias)
+    dy_s_dre = np.zeros(k_freqs, dtype=np.complex128)
+    dy_s_dim = np.zeros(k_freqs, dtype=np.complex128)
+    i_s = np.zeros(k_freqs, dtype=np.complex128)
+    di_s_dre = np.zeros(k_freqs, dtype=np.complex128)
+    di_s_dim = np.zeros(k_freqs, dtype=np.complex128)
+    i_s[0] = (float(v_bias_dc) if n_ports == 1 else float(v_gg_dc)) / float(r_gate_bias)
+    for b in drive_set:
+        i_s[b] = math.sqrt(8.0 * p_tone_w / float(z0_ohm))
+
+    if pull_mode == "source":
+        for b in tuned_set:
+            y_s[b] = y_g
+            dy_s_dre[b] = dy_g_dre
+            dy_s_dim[b] = dy_g_dim
+            if b in drive_set:
+                is_val = math.sqrt(8.0 * p_tone_w * g_g)
+                i_s[b] = is_val
+                di_s_dre[b] = (is_val / (2.0 * g_g)) * dg_g_dre
+                di_s_dim[b] = (is_val / (2.0 * g_g)) * dg_g_dim
+
+    # Load admittance Y_L & conductance G_L
+    g_dc = 1.0 / float(r_dc_feed)
+    y_l = np.full(k_freqs, 1.0 / float(z0_ohm), dtype=np.complex128)
+    y_l[0] = 1.0 / float(z0_ohm) if n_ports == 1 else g_dc
+    dy_l_dre = np.zeros(k_freqs, dtype=np.complex128)
+    dy_l_dim = np.zeros(k_freqs, dtype=np.complex128)
+    if pull_mode == "load":
+        for b in tuned_set:
+            y_l[b] = y_g
+            dy_l_dre[b] = dy_g_dre
+            dy_l_dim[b] = dy_g_dim
+
+    g_load = np.real(y_l).astype(np.float64)
+    dg_load_dre = np.real(dy_l_dre).astype(np.float64)
+    dg_load_dim = np.real(dy_l_dim).astype(np.float64)
+
+    y_eq = np.zeros((k_freqs, n_ports, n_ports), dtype=np.complex128)
+    i_eq = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+    dy_eq_dre = np.zeros((k_freqs, n_ports, n_ports), dtype=np.complex128)
+    dy_eq_dim = np.zeros((k_freqs, n_ports, n_ports), dtype=np.complex128)
+    di_eq_dre = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+    di_eq_dim = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+    h_load = np.ones(k_freqs, dtype=np.complex128)
+    dh_load_dre = np.zeros(k_freqs, dtype=np.complex128)
+    dh_load_dim = np.zeros(k_freqs, dtype=np.complex128)
+
+    if n_ports == 1:
+        if y_out is not None:
+            yn = np.asarray(y_out, dtype=np.complex128)
+            a00 = yn[:, 0, 0] + y_s
+            t0 = 1.0 / a00
+            y_eq[:, 0, 0] = yn[:, 1, 1] + y_l - yn[:, 1, 0] * t0 * yn[:, 0, 1]
+            i_eq[:, 0] = -yn[:, 1, 0] * t0 * i_s
+            if pull_mode == "load":
+                dy_eq_dre[:, 0, 0] = dy_l_dre
+                dy_eq_dim[:, 0, 0] = dy_l_dim
+            else:
+                dy_eq_dre[:, 0, 0] = yn[:, 1, 0] * (t0 * dy_s_dre * t0) * yn[:, 0, 1]
+                dy_eq_dim[:, 0, 0] = yn[:, 1, 0] * (t0 * dy_s_dim * t0) * yn[:, 0, 1]
+                di_eq_dre[:, 0] = (
+                    yn[:, 1, 0] * (t0 * dy_s_dre * t0) * i_s - yn[:, 1, 0] * t0 * di_s_dre
+                )
+                di_eq_dim[:, 0] = (
+                    yn[:, 1, 0] * (t0 * dy_s_dim * t0) * i_s - yn[:, 1, 0] * t0 * di_s_dim
+                )
+            dc_blocked = bool(abs(yn[0, 1, 0]) < 1.0e-12 and abs(yn[0, 0, 1]) < 1.0e-12)
+            if dc_blocked:
+                g_b = 1.0 / float(r_gate_bias)
+                y_eq[0, 0, 0] = yn[0, 1, 1] + y_l[0] + g_b
+                i_eq[0, 0] = float(v_bias_dc) * g_b
+                dy_eq_dre[0, 0, 0] = 0.0
+                dy_eq_dim[0, 0, 0] = 0.0
+                di_eq_dre[0, 0] = 0.0
+                di_eq_dim[0, 0] = 0.0
+        else:
+            y_eq[:, 0, 0] = y_s + y_l
+            i_eq[:, 0] = i_s
+            dy_eq_dre[:, 0, 0] = dy_s_dre + dy_l_dre
+            dy_eq_dim[:, 0, 0] = dy_s_dim + dy_l_dim
+            di_eq_dre[:, 0] = di_s_dre
+            di_eq_dim[:, 0] = di_s_dim
+        p_dc_const = 0.0
+        p_dc_v_coeff = 0.0
+        load_port = 0
+    else:
+        # 2-port transistor: port 0 = gate (input), port 1 = drain (output)
+        load_port = 1
+        if y_in is not None:
+            yin = np.asarray(y_in, dtype=np.complex128)
+            a_in = yin[:, 0, 0] + y_s
+            t_in = 1.0 / a_in
+            y_eq[:, 0, 0] = yin[:, 1, 1] - yin[:, 1, 0] * t_in * yin[:, 0, 1]
+            i_eq[:, 0] = -yin[:, 1, 0] * t_in * i_s
+            dy_eq_dre[:, 0, 0] = yin[:, 1, 0] * (t_in * dy_s_dre * t_in) * yin[:, 0, 1]
+            dy_eq_dim[:, 0, 0] = yin[:, 1, 0] * (t_in * dy_s_dim * t_in) * yin[:, 0, 1]
+            di_eq_dre[:, 0] = (
+                yin[:, 1, 0] * (t_in * dy_s_dre * t_in) * i_s - yin[:, 1, 0] * t_in * di_s_dre
+            )
+            di_eq_dim[:, 0] = (
+                yin[:, 1, 0] * (t_in * dy_s_dim * t_in) * i_s - yin[:, 1, 0] * t_in * di_s_dim
+            )
+            if abs(yin[0, 1, 0]) < 1.0e-12 and abs(yin[0, 0, 1]) < 1.0e-12:
+                g_gate = 1.0 / float(r_gate_bias)
+                y_eq[0, 0, 0] = yin[0, 1, 1] + g_gate
+                i_eq[0, 0] = float(v_gg_dc) * g_gate
+                dy_eq_dre[0, 0, 0] = 0.0
+                dy_eq_dim[0, 0, 0] = 0.0
+                di_eq_dre[0, 0] = 0.0
+                di_eq_dim[0, 0] = 0.0
+        else:
+            y_eq[:, 0, 0] = y_s
+            i_eq[:, 0] = i_s
+            dy_eq_dre[:, 0, 0] = dy_s_dre
+            dy_eq_dim[:, 0, 0] = dy_s_dim
+            di_eq_dre[:, 0] = di_s_dre
+            di_eq_dim[:, 0] = di_s_dim
+
+        i_l = np.zeros(k_freqs, dtype=np.complex128)
+        i_l[0] = float(v_dd_dc) * g_dc
+        if y_out is not None:
+            yout = np.asarray(y_out, dtype=np.complex128)
+            a_out = yout[:, 1, 1] + y_l
+            t_out = 1.0 / a_out
+            y_eq[:, 1, 1] = yout[:, 0, 0] - yout[:, 0, 1] * t_out * yout[:, 1, 0]
+            i_eq[:, 1] = -yout[:, 0, 1] * t_out * i_l
+            dy_eq_dre[:, 1, 1] = yout[:, 0, 1] * (t_out * dy_l_dre * t_out) * yout[:, 1, 0]
+            dy_eq_dim[:, 1, 1] = yout[:, 0, 1] * (t_out * dy_l_dim * t_out) * yout[:, 1, 0]
+            h_load = -yout[:, 1, 0] * t_out
+            dh_load_dre = yout[:, 1, 0] * (t_out * dy_l_dre * t_out)
+            dh_load_dim = yout[:, 1, 0] * (t_out * dy_l_dim * t_out)
+            out_dc_blocked = bool(abs(yout[0, 1, 0]) < 1.0e-12 and abs(yout[0, 0, 1]) < 1.0e-12)
+            if out_dc_blocked:
+                y_eq[0, 1, 1] = yout[0, 0, 0] + g_dc
+                i_eq[0, 1] = float(v_dd_dc) * g_dc
+                h_load[0] = 0.0 + 0.0j
+                dh_load_dre[0] = 0.0 + 0.0j
+                dh_load_dim[0] = 0.0 + 0.0j
+                p_dc_const = float(v_dd_dc * v_dd_dc * g_dc)
+                p_dc_v_coeff = float(-v_dd_dc * g_dc)
+            else:
+                a0_out = float(np.real(a_out[0]))
+                y10_0 = float(np.real(yout[0, 1, 0]))
+                p_dc_const = float(v_dd_dc * g_dc * v_dd_dc * (1.0 - g_dc / a0_out))
+                p_dc_v_coeff = float(v_dd_dc * g_dc * (y10_0 / a0_out))
+        else:
+            y_eq[:, 1, 1] = y_l
+            i_eq[:, 1] = i_l
+            dy_eq_dre[:, 1, 1] = dy_l_dre
+            dy_eq_dim[:, 1, 1] = dy_l_dim
+            p_dc_const = float(v_dd_dc * v_dd_dc * g_dc)
+            p_dc_v_coeff = float(-v_dd_dc * g_dc)
+
+    return {
+        "y_em": y_eq,
+        "i_src": i_eq,
+        "h_load": h_load,
+        "g_load": g_load,
+        "load_port": load_port,
+        "d_y_em": {"gamma_re": dy_eq_dre, "gamma_im": dy_eq_dim},
+        "d_i_src": {"gamma_re": di_eq_dre, "gamma_im": di_eq_dim},
+        "d_h_load": {"gamma_re": dh_load_dre, "gamma_im": dh_load_dim},
+        "d_g_load": {"gamma_re": dg_load_dre, "gamma_im": dg_load_dim},
+        "p_in_tone_w": p_tone_w,
+        "p_dc_const": p_dc_const,
+        "p_dc_v_coeff": p_dc_v_coeff,
+        "dp_dc_const_dp": {"gamma_re": 0.0, "gamma_im": 0.0},
+        "dp_dc_v_coeff_dp": {"gamma_re": 0.0, "gamma_im": 0.0},
+    }
+
+
+def build_load_pull_receipt(lp_out: Mapping[str, Any]) -> dict[str, Any]:
+    """Format a `.rfpack.zip`-compatible `load_pull_receipt.json` (`schema_version = "1.0"`)."""
+    return {
+        "schema_version": "1.0",
+        "source_method": "piecewise_hb_load_pull_tangent_adjoint",
+        "case": str(lp_out["case"]),
+        "device_kind": str(lp_out["device_kind"]),
+        "pull_mode": str(lp_out["pull_mode"]),
+        "f0_hz": float(lp_out["f0_hz"]),
+        "n_harmonics": int(lp_out["n_harmonics"]),
+        "pin_dbm": float(lp_out["pin_dbm"]),
+        "z0_ohm": float(lp_out["z0_ohm"]),
+        "gamma_max": float(lp_out["gamma_max"]),
+        "n_points": int(lp_out["n_points"]),
+        "n_converged": int(lp_out["n_converged"]),
+        "max_rel_residual": float(lp_out["max_rel_residual"]),
+        "wall_time_ms": float(lp_out["wall_time_ms"]),
+        "opt_pae": dict(lp_out["opt_pae"]),
+        "opt_pout": dict(lp_out["opt_pout"]),
+        "points": list(lp_out["points"]),
+        "derived": True,
+        "is_health_verdict": False,
+    }
+
+
+def run_hb_load_pull(
+    case: str = "hemt_pa_match",
+    *,
+    spec: str | Path | Mapping[str, Any] | None = None,
+    f0_hz: float | None = None,
+    n_harmonics: int | None = None,
+    pin_dbm: float | None = None,
+    pull_mode: str = "load",
+    gamma_max: float = 0.90,
+    n_rings: int = 6,
+    n_angles: int = 16,
+    gammas: Sequence[complex] | None = None,
+    two_tone_df_hz: float | None = None,
+    tol_rel: float = 1.0e-11,
+    osdi_lib: str | Path | None = None,
+    osdi_model: str | None = None,
+    osdi_params: str | Mapping[str, float] | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    osdi_self_heating: bool = False,
+    em_snp: str | Path | None = None,
+    use_output_network: bool = True,
+) -> dict[str, Any]:
+    """Run Smith-chart Load-Pull / Source-Pull via outward radial-MST tangent continuation."""
+    if pull_mode not in ("load", "source"):
+        raise ValueError(f"Unsupported pull_mode {pull_mode!r}; expected 'load' or 'source'")
+
+    spec_dict: dict[str, Any] | None = None
+    if isinstance(spec, (str, Path)):
+        spec_dict = json.loads(Path(spec).read_text(encoding="utf-8"))
+    elif isinstance(spec, Mapping):
+        spec_dict = dict(spec)
+
+    parsed_osdi_params = parse_osdi_params_arg(osdi_params)
+    eff_osdi_lib = (
+        osdi_lib if osdi_lib is not None else (spec_dict.get("osdi_lib") if spec_dict else None)
+    )
+    eff_osdi_model = (
+        osdi_model
+        if osdi_model is not None
+        else (spec_dict.get("osdi_model") if spec_dict else None)
+    )
+    eff_em_snp = em_snp if em_snp is not None else (spec_dict.get("em_snp") if spec_dict else None)
+    eff_p_terms = (
+        osdi_port_terminals
+        if osdi_port_terminals is not None
+        else (spec_dict.get("osdi_port_terminals") if spec_dict else None)
+    )
+    eff_g_terms = (
+        osdi_grounded_terminals
+        if osdi_grounded_terminals is not None
+        else (spec_dict.get("osdi_grounded_terminals") if spec_dict else None)
+    )
+    eff_temp_k = (
+        float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
+    )
+    eff_sh = (
+        bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
+        if spec_dict
+        else bool(osdi_self_heating)
+    )
+
+    eff_case = str(spec_dict.get("case", case)) if spec_dict else str(case)
+    eff_f0 = float(
+        f0_hz if f0_hz is not None else (spec_dict.get("f0_hz", 3.5e9) if spec_dict else 3.5e9)
+    )
+    eff_h = int(
+        n_harmonics
+        if n_harmonics is not None
+        else (spec_dict.get("n_harmonics", 5) if spec_dict else 5)
+    )
+    default_pin = 10.0 if eff_case == "diode_mixer_match" else 6.0
+    eff_pin = float(
+        pin_dbm
+        if pin_dbm is not None
+        else (spec_dict.get("pin_dbm", default_pin) if spec_dict else default_pin)
+    )
+    z0_ohm = float(spec_dict.get("z0_ohm", 50.0)) if spec_dict else 50.0
+    v_gg = float(spec_dict.get("v_gg_dc", -0.30)) if spec_dict else -0.30
+    v_dd = float(spec_dict.get("v_dd_dc", 5.00)) if spec_dict else 5.00
+    v_bias = float(spec_dict.get("v_bias_dc", 0.35)) if spec_dict else 0.35
+    r_dc_feed = float(spec_dict.get("r_dc_feed", 2.0)) if spec_dict else 2.0
+    dev_overrides = dict(spec_dict.get("device_params") or {}) if spec_dict else {}
+    dev_overrides.update(parsed_osdi_params)
+
+    freqs_hz, phase_angles = build_single_tone_grid(eff_f0, eff_h)
+    gamma_arr = (
+        np.asarray(list(gammas), dtype=np.complex128)
+        if gammas is not None
+        else generate_smith_grid(gamma_max=gamma_max, n_rings=n_rings, n_angles=n_angles)
+    )
+    n_pts = int(gamma_arr.size)
+    if n_pts == 0:
+        raise ValueError("Load-pull gamma grid must be non-empty")
+
+    n_ports = 1 if eff_case == "diode_mixer_match" else 2
+    s_em_nom: np.ndarray | None = None
+    y_in: np.ndarray | None = None
+    y_out: np.ndarray | None = None
+
+    if eff_em_snp is not None:
+        y_snp, s_snp, z0_ohm, _ = load_em_network_from_touchstone(eff_em_snp, freqs_hz)
+        s_em_nom = s_snp
+        if y_snp.shape[1] == 2:
+            y_out = y_snp
+        if n_ports == 2:
+            m_in = build_prism_stripline_50ohm()
+            y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
+    elif use_output_network:
+        m_cf, _ = build_prism_coupled_filter()
+        y_cf, _, s_cf = _eval_prism_y_and_dy(m_cf, freqs_hz, vel=None)
+        z0_ohm = float(m_cf.z0_ohms)
+        s_em_nom = s_cf
+        y_out = y_cf
+        if n_ports == 2:
+            m_in = build_prism_stripline_50ohm()
+            y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
+
+    osdi_lib_str = str(eff_osdi_lib) if eff_osdi_lib is not None else None
+    p_terms: list[int] | None = None
+    g_terms: list[int] | None = None
+    if osdi_lib_str:
+        p_terms, g_terms, meta = resolve_osdi_terminal_mapping(
+            osdi_lib_str,
+            n_ports,
+            model_name=eff_osdi_model,
+            port_terminals=eff_p_terms,
+            grounded_terminals=eff_g_terms,
+            self_heating=eff_sh,
+        )
+        device_kind_disp = f"osdi:{meta['name']}"
+        rs_device_kind = "osdi"
+        device_params = dict(dev_overrides)
+        r_series = (
+            [float(x) for x in spec_dict["r_series"]]
+            if spec_dict and "r_series" in spec_dict
+            else [0.0] * n_ports
+        )
+    elif n_ports == 1:
+        device_kind_disp = "shockley_diode"
+        rs_device_kind = "shockley_diode"
+        device_params = {**DEFAULT_SHOCKLEY_DIODE_PARAMS, **dev_overrides}
+        r_series = [float(spec_dict.get("r_s", 4.0)) if spec_dict else 4.0]
+    else:
+        device_kind_disp = "angelov_hemt"
+        rs_device_kind = "angelov_hemt"
+        device_params = {**DEFAULT_ANGELOV_HEMT_PARAMS, **dev_overrides}
+        r_series = (
+            [float(x) for x in spec_dict["r_series"]]
+            if spec_dict and "r_series" in spec_dict
+            else [1.0, 0.5]
+        )
+
+    target_port = 0 if (pull_mode == "source" or n_ports == 1) else 1
+    harmonic_bins = [1]
+    n_bins = len(harmonic_bins)
+
+    # Nominal embedding at Gamma = 0 for base matrices & DC accounting
+    emb0 = embed_load_pull_point(
+        freqs_hz,
+        0.0 + 0.0j,
+        y_in=y_in,
+        y_out=y_out,
+        pin_dbm=eff_pin,
+        drive_bins=(1,),
+        tuned_bins=harmonic_bins,
+        pull_mode=pull_mode,
+        v_gg_dc=v_gg,
+        v_dd_dc=v_dd,
+        z0_ohm=z0_ohm,
+        r_dc_feed=r_dc_feed,
+        n_ports=n_ports,
+        v_bias_dc=v_bias,
+    )
+
+    yd_re = np.zeros((n_pts, n_bins), dtype=np.float64)
+    yd_im = np.zeros((n_pts, n_bins), dtype=np.float64)
+    dydr_re = np.zeros((n_pts, n_bins), dtype=np.float64)
+    dydr_im = np.zeros((n_pts, n_bins), dtype=np.float64)
+    dydi_re = np.zeros((n_pts, n_bins), dtype=np.float64)
+    dydi_im = np.zeros((n_pts, n_bins), dtype=np.float64)
+    ip_re = np.zeros((n_pts, n_bins), dtype=np.float64)
+    ip_im = np.zeros((n_pts, n_bins), dtype=np.float64)
+    didr_re = np.zeros((n_pts, n_bins), dtype=np.float64)
+    didr_im = np.zeros((n_pts, n_bins), dtype=np.float64)
+    didi_re = np.zeros((n_pts, n_bins), dtype=np.float64)
+    didi_im = np.zeros((n_pts, n_bins), dtype=np.float64)
+
+    hl_arr = np.zeros(n_pts, dtype=np.complex128)
+    dhl_dre_arr = np.zeros(n_pts, dtype=np.complex128)
+    dhl_dim_arr = np.zeros(n_pts, dtype=np.complex128)
+    gl_arr = np.zeros(n_pts, dtype=np.float64)
+    dgl_dre_arr = np.zeros(n_pts, dtype=np.float64)
+    dgl_dim_arr = np.zeros(n_pts, dtype=np.float64)
+
+    for idx, g_val in enumerate(gamma_arr):
+        ep = embed_load_pull_point(
+            freqs_hz,
+            complex(g_val),
+            y_in=y_in,
+            y_out=y_out,
+            pin_dbm=eff_pin,
+            drive_bins=(1,),
+            tuned_bins=harmonic_bins,
+            pull_mode=pull_mode,
+            v_gg_dc=v_gg,
+            v_dd_dc=v_dd,
+            z0_ohm=z0_ohm,
+            r_dc_feed=r_dc_feed,
+            n_ports=n_ports,
+            v_bias_dc=v_bias,
+        )
+        for bi, b in enumerate(harmonic_bins):
+            y_v = complex(ep["y_em"][b, target_port, target_port])
+            dyr = complex(ep["d_y_em"]["gamma_re"][b, target_port, target_port])
+            dyi = complex(ep["d_y_em"]["gamma_im"][b, target_port, target_port])
+            i_v = complex(ep["i_src"][b, target_port])
+            dir_v = complex(ep["d_i_src"]["gamma_re"][b, target_port])
+            dii_v = complex(ep["d_i_src"]["gamma_im"][b, target_port])
+            yd_re[idx, bi], yd_im[idx, bi] = y_v.real, y_v.imag
+            dydr_re[idx, bi], dydr_im[idx, bi] = dyr.real, dyr.imag
+            dydi_re[idx, bi], dydi_im[idx, bi] = dyi.real, dyi.imag
+            ip_re[idx, bi], ip_im[idx, bi] = i_v.real, i_v.imag
+            didr_re[idx, bi], didr_im[idx, bi] = dir_v.real, dir_v.imag
+            didi_re[idx, bi], didi_im[idx, bi] = dii_v.real, dii_v.imag
+        hl_arr[idx] = complex(ep["h_load"][1])
+        dhl_dre_arr[idx] = complex(ep["d_h_load"]["gamma_re"][1])
+        dhl_dim_arr[idx] = complex(ep["d_h_load"]["gamma_im"][1])
+        gl_arr[idx] = float(ep["g_load"][1])
+        dgl_dre_arr[idx] = float(ep["d_g_load"]["gamma_re"][1])
+        dgl_dim_arr[idx] = float(ep["d_g_load"]["gamma_im"][1])
+
+    raw = _helm_core.solve_hb_load_pull_rs(
+        freqs_hz,
+        phase_angles,
+        np.ascontiguousarray(emb0["y_em"].real, dtype=np.float64),
+        np.ascontiguousarray(emb0["y_em"].imag, dtype=np.float64),
+        np.ascontiguousarray(emb0["i_src"].real, dtype=np.float64),
+        np.ascontiguousarray(emb0["i_src"].imag, dtype=np.float64),
+        rs_device_kind,
+        device_params,
+        r_series,
+        target_port,
+        harmonic_bins,
+        np.ascontiguousarray(gamma_arr.real, dtype=np.float64),
+        np.ascontiguousarray(gamma_arr.imag, dtype=np.float64),
+        yd_re,
+        yd_im,
+        dydr_re,
+        dydr_im,
+        dydi_re,
+        dydi_im,
+        ip_re,
+        ip_im,
+        didr_re,
+        didr_im,
+        didi_re,
+        didi_im,
+        float(tol_rel),
+        60,
+        True,
+        5,
+        osdi_lib_str,
+        eff_osdi_model,
+        p_terms,
+        g_terms,
+        eff_temp_k,
+    )
+
+    v_ext_all = np.asarray(raw["v_ext_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["v_ext_im"], dtype=np.float64
+    )
+    dv_dre_all = np.asarray(raw["dv_ext_dre_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["dv_ext_dre_im"], dtype=np.float64
+    )
+    dv_dim_all = np.asarray(raw["dv_ext_dim_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["dv_ext_dim_im"], dtype=np.float64
+    )
+    conv_all = [bool(c) for c in raw["converged"]]
+    rres_all = np.asarray(raw["rel_residual"], dtype=np.float64)
+    iters_all = np.asarray(raw["newton_iters"], dtype=np.int64)
+
+    load_port = int(emb0["load_port"])
+    p_in_w = float(emb0["p_in_tone_w"])
+    p_dc_const = float(emb0["p_dc_const"])
+    p_dc_v_coeff = float(emb0["p_dc_v_coeff"])
+
+    # Optional 2-tone IMD3 Load-Pull pass on the exact same Smith grid
+    imd3_vals: list[float | None] = [None] * n_pts
+    dimd3_dre_vals: list[float | None] = [None] * n_pts
+    dimd3_dim_vals: list[float | None] = [None] * n_pts
+    if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
+        f2, ph2, _pairs, imap = build_two_tone_grid(eff_f0, float(two_tone_df_hz), max_order=3)
+        y_in2: np.ndarray | None = None
+        y_out2: np.ndarray | None = None
+        if eff_em_snp is not None:
+            y_s2, _, _, _ = load_em_network_from_touchstone(eff_em_snp, f2)
+            if y_s2.shape[1] == 2:
+                y_out2 = y_s2
+            if n_ports == 2:
+                y_in2, _, _ = _eval_prism_y_and_dy(build_prism_stripline_50ohm(), f2, vel=None)
+        elif use_output_network:
+            m_cf2, _ = build_prism_coupled_filter()
+            y_out2, _, _ = _eval_prism_y_and_dy(m_cf2, f2, vel=None)
+            if n_ports == 2:
+                y_in2, _, _ = _eval_prism_y_and_dy(build_prism_stripline_50ohm(), f2, vel=None)
+
+        bins2 = [imap["f1"], imap["f2"], imap["im3_lo"], imap["im3_hi"]]
+        nb2 = len(bins2)
+        emb2_0 = embed_load_pull_point(
+            f2,
+            0.0 + 0.0j,
+            y_in=y_in2,
+            y_out=y_out2,
+            pin_dbm=eff_pin,
+            drive_bins=(imap["f1"], imap["f2"]),
+            tuned_bins=bins2,
+            pull_mode=pull_mode,
+            v_gg_dc=v_gg,
+            v_dd_dc=v_dd,
+            z0_ohm=z0_ohm,
+            r_dc_feed=r_dc_feed,
+            n_ports=n_ports,
+            v_bias_dc=v_bias,
+        )
+        yd2_r = np.zeros((n_pts, nb2), dtype=np.float64)
+        yd2_i = np.zeros((n_pts, nb2), dtype=np.float64)
+        dyd2r_r = np.zeros((n_pts, nb2), dtype=np.float64)
+        dyd2r_i = np.zeros((n_pts, nb2), dtype=np.float64)
+        dyd2i_r = np.zeros((n_pts, nb2), dtype=np.float64)
+        dyd2i_i = np.zeros((n_pts, nb2), dtype=np.float64)
+        ip2_r = np.zeros((n_pts, nb2), dtype=np.float64)
+        ip2_i = np.zeros((n_pts, nb2), dtype=np.float64)
+        did2r_r = np.zeros((n_pts, nb2), dtype=np.float64)
+        did2r_i = np.zeros((n_pts, nb2), dtype=np.float64)
+        did2i_r = np.zeros((n_pts, nb2), dtype=np.float64)
+        did2i_i = np.zeros((n_pts, nb2), dtype=np.float64)
+        ep2_list: list[dict[str, Any]] = []
+        for idx, g_val in enumerate(gamma_arr):
+            ep2 = embed_load_pull_point(
+                f2,
+                complex(g_val),
+                y_in=y_in2,
+                y_out=y_out2,
+                pin_dbm=eff_pin,
+                drive_bins=(imap["f1"], imap["f2"]),
+                tuned_bins=bins2,
+                pull_mode=pull_mode,
+                v_gg_dc=v_gg,
+                v_dd_dc=v_dd,
+                z0_ohm=z0_ohm,
+                r_dc_feed=r_dc_feed,
+                n_ports=n_ports,
+                v_bias_dc=v_bias,
+            )
+            ep2_list.append(ep2)
+            for bi, b in enumerate(bins2):
+                yv = complex(ep2["y_em"][b, target_port, target_port])
+                dyr = complex(ep2["d_y_em"]["gamma_re"][b, target_port, target_port])
+                dyi = complex(ep2["d_y_em"]["gamma_im"][b, target_port, target_port])
+                iv = complex(ep2["i_src"][b, target_port])
+                dirv = complex(ep2["d_i_src"]["gamma_re"][b, target_port])
+                diiv = complex(ep2["d_i_src"]["gamma_im"][b, target_port])
+                yd2_r[idx, bi], yd2_i[idx, bi] = yv.real, yv.imag
+                dyd2r_r[idx, bi], dyd2r_i[idx, bi] = dyr.real, dyr.imag
+                dyd2i_r[idx, bi], dyd2i_i[idx, bi] = dyi.real, dyi.imag
+                ip2_r[idx, bi], ip2_i[idx, bi] = iv.real, iv.imag
+                did2r_r[idx, bi], did2r_i[idx, bi] = dirv.real, dirv.imag
+                did2i_r[idx, bi], did2i_i[idx, bi] = diiv.real, diiv.imag
+
+        raw2 = _helm_core.solve_hb_load_pull_rs(
+            f2,
+            ph2,
+            np.ascontiguousarray(emb2_0["y_em"].real, dtype=np.float64),
+            np.ascontiguousarray(emb2_0["y_em"].imag, dtype=np.float64),
+            np.ascontiguousarray(emb2_0["i_src"].real, dtype=np.float64),
+            np.ascontiguousarray(emb2_0["i_src"].imag, dtype=np.float64),
+            rs_device_kind,
+            device_params,
+            r_series,
+            target_port,
+            bins2,
+            np.ascontiguousarray(gamma_arr.real, dtype=np.float64),
+            np.ascontiguousarray(gamma_arr.imag, dtype=np.float64),
+            yd2_r,
+            yd2_i,
+            dyd2r_r,
+            dyd2r_i,
+            dyd2i_r,
+            dyd2i_i,
+            ip2_r,
+            ip2_i,
+            did2r_r,
+            did2r_i,
+            did2i_r,
+            did2i_i,
+            float(tol_rel),
+            60,
+            True,
+            5,
+            osdi_lib_str,
+            eff_osdi_model,
+            p_terms,
+            g_terms,
+            eff_temp_k,
+        )
+        v2_all = np.asarray(raw2["v_ext_re"], dtype=np.float64) + 1j * np.asarray(
+            raw2["v_ext_im"], dtype=np.float64
+        )
+        dv2r_all = np.asarray(raw2["dv_ext_dre_re"], dtype=np.float64) + 1j * np.asarray(
+            raw2["dv_ext_dre_im"], dtype=np.float64
+        )
+        dv2i_all = np.asarray(raw2["dv_ext_dim_re"], dtype=np.float64) + 1j * np.asarray(
+            raw2["dv_ext_dim_im"], dtype=np.float64
+        )
+
+        def _tone_p_and_d(
+            idx_p: int, b: int
+        ) -> tuple[float, float, float]:
+            ep2 = ep2_list[idx_p]
+            vv = complex(v2_all[idx_p, b, load_port])
+            dvr = complex(dv2r_all[idx_p, b, load_port])
+            dvi = complex(dv2i_all[idx_p, b, load_port])
+            hl = complex(ep2["h_load"][b])
+            dhlr = complex(ep2["d_h_load"]["gamma_re"][b])
+            dhli = complex(ep2["d_h_load"]["gamma_im"][b])
+            gl = float(ep2["g_load"][b])
+            dglr = float(ep2["d_g_load"]["gamma_re"][b])
+            dgli = float(ep2["d_g_load"]["gamma_im"][b])
+            hl2 = hl.real * hl.real + hl.imag * hl.imag
+            v2 = vv.real * vv.real + vv.imag * vv.imag
+            pw = 0.5 * gl * hl2 * v2
+            dpr = (
+                0.5 * dglr * hl2 * v2
+                + gl * (hl.real * dhlr.real + hl.imag * dhlr.imag) * v2
+                + gl * hl2 * (vv.real * dvr.real + vv.imag * dvr.imag)
+            )
+            dpi = (
+                0.5 * dgli * hl2 * v2
+                + gl * (hl.real * dhli.real + hl.imag * dhli.imag) * v2
+                + gl * hl2 * (vv.real * dvi.real + vv.imag * dvi.imag)
+            )
+            return pw, dpr, dpi
+
+        for idx in range(n_pts):
+            pf1, dpf1_r, dpf1_i = _tone_p_and_d(idx, imap["f1"])
+            pf2, dpf2_r, dpf2_i = _tone_p_and_d(idx, imap["f2"])
+            pi1, dpi1_r, dpi1_i = _tone_p_and_d(idx, imap["im3_lo"])
+            pi2, dpi2_r, dpi2_i = _tone_p_and_d(idx, imap["im3_hi"])
+            pf = 0.5 * (pf1 + pf2)
+            pim = 0.5 * (pi1 + pi2)
+            imd3_vals[idx] = float(10.0 * math.log10(max(pim, 1.0e-30) / max(pf, 1.0e-30)))
+            dpf_r = 0.5 * (dpf1_r + dpf2_r)
+            dpf_i = 0.5 * (dpf1_i + dpf2_i)
+            dpim_r = 0.5 * (dpi1_r + dpi2_r)
+            dpim_i = 0.5 * (dpi1_i + dpi2_i)
+            dimd3_dre_vals[idx] = float(
+                (10.0 / LN10) * (dpim_r / max(pim, 1.0e-30) - dpf_r / max(pf, 1.0e-30))
+            )
+            dimd3_dim_vals[idx] = float(
+                (10.0 / LN10) * (dpim_i / max(pim, 1.0e-30) - dpf_i / max(pf, 1.0e-30))
+            )
+
+    points: list[dict[str, Any]] = []
+    for idx in range(n_pts):
+        g_val = complex(gamma_arr[idx])
+        z_val = gamma_to_impedance(g_val, z0_ohm=z0_ohm)
+        v1 = complex(v_ext_all[idx, 1, load_port])
+        dv1_r = complex(dv_dre_all[idx, 1, load_port])
+        dv1_i = complex(dv_dim_all[idx, 1, load_port])
+        hl = complex(hl_arr[idx])
+        dhl_r = complex(dhl_dre_arr[idx])
+        dhl_i = complex(dhl_dim_arr[idx])
+        gl = float(gl_arr[idx])
+        dgl_r = float(dgl_dre_arr[idx])
+        dgl_i = float(dgl_dim_arr[idx])
+
+        hl2 = hl.real * hl.real + hl.imag * hl.imag
+        v1_2 = v1.real * v1.real + v1.imag * v1.imag
+        p1_w = 0.5 * gl * hl2 * v1_2
+        dp1_dre = (
+            0.5 * dgl_r * hl2 * v1_2
+            + gl * (hl.real * dhl_r.real + hl.imag * dhl_r.imag) * v1_2
+            + gl * hl2 * (v1.real * dv1_r.real + v1.imag * dv1_r.imag)
+        )
+        dp1_dim = (
+            0.5 * dgl_i * hl2 * v1_2
+            + gl * (hl.real * dhl_i.real + hl.imag * dhl_i.imag) * v1_2
+            + gl * hl2 * (v1.real * dv1_i.real + v1.imag * dv1_i.imag)
+        )
+
+        p_dc_w = p_dc_const + p_dc_v_coeff * float(v_ext_all[idx, 0, load_port].real)
+        dp_dc_dre = p_dc_v_coeff * float(dv_dre_all[idx, 0, load_port].real)
+        dp_dc_dim = p_dc_v_coeff * float(dv_dim_all[idx, 0, load_port].real)
+
+        p_out_dbm = _watts_to_dbm(p1_w)
+        gain_db = p_out_dbm - eff_pin
+        pae_pct = 100.0 * (p1_w - p_in_w) / p_dc_w if p_dc_w > 1.0e-12 else 0.0
+        dpout_dre = (10.0 / (LN10 * max(p1_w, 1.0e-30))) * dp1_dre
+        dpout_dim = (10.0 / (LN10 * max(p1_w, 1.0e-30))) * dp1_dim
+        if p_dc_w > 1.0e-12:
+            dpae_dre = (100.0 / p_dc_w) * dp1_dre - (
+                100.0 * (p1_w - p_in_w) / (p_dc_w * p_dc_w)
+            ) * dp_dc_dre
+            dpae_dim = (100.0 / p_dc_w) * dp1_dim - (
+                100.0 * (p1_w - p_in_w) / (p_dc_w * p_dc_w)
+            ) * dp_dc_dim
+        else:
+            dpae_dre = 0.0
+            dpae_dim = 0.0
+
+        points.append(
+            {
+                "index": idx,
+                "gamma_re": float(g_val.real),
+                "gamma_im": float(g_val.imag),
+                "gamma_mag": float(abs(g_val)),
+                "gamma_deg": float(math.degrees(math.atan2(g_val.imag, g_val.real))),
+                "z_re_ohm": float(z_val.real),
+                "z_im_ohm": float(z_val.imag),
+                "p_out_dbm": float(p_out_dbm),
+                "gain_db": float(gain_db),
+                "pae_pct": float(pae_pct),
+                "p_dc_w": float(p_dc_w),
+                "d_pout_dbm_dre": float(dpout_dre),
+                "d_pout_dbm_dim": float(dpout_dim),
+                "d_pae_dre": float(dpae_dre),
+                "d_pae_dim": float(dpae_dim),
+                "imd3_dbc": imd3_vals[idx],
+                "d_imd3_dre": dimd3_dre_vals[idx],
+                "d_imd3_dim": dimd3_dim_vals[idx],
+                "converged": bool(conv_all[idx]),
+                "rel_residual": float(rres_all[idx]),
+                "newton_iters": int(iters_all[idx]),
+            }
+        )
+
+    conv_pts = [pt for pt in points if pt["converged"]]
+    pool = conv_pts if conv_pts else points
+    best_pae = max(pool, key=lambda pt: float(pt["pae_pct"]))
+    best_pout = max(pool, key=lambda pt: float(pt["p_out_dbm"]))
+
+    out_lp: dict[str, Any] = {
+        "case": eff_case,
+        "device_kind": device_kind_disp,
+        "pull_mode": pull_mode,
+        "f0_hz": eff_f0,
+        "n_harmonics": eff_h,
+        "pin_dbm": eff_pin,
+        "z0_ohm": z0_ohm,
+        "gamma_max": float(np.max(np.abs(gamma_arr))),
+        "n_rings": int(n_rings),
+        "n_angles": int(n_angles),
+        "n_points": n_pts,
+        "n_converged": int(sum(1 for c in conv_all if c)),
+        "all_converged": bool(all(conv_all)),
+        "max_rel_residual": float(np.max(rres_all)),
+        "max_abs_lim_rhs": float(raw["max_abs_lim_rhs"]),
+        "n_internal_nodes": int(raw["n_internal_nodes"]),
+        "wall_time_ms": float(raw["wall_time_ms"]),
+        "freqs_hz": freqs_hz,
+        "s_em_nominal": s_em_nom,
+        "opt_pae": {
+            "gamma_re": best_pae["gamma_re"],
+            "gamma_im": best_pae["gamma_im"],
+            "z_re_ohm": best_pae["z_re_ohm"],
+            "z_im_ohm": best_pae["z_im_ohm"],
+            "pae_pct": best_pae["pae_pct"],
+            "p_out_dbm": best_pae["p_out_dbm"],
+            "gain_db": best_pae["gain_db"],
+        },
+        "opt_pout": {
+            "gamma_re": best_pout["gamma_re"],
+            "gamma_im": best_pout["gamma_im"],
+            "z_re_ohm": best_pout["z_re_ohm"],
+            "z_im_ohm": best_pout["z_im_ohm"],
+            "p_out_dbm": best_pout["p_out_dbm"],
+            "pae_pct": best_pout["pae_pct"],
+            "gain_db": best_pout["gain_db"],
+        },
+        "points": points,
+    }
+    out_lp["load_pull_receipt"] = build_load_pull_receipt(out_lp)
+    return out_lp
+
+
 __all__ = [
     "DEFAULT_ANGELOV_HEMT_PARAMS",
     "DEFAULT_SHOCKLEY_DIODE_PARAMS",
     "HBResult",
     "build_hb_receipt",
+    "build_load_pull_receipt",
     "build_single_tone_grid",
     "build_two_tone_grid",
     "compute_pin_sweep_and_p1db",
@@ -1827,9 +3122,18 @@ __all__ = [
     "dsparam_to_dyparam",
     "embed_2port_em_for_1port_diode",
     "embed_2port_em_networks_for_hemt",
+    "embed_load_pull_point",
     "eval_hb_residual_and_jacobian",
+    "gamma_to_admittance",
+    "gamma_to_impedance",
+    "generate_smith_grid",
+    "inspect_osdi_library",
+    "load_em_network_from_touchstone",
+    "parse_osdi_params_arg",
     "parse_pin_sweep_arg",
+    "resolve_osdi_terminal_mapping",
     "run_hb_case",
+    "run_hb_load_pull",
     "solve_piecewise_hb",
     "sparam_to_yparam",
 ]

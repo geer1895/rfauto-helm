@@ -1616,7 +1616,8 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
 def _cmd_solve_hb(args: argparse.Namespace) -> int:
     from rfauto_helm.io.rfpack import export_rfpack
     from rfauto_helm.plugin import _probe_backends
-    from rfauto_helm.solver.piecewise_hb import run_hb_case
+    from rfauto_helm.report_html import write_load_pull_report_html
+    from rfauto_helm.solver.piecewise_hb import run_hb_case, run_hb_load_pull
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
     if args.f0_ghz is not None and args.f0_ghz <= 0.0:
@@ -1629,6 +1630,113 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     df_hz = None if args.two_tone_df_mhz is None else float(args.two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if args.f0_ghz is None else float(args.f0_ghz) * 1.0e9
     n_harm_arg = None if args.n_harmonics is None else int(args.n_harmonics)
+
+    if getattr(args, "load_pull", False):
+        try:
+            lp = run_hb_load_pull(
+                case=str(args.case),
+                spec=args.spec,
+                f0_hz=f0_hz_arg,
+                n_harmonics=n_harm_arg,
+                pin_dbm=args.pin_dbm,
+                pull_mode=str(args.pull_mode),
+                gamma_max=float(args.gamma_max),
+                n_rings=int(args.lp_rings),
+                n_angles=int(args.lp_angles),
+                two_tone_df_hz=df_hz,
+                osdi_lib=args.osdi_lib,
+                osdi_model=args.osdi_model,
+                osdi_params=args.osdi_params,
+                em_snp=args.em_snp,
+            )
+        except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+            print(f"solve-hb --load-pull invalid input: {exc}", file=sys.stderr)
+            return 2
+
+        report_str: str | None = None
+        if args.report:
+            report_str = str(write_load_pull_report_html(args.report, lp))
+
+        lp_rfpack_str: str | None = None
+        if args.rfpack:
+            s_nom = lp["s_em_nominal"]
+            if s_nom is None:
+                print(
+                    "solve-hb --load-pull cannot export --rfpack: nominal EM S-parameter matrix "
+                    "(`s_em_nominal`) is unavailable.",
+                    file=sys.stderr,
+                )
+                return 2
+            n_p = int(s_nom.shape[1])
+            sparam = SParamData(
+                freqs_hz=np.asarray(lp["freqs_hz"], dtype=np.float64),
+                s_matrix=np.asarray(s_nom, dtype=np.complex128),
+                port_z=np.full(n_p, float(lp["z0_ohm"]), dtype=np.float64),
+                source=f"rfauto-helm:{__version__}:load_pull:{lp['case']}",
+            )
+            rec = SolveReceipt(
+                engine_identity=EngineIdentity(
+                    name="rfauto-helm",
+                    version=__version__,
+                    engine="piecewise_harmonic_balance_load_pull",
+                    backends=tuple(_probe_backends()),
+                ),
+                ir_hash="",
+                s_params=sparam,
+                measured_mask=None,
+                convergence={
+                    "load_pull_receipt": lp["load_pull_receipt"],
+                    "accuracy_certificate": {
+                        "schema_version": "3.0",
+                        "engine_version": __version__,
+                        "passed": bool(lp["all_converged"]),
+                        "max_rel_residual": float(lp["max_rel_residual"]),
+                    },
+                },
+                artifacts={
+                    "sparams": "memory:SParamData",
+                    "load_pull_receipt": lp["load_pull_receipt"],
+                },
+                warnings=[],
+            )
+            lp_rfpack_str = str(
+                export_rfpack(args.rfpack, rec, load_pull_receipt=lp["load_pull_receipt"])
+            )
+
+        lp_payload: dict[str, Any] = {
+            "schema_version": "3.0",
+            "ok": bool(lp["all_converged"]),
+            "engine_version": __version__,
+            "mode": "load_pull",
+            "pull_mode": str(lp["pull_mode"]),
+            "case": str(lp["case"]),
+            "device_kind": str(lp["device_kind"]),
+            "f0_hz": float(lp["f0_hz"]),
+            "n_harmonics": int(lp["n_harmonics"]),
+            "gamma_max": float(lp["gamma_max"]),
+            "n_points": int(lp["n_points"]),
+            "n_converged": int(lp["n_converged"]),
+            "max_rel_residual": float(lp["max_rel_residual"]),
+            "wall_time_ms": float(lp["wall_time_ms"]),
+            "opt_pae": lp["opt_pae"],
+            "opt_pout": lp["opt_pout"],
+            "load_pull_receipt": lp["load_pull_receipt"],
+            "report": report_str,
+            "rfpack": lp_rfpack_str,
+        }
+        if args.json:
+            print(json.dumps(lp_payload, allow_nan=False, indent=2))
+        else:
+            op = lp["opt_pae"]
+            ou = lp["opt_pout"]
+            print(
+                f"Load-Pull ({lp['pull_mode']}) {lp['case']} ({lp['device_kind']}): "
+                f"{lp['n_converged']}/{lp['n_points']} converged (|Gamma|<={lp['gamma_max']:.2f}), "
+                f"max PAE={op['pae_pct']:.2f}% @ Z={op['z_re_ohm']:.1f}{op['z_im_ohm']:+.1f}j Ohm, "
+                f"max Pout={ou['p_out_dbm']:.2f} dBm"
+            )
+        return 0 if lp["all_converged"] else 1
+
     try:
         res = run_hb_case(
             case=str(args.case),
@@ -1639,6 +1747,10 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             pin_sweep=args.pin_sweep,
             two_tone_df_hz=df_hz,
             compute_adjoint=bool(args.adjoint),
+            osdi_lib=args.osdi_lib,
+            osdi_model=args.osdi_model,
+            osdi_params=args.osdi_params,
+            em_snp=args.em_snp,
         )
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"solve-hb invalid input: {exc}", file=sys.stderr)
@@ -1908,9 +2020,40 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             },
             "device_kind": {
                 "type": "string",
-                "enum": ["shockley_diode", "angelov_hemt"],
+                "enum": ["shockley_diode", "angelov_hemt", "osdi"],
                 "default": "angelov_hemt",
-                "description": "Built-in analytical device model (1-port diode or 2-port HEMT).",
+                "description": (
+                    "Built-in analytical model (1-port diode or 2-port HEMT) or dynamic "
+                    "OSDI v0.3/v0.4 compact model (`osdi` with `osdi_lib`)."
+                ),
+            },
+            "osdi_lib": {
+                "type": "string",
+                "description": (
+                    "Path to compiled OSDI v0.3/v0.4 shared library (.osdi/.dll/.so/.dylib)."
+                ),
+            },
+            "osdi_model": {
+                "type": "string",
+                "description": "Optional model name inside multi-descriptor OSDI library.",
+            },
+            "osdi_port_terminals": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 0},
+                "description": "Mapping from HB external port index to OSDI terminal index.",
+            },
+            "osdi_grounded_terminals": {
+                "type": "array",
+                "items": {"type": "integer", "minimum": 0},
+                "description": (
+                    "OSDI terminal indices tied to ground (omit thermal node for self-heating)."
+                ),
+            },
+            "osdi_temp_k": {"type": "number", "exclusiveMinimum": 0.0, "default": 300.15},
+            "osdi_self_heating": {"type": "boolean", "default": False},
+            "em_snp": {
+                "type": "string",
+                "description": "Optional external Touchstone .sNp linear EM network path.",
             },
             "f0_hz": {"type": "number", "exclusiveMinimum": 0.0},
             "f0_ghz": {"type": "number", "exclusiveMinimum": 0.0},
@@ -2112,8 +2255,11 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "json_schema": hb_schema,
             "example": hb_example,
             "notes": [
-                "Built-in analytical models only (Shockley Schottky diode and 2-port Angelov "
-                "tanh RF HEMT); Verilog-A / OSDI compact-model compilation is not supported yet.",
+                "Supports built-in analytical models (Shockley diode, 2-port Angelov HEMT) AND "
+                "clean-room Apache-2.0 OSDI v0.3/v0.4 compact models compiled from Verilog-A "
+                "via --osdi-lib / --osdi-model / --osdi-params.",
+                "External linear Touchstone networks are supported via --em-snp <network.sNp>; "
+                "Smith-chart Load-Pull / Source-Pull via --load-pull --report <out.html>.",
                 "Omitting --f0-ghz and --n-harmonics preserves f0_hz / n_harmonics from --spec.",
                 "Custom y_em_re / s_em_re arrays MUST include the k=0 DC harmonic at index 0.",
             ],
@@ -2411,8 +2557,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_hb = sub.add_parser(
         "solve-hb",
         help=(
-            "Clean-room multi-port Piecewise Harmonic Balance (built-in analytical Shockley diode "
-            "/ Angelov HEMT; no Verilog-A/OSDI yet) + 1-solve EM layout adjoint"
+            "Clean-room multi-port Piecewise Harmonic Balance (built-in Shockley diode / Angelov "
+            "HEMT + OSDI v0.3/v0.4 dynamic compact models + external .sNp + Smith-chart Load-Pull)"
         ),
     )
     p_hb.add_argument(
@@ -2428,6 +2574,30 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional JSON spec with Y_EM/S_EM "
             "(run `rfauto-helm schema --target hb` or see examples/specs/hb_diode_min.json)"
         ),
+    )
+    p_hb.add_argument(
+        "--osdi-lib",
+        type=str,
+        default=None,
+        help="Optional OSDI v0.3/v0.4 shared library path (.osdi/.dll/.so/.dylib)",
+    )
+    p_hb.add_argument(
+        "--osdi-model",
+        type=str,
+        default=None,
+        help="Optional model name inside --osdi-lib (defaults to descriptor 0)",
+    )
+    p_hb.add_argument(
+        "--osdi-params",
+        type=str,
+        default=None,
+        help="Optional OSDI parameter overrides as JSON object or 'k=v,k2=v2'",
+    )
+    p_hb.add_argument(
+        "--em-snp",
+        type=str,
+        default=None,
+        help="Optional external Touchstone .sNp file for the linear EM matching network",
     )
     p_hb.add_argument(
         "--f0-ghz",
@@ -2453,6 +2623,43 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional two-tone spacing df (MHz) for genuine 2-tone quasi-periodic IMD3",
+    )
+    p_hb.add_argument(
+        "--load-pull",
+        action="store_true",
+        help=(
+            "Run Smith-chart Load-Pull / Source-Pull with tangent continuation & adjoint gradients"
+        ),
+    )
+    p_hb.add_argument(
+        "--pull-mode",
+        choices=("load", "source"),
+        default="load",
+        help="Termination pull mode when --load-pull is enabled (default: load)",
+    )
+    p_hb.add_argument(
+        "--gamma-max",
+        type=float,
+        default=0.90,
+        help="Maximum |Gamma| radius for --load-pull Smith grid (default: 0.90)",
+    )
+    p_hb.add_argument(
+        "--lp-rings",
+        type=int,
+        default=6,
+        help="Number of concentric Smith-chart rings for --load-pull (default: 6)",
+    )
+    p_hb.add_argument(
+        "--lp-angles",
+        type=int,
+        default=16,
+        help="Number of angular sectors per ring for --load-pull (default: 16)",
+    )
+    p_hb.add_argument(
+        "--report",
+        type=str,
+        default=None,
+        help="Optional zero-CDN interactive Smith-chart HTML report path (for --load-pull)",
     )
     p_hb.add_argument("--adjoint", action="store_true")
     p_hb.add_argument("--rfpack", type=str, default=None)

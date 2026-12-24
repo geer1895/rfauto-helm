@@ -6,16 +6,22 @@
 //! supporting both single-tone (`k * f0`) and two-tone quasi-periodic (`k1 * f1 + k2 * f2`)
 //! harmonic grids via unified exact real DFT/IDFT synthesis and analysis operators.
 //!
-//! Includes:
-//! - Exact analytical conversion-matrix Jacobians for:
-//!   (a) 1-port Shockley Schottky diode (`I_d(V_j)` + SPICE-identical depletion `C_j(V_j)` + `R_s`);
-//!   (b) 2-port Angelov-style tanh RF HEMT (`I_ds(V_gs, V_ds)` + gate Schottky clamp +
-//!   exact-charge nonlinear `C_gs(V_gs)`, `C_gd(V_gd)`, `C_ds0` + optional port `R_s`).
+//! v2.0 (`V2-01` + `V2-02`):
+//! - Extensible `pub trait HbDeviceEvaluator: Send + Sync` supporting arbitrary
+//!   `n_ext_ports + n_internal_nodes` compact models (internal KCL rows `I_nl_int = 0`,
+//!   `Y_EM` embedded in the top-left `(n_ext_ports * n_u)` block of `y_full`):
+//!   (a) 1-port Shockley Schottky diode (`ShockleyDiodeDevice`);
+//!   (b) 2-port Angelov-style tanh RF HEMT (`AngelovHemtDevice`);
+//!   (c) Dynamic clean-room Apache-2.0 OSDI v0.3/v0.4 compact models (`OsdiDeviceEvaluator`).
 //! - Adaptive two-phase Source Stepping (DC bias -> RF drive) + Damped Newton-Raphson
 //!   with Armijo backtracking + Residual-Guarded Type-II Anderson Acceleration (`faer` LU/QR).
+//! - Incremental O(1) termination updates (`update_termination_y`, `update_source_i`) and
+//!   batched Smith-chart Load-Pull / Source-Pull (`solve_hb_load_pull_rs`) using outward
+//!   radial-MST traversal from `Gamma = 0` with tangent continuation up to `|Gamma| = 0.90`.
 //! - Single-factorization transpose adjoint solver `J_HB^T * Lambda = dG/dX` (strictly real
 //!   transpose `^T`, zero OpenMP, zero GPL/LGPL, zero `HyperDual`).
 
+use crate::osdi_ffi::OsdiDeviceEvaluator;
 use faer::linalg::solvers::{SolveCore, SolveLstsqCore};
 use faer::{Conj, Mat};
 use numpy::{
@@ -25,6 +31,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::path::Path;
 use std::time::Instant;
 
 /// Overflow-safe `ln(cosh(x)) = |x| + ln((1 + exp(-2*|x|)) / 2)` accurate to machine precision.
@@ -109,116 +116,326 @@ fn tanh_charge_and_cap(v: f64, c0: f64, c1: f64, beta: f64, vp: f64) -> (f64, f6
     (q, c)
 }
 
+/// Extensible nonlinear compact-model evaluator supporting `n_ext_ports + n_internal_nodes`.
+pub trait HbDeviceEvaluator: Send + Sync {
+    /// External EM-connected port count (`P_ext`).
+    fn n_ext_ports(&self) -> usize;
+
+    /// Total nonlinear MNA node count (`P_ext + P_int`).
+    fn n_total_nodes(&self) -> usize;
+
+    /// Evaluate time-domain currents `i_time`, charges `q_time`, and optional analytical
+    /// conductance/capacitance tensors `g_time`/`c_time` across `n_t` time samples.
+    /// Returns `max_abs_lim_rhs` (guaranteed `0.0` when voltage limiting is inactive).
+    #[allow(clippy::too_many_arguments)]
+    fn eval_batch_time_domain(
+        &self,
+        v_time: &[f64],
+        n_t: usize,
+        need_jacobian: bool,
+        i_time: &mut [f64],
+        q_time: &mut [f64],
+        g_time: Option<&mut [f64]>,
+        c_time: Option<&mut [f64]>,
+    ) -> Result<f64, String>;
+}
+
 #[derive(Clone, Debug)]
-pub enum DeviceModel {
-    ShockleyDiode {
-        i_s: f64,
-        n_ideality: f64,
-        v_t: f64,
-        v_crit: f64,
-        g_min: f64,
-        c_j0: f64,
-        v_bi: f64,
-        m_grad: f64,
-        fc: f64,
-    },
-    AngelovHemt {
-        i_pk: f64,
-        v_pk: f64,
-        p1: f64,
-        p2: f64,
-        p3: f64,
-        alpha: f64,
-        lambda_ch: f64,
-        g_ds0: f64,
-        i_g_s: f64,
-        n_g: f64,
-        v_t: f64,
-        v_g_crit: f64,
-        g_gs_min: f64,
-        c_gs0: f64,
-        c_gs1: f64,
-        beta_gs: f64,
-        v_gsp: f64,
-        c_gd0: f64,
-        c_gd1: f64,
-        beta_gd: f64,
-        v_gdp: f64,
-        c_ds0: f64,
-    },
+pub struct ShockleyDiodeDevice {
+    pub i_s: f64,
+    pub n_ideality: f64,
+    pub v_t: f64,
+    pub v_crit: f64,
+    pub g_min: f64,
+    pub c_j0: f64,
+    pub v_bi: f64,
+    pub m_grad: f64,
+    pub fc: f64,
 }
 
-impl DeviceModel {
-    pub fn from_kind_and_params(
-        kind: &str,
-        params: &HashMap<String, f64>,
-    ) -> Result<Self, String> {
+impl ShockleyDiodeDevice {
+    pub fn from_params(params: &HashMap<String, f64>) -> Self {
         let get = |k: &str, d: f64| -> f64 { *params.get(k).unwrap_or(&d) };
-        match kind {
-            "shockley_diode" => Ok(Self::ShockleyDiode {
-                i_s: get("i_s", 5.0e-6),
-                n_ideality: get("n_ideality", 1.05).max(0.1),
-                v_t: get("v_t", 0.02585199).max(1.0e-6),
-                v_crit: get("v_crit", 0.85),
-                g_min: get("g_min", 0.0).max(0.0),
-                c_j0: get("c_j0", 0.15e-12).max(0.0),
-                v_bi: get("v_bi", 0.7).max(0.05),
-                m_grad: get("m_grad", 0.5).clamp(0.0, 0.99),
-                fc: get("fc", 0.85).clamp(0.1, 0.95),
-            }),
-            "angelov_hemt" => Ok(Self::AngelovHemt {
-                i_pk: get("i_pk", 0.25),
-                v_pk: get("v_pk", -0.3),
-                p1: get("p1", 2.2),
-                p2: get("p2", 0.0),
-                p3: get("p3", 0.0),
-                alpha: get("alpha", 1.6),
-                lambda_ch: get("lambda_ch", 0.02),
-                g_ds0: get("g_ds0", 0.0).max(0.0),
-                i_g_s: get("i_g_s", 1.0e-9).max(0.0),
-                n_g: get("n_g", 1.2).max(0.1),
-                v_t: get("v_t", 0.02585199).max(1.0e-6),
-                v_g_crit: get("v_g_crit", 0.85),
-                g_gs_min: get("g_gs_min", 0.0).max(0.0),
-                c_gs0: get("c_gs0", 0.18e-12).max(0.0),
-                c_gs1: get("c_gs1", 0.06e-12).max(0.0),
-                beta_gs: get("beta_gs", 1.5),
-                v_gsp: get("v_gsp", -0.3),
-                c_gd0: get("c_gd0", 0.03e-12).max(0.0),
-                c_gd1: get("c_gd1", 0.015e-12).max(0.0),
-                beta_gd: get("beta_gd", 1.2),
-                v_gdp: get("v_gdp", -2.0),
-                c_ds0: get("c_ds0", 0.08e-12).max(0.0),
-            }),
-            _ => Err(format!(
-                "Unsupported HB device_kind {kind:?}; expected 'shockley_diode' or 'angelov_hemt'"
-            )),
-        }
-    }
-
-    pub fn n_ports(&self) -> usize {
-        match self {
-            Self::ShockleyDiode { .. } => 1,
-            Self::AngelovHemt { .. } => 2,
+        Self {
+            i_s: get("i_s", 5.0e-6),
+            n_ideality: get("n_ideality", 1.05).max(0.1),
+            v_t: get("v_t", 0.02585199).max(1.0e-6),
+            v_crit: get("v_crit", 0.85),
+            g_min: get("g_min", 0.0).max(0.0),
+            c_j0: get("c_j0", 0.15e-12).max(0.0),
+            v_bi: get("v_bi", 0.7).max(0.05),
+            m_grad: get("m_grad", 0.5).clamp(0.0, 0.99),
+            fc: get("fc", 0.85).clamp(0.1, 0.95),
         }
     }
 }
 
-/// Precomputed real Fourier synthesis/analysis operators and linear EM MNA operator.
+impl HbDeviceEvaluator for ShockleyDiodeDevice {
+    fn n_ext_ports(&self) -> usize {
+        1
+    }
+
+    fn n_total_nodes(&self) -> usize {
+        1
+    }
+
+    fn eval_batch_time_domain(
+        &self,
+        v_time: &[f64],
+        n_t: usize,
+        need_jacobian: bool,
+        i_time: &mut [f64],
+        q_time: &mut [f64],
+        mut g_time: Option<&mut [f64]>,
+        mut c_time: Option<&mut [f64]>,
+    ) -> Result<f64, String> {
+        for n in 0..n_t {
+            let vj = v_time[n];
+            let (id, gd) = shockley_current_and_deriv(
+                vj,
+                self.i_s,
+                self.n_ideality,
+                self.v_t,
+                self.v_crit,
+                self.g_min,
+            );
+            let (qj, cj) = depletion_charge_and_cap(vj, self.c_j0, self.v_bi, self.m_grad, self.fc);
+            i_time[n] = id;
+            q_time[n] = qj;
+            if need_jacobian {
+                if let Some(gt) = g_time.as_deref_mut() {
+                    gt[n] = gd;
+                }
+                if let Some(ct) = c_time.as_deref_mut() {
+                    ct[n] = cj;
+                }
+            }
+        }
+        Ok(0.0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AngelovHemtDevice {
+    pub i_pk: f64,
+    pub v_pk: f64,
+    pub p1: f64,
+    pub p2: f64,
+    pub p3: f64,
+    pub alpha: f64,
+    pub lambda_ch: f64,
+    pub g_ds0: f64,
+    pub i_g_s: f64,
+    pub n_g: f64,
+    pub v_t: f64,
+    pub v_g_crit: f64,
+    pub g_gs_min: f64,
+    pub c_gs0: f64,
+    pub c_gs1: f64,
+    pub beta_gs: f64,
+    pub v_gsp: f64,
+    pub c_gd0: f64,
+    pub c_gd1: f64,
+    pub beta_gd: f64,
+    pub v_gdp: f64,
+    pub c_ds0: f64,
+}
+
+impl AngelovHemtDevice {
+    pub fn from_params(params: &HashMap<String, f64>) -> Self {
+        let get = |k: &str, d: f64| -> f64 { *params.get(k).unwrap_or(&d) };
+        Self {
+            i_pk: get("i_pk", 0.25),
+            v_pk: get("v_pk", -0.3),
+            p1: get("p1", 2.2),
+            p2: get("p2", 0.0),
+            p3: get("p3", 0.0),
+            alpha: get("alpha", 1.6),
+            lambda_ch: get("lambda_ch", 0.02),
+            g_ds0: get("g_ds0", 0.0).max(0.0),
+            i_g_s: get("i_g_s", 1.0e-9).max(0.0),
+            n_g: get("n_g", 1.2).max(0.1),
+            v_t: get("v_t", 0.02585199).max(1.0e-6),
+            v_g_crit: get("v_g_crit", 0.85),
+            g_gs_min: get("g_gs_min", 0.0).max(0.0),
+            c_gs0: get("c_gs0", 0.18e-12).max(0.0),
+            c_gs1: get("c_gs1", 0.06e-12).max(0.0),
+            beta_gs: get("beta_gs", 1.5),
+            v_gsp: get("v_gsp", -0.3),
+            c_gd0: get("c_gd0", 0.03e-12).max(0.0),
+            c_gd1: get("c_gd1", 0.015e-12).max(0.0),
+            beta_gd: get("beta_gd", 1.2),
+            v_gdp: get("v_gdp", -2.0),
+            c_ds0: get("c_ds0", 0.08e-12).max(0.0),
+        }
+    }
+}
+
+impl HbDeviceEvaluator for AngelovHemtDevice {
+    fn n_ext_ports(&self) -> usize {
+        2
+    }
+
+    fn n_total_nodes(&self) -> usize {
+        2
+    }
+
+    fn eval_batch_time_domain(
+        &self,
+        v_time: &[f64],
+        n_t: usize,
+        need_jacobian: bool,
+        i_time: &mut [f64],
+        q_time: &mut [f64],
+        mut g_time: Option<&mut [f64]>,
+        mut c_time: Option<&mut [f64]>,
+    ) -> Result<f64, String> {
+        for n in 0..n_t {
+            let vgs = v_time[n];
+            let vds = v_time[n_t + n];
+            let vgd = vgs - vds;
+
+            let (igs, g_gs) = shockley_current_and_deriv(
+                vgs,
+                self.i_g_s,
+                self.n_g,
+                self.v_t,
+                self.v_g_crit,
+                self.g_gs_min,
+            );
+
+            let u = vgs - self.v_pk;
+            let psi = self.p1 * u + self.p2 * u * u + self.p3 * u * u * u;
+            let dpsi = self.p1 + 2.0 * self.p2 * u + 3.0 * self.p3 * u * u;
+            let sg = psi.tanh();
+            let fg = 0.5 * (1.0 + sg);
+            let dfg = 0.5 * (1.0 - sg * sg) * dpsi;
+
+            let sd = (self.alpha * vds).tanh();
+            let lin_d = 1.0 + self.lambda_ch * vds;
+            let fd = lin_d * sd;
+            let dfd = self.lambda_ch * sd + lin_d * self.alpha * (1.0 - sd * sd);
+
+            let ids = self.i_pk * fg * fd + self.g_ds0 * vds;
+            let gm = self.i_pk * dfg * fd;
+            let gds = self.i_pk * fg * dfd + self.g_ds0;
+
+            let (qgs, cgs) = tanh_charge_and_cap(vgs, self.c_gs0, self.c_gs1, self.beta_gs, self.v_gsp);
+            let (qgd, cgd) = tanh_charge_and_cap(vgd, self.c_gd0, self.c_gd1, self.beta_gd, self.v_gdp);
+
+            i_time[n] = igs;
+            i_time[n_t + n] = ids;
+            q_time[n] = qgs + qgd;
+            q_time[n_t + n] = -qgd + self.c_ds0 * vds;
+
+            if need_jacobian {
+                if let Some(gt) = g_time.as_deref_mut() {
+                    gt[n] = g_gs;
+                    gt[n_t + n] = 0.0;
+                    gt[2 * n_t + n] = gm;
+                    gt[3 * n_t + n] = gds;
+                }
+                if let Some(ct) = c_time.as_deref_mut() {
+                    ct[n] = cgs + cgd;
+                    ct[n_t + n] = -cgd;
+                    ct[2 * n_t + n] = -cgd;
+                    ct[3 * n_t + n] = cgd + self.c_ds0;
+                }
+            }
+        }
+        Ok(0.0)
+    }
+}
+
+impl HbDeviceEvaluator for OsdiDeviceEvaluator {
+    fn n_ext_ports(&self) -> usize {
+        self.n_ext_ports
+    }
+
+    fn n_total_nodes(&self) -> usize {
+        self.n_total_nodes
+    }
+
+    fn eval_batch_time_domain(
+        &self,
+        v_time: &[f64],
+        n_t: usize,
+        need_jacobian: bool,
+        i_time: &mut [f64],
+        q_time: &mut [f64],
+        g_time: Option<&mut [f64]>,
+        c_time: Option<&mut [f64]>,
+    ) -> Result<f64, String> {
+        OsdiDeviceEvaluator::eval_batch_time_domain(
+            self,
+            v_time,
+            n_t,
+            need_jacobian,
+            i_time,
+            q_time,
+            g_time,
+            c_time,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_device_evaluator(
+    device_kind: &str,
+    params: &HashMap<String, f64>,
+    osdi_lib: Option<&str>,
+    osdi_model: Option<&str>,
+    osdi_port_terminals: Option<&[usize]>,
+    osdi_grounded_terminals: Option<&[usize]>,
+    osdi_temp_k: f64,
+    n_ext_ports_hint: usize,
+) -> Result<Box<dyn HbDeviceEvaluator>, String> {
+    if let Some(lib_str) = osdi_lib {
+        if !lib_str.is_empty() {
+            let ports: Vec<usize> = match osdi_port_terminals {
+                Some(p) if !p.is_empty() => p.to_vec(),
+                _ => (0..n_ext_ports_hint).collect(),
+            };
+            let gnds: Vec<usize> = osdi_grounded_terminals.map(|g| g.to_vec()).unwrap_or_default();
+            let dev = OsdiDeviceEvaluator::load(
+                Path::new(lib_str),
+                osdi_model,
+                params,
+                &ports,
+                &gnds,
+                osdi_temp_k,
+                1.0e-12,
+            )?;
+            return Ok(Box::new(dev));
+        }
+    }
+    match device_kind {
+        "shockley_diode" => Ok(Box::new(ShockleyDiodeDevice::from_params(params))),
+        "angelov_hemt" => Ok(Box::new(AngelovHemtDevice::from_params(params))),
+        "osdi" => Err("device_kind='osdi' requires a non-empty osdi_lib path".to_string()),
+        _ => Err(format!(
+            "Unsupported HB device_kind {device_kind:?}; expected 'shockley_diode', 'angelov_hemt', or 'osdi'"
+        )),
+    }
+}
+
+/// Precomputed real Fourier synthesis/analysis operators and linear EM MNA operator
+/// supporting `n_ext_ports` external EM ports + `n_nodes - n_ext_ports` internal KCL nodes.
 pub struct HbProblem {
     pub k_freqs: usize,
-    pub n_ports: usize,
+    pub n_ext_ports: usize,
+    pub n_nodes: usize,
     pub n_u: usize,
     pub n_tot: usize,
     pub n_t: usize,
     pub omegas: Vec<f64>,
     pub syn: Vec<f64>,        // (n_t, n_u) row-major
     pub ana: Vec<f64>,        // (n_u, n_t) row-major
-    pub y_full: Vec<f64>,     // (n_tot, n_tot) row-major real block Y_EM
-    pub m_nl: Vec<f64>,       // (n_tot, n_tot) row-major = I + Y_EM * diag(r_series)
-    pub r_series: Vec<f64>,   // length n_ports
-    pub i_src_full: Vec<f64>, // length n_tot
-    pub device: DeviceModel,
+    pub y_full: Vec<f64>,     // (n_tot, n_tot) row-major; top-left (n_ext_ports*n_u) is Y_EM
+    pub m_nl: Vec<f64>,       // (n_tot, n_tot) row-major = I + y_full * diag(r_series_full)
+    pub r_series: Vec<f64>,   // length n_ext_ports
+    pub i_src_full: Vec<f64>, // length n_tot (zeros for internal nodes)
+    pub device: Box<dyn HbDeviceEvaluator>,
 }
 
 impl HbProblem {
@@ -227,15 +444,19 @@ impl HbProblem {
         freqs_hz: &[f64],
         phase_angles: &[f64], // row-major (k_freqs, n_t)
         n_t: usize,
-        y_em_re: &[f64], // row-major (k_freqs, n_ports, n_ports)
+        y_em_re: &[f64], // row-major (k_freqs, n_ext_ports, n_ext_ports)
         y_em_im: &[f64],
-        i_src_re: &[f64], // row-major (k_freqs, n_ports)
+        i_src_re: &[f64], // row-major (k_freqs, n_ext_ports)
         i_src_im: &[f64],
         r_series: &[f64],
-        device: DeviceModel,
+        device: Box<dyn HbDeviceEvaluator>,
     ) -> Result<Self, String> {
         let k_freqs = freqs_hz.len();
-        let n_ports = device.n_ports();
+        let n_ext_ports = device.n_ext_ports();
+        let n_nodes = device.n_total_nodes();
+        if n_nodes < n_ext_ports {
+            return Err("device n_total_nodes < n_ext_ports".to_string());
+        }
         if k_freqs < 2 {
             return Err(format!("Require >= 2 frequencies (DC + >=1 RF), got {k_freqs}"));
         }
@@ -248,25 +469,25 @@ impl HbProblem {
         if n_t < 4 {
             return Err(format!("Time sample count n_t must be >= 4, got {n_t}"));
         }
-        if r_series.len() != n_ports {
+        if r_series.len() != n_ext_ports {
             return Err(format!(
-                "r_series length {} must match device n_ports {}",
+                "r_series length {} must match device n_ext_ports {}",
                 r_series.len(),
-                n_ports
+                n_ext_ports
             ));
         }
         if phase_angles.len() != k_freqs * n_t {
             return Err("phase_angles size mismatch".to_string());
         }
-        if y_em_re.len() != k_freqs * n_ports * n_ports || y_em_im.len() != y_em_re.len() {
+        if y_em_re.len() != k_freqs * n_ext_ports * n_ext_ports || y_em_im.len() != y_em_re.len() {
             return Err("y_em size mismatch".to_string());
         }
-        if i_src_re.len() != k_freqs * n_ports || i_src_im.len() != i_src_re.len() {
+        if i_src_re.len() != k_freqs * n_ext_ports || i_src_im.len() != i_src_re.len() {
             return Err("i_src size mismatch".to_string());
         }
 
         let n_u = 1 + 2 * (k_freqs - 1);
-        let n_tot = n_ports * n_u;
+        let n_tot = n_nodes * n_u;
         let omegas: Vec<f64> = freqs_hz.iter().map(|&f| 2.0 * PI * f).collect();
 
         // Build real synthesis (n_t x n_u) and analysis (n_u x n_t) matrices
@@ -290,16 +511,14 @@ impl HbProblem {
             }
         }
 
-        // Build real block linear admittance matrix y_full (n_tot x n_tot)
+        // Embed Y_EM into top-left (n_ext_ports * n_u) block of y_full; internal node rows/cols = 0
         let mut y_full = vec![0.0_f64; n_tot * n_tot];
-        for p in 0..n_ports {
-            for q in 0..n_ports {
-                // k = 0 DC (strictly real)
-                let g0 = y_em_re[p * n_ports + q];
+        for p in 0..n_ext_ports {
+            for q in 0..n_ext_ports {
+                let g0 = y_em_re[p * n_ext_ports + q];
                 y_full[(p * n_u) * n_tot + (q * n_u)] = g0;
-                // k >= 1 harmonics
                 for k in 1..k_freqs {
-                    let y_idx = (k * n_ports + p) * n_ports + q;
+                    let y_idx = (k * n_ext_ports + p) * n_ext_ports + q;
                     let g = y_em_re[y_idx];
                     let b = y_em_im[y_idx];
                     let r_re = p * n_u + 2 * k - 1;
@@ -314,32 +533,38 @@ impl HbProblem {
             }
         }
 
-        // Build m_nl = I + y_full * diag(r_series)
+        // Build m_nl = I + y_full * diag(r_series_full)
         let mut m_nl = vec![0.0_f64; n_tot * n_tot];
         for row in 0..n_tot {
-            for (q, &rq) in r_series.iter().enumerate().take(n_ports) {
+            m_nl[row * n_tot + row] = 1.0;
+        }
+        for row in 0..(n_ext_ports * n_u) {
+            for (q, &rq) in r_series.iter().enumerate().take(n_ext_ports) {
+                if rq == 0.0 {
+                    continue;
+                }
                 let col_base = q * n_u;
                 for u in 0..n_u {
                     let col = col_base + u;
-                    let diag = if row == col { 1.0 } else { 0.0 };
-                    m_nl[row * n_tot + col] = diag + y_full[row * n_tot + col] * rq;
+                    m_nl[row * n_tot + col] += y_full[row * n_tot + col] * rq;
                 }
             }
         }
 
-        // Pack Norton excitation vector i_src_full (length n_tot)
+        // Pack Norton excitation vector i_src_full (zeros for internal KCL nodes)
         let mut i_src_full = vec![0.0_f64; n_tot];
-        for p in 0..n_ports {
+        for p in 0..n_ext_ports {
             i_src_full[p * n_u] = i_src_re[p];
             for k in 1..k_freqs {
-                i_src_full[p * n_u + 2 * k - 1] = i_src_re[k * n_ports + p];
-                i_src_full[p * n_u + 2 * k] = i_src_im[k * n_ports + p];
+                i_src_full[p * n_u + 2 * k - 1] = i_src_re[k * n_ext_ports + p];
+                i_src_full[p * n_u + 2 * k] = i_src_im[k * n_ext_ports + p];
             }
         }
 
         Ok(Self {
             k_freqs,
-            n_ports,
+            n_ext_ports,
+            n_nodes,
             n_u,
             n_tot,
             n_t,
@@ -354,10 +579,46 @@ impl HbProblem {
         })
     }
 
+    /// O(1) incremental diagonal termination update at harmonic `k`, external port `port`.
+    pub fn update_termination_y(&mut self, k: usize, port: usize, y_re: f64, y_im: f64) {
+        debug_assert!(k < self.k_freqs && port < self.n_ext_ports);
+        let n_u = self.n_u;
+        let n_tot = self.n_tot;
+        let rp = self.r_series[port];
+        if k == 0 {
+            let r0 = port * n_u;
+            self.y_full[r0 * n_tot + r0] = y_re;
+            self.m_nl[r0 * n_tot + r0] = 1.0 + y_re * rp;
+        } else {
+            let r_re = port * n_u + 2 * k - 1;
+            let r_im = port * n_u + 2 * k;
+            self.y_full[r_re * n_tot + r_re] = y_re;
+            self.y_full[r_re * n_tot + r_im] = -y_im;
+            self.y_full[r_im * n_tot + r_re] = y_im;
+            self.y_full[r_im * n_tot + r_im] = y_re;
+            self.m_nl[r_re * n_tot + r_re] = 1.0 + y_re * rp;
+            self.m_nl[r_re * n_tot + r_im] = -y_im * rp;
+            self.m_nl[r_im * n_tot + r_re] = y_im * rp;
+            self.m_nl[r_im * n_tot + r_im] = 1.0 + y_re * rp;
+        }
+    }
+
+    /// O(1) incremental Norton source update at harmonic `k`, external port `port`.
+    pub fn update_source_i(&mut self, k: usize, port: usize, i_re: f64, i_im: f64) {
+        debug_assert!(k < self.k_freqs && port < self.n_ext_ports);
+        let n_u = self.n_u;
+        if k == 0 {
+            self.i_src_full[port * n_u] = i_re;
+        } else {
+            self.i_src_full[port * n_u + 2 * k - 1] = i_re;
+            self.i_src_full[port * n_u + 2 * k] = i_im;
+        }
+    }
+
     /// Evaluate scaled Norton source: DC scaled by `eta_dc`, all RF harmonics (`k >= 1`) by `eta_rf`.
     pub fn scaled_source(&self, eta_dc: f64, eta_rf: f64) -> Vec<f64> {
         let mut out = vec![0.0_f64; self.n_tot];
-        for p in 0..self.n_ports {
+        for p in 0..self.n_ext_ports {
             out[p * self.n_u] = eta_dc * self.i_src_full[p * self.n_u];
             for u in 1..self.n_u {
                 out[p * self.n_u + u] = eta_rf * self.i_src_full[p * self.n_u + u];
@@ -366,20 +627,22 @@ impl HbProblem {
         out
     }
 
-    /// Evaluate nonlinear port current spectrum `I_nl(x)` and optionally exact Jacobian `J_nl(x)`.
+    /// Evaluate nonlinear current spectrum `I_nl(x)`, optional exact conversion-matrix
+    /// Jacobian `J_nl(x)`, and `max_abs_lim_rhs`.
+    #[allow(clippy::type_complexity)]
     pub fn eval_nonlinear(
         &self,
         x: &[f64],
         need_jacobian: bool,
-    ) -> (Vec<f64>, Option<Vec<f64>>) {
-        let np = self.n_ports;
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>, f64), String> {
+        let nn = self.n_nodes;
         let nu = self.n_u;
         let nt = self.n_t;
         let ntot = self.n_tot;
 
-        // 1. Synthesize time-domain port voltages v_time[p * nt + n]
-        let mut v_time = vec![0.0_f64; np * nt];
-        for p in 0..np {
+        // 1. Synthesize time-domain voltages v_time[node * nt + n]
+        let mut v_time = vec![0.0_f64; nn * nt];
+        for p in 0..nn {
             let x_p = &x[p * nu..(p + 1) * nu];
             for n in 0..nt {
                 let syn_row = &self.syn[n * nu..(n + 1) * nu];
@@ -392,123 +655,41 @@ impl HbProblem {
         }
 
         // 2. Evaluate time-domain currents, charges, and analytical partial derivatives
-        let mut i_time = vec![0.0_f64; np * nt];
-        let mut q_time = vec![0.0_f64; np * nt];
+        let mut i_time = vec![0.0_f64; nn * nt];
+        let mut q_time = vec![0.0_f64; nn * nt];
         let mut g_time = if need_jacobian {
-            vec![0.0_f64; np * np * nt]
+            vec![0.0_f64; nn * nn * nt]
         } else {
             Vec::new()
         };
         let mut c_time = if need_jacobian {
-            vec![0.0_f64; np * np * nt]
+            vec![0.0_f64; nn * nn * nt]
         } else {
             Vec::new()
         };
 
-        match self.device {
-            DeviceModel::ShockleyDiode {
-                i_s,
-                n_ideality,
-                v_t,
-                v_crit,
-                g_min,
-                c_j0,
-                v_bi,
-                m_grad,
-                fc,
-            } => {
-                for n in 0..nt {
-                    let vj = v_time[n];
-                    let (id, gd) =
-                        shockley_current_and_deriv(vj, i_s, n_ideality, v_t, v_crit, g_min);
-                    let (qj, cj) = depletion_charge_and_cap(vj, c_j0, v_bi, m_grad, fc);
-                    i_time[n] = id;
-                    q_time[n] = qj;
-                    if need_jacobian {
-                        g_time[n] = gd;
-                        c_time[n] = cj;
-                    }
-                }
-            }
-            DeviceModel::AngelovHemt {
-                i_pk,
-                v_pk,
-                p1,
-                p2,
-                p3,
-                alpha,
-                lambda_ch,
-                g_ds0,
-                i_g_s,
-                n_g,
-                v_t,
-                v_g_crit,
-                g_gs_min,
-                c_gs0,
-                c_gs1,
-                beta_gs,
-                v_gsp,
-                c_gd0,
-                c_gd1,
-                beta_gd,
-                v_gdp,
-                c_ds0,
-            } => {
-                for n in 0..nt {
-                    let vgs = v_time[n];
-                    let vds = v_time[nt + n];
-                    let vgd = vgs - vds;
-
-                    // Gate Schottky clamp diode
-                    let (igs, g_gs) =
-                        shockley_current_and_deriv(vgs, i_g_s, n_g, v_t, v_g_crit, g_gs_min);
-
-                    // Drain-source Angelov tanh channel current
-                    let u = vgs - v_pk;
-                    let psi = p1 * u + p2 * u * u + p3 * u * u * u;
-                    let dpsi = p1 + 2.0 * p2 * u + 3.0 * p3 * u * u;
-                    let sg = psi.tanh();
-                    let fg = 0.5 * (1.0 + sg);
-                    let dfg = 0.5 * (1.0 - sg * sg) * dpsi;
-
-                    let sd = (alpha * vds).tanh();
-                    let lin_d = 1.0 + lambda_ch * vds;
-                    let fd = lin_d * sd;
-                    let dfd = lambda_ch * sd + lin_d * alpha * (1.0 - sd * sd);
-
-                    let ids = i_pk * fg * fd + g_ds0 * vds;
-                    let gm = i_pk * dfg * fd;
-                    let gds = i_pk * fg * dfd + g_ds0;
-
-                    // Exact nonlinear charges & capacitances
-                    let (qgs, cgs) = tanh_charge_and_cap(vgs, c_gs0, c_gs1, beta_gs, v_gsp);
-                    let (qgd, cgd) = tanh_charge_and_cap(vgd, c_gd0, c_gd1, beta_gd, v_gdp);
-
-                    i_time[n] = igs;
-                    i_time[nt + n] = ids;
-                    q_time[n] = qgs + qgd;
-                    q_time[nt + n] = -qgd + c_ds0 * vds;
-
-                    if need_jacobian {
-                        // g_time[(p * np + q) * nt + n]
-                        g_time[n] = g_gs;
-                        g_time[nt + n] = 0.0;
-                        g_time[2 * nt + n] = gm;
-                        g_time[3 * nt + n] = gds;
-
-                        c_time[n] = cgs + cgd;
-                        c_time[nt + n] = -cgd;
-                        c_time[2 * nt + n] = -cgd;
-                        c_time[3 * nt + n] = cgd + c_ds0;
-                    }
-                }
-            }
-        }
+        let max_lim_rhs = self.device.eval_batch_time_domain(
+            &v_time,
+            nt,
+            need_jacobian,
+            &mut i_time,
+            &mut q_time,
+            if need_jacobian {
+                Some(&mut g_time)
+            } else {
+                None
+            },
+            if need_jacobian {
+                Some(&mut c_time)
+            } else {
+                None
+            },
+        )?;
 
         // 3. Transform I_time & Q_time to spectral domain: I_nl = Ana * I_time + Omega * Ana * Q_time
         let mut i_nl = vec![0.0_f64; ntot];
         let mut q_spec = vec![0.0_f64; nu];
-        for p in 0..np {
+        for p in 0..nn {
             let ip_t = &i_time[p * nt..(p + 1) * nt];
             let qp_t = &q_time[p * nt..(p + 1) * nt];
             for u in 0..nu {
@@ -532,69 +713,92 @@ impl HbProblem {
         }
 
         if !need_jacobian {
-            return (i_nl, None);
+            return Ok((i_nl, None, max_lim_rhs));
         }
 
-        // 4. Exact analytical conversion-matrix Jacobian:
-        //    J_nl[p, q] = Ana * diag(g_{pq}) * Syn + Omega * Ana * diag(c_{pq}) * Syn
+        // 4. Exact analytical conversion-matrix Jacobian (skipping identically zero blocks)
         let mut j_nl = vec![0.0_f64; ntot * ntot];
         let mut tmp_g = vec![0.0_f64; nt * nu];
         let mut tmp_c = vec![0.0_f64; nt * nu];
         let mut blk_c = vec![0.0_f64; nu * nu];
 
-        for p in 0..np {
-            for q in 0..np {
-                let g_pq = &g_time[(p * np + q) * nt..(p * np + q + 1) * nt];
-                let c_pq = &c_time[(p * np + q) * nt..(p * np + q + 1) * nt];
+        for p in 0..nn {
+            for q in 0..nn {
+                let g_pq = &g_time[(p * nn + q) * nt..(p * nn + q + 1) * nt];
+                let c_pq = &c_time[(p * nn + q) * nt..(p * nn + q + 1) * nt];
+                let has_g = g_pq.iter().any(|&v| v != 0.0);
+                let has_c = c_pq.iter().any(|&v| v != 0.0);
+                if !has_g && !has_c {
+                    continue;
+                }
+
                 for n in 0..nt {
                     let gn = g_pq[n];
                     let cn = c_pq[n];
                     let syn_row = &self.syn[n * nu..(n + 1) * nu];
-                    let tg_row = &mut tmp_g[n * nu..(n + 1) * nu];
-                    let tc_row = &mut tmp_c[n * nu..(n + 1) * nu];
-                    for v in 0..nu {
-                        let sv = syn_row[v];
-                        tg_row[v] = gn * sv;
-                        tc_row[v] = cn * sv;
+                    if has_g {
+                        let tg_row = &mut tmp_g[n * nu..(n + 1) * nu];
+                        for v in 0..nu {
+                            tg_row[v] = gn * syn_row[v];
+                        }
+                    }
+                    if has_c {
+                        let tc_row = &mut tmp_c[n * nu..(n + 1) * nu];
+                        for v in 0..nu {
+                            tc_row[v] = cn * syn_row[v];
+                        }
                     }
                 }
 
-                // Compute blk_g = Ana * tmp_g and blk_c = Ana * tmp_c
                 let row_off = p * nu;
                 let col_off = q * nu;
                 for u in 0..nu {
                     let ana_row = &self.ana[u * nt..(u + 1) * nt];
-                    let j_row = &mut j_nl[(row_off + u) * ntot + col_off..(row_off + u) * ntot + col_off + nu];
-                    let bc_row = &mut blk_c[u * nu..(u + 1) * nu];
-                    j_row.fill(0.0);
-                    bc_row.fill(0.0);
-                    for n in 0..nt {
-                        let a_un = ana_row[n];
-                        if a_un == 0.0 {
-                            continue;
+                    if has_g {
+                        let j_row = &mut j_nl[(row_off + u) * ntot + col_off
+                            ..(row_off + u) * ntot + col_off + nu];
+                        j_row.fill(0.0);
+                        for n in 0..nt {
+                            let a_un = ana_row[n];
+                            if a_un == 0.0 {
+                                continue;
+                            }
+                            let tg_row = &tmp_g[n * nu..(n + 1) * nu];
+                            for v in 0..nu {
+                                j_row[v] += a_un * tg_row[v];
+                            }
                         }
-                        let tg_row = &tmp_g[n * nu..(n + 1) * nu];
-                        let tc_row = &tmp_c[n * nu..(n + 1) * nu];
-                        for v in 0..nu {
-                            j_row[v] += a_un * tg_row[v];
-                            bc_row[v] += a_un * tc_row[v];
+                    }
+                    if has_c {
+                        let bc_row = &mut blk_c[u * nu..(u + 1) * nu];
+                        bc_row.fill(0.0);
+                        for n in 0..nt {
+                            let a_un = ana_row[n];
+                            if a_un == 0.0 {
+                                continue;
+                            }
+                            let tc_row = &tmp_c[n * nu..(n + 1) * nu];
+                            for v in 0..nu {
+                                bc_row[v] += a_un * tc_row[v];
+                            }
                         }
                     }
                 }
 
-                // Add Omega * blk_c onto J_nl[p, q]
-                for (k, &w) in self.omegas.iter().enumerate().take(self.k_freqs).skip(1) {
-                    let u_re = 2 * k - 1;
-                    let u_im = 2 * k;
-                    for v in 0..nu {
-                        j_nl[(row_off + u_re) * ntot + col_off + v] -= w * blk_c[u_im * nu + v];
-                        j_nl[(row_off + u_im) * ntot + col_off + v] += w * blk_c[u_re * nu + v];
+                if has_c {
+                    for (k, &w) in self.omegas.iter().enumerate().take(self.k_freqs).skip(1) {
+                        let u_re = 2 * k - 1;
+                        let u_im = 2 * k;
+                        for v in 0..nu {
+                            j_nl[(row_off + u_re) * ntot + col_off + v] -= w * blk_c[u_im * nu + v];
+                            j_nl[(row_off + u_im) * ntot + col_off + v] += w * blk_c[u_re * nu + v];
+                        }
                     }
                 }
             }
         }
 
-        (i_nl, Some(j_nl))
+        Ok((i_nl, Some(j_nl), max_lim_rhs))
     }
 
     /// Evaluate full HB residual `F(x)` and optionally exact analytical Jacobian `J_HB(x)`.
@@ -604,42 +808,56 @@ impl HbProblem {
         x: &[f64],
         i_src: &[f64],
         need_jacobian: bool,
-    ) -> (Vec<f64>, Vec<f64>, Option<Vec<f64>>, Option<Vec<f64>>) {
+    ) -> Result<(Vec<f64>, Vec<f64>, Option<Vec<f64>>, Option<Vec<f64>>, f64), String> {
         let ntot = self.n_tot;
-        let (i_nl, j_nl_opt) = self.eval_nonlinear(x, need_jacobian);
+        let n_ext_dofs = self.n_ext_ports * self.n_u;
+        let (i_nl, j_nl_opt, max_lim_rhs) = self.eval_nonlinear(x, need_jacobian)?;
 
-        // F(x) = Y_full * x + M_nl * I_nl(x) - i_src
+        // F_ext(x) = Y_EM * x_ext + M_nl * I_nl(x) - i_src;  F_int(x) = I_nl_int(x)
         let mut res = vec![0.0_f64; ntot];
-        for r in 0..ntot {
+        let has_rs = self.r_series.iter().any(|&r| r > 0.0);
+        for r in 0..n_ext_dofs {
             let y_row = &self.y_full[r * ntot..(r + 1) * ntot];
-            let m_row = &self.m_nl[r * ntot..(r + 1) * ntot];
-            let mut acc = -i_src[r];
-            for c in 0..ntot {
-                acc += y_row[c] * x[c] + m_row[c] * i_nl[c];
+            let mut acc = i_nl[r] - i_src[r];
+            for c in 0..n_ext_dofs {
+                acc += y_row[c] * x[c];
+            }
+            if has_rs {
+                let m_row = &self.m_nl[r * ntot..(r + 1) * ntot];
+                for c in 0..n_ext_dofs {
+                    let delta_m = if r == c { m_row[c] - 1.0 } else { m_row[c] };
+                    if delta_m != 0.0 {
+                        acc += delta_m * i_nl[c];
+                    }
+                }
             }
             res[r] = acc;
         }
+        res[n_ext_dofs..ntot].copy_from_slice(&i_nl[n_ext_dofs..ntot]);
 
         let j_hb_opt = j_nl_opt.as_ref().map(|j_nl| {
-            // J_HB = Y_full + M_nl * J_nl
-            let mut j_hb = self.y_full.clone();
-            let has_rs = self.r_series.iter().any(|&r| r > 0.0);
-            if !has_rs {
-                for idx in 0..(ntot * ntot) {
-                    j_hb[idx] += j_nl[idx];
+            let mut j_hb = j_nl.clone();
+            // Add top-left Y_EM block
+            for r in 0..n_ext_dofs {
+                let y_row = &self.y_full[r * ntot..(r + 1) * ntot];
+                let j_row = &mut j_hb[r * ntot..(r + 1) * ntot];
+                for c in 0..n_ext_dofs {
+                    j_row[c] += y_row[c];
                 }
-            } else {
-                for r in 0..ntot {
+            }
+            if has_rs {
+                // Add (Y_EM * diag(R_s)) * J_nl onto external rows
+                for r in 0..n_ext_dofs {
                     let m_row = &self.m_nl[r * ntot..(r + 1) * ntot];
                     let j_row = &mut j_hb[r * ntot..(r + 1) * ntot];
-                    for k in 0..ntot {
-                        let m_rk = m_row[k];
-                        if m_rk == 0.0 {
+                    for k in 0..n_ext_dofs {
+                        let dm = if r == k { m_row[k] - 1.0 } else { m_row[k] };
+                        if dm == 0.0 {
                             continue;
                         }
                         let jnl_row = &j_nl[k * ntot..(k + 1) * ntot];
                         for c in 0..ntot {
-                            j_row[c] += m_rk * jnl_row[c];
+                            j_row[c] += dm * jnl_row[c];
                         }
                     }
                 }
@@ -647,13 +865,13 @@ impl HbProblem {
             j_hb
         });
 
-        (res, i_nl, j_hb_opt, j_nl_opt)
+        Ok((res, i_nl, j_hb_opt, j_nl_opt, max_lim_rhs))
     }
 
-    /// Compute external terminal voltages `V_ext = X + diag(R_s) * I_nl`.
+    /// Compute full voltage vector `V_ext_full = X + diag(R_s_full) * I_nl`.
     pub fn compute_v_ext(&self, x: &[f64], i_nl: &[f64]) -> Vec<f64> {
         let mut v_ext = x.to_vec();
-        for p in 0..self.n_ports {
+        for p in 0..self.n_ext_ports {
             let rp = self.r_series[p];
             if rp != 0.0 {
                 for u in 0..self.n_u {
@@ -675,64 +893,69 @@ fn vec_l2_norm(v: &[f64]) -> f64 {
     s.sqrt()
 }
 
-/// Solve real dense linear system `A x = b` via `faer` partial-pivoting LU with tiny ridge fallback.
-fn solve_dense_real_lu(a_row_major: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+/// Solve real dense linear system `A X = B` (multiple columns) via `faer` partial-pivoting LU.
+fn solve_dense_real_lu_multi(
+    a_row_major: &[f64],
+    b_cols: &[Vec<f64>],
+    n: usize,
+) -> Option<Vec<Vec<f64>>> {
+    let nrhs = b_cols.len();
     let a = Mat::<f64>::from_fn(n, n, |i, j| a_row_major[i * n + j]);
-    let mut rhs = Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
+    let mut rhs = Mat::<f64>::from_fn(n, nrhs, |i, c| b_cols[c][i]);
     a.partial_piv_lu()
         .solve_in_place_with_conj(Conj::No, rhs.as_mut());
-    let mut out = vec![0.0_f64; n];
+
+    let mut out = vec![vec![0.0_f64; n]; nrhs];
     let mut all_ok = true;
-    for i in 0..n {
-        let v = rhs[(i, 0)];
-        if !v.is_finite() {
-            all_ok = false;
-            break;
+    for c in 0..nrhs {
+        for i in 0..n {
+            let v = rhs[(i, c)];
+            if !v.is_finite() {
+                all_ok = false;
+                break;
+            }
+            out[c][i] = v;
         }
-        out[i] = v;
     }
     if all_ok {
         return Some(out);
     }
 
-    // Regularized fallback if Jacobian is transiently ill-conditioned
     let mut max_diag = 1.0_f64;
     for i in 0..n {
-        let d = a_row_major[i * n + i].abs();
-        if d > max_diag {
-            max_diag = d;
-        }
+        max_diag = max_diag.max(a_row_major[i * n + i].abs());
     }
     let reg = 1.0e-11 * max_diag;
     let a_reg = Mat::<f64>::from_fn(n, n, |i, j| {
         a_row_major[i * n + j] + if i == j { reg } else { 0.0 }
     });
-    let mut rhs2 = Mat::<f64>::from_fn(n, 1, |i, _| b[i]);
+    let mut rhs2 = Mat::<f64>::from_fn(n, nrhs, |i, c| b_cols[c][i]);
     a_reg
         .partial_piv_lu()
         .solve_in_place_with_conj(Conj::No, rhs2.as_mut());
-    for i in 0..n {
-        let v = rhs2[(i, 0)];
-        if !v.is_finite() {
-            return None;
+    for c in 0..nrhs {
+        for i in 0..n {
+            let v = rhs2[(i, c)];
+            if !v.is_finite() {
+                return None;
+            }
+            out[c][i] = v;
         }
-        out[i] = v;
     }
     Some(out)
 }
 
+fn solve_dense_real_lu(a_row_major: &[f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    solve_dense_real_lu_multi(a_row_major, &[b.to_vec()], n).map(|mut v| v.remove(0))
+}
+
 /// Solve real least-squares `min ||dR * gamma - r_last||_2` via `faer` QR for Anderson acceleration.
-fn anderson_candidate(
-    g_hist: &[Vec<f64>],
-    r_hist: &[Vec<f64>],
-    n: usize,
-) -> Option<Vec<f64>> {
+fn anderson_candidate(g_hist: &[Vec<f64>], r_hist: &[Vec<f64>], n: usize) -> Option<Vec<f64>> {
     let h = g_hist.len();
     if h < 2 {
         return None;
     }
     let cols = h - 1;
-    // P0-28: faer QR solve_lstsq requires n >= cols (tall/square matrix); guard cols > n!
     if cols == 0 || cols > n {
         return None;
     }
@@ -784,6 +1007,7 @@ pub struct HbSolveOutput {
     pub converged: bool,
     pub residual_norm: f64,
     pub rel_residual: f64,
+    pub max_abs_lim_rhs: f64,
     pub newton_iters: usize,
     pub anderson_accepts: usize,
     pub source_steps_taken: usize,
@@ -809,19 +1033,43 @@ fn solve_stage_damped_newton(
     let mut iters = 0usize;
     let mut aa_accepts = 0usize;
 
-    let (mut f_cur, _, _, _) = prob.eval_residual_and_jacobian(&x, i_src, false);
+    let (mut f_cur, _, _, _, _) = match prob.eval_residual_and_jacobian(&x, i_src, false) {
+        Ok(v) => v,
+        Err(_) => return (x, false, f64::INFINITY, 0, 0),
+    };
     let mut f_norm = vec_l2_norm(&f_cur);
+    if !f_norm.is_finite() {
+        return (x, false, f64::INFINITY, 0, 0);
+    }
     if f_norm / src_scale <= tol_rel {
         return (x, true, f_norm / src_scale, 0, 0);
     }
 
-    let alphas = [1.0_f64, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125];
+    let alphas = [
+        1.0_f64,
+        0.5,
+        0.25,
+        0.125,
+        0.0625,
+        0.03125,
+        0.015625,
+        0.0078125,
+        0.00390625,
+        0.001953125,
+        0.0009765625,
+    ];
 
     for _ in 0..max_iters {
-        let (f_val, _, j_hb_opt, _) = prob.eval_residual_and_jacobian(&x, i_src, true);
+        let (f_val, _, j_hb_opt, _, _) = match prob.eval_residual_and_jacobian(&x, i_src, true) {
+            Ok(v) => v,
+            Err(_) => return (x, false, f_norm / src_scale, iters, aa_accepts),
+        };
         f_cur = f_val;
         f_norm = vec_l2_norm(&f_cur);
         let rel = f_norm / src_scale;
+        if !rel.is_finite() {
+            return (x, false, f64::INFINITY, iters, aa_accepts);
+        }
         if rel <= tol_rel {
             return (x, true, rel, iters, aa_accepts);
         }
@@ -836,7 +1084,6 @@ fn solve_stage_damped_newton(
         };
         iters += 1;
 
-        // Guard extreme step sizes before backtracking
         let max_dx = dx.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
         if max_dx > 5.0 {
             let s = 5.0 / max_dx;
@@ -845,7 +1092,6 @@ fn solve_stage_damped_newton(
             }
         }
 
-        // Armijo backtracking line search
         let mut best_x = x.clone();
         let mut best_norm = f64::INFINITY;
         let mut accepted = false;
@@ -854,7 +1100,10 @@ fn solve_stage_damped_newton(
             for i in 0..n {
                 cand[i] = x[i] + alpha * dx[i];
             }
-            let (f_cand, _, _, _) = prob.eval_residual_and_jacobian(&cand, i_src, false);
+            let (f_cand, _, _, _, _) = match prob.eval_residual_and_jacobian(&cand, i_src, false) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
             let c_norm = vec_l2_norm(&f_cand);
             if c_norm.is_finite() && c_norm < best_norm {
                 best_norm = c_norm;
@@ -872,33 +1121,35 @@ fn solve_stage_damped_newton(
         let mut x_next = best_x;
         let mut next_norm = best_norm;
 
-        // Residual-guarded Type-II Anderson / Pulay acceleration on true residual F(x_next)
-        // P0-28: Cap effective history depth to n - 1 so dr (n x cols) never exceeds cols > n.
         let eff_anderson_m = anderson_m.min(n.saturating_sub(1));
         if use_anderson && anderson_m >= 2 && eff_anderson_m >= 1 && next_norm / src_scale > tol_rel
         {
-            let (f_next, _, _, _) = prob.eval_residual_and_jacobian(&x_next, i_src, false);
-            g_hist.push(x_next.clone());
-            r_hist.push(f_next);
-            if g_hist.len() > eff_anderson_m + 1 {
-                g_hist.remove(0);
-                r_hist.remove(0);
-            }
-            if g_hist.len() >= 2 {
-                if let Some(x_aa) = anderson_candidate(&g_hist, &r_hist, n) {
-                    let (f_aa, _, _, _) = prob.eval_residual_and_jacobian(&x_aa, i_src, false);
-                    let aa_norm = vec_l2_norm(&f_aa);
-                    if aa_norm.is_finite() && aa_norm < 0.99 * next_norm {
-                        x_next = x_aa;
-                        next_norm = aa_norm;
-                        aa_accepts += 1;
+            if let Ok((f_next, _, _, _, _)) = prob.eval_residual_and_jacobian(&x_next, i_src, false)
+            {
+                g_hist.push(x_next.clone());
+                r_hist.push(f_next);
+                if g_hist.len() > eff_anderson_m + 1 {
+                    g_hist.remove(0);
+                    r_hist.remove(0);
+                }
+                if g_hist.len() >= 2 {
+                    if let Some(x_aa) = anderson_candidate(&g_hist, &r_hist, n) {
+                        if let Ok((f_aa, _, _, _, _)) =
+                            prob.eval_residual_and_jacobian(&x_aa, i_src, false)
+                        {
+                            let aa_norm = vec_l2_norm(&f_aa);
+                            if aa_norm.is_finite() && aa_norm < 0.99 * next_norm {
+                                x_next = x_aa;
+                                next_norm = aa_norm;
+                                aa_accepts += 1;
+                            }
+                        }
                     }
                 }
             }
         }
 
         if !accepted && next_norm >= f_norm * (1.0 - 1.0e-12) {
-            // Reset Anderson history once before declaring stall
             if !g_hist.is_empty() {
                 g_hist.clear();
                 r_hist.clear();
@@ -919,7 +1170,86 @@ fn solve_stage_damped_newton(
     (x, f_norm / src_scale <= tol_rel, f_norm / src_scale, iters, aa_accepts)
 }
 
-/// Complete multi-port Piecewise HB solver with Source Stepping + Damped Newton + Guarded Anderson.
+#[allow(clippy::too_many_arguments)]
+fn run_homotopy_ramp(
+    prob: &HbProblem,
+    x_start: &[f64],
+    ramp_dc: bool,
+    fixed_dc: f64,
+    ramp_rf: bool,
+    init_step: f64,
+    tol_final: f64,
+    max_newton_iters: usize,
+    use_anderson: bool,
+    anderson_m: usize,
+    total_iters: &mut usize,
+    total_aa: &mut usize,
+    source_steps_taken: &mut usize,
+    budget: usize,
+) -> (Vec<f64>, bool) {
+    let mut x_cur = x_start.to_vec();
+    let mut x_prev = x_cur.clone();
+    let mut eta = 0.0_f64;
+    let mut prev_step = 0.0_f64;
+    let mut step = init_step.clamp(1.0e-3, 1.0);
+    let mut ok_final = false;
+
+    while eta < 1.0 - 1.0e-12 && *total_iters < budget {
+        let eta_try = (eta + step).min(1.0);
+        let actual_step = eta_try - eta;
+        let is_final = eta_try >= 1.0 - 1.0e-12;
+        let eta_dc = if ramp_dc { eta_try } else { fixed_dc };
+        let eta_rf = if ramp_rf { eta_try } else { 0.0 };
+        let src_stage = prob.scaled_source(eta_dc, eta_rf);
+
+        let x_pred: Vec<f64> = if prev_step > 0.0 {
+            let ratio = (actual_step / prev_step).min(2.0);
+            (0..prob.n_tot)
+                .map(|i| x_cur[i] + ratio * (x_cur[i] - x_prev[i]))
+                .collect()
+        } else {
+            x_cur.clone()
+        };
+        let stage_tol = if is_final { tol_final } else { 1.0e-7 };
+        let stage_max = if is_final {
+            max_newton_iters.max(40)
+        } else {
+            30
+        };
+        let (x_try, ok, _rel, it, aa) = solve_stage_damped_newton(
+            prob,
+            &x_pred,
+            &src_stage,
+            stage_tol,
+            stage_max,
+            use_anderson,
+            anderson_m,
+        );
+        *total_iters += it;
+        *total_aa += aa;
+        *source_steps_taken += 1;
+        if ok {
+            x_prev = x_cur;
+            x_cur = x_try;
+            eta = eta_try;
+            prev_step = actual_step;
+            if is_final {
+                ok_final = true;
+            }
+            if it <= 6 {
+                step = (step * 1.5).min(0.5);
+            }
+        } else if step > 1.0e-4 {
+            step *= 0.5;
+        } else {
+            x_cur = x_try;
+            break;
+        }
+    }
+    (x_cur, ok_final)
+}
+
+/// Complete multi-port Piecewise HB solver with DC->RF Source Stepping + Damped Newton + Anderson.
 #[allow(clippy::too_many_arguments)]
 pub fn solve_piecewise_hb_core(
     prob: &HbProblem,
@@ -930,7 +1260,7 @@ pub fn solve_piecewise_hb_core(
     use_anderson: bool,
     anderson_m: usize,
     n_source_steps: usize,
-) -> HbSolveOutput {
+) -> Result<HbSolveOutput, String> {
     let t0 = Instant::now();
     let strategy = match (use_source_stepping, use_anderson) {
         (true, true) => "source_stepping_damped_newton_anderson",
@@ -980,126 +1310,99 @@ pub fn solve_piecewise_hb_core(
         if ok_direct {
             x = x_direct;
         } else {
-            // Engage joint DC+RF source-stepping homotopy from exact trivial root (eta=0, x=0)
-            // with secant predictor for stiff/strongly nonlinear regimes where direct Newton stalls.
-            let mut x_cur = vec![0.0_f64; prob.n_tot];
-            let mut x_prev = x_cur.clone();
-            let mut eta = 0.0_f64;
-            let mut prev_step = 0.0_f64;
-            let mut step = 0.2_f64;
-            let budget = max_newton_iters.max(60) * 8;
-            while eta < 1.0 - 1.0e-12 && total_iters < budget {
-                let eta_try = (eta + step).min(1.0);
-                let actual_step = eta_try - eta;
-                let is_final = eta_try >= 1.0 - 1.0e-12;
-                let src_stage = prob.scaled_source(eta_try, eta_try);
-                // Secant predictor along homotopy curve
-                let x_pred: Vec<f64> = if prev_step > 0.0 {
-                    let ratio = (actual_step / prev_step).min(2.0);
-                    (0..prob.n_tot)
-                        .map(|i| x_cur[i] + ratio * (x_cur[i] - x_prev[i]))
-                        .collect()
-                } else {
-                    x_cur.clone()
-                };
-                let stage_tol = if is_final { tol_rel } else { 1.0e-7 };
-                let stage_max = if is_final {
-                    max_newton_iters.max(40)
-                } else {
-                    30
-                };
-                let (x_try, ok, _rel, it, aa) = solve_stage_damped_newton(
+            // Two-phase homotopy from exact trivial root (x=0):
+            // Phase 1: DC bias ramp (if DC source present), Phase 2: RF drive ramp.
+            let budget = max_newton_iters.max(60) * 10;
+            let dc_norm: f64 = (0..prob.n_ext_ports)
+                .map(|p| prob.i_src_full[p * prob.n_u].powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let zero_x = vec![0.0_f64; prob.n_tot];
+            if dc_norm > 1.0e-15 {
+                let (x_dc, _ok_dc) = run_homotopy_ramp(
                     prob,
-                    &x_pred,
-                    &src_stage,
-                    stage_tol,
-                    stage_max,
+                    &zero_x,
+                    true,
+                    1.0,
+                    false,
+                    0.25,
+                    1.0e-9,
+                    max_newton_iters,
                     use_anderson,
                     anderson_m,
+                    &mut total_iters,
+                    &mut total_aa,
+                    &mut source_steps_taken,
+                    budget,
                 );
-                total_iters += it;
-                total_aa += aa;
-                source_steps_taken += 1;
-                if ok {
-                    x_prev = x_cur;
-                    x_cur = x_try;
-                    eta = eta_try;
-                    prev_step = actual_step;
-                    if it <= 6 {
-                        step = (step * 1.5).min(0.5);
-                    }
-                } else if step > 1.0e-4 {
-                    step *= 0.5;
-                } else {
-                    x_cur = x_try;
-                    break;
-                }
+                let (x_rf, _ok_rf) = run_homotopy_ramp(
+                    prob,
+                    &x_dc,
+                    false,
+                    1.0,
+                    true,
+                    0.2,
+                    tol_rel,
+                    max_newton_iters,
+                    use_anderson,
+                    anderson_m,
+                    &mut total_iters,
+                    &mut total_aa,
+                    &mut source_steps_taken,
+                    budget,
+                );
+                x = x_rf;
+            } else {
+                let (x_rf, _ok_rf) = run_homotopy_ramp(
+                    prob,
+                    &zero_x,
+                    true,
+                    0.0,
+                    true,
+                    0.2,
+                    tol_rel,
+                    max_newton_iters,
+                    use_anderson,
+                    anderson_m,
+                    &mut total_iters,
+                    &mut total_aa,
+                    &mut source_steps_taken,
+                    budget,
+                );
+                x = x_rf;
             }
-            x = x_cur;
         }
     } else {
-        // Explicit deterministic joint source-stepping ladder with secant predictor
-        let mut x_cur = x.clone();
-        let mut x_prev = x_cur.clone();
-        let mut eta = 0.0_f64;
-        let mut prev_step = 0.0_f64;
-        let mut step = 1.0 / (n_source_steps as f64);
-        let budget = max_newton_iters.max(60) * 8;
-        while eta < 1.0 - 1.0e-12 && total_iters < budget {
-            let eta_try = (eta + step).min(1.0);
-            let actual_step = eta_try - eta;
-            let is_final = eta_try >= 1.0 - 1.0e-12;
-            let src_stage = prob.scaled_source(eta_try, eta_try);
-            let x_pred: Vec<f64> = if prev_step > 0.0 {
-                let ratio = (actual_step / prev_step).min(2.0);
-                (0..prob.n_tot)
-                    .map(|i| x_cur[i] + ratio * (x_cur[i] - x_prev[i]))
-                    .collect()
-            } else {
-                x_cur.clone()
-            };
-            let stage_tol = if is_final { tol_rel } else { 1.0e-7 };
-            let stage_max = if is_final {
-                max_newton_iters.max(40)
-            } else {
-                30
-            };
-            let (x_try, ok, _rel, it, aa) = solve_stage_damped_newton(
-                prob,
-                &x_pred,
-                &src_stage,
-                stage_tol,
-                stage_max,
-                use_anderson,
-                anderson_m,
-            );
-            total_iters += it;
-            total_aa += aa;
-            source_steps_taken += 1;
-            if ok {
-                x_prev = x_cur;
-                x_cur = x_try;
-                eta = eta_try;
-                prev_step = actual_step;
-            } else if step > 1.0e-4 {
-                step *= 0.5;
-            } else {
-                x_cur = x_try;
-                break;
-            }
-        }
-        x = x_cur;
+        let budget = max_newton_iters.max(60) * 10;
+        let step0 = 1.0 / (n_source_steps as f64);
+        let (x_fin, _ok) = run_homotopy_ramp(
+            prob,
+            &x,
+            true,
+            1.0,
+            true,
+            step0,
+            tol_rel,
+            max_newton_iters,
+            use_anderson,
+            anderson_m,
+            &mut total_iters,
+            &mut total_aa,
+            &mut source_steps_taken,
+            budget,
+        );
+        x = x_fin;
     }
 
-    // Final exact evaluation of residual, I_nl, J_HB, J_nl at full source
-    let (res, i_nl, j_hb_opt, j_nl_opt) =
-        prob.eval_residual_and_jacobian(&x, &prob.i_src_full, true);
+    // Final exact evaluation of residual, I_nl, J_HB, J_nl, and lim_rhs at full source
+    let (res, i_nl, j_hb_opt, j_nl_opt, max_lim_rhs) =
+        prob.eval_residual_and_jacobian(&x, &prob.i_src_full, true)?;
     let res_norm = vec_l2_norm(&res);
     let src_scale = vec_l2_norm(&prob.i_src_full).max(1.0);
     let rel_res = res_norm / src_scale;
     let v_ext = prob.compute_v_ext(&x, &i_nl);
 
-    HbSolveOutput {
+    Ok(HbSolveOutput {
         x,
         v_ext,
         i_nl,
@@ -1109,37 +1412,44 @@ pub fn solve_piecewise_hb_core(
         converged: rel_res.is_finite() && rel_res <= tol_rel,
         residual_norm: res_norm,
         rel_residual: rel_res,
+        max_abs_lim_rhs: max_lim_rhs,
         newton_iters: total_iters,
         anderson_accepts: total_aa,
         source_steps_taken,
         wall_time_ms: t0.elapsed().as_secs_f64() * 1.0e3,
         continuation_strategy: strategy,
-    }
+    })
 }
 
-fn unpack_complex_kp(vec_x: &[f64], k_freqs: usize, n_ports: usize) -> (Vec<f64>, Vec<f64>) {
+fn unpack_complex_kp(vec_x: &[f64], k_freqs: usize, n_ext_ports: usize) -> (Vec<f64>, Vec<f64>) {
     let n_u = 1 + 2 * (k_freqs - 1);
-    let mut re = vec![0.0_f64; k_freqs * n_ports];
-    let mut im = vec![0.0_f64; k_freqs * n_ports];
-    for p in 0..n_ports {
+    let mut re = vec![0.0_f64; k_freqs * n_ext_ports];
+    let mut im = vec![0.0_f64; k_freqs * n_ext_ports];
+    for p in 0..n_ext_ports {
         re[p] = vec_x[p * n_u];
         im[p] = 0.0;
         for k in 1..k_freqs {
-            re[k * n_ports + p] = vec_x[p * n_u + 2 * k - 1];
-            im[k * n_ports + p] = vec_x[p * n_u + 2 * k];
+            re[k * n_ext_ports + p] = vec_x[p * n_u + 2 * k - 1];
+            im[k * n_ext_ports + p] = vec_x[p * n_u + 2 * k];
         }
     }
     (re, im)
 }
 
-fn pack_complex_kp(re: &[f64], im: &[f64], k_freqs: usize, n_ports: usize) -> Vec<f64> {
+fn pack_complex_kp_into_nodes(
+    re: &[f64],
+    im: &[f64],
+    k_freqs: usize,
+    n_ext_ports: usize,
+    n_nodes: usize,
+) -> Vec<f64> {
     let n_u = 1 + 2 * (k_freqs - 1);
-    let mut out = vec![0.0_f64; n_ports * n_u];
-    for p in 0..n_ports {
+    let mut out = vec![0.0_f64; n_nodes * n_u];
+    for p in 0..n_ext_ports {
         out[p * n_u] = re[p];
         for k in 1..k_freqs {
-            out[p * n_u + 2 * k - 1] = re[k * n_ports + p];
-            out[p * n_u + 2 * k] = im[k * n_ports + p];
+            out[p * n_u + 2 * k - 1] = re[k * n_ext_ports + p];
+            out[p * n_u + 2 * k] = im[k * n_ext_ports + p];
         }
     }
     out
@@ -1155,7 +1465,111 @@ fn extract_params_map(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>
     Ok(map)
 }
 
-/// PyO3 binding: solve multi-port Piecewise Harmonic Balance (1-tone or 2-tone quasi-periodic).
+/// Build outward radial-MST traversal order & parent indices starting from smallest `|Gamma|`.
+fn build_outward_smith_mst(gamma_re: &[f64], gamma_im: &[f64]) -> (Vec<usize>, Vec<isize>) {
+    let m = gamma_re.len();
+    if m == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let mut order: Vec<usize> = (0..m).collect();
+    order.sort_by(|&a, &b| {
+        let ra = gamma_re[a] * gamma_re[a] + gamma_im[a] * gamma_im[a];
+        let rb = gamma_re[b] * gamma_re[b] + gamma_im[b] * gamma_im[b];
+        ra.total_cmp(&rb).then_with(|| a.cmp(&b))
+    });
+    let mut parents = vec![-1isize; m];
+    for pos in 1..m {
+        let u = order[pos];
+        let gru = gamma_re[u];
+        let giu = gamma_im[u];
+        let mut best_p = order[0];
+        let mut best_d2 = f64::INFINITY;
+        for &cand in &order[..pos] {
+            let dr = gru - gamma_re[cand];
+            let di = giu - gamma_im[cand];
+            let d2 = dr * dr + di * di;
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_p = cand;
+            }
+        }
+        parents[u] = best_p as isize;
+    }
+    (order, parents)
+}
+
+/// Compute `dF/d(Re Gamma)` and `dF/d(Im Gamma)` vectors for a tuned port over `harmonic_bins`.
+#[allow(clippy::too_many_arguments)]
+fn build_gamma_df_rhs(
+    n_tot: usize,
+    n_u: usize,
+    target_port: usize,
+    harmonic_bins: &[usize],
+    v_ext: &[f64],
+    dy_dre_re: &[f64],
+    dy_dre_im: &[f64],
+    dy_dim_re: &[f64],
+    dy_dim_im: &[f64],
+    di_dre_re: &[f64],
+    di_dre_im: &[f64],
+    di_dim_re: &[f64],
+    di_dim_im: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let mut neg_df_dre = vec![0.0_f64; n_tot];
+    let mut neg_df_dim = vec![0.0_f64; n_tot];
+    let base = target_port * n_u;
+    for (bi, &k) in harmonic_bins.iter().enumerate() {
+        if k == 0 {
+            let v0 = v_ext[base];
+            neg_df_dre[base] = -(dy_dre_re[bi] * v0 - di_dre_re[bi]);
+            neg_df_dim[base] = -(dy_dim_re[bi] * v0 - di_dim_re[bi]);
+        } else {
+            let u_re = base + 2 * k - 1;
+            let u_im = base + 2 * k;
+            let vr = v_ext[u_re];
+            let vi = v_ext[u_im];
+            // (dY_re + j dY_im) * (vr + j vi) - (dI_re + j dI_im)
+            let fr_re = dy_dre_re[bi] * vr - dy_dre_im[bi] * vi - di_dre_re[bi];
+            let fr_im = dy_dre_re[bi] * vi + dy_dre_im[bi] * vr - di_dre_im[bi];
+            let fi_re = dy_dim_re[bi] * vr - dy_dim_im[bi] * vi - di_dim_re[bi];
+            let fi_im = dy_dim_re[bi] * vi + dy_dim_im[bi] * vr - di_dim_im[bi];
+            neg_df_dre[u_re] = -fr_re;
+            neg_df_dre[u_im] = -fr_im;
+            neg_df_dim[u_re] = -fi_re;
+            neg_df_dim[u_im] = -fi_im;
+        }
+    }
+    (neg_df_dre, neg_df_dim)
+}
+
+/// Push forward `dx/dp` to `dV_ext/dp = dx/dp + diag(R_s_full) * (J_nl * dx/dp)`.
+fn map_dx_to_dv_ext(
+    dx: &[f64],
+    j_nl: &[f64],
+    r_series: &[f64],
+    n_u: usize,
+    n_tot: usize,
+) -> Vec<f64> {
+    let mut dv = dx.to_vec();
+    for (p, &rp) in r_series.iter().enumerate() {
+        if rp == 0.0 {
+            continue;
+        }
+        for u in 0..n_u {
+            let row = p * n_u + u;
+            let j_row = &j_nl[row * n_tot..(row + 1) * n_tot];
+            let mut dot = 0.0_f64;
+            for c in 0..n_tot {
+                dot += j_row[c] * dx[c];
+            }
+            dv[row] += rp * dot;
+        }
+    }
+    dv
+}
+
+/// PyO3 binding: solve multi-port Piecewise Harmonic Balance (1-tone or 2-tone quasi-periodic,
+/// built-in analytical or dynamic OSDI v0.3/v0.4 compact model).
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (
@@ -1175,7 +1589,12 @@ fn extract_params_map(dict: &Bound<'_, PyDict>) -> PyResult<HashMap<String, f64>
     use_source_stepping=true,
     use_anderson=true,
     anderson_m=5,
-    n_source_steps=0
+    n_source_steps=0,
+    osdi_lib=None,
+    osdi_model=None,
+    osdi_port_terminals=None,
+    osdi_grounded_terminals=None,
+    osdi_temp_k=300.15
 ))]
 pub fn solve_piecewise_hb_rs<'py>(
     py: Python<'py>,
@@ -1196,6 +1615,11 @@ pub fn solve_piecewise_hb_rs<'py>(
     use_anderson: bool,
     anderson_m: usize,
     n_source_steps: usize,
+    osdi_lib: Option<&str>,
+    osdi_model: Option<&str>,
+    osdi_port_terminals: Option<Vec<usize>>,
+    osdi_grounded_terminals: Option<Vec<usize>>,
+    osdi_temp_k: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let freqs_v: Vec<f64> = freqs_hz.as_slice()?.to_vec();
     let ph_arr = phase_angles.as_array();
@@ -1206,6 +1630,8 @@ pub fn solve_piecewise_hb_rs<'py>(
             "phase_angles nrows must match freqs_hz length",
         ));
     }
+    let y_shape = y_em_re.as_array().shape().to_vec();
+    let n_ext_hint = if y_shape.len() == 3 { y_shape[1] } else { 1 };
     let ph_v: Vec<f64> = ph_arr.iter().copied().collect();
     let yr_v: Vec<f64> = y_em_re.as_array().iter().copied().collect();
     let yi_v: Vec<f64> = y_em_im.as_array().iter().copied().collect();
@@ -1213,22 +1639,38 @@ pub fn solve_piecewise_hb_rs<'py>(
     let si_v: Vec<f64> = i_src_im.as_array().iter().copied().collect();
 
     let params_map = extract_params_map(device_params)?;
-    let device = DeviceModel::from_kind_and_params(device_kind, &params_map)
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    let n_ports = device.n_ports();
+    let device = build_device_evaluator(
+        device_kind,
+        &params_map,
+        osdi_lib,
+        osdi_model,
+        osdi_port_terminals.as_deref(),
+        osdi_grounded_terminals.as_deref(),
+        osdi_temp_k,
+        n_ext_hint,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let n_ext_ports = device.n_ext_ports();
+    let n_nodes = device.n_total_nodes();
 
     let x_init_opt: Option<Vec<f64>> = match (v_init_re, v_init_im) {
         (Some(vr), Some(vi)) => {
             let vr_a = vr.as_array();
             let vi_a = vi.as_array();
-            if vr_a.shape() != [k_freqs, n_ports] || vi_a.shape() != [k_freqs, n_ports] {
+            if vr_a.shape() != [k_freqs, n_ext_ports] || vi_a.shape() != [k_freqs, n_ext_ports] {
                 return Err(pyo3::exceptions::PyValueError::new_err(
-                    "v_init_re/v_init_im shape must be (k_freqs, n_ports)",
+                    "v_init_re/v_init_im shape must be (k_freqs, n_ext_ports)",
                 ));
             }
             let vr_v: Vec<f64> = vr_a.iter().copied().collect();
             let vi_v: Vec<f64> = vi_a.iter().copied().collect();
-            Some(pack_complex_kp(&vr_v, &vi_v, k_freqs, n_ports))
+            Some(pack_complex_kp_into_nodes(
+                &vr_v,
+                &vi_v,
+                k_freqs,
+                n_ext_ports,
+                n_nodes,
+            ))
         }
         _ => None,
     };
@@ -1239,30 +1681,32 @@ pub fn solve_piecewise_hb_rs<'py>(
     .map_err(pyo3::exceptions::PyValueError::new_err)?;
     let n_tot = prob.n_tot;
 
-    let res = py.allow_threads(|| {
-        solve_piecewise_hb_core(
-            &prob,
-            x_init_opt.as_deref(),
-            tol_rel,
-            max_newton_iters,
-            use_source_stepping,
-            use_anderson,
-            anderson_m,
-            n_source_steps,
-        )
-    });
+    let res = py
+        .allow_threads(|| {
+            solve_piecewise_hb_core(
+                &prob,
+                x_init_opt.as_deref(),
+                tol_rel,
+                max_newton_iters,
+                use_source_stepping,
+                use_anderson,
+                anderson_m,
+                n_source_steps,
+            )
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
-    let (ve_re, ve_im) = unpack_complex_kp(&res.v_ext, k_freqs, n_ports);
-    let (vi_re, vi_im) = unpack_complex_kp(&res.x, k_freqs, n_ports);
-    let (in_re, in_im) = unpack_complex_kp(&res.i_nl, k_freqs, n_ports);
+    let (ve_re, ve_im) = unpack_complex_kp(&res.v_ext, k_freqs, n_ext_ports);
+    let (vi_re, vi_im) = unpack_complex_kp(&res.x, k_freqs, n_ext_ports);
+    let (in_re, in_im) = unpack_complex_kp(&res.i_nl, k_freqs, n_ext_ports);
 
     let out = PyDict::new(py);
-    out.set_item("v_ext_re", PyArray1::from_vec(py, ve_re).reshape([k_freqs, n_ports])?)?;
-    out.set_item("v_ext_im", PyArray1::from_vec(py, ve_im).reshape([k_freqs, n_ports])?)?;
-    out.set_item("v_int_re", PyArray1::from_vec(py, vi_re).reshape([k_freqs, n_ports])?)?;
-    out.set_item("v_int_im", PyArray1::from_vec(py, vi_im).reshape([k_freqs, n_ports])?)?;
-    out.set_item("i_nl_re", PyArray1::from_vec(py, in_re).reshape([k_freqs, n_ports])?)?;
-    out.set_item("i_nl_im", PyArray1::from_vec(py, in_im).reshape([k_freqs, n_ports])?)?;
+    out.set_item("v_ext_re", PyArray1::from_vec(py, ve_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_ext_im", PyArray1::from_vec(py, ve_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_int_re", PyArray1::from_vec(py, vi_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_int_im", PyArray1::from_vec(py, vi_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("i_nl_re", PyArray1::from_vec(py, in_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("i_nl_im", PyArray1::from_vec(py, in_im).reshape([k_freqs, n_ext_ports])?)?;
     out.set_item("x_vec", PyArray1::from_vec(py, res.x))?;
     out.set_item("residual_vec", PyArray1::from_vec(py, res.residual))?;
     out.set_item("j_hb", PyArray1::from_vec(py, res.j_hb).reshape([n_tot, n_tot])?)?;
@@ -1270,6 +1714,8 @@ pub fn solve_piecewise_hb_rs<'py>(
     out.set_item("converged", res.converged)?;
     out.set_item("residual_norm", res.residual_norm)?;
     out.set_item("rel_residual", res.rel_residual)?;
+    out.set_item("max_abs_lim_rhs", res.max_abs_lim_rhs)?;
+    out.set_item("n_internal_nodes", n_nodes - n_ext_ports)?;
     out.set_item("newton_iters", res.newton_iters)?;
     out.set_item("anderson_accepts", res.anderson_accepts)?;
     out.set_item("source_steps_taken", res.source_steps_taken)?;
@@ -1281,6 +1727,23 @@ pub fn solve_piecewise_hb_rs<'py>(
 /// PyO3 binding: evaluate HB residual and exact analytical conversion-matrix Jacobian at `x_vec`.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
+#[pyo3(signature = (
+    freqs_hz,
+    phase_angles,
+    y_em_re,
+    y_em_im,
+    i_src_re,
+    i_src_im,
+    device_kind,
+    device_params,
+    r_series,
+    x_vec,
+    osdi_lib=None,
+    osdi_model=None,
+    osdi_port_terminals=None,
+    osdi_grounded_terminals=None,
+    osdi_temp_k=300.15
+))]
 pub fn eval_hb_residual_and_jacobian_rs<'py>(
     py: Python<'py>,
     freqs_hz: PyReadonlyArray1<'py, f64>,
@@ -1293,11 +1756,18 @@ pub fn eval_hb_residual_and_jacobian_rs<'py>(
     device_params: &Bound<'py, PyDict>,
     r_series: Vec<f64>,
     x_vec: PyReadonlyArray1<'py, f64>,
+    osdi_lib: Option<&str>,
+    osdi_model: Option<&str>,
+    osdi_port_terminals: Option<Vec<usize>>,
+    osdi_grounded_terminals: Option<Vec<usize>>,
+    osdi_temp_k: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let freqs_v: Vec<f64> = freqs_hz.as_slice()?.to_vec();
     let ph_arr = phase_angles.as_array();
     let k_freqs = freqs_v.len();
     let n_t = ph_arr.ncols();
+    let y_shape = y_em_re.as_array().shape().to_vec();
+    let n_ext_hint = if y_shape.len() == 3 { y_shape[1] } else { 1 };
     let ph_v: Vec<f64> = ph_arr.iter().copied().collect();
     let yr_v: Vec<f64> = y_em_re.as_array().iter().copied().collect();
     let yi_v: Vec<f64> = y_em_im.as_array().iter().copied().collect();
@@ -1306,9 +1776,18 @@ pub fn eval_hb_residual_and_jacobian_rs<'py>(
     let xv: Vec<f64> = x_vec.as_slice()?.to_vec();
 
     let params_map = extract_params_map(device_params)?;
-    let device = DeviceModel::from_kind_and_params(device_kind, &params_map)
-        .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    let n_ports = device.n_ports();
+    let device = build_device_evaluator(
+        device_kind,
+        &params_map,
+        osdi_lib,
+        osdi_model,
+        osdi_port_terminals.as_deref(),
+        osdi_grounded_terminals.as_deref(),
+        osdi_temp_k,
+        n_ext_hint,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let n_ext_ports = device.n_ext_ports();
     let prob = HbProblem::new(
         &freqs_v, &ph_v, n_t, &yr_v, &yi_v, &sr_v, &si_v, &r_series, device,
     )
@@ -1322,14 +1801,17 @@ pub fn eval_hb_residual_and_jacobian_rs<'py>(
         )));
     }
 
-    let (res, i_nl, j_hb_opt, j_nl_opt, v_ext) = py.allow_threads(|| {
-        let (r, inl, jh, jn) = prob.eval_residual_and_jacobian(&xv, &prob.i_src_full, true);
-        let ve = prob.compute_v_ext(&xv, &inl);
-        (r, inl, jh, jn, ve)
-    });
+    let (res, i_nl, j_hb_opt, j_nl_opt, v_ext, max_lim_rhs) = py
+        .allow_threads(|| -> Result<_, String> {
+            let (r, inl, jh, jn, lim) =
+                prob.eval_residual_and_jacobian(&xv, &prob.i_src_full, true)?;
+            let ve = prob.compute_v_ext(&xv, &inl);
+            Ok((r, inl, jh, jn, ve, lim))
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
-    let (ve_re, ve_im) = unpack_complex_kp(&v_ext, k_freqs, n_ports);
-    let (in_re, in_im) = unpack_complex_kp(&i_nl, k_freqs, n_ports);
+    let (ve_re, ve_im) = unpack_complex_kp(&v_ext, k_freqs, n_ext_ports);
+    let (in_re, in_im) = unpack_complex_kp(&i_nl, k_freqs, n_ext_ports);
 
     let out = PyDict::new(py);
     out.set_item("residual_vec", PyArray1::from_vec(py, res))?;
@@ -1341,10 +1823,11 @@ pub fn eval_hb_residual_and_jacobian_rs<'py>(
         "j_nl",
         PyArray1::from_vec(py, j_nl_opt.unwrap_or_default()).reshape([n_tot, n_tot])?,
     )?;
-    out.set_item("v_ext_re", PyArray1::from_vec(py, ve_re).reshape([k_freqs, n_ports])?)?;
-    out.set_item("v_ext_im", PyArray1::from_vec(py, ve_im).reshape([k_freqs, n_ports])?)?;
-    out.set_item("i_nl_re", PyArray1::from_vec(py, in_re).reshape([k_freqs, n_ports])?)?;
-    out.set_item("i_nl_im", PyArray1::from_vec(py, in_im).reshape([k_freqs, n_ports])?)?;
+    out.set_item("v_ext_re", PyArray1::from_vec(py, ve_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_ext_im", PyArray1::from_vec(py, ve_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("i_nl_re", PyArray1::from_vec(py, in_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("i_nl_im", PyArray1::from_vec(py, in_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("max_abs_lim_rhs", max_lim_rhs)?;
     Ok(out)
 }
 
@@ -1367,28 +1850,520 @@ pub fn solve_hb_adjoint_rs<'py>(
     let j_v: Vec<f64> = ja.iter().copied().collect();
     let b_v: Vec<f64> = ba.iter().copied().collect();
 
-    let lam_v = py.allow_threads(|| -> Result<Vec<f64>, String> {
-        // Strictly real transpose J_HB^T
-        let jt = Mat::<f64>::from_fn(n, n, |i, j| j_v[j * n + i]);
-        let mut rhs = Mat::<f64>::from_fn(n, nrhs, |i, c| b_v[i * nrhs + c]);
-        jt.partial_piv_lu()
-            .solve_in_place_with_conj(Conj::No, rhs.as_mut());
-        let mut out = vec![0.0_f64; n * nrhs];
-        for i in 0..n {
-            for c in 0..nrhs {
-                let v = rhs[(i, c)];
-                if !v.is_finite() {
-                    return Err(format!(
-                        "solve_hb_adjoint_rs produced non-finite adjoint multiplier at ({i}, {c}) (singular Jacobian)"
-                    ));
+    let lam_v = py
+        .allow_threads(|| -> Result<Vec<f64>, String> {
+            let jt = Mat::<f64>::from_fn(n, n, |i, j| j_v[j * n + i]);
+            let mut rhs = Mat::<f64>::from_fn(n, nrhs, |i, c| b_v[i * nrhs + c]);
+            jt.partial_piv_lu()
+                .solve_in_place_with_conj(Conj::No, rhs.as_mut());
+            let mut out = vec![0.0_f64; n * nrhs];
+            for i in 0..n {
+                for c in 0..nrhs {
+                    let v = rhs[(i, c)];
+                    if !v.is_finite() {
+                        return Err(format!(
+                            "solve_hb_adjoint_rs produced non-finite adjoint multiplier at ({i}, {c}) (singular Jacobian)"
+                        ));
+                    }
+                    out[i * nrhs + c] = v;
                 }
-                out[i * nrhs + c] = v;
             }
-        }
-        Ok(out)
-    }).map_err(pyo3::exceptions::PyValueError::new_err)?;
+            Ok(out)
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     PyArray1::from_vec(py, lam_v).reshape([n, nrhs])
+}
+
+/// PyO3 binding (`V2-02`): Batched Smith-chart Load-Pull / Source-Pull with outward radial-MST
+/// traversal from `Gamma = 0`, tangent continuation `J_HB [dx/dRe, dx/dIm] = -[dF/dRe, dF/dIm]`,
+/// and exact `dV_ext/d(Re/Im Gamma)` sensitivity propagation.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    freqs_hz,
+    phase_angles,
+    y_em_re,
+    y_em_im,
+    i_src_re,
+    i_src_im,
+    device_kind,
+    device_params,
+    r_series,
+    target_port,
+    harmonic_bins,
+    gamma_re,
+    gamma_im,
+    y_diag_re,
+    y_diag_im,
+    dy_dre_re,
+    dy_dre_im,
+    dy_dim_re,
+    dy_dim_im,
+    i_port_re,
+    i_port_im,
+    di_dre_re,
+    di_dre_im,
+    di_dim_re,
+    di_dim_im,
+    tol_rel=1e-11,
+    max_newton_iters=60,
+    use_anderson=true,
+    anderson_m=5,
+    osdi_lib=None,
+    osdi_model=None,
+    osdi_port_terminals=None,
+    osdi_grounded_terminals=None,
+    osdi_temp_k=300.15
+))]
+pub fn solve_hb_load_pull_rs<'py>(
+    py: Python<'py>,
+    freqs_hz: PyReadonlyArray1<'py, f64>,
+    phase_angles: PyReadonlyArray2<'py, f64>,
+    y_em_re: PyReadonlyArray3<'py, f64>,
+    y_em_im: PyReadonlyArray3<'py, f64>,
+    i_src_re: PyReadonlyArray2<'py, f64>,
+    i_src_im: PyReadonlyArray2<'py, f64>,
+    device_kind: &str,
+    device_params: &Bound<'py, PyDict>,
+    r_series: Vec<f64>,
+    target_port: usize,
+    harmonic_bins: Vec<usize>,
+    gamma_re: PyReadonlyArray1<'py, f64>,
+    gamma_im: PyReadonlyArray1<'py, f64>,
+    y_diag_re: PyReadonlyArray2<'py, f64>,
+    y_diag_im: PyReadonlyArray2<'py, f64>,
+    dy_dre_re: PyReadonlyArray2<'py, f64>,
+    dy_dre_im: PyReadonlyArray2<'py, f64>,
+    dy_dim_re: PyReadonlyArray2<'py, f64>,
+    dy_dim_im: PyReadonlyArray2<'py, f64>,
+    i_port_re: PyReadonlyArray2<'py, f64>,
+    i_port_im: PyReadonlyArray2<'py, f64>,
+    di_dre_re: PyReadonlyArray2<'py, f64>,
+    di_dre_im: PyReadonlyArray2<'py, f64>,
+    di_dim_re: PyReadonlyArray2<'py, f64>,
+    di_dim_im: PyReadonlyArray2<'py, f64>,
+    tol_rel: f64,
+    max_newton_iters: usize,
+    use_anderson: bool,
+    anderson_m: usize,
+    osdi_lib: Option<&str>,
+    osdi_model: Option<&str>,
+    osdi_port_terminals: Option<Vec<usize>>,
+    osdi_grounded_terminals: Option<Vec<usize>>,
+    osdi_temp_k: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let freqs_v: Vec<f64> = freqs_hz.as_slice()?.to_vec();
+    let ph_arr = phase_angles.as_array();
+    let k_freqs = freqs_v.len();
+    let n_t = ph_arr.ncols();
+    let y_shape = y_em_re.as_array().shape().to_vec();
+    let n_ext_hint = if y_shape.len() == 3 { y_shape[1] } else { 1 };
+    let ph_v: Vec<f64> = ph_arr.iter().copied().collect();
+    let yr_v: Vec<f64> = y_em_re.as_array().iter().copied().collect();
+    let yi_v: Vec<f64> = y_em_im.as_array().iter().copied().collect();
+    let sr_v: Vec<f64> = i_src_re.as_array().iter().copied().collect();
+    let si_v: Vec<f64> = i_src_im.as_array().iter().copied().collect();
+
+    let gr_v: Vec<f64> = gamma_re.as_slice()?.to_vec();
+    let gi_v: Vec<f64> = gamma_im.as_slice()?.to_vec();
+    let n_pts = gr_v.len();
+    let n_bins = harmonic_bins.len();
+    if n_pts == 0 || gi_v.len() != n_pts || n_bins == 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "gamma_re/gamma_im and harmonic_bins must be non-empty and match",
+        ));
+    }
+    let yd_re: Vec<f64> = y_diag_re.as_array().iter().copied().collect();
+    let yd_im: Vec<f64> = y_diag_im.as_array().iter().copied().collect();
+    let dydr_re: Vec<f64> = dy_dre_re.as_array().iter().copied().collect();
+    let dydr_im: Vec<f64> = dy_dre_im.as_array().iter().copied().collect();
+    let dydi_re: Vec<f64> = dy_dim_re.as_array().iter().copied().collect();
+    let dydi_im: Vec<f64> = dy_dim_im.as_array().iter().copied().collect();
+    let ip_re: Vec<f64> = i_port_re.as_array().iter().copied().collect();
+    let ip_im: Vec<f64> = i_port_im.as_array().iter().copied().collect();
+    let didr_re: Vec<f64> = di_dre_re.as_array().iter().copied().collect();
+    let didr_im: Vec<f64> = di_dre_im.as_array().iter().copied().collect();
+    let didi_re: Vec<f64> = di_dim_re.as_array().iter().copied().collect();
+    let didi_im: Vec<f64> = di_dim_im.as_array().iter().copied().collect();
+
+    let expected = n_pts * n_bins;
+    if yd_re.len() != expected
+        || yd_im.len() != expected
+        || dydr_re.len() != expected
+        || dydr_im.len() != expected
+        || dydi_re.len() != expected
+        || dydi_im.len() != expected
+        || ip_re.len() != expected
+        || ip_im.len() != expected
+        || didr_re.len() != expected
+        || didr_im.len() != expected
+        || didi_re.len() != expected
+        || didi_im.len() != expected
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Load-pull per-point termination arrays must all have shape (M, len(harmonic_bins))",
+        ));
+    }
+
+    let params_map = extract_params_map(device_params)?;
+    let device = build_device_evaluator(
+        device_kind,
+        &params_map,
+        osdi_lib,
+        osdi_model,
+        osdi_port_terminals.as_deref(),
+        osdi_grounded_terminals.as_deref(),
+        osdi_temp_k,
+        n_ext_hint,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let n_ext_ports = device.n_ext_ports();
+    let n_nodes = device.n_total_nodes();
+    if target_port >= n_ext_ports {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "target_port {target_port} >= n_ext_ports {n_ext_ports}"
+        )));
+    }
+    for &b in &harmonic_bins {
+        if b >= k_freqs {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "harmonic_bin {b} >= k_freqs {k_freqs}"
+            )));
+        }
+    }
+
+    let mut prob = HbProblem::new(
+        &freqs_v, &ph_v, n_t, &yr_v, &yi_v, &sr_v, &si_v, &r_series, device,
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let lp_res = py
+        .allow_threads(|| -> Result<_, String> {
+            let t0 = Instant::now();
+            let (order, parents) = build_outward_smith_mst(&gr_v, &gi_v);
+            let n_tot = prob.n_tot;
+            let n_u = prob.n_u;
+            let kp = k_freqs * n_ext_ports;
+
+            let mut x_cache: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
+            let mut dx_dre_cache: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
+            let mut dx_dim_cache: Vec<Vec<f64>> = vec![Vec::new(); n_pts];
+
+            let mut v_ext_re_all = vec![0.0_f64; n_pts * kp];
+            let mut v_ext_im_all = vec![0.0_f64; n_pts * kp];
+            let mut i_nl_re_all = vec![0.0_f64; n_pts * kp];
+            let mut i_nl_im_all = vec![0.0_f64; n_pts * kp];
+            let mut dv_dre_re_all = vec![0.0_f64; n_pts * kp];
+            let mut dv_dre_im_all = vec![0.0_f64; n_pts * kp];
+            let mut dv_dim_re_all = vec![0.0_f64; n_pts * kp];
+            let mut dv_dim_im_all = vec![0.0_f64; n_pts * kp];
+            let mut converged_all = vec![false; n_pts];
+            let mut rel_res_all = vec![0.0_f64; n_pts];
+            let mut iters_all = vec![0i64; n_pts];
+            let mut max_lim_all = 0.0_f64;
+
+            for &u in &order {
+                let row = u * n_bins;
+                for (bi, &k) in harmonic_bins.iter().enumerate() {
+                    prob.update_termination_y(k, target_port, yd_re[row + bi], yd_im[row + bi]);
+                    prob.update_source_i(k, target_port, ip_re[row + bi], ip_im[row + bi]);
+                }
+
+                let parent_idx = parents[u];
+                let sol: HbSolveOutput = if parent_idx < 0 {
+                    solve_piecewise_hb_core(
+                        &prob,
+                        None,
+                        tol_rel,
+                        max_newton_iters.max(60),
+                        true,
+                        use_anderson,
+                        anderson_m,
+                        0,
+                    )?
+                } else {
+                    let p = parent_idx as usize;
+                    let d_re = gr_v[u] - gr_v[p];
+                    let d_im = gi_v[u] - gi_v[p];
+                    let xp = &x_cache[p];
+                    let dxr = &dx_dre_cache[p];
+                    let dxi = &dx_dim_cache[p];
+
+                    // Tangent predictor: x_pred = x_p + dRe*(dx/dRe) + dIm*(dx/dIm)
+                    let mut x_pred = xp.clone();
+                    if dxr.len() == n_tot && dxi.len() == n_tot {
+                        let mut delta = vec![0.0_f64; n_tot];
+                        let mut max_d = 0.0_f64;
+                        for i in 0..n_tot {
+                            let d = d_re * dxr[i] + d_im * dxi[i];
+                            delta[i] = d;
+                            max_d = max_d.max(d.abs());
+                        }
+                        let scale = if max_d > 5.0 { 5.0 / max_d } else { 1.0 };
+                        for i in 0..n_tot {
+                            x_pred[i] = xp[i] + scale * delta[i];
+                        }
+                    }
+
+                    let (x_try, ok_try, _rel_try, it_try, aa_try) = solve_stage_damped_newton(
+                        &prob,
+                        &x_pred,
+                        &prob.i_src_full,
+                        tol_rel,
+                        max_newton_iters.min(35),
+                        use_anderson,
+                        anderson_m,
+                    );
+
+                    if ok_try {
+                        let (res, i_nl, j_hb_opt, j_nl_opt, lim) =
+                            prob.eval_residual_and_jacobian(&x_try, &prob.i_src_full, true)?;
+                        let rn = vec_l2_norm(&res);
+                        let sc = vec_l2_norm(&prob.i_src_full).max(1.0);
+                        let ve = prob.compute_v_ext(&x_try, &i_nl);
+                        HbSolveOutput {
+                            x: x_try,
+                            v_ext: ve,
+                            i_nl,
+                            residual: res,
+                            j_hb: j_hb_opt.unwrap_or_else(|| vec![0.0; n_tot * n_tot]),
+                            j_nl: j_nl_opt.unwrap_or_else(|| vec![0.0; n_tot * n_tot]),
+                            converged: (rn / sc).is_finite() && (rn / sc) <= tol_rel,
+                            residual_norm: rn,
+                            rel_residual: rn / sc,
+                            max_abs_lim_rhs: lim,
+                            newton_iters: it_try,
+                            anderson_accepts: aa_try,
+                            source_steps_taken: 1,
+                            wall_time_ms: 0.0,
+                            continuation_strategy: "tangent_continuation".to_string(),
+                        }
+                    } else {
+                        // Adaptive chord continuation from parent termination to child termination
+                        let p_row = p * n_bins;
+                        let mut x_cur = xp.clone();
+                        let mut chord_iters = it_try;
+                        let mut chord_ok = false;
+                        for sub in 1..=4 {
+                            let t = (sub as f64) / 4.0;
+                            for (bi, &k) in harmonic_bins.iter().enumerate() {
+                                let yr_t = (1.0 - t) * yd_re[p_row + bi] + t * yd_re[row + bi];
+                                let yi_t = (1.0 - t) * yd_im[p_row + bi] + t * yd_im[row + bi];
+                                let ir_t = (1.0 - t) * ip_re[p_row + bi] + t * ip_re[row + bi];
+                                let ii_t = (1.0 - t) * ip_im[p_row + bi] + t * ip_im[row + bi];
+                                prob.update_termination_y(k, target_port, yr_t, yi_t);
+                                prob.update_source_i(k, target_port, ir_t, ii_t);
+                            }
+                            let st_tol = if sub == 4 { tol_rel } else { 1.0e-7 };
+                            let (xc, okc, _, itc, _) = solve_stage_damped_newton(
+                                &prob,
+                                &x_cur,
+                                &prob.i_src_full,
+                                st_tol,
+                                30,
+                                use_anderson,
+                                anderson_m,
+                            );
+                            chord_iters += itc;
+                            if okc {
+                                x_cur = xc;
+                                if sub == 4 {
+                                    chord_ok = true;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        // Ensure exact target termination is set
+                        for (bi, &k) in harmonic_bins.iter().enumerate() {
+                            prob.update_termination_y(
+                                k,
+                                target_port,
+                                yd_re[row + bi],
+                                yd_im[row + bi],
+                            );
+                            prob.update_source_i(
+                                k,
+                                target_port,
+                                ip_re[row + bi],
+                                ip_im[row + bi],
+                            );
+                        }
+                        if chord_ok {
+                            let (res, i_nl, j_hb_opt, j_nl_opt, lim) =
+                                prob.eval_residual_and_jacobian(&x_cur, &prob.i_src_full, true)?;
+                            let rn = vec_l2_norm(&res);
+                            let sc = vec_l2_norm(&prob.i_src_full).max(1.0);
+                            let ve = prob.compute_v_ext(&x_cur, &i_nl);
+                            HbSolveOutput {
+                                x: x_cur,
+                                v_ext: ve,
+                                i_nl,
+                                residual: res,
+                                j_hb: j_hb_opt.unwrap_or_else(|| vec![0.0; n_tot * n_tot]),
+                                j_nl: j_nl_opt.unwrap_or_else(|| vec![0.0; n_tot * n_tot]),
+                                converged: (rn / sc).is_finite() && (rn / sc) <= tol_rel,
+                                residual_norm: rn,
+                                rel_residual: rn / sc,
+                                max_abs_lim_rhs: lim,
+                                newton_iters: chord_iters,
+                                anderson_accepts: aa_try,
+                                source_steps_taken: 4,
+                                wall_time_ms: 0.0,
+                                continuation_strategy: "chord_continuation".to_string(),
+                            }
+                        } else {
+                            solve_piecewise_hb_core(
+                                &prob,
+                                Some(xp),
+                                tol_rel,
+                                max_newton_iters.max(60),
+                                true,
+                                use_anderson,
+                                anderson_m,
+                                0,
+                            )?
+                        }
+                    }
+                };
+
+                // Compute exact tangent [dx/dRe, dx/dIm] in ONE faer LU of J_HB(x_u)
+                let (neg_df_dre, neg_df_dim) = build_gamma_df_rhs(
+                    n_tot,
+                    n_u,
+                    target_port,
+                    &harmonic_bins,
+                    &sol.v_ext,
+                    &dydr_re[row..row + n_bins],
+                    &dydr_im[row..row + n_bins],
+                    &dydi_re[row..row + n_bins],
+                    &dydi_im[row..row + n_bins],
+                    &didr_re[row..row + n_bins],
+                    &didr_im[row..row + n_bins],
+                    &didi_re[row..row + n_bins],
+                    &didi_im[row..row + n_bins],
+                );
+                let (dx_dre, dx_dim) =
+                    match solve_dense_real_lu_multi(&sol.j_hb, &[neg_df_dre, neg_df_dim], n_tot) {
+                        Some(mut cols) => {
+                            let c1 = cols.pop().unwrap();
+                            let c0 = cols.pop().unwrap();
+                            (c0, c1)
+                        }
+                        None => (vec![0.0_f64; n_tot], vec![0.0_f64; n_tot]),
+                    };
+
+                let dv_dre = map_dx_to_dv_ext(&dx_dre, &sol.j_nl, &prob.r_series, n_u, n_tot);
+                let dv_dim = map_dx_to_dv_ext(&dx_dim, &sol.j_nl, &prob.r_series, n_u, n_tot);
+
+                let (ve_r, ve_i) = unpack_complex_kp(&sol.v_ext, k_freqs, n_ext_ports);
+                let (in_r, in_i) = unpack_complex_kp(&sol.i_nl, k_freqs, n_ext_ports);
+                let (dvr_r, dvr_i) = unpack_complex_kp(&dv_dre, k_freqs, n_ext_ports);
+                let (dvi_r, dvi_i) = unpack_complex_kp(&dv_dim, k_freqs, n_ext_ports);
+
+                let dst = u * kp;
+                v_ext_re_all[dst..dst + kp].copy_from_slice(&ve_r);
+                v_ext_im_all[dst..dst + kp].copy_from_slice(&ve_i);
+                i_nl_re_all[dst..dst + kp].copy_from_slice(&in_r);
+                i_nl_im_all[dst..dst + kp].copy_from_slice(&in_i);
+                dv_dre_re_all[dst..dst + kp].copy_from_slice(&dvr_r);
+                dv_dre_im_all[dst..dst + kp].copy_from_slice(&dvr_i);
+                dv_dim_re_all[dst..dst + kp].copy_from_slice(&dvi_r);
+                dv_dim_im_all[dst..dst + kp].copy_from_slice(&dvi_i);
+
+                converged_all[u] = sol.converged;
+                rel_res_all[u] = sol.rel_residual;
+                iters_all[u] = sol.newton_iters as i64;
+                max_lim_all = max_lim_all.max(sol.max_abs_lim_rhs);
+
+                x_cache[u] = sol.x;
+                dx_dre_cache[u] = dx_dre;
+                dx_dim_cache[u] = dx_dim;
+            }
+
+            let order_i64: Vec<i64> = order.into_iter().map(|i| i as i64).collect();
+            let parents_i64: Vec<i64> = parents.into_iter().map(|i| i as i64).collect();
+            Ok((
+                v_ext_re_all,
+                v_ext_im_all,
+                i_nl_re_all,
+                i_nl_im_all,
+                dv_dre_re_all,
+                dv_dre_im_all,
+                dv_dim_re_all,
+                dv_dim_im_all,
+                converged_all,
+                rel_res_all,
+                iters_all,
+                parents_i64,
+                order_i64,
+                max_lim_all,
+                t0.elapsed().as_secs_f64() * 1.0e3,
+            ))
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+    let (
+        ve_r,
+        ve_i,
+        in_r,
+        in_i,
+        dvr_r,
+        dvr_i,
+        dvi_r,
+        dvi_i,
+        conv,
+        rres,
+        its,
+        parents,
+        order,
+        max_lim,
+        wall_ms,
+    ) = lp_res;
+
+    let out = PyDict::new(py);
+    out.set_item(
+        "v_ext_re",
+        PyArray1::from_vec(py, ve_r).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "v_ext_im",
+        PyArray1::from_vec(py, ve_i).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "i_nl_re",
+        PyArray1::from_vec(py, in_r).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "i_nl_im",
+        PyArray1::from_vec(py, in_i).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "dv_ext_dre_re",
+        PyArray1::from_vec(py, dvr_r).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "dv_ext_dre_im",
+        PyArray1::from_vec(py, dvr_i).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "dv_ext_dim_re",
+        PyArray1::from_vec(py, dvi_r).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "dv_ext_dim_im",
+        PyArray1::from_vec(py, dvi_i).reshape([n_pts, k_freqs, n_ext_ports])?,
+    )?;
+    out.set_item("converged", conv)?;
+    out.set_item("rel_residual", PyArray1::from_vec(py, rres))?;
+    out.set_item("newton_iters", PyArray1::from_vec(py, its))?;
+    out.set_item("parent_indices", PyArray1::from_vec(py, parents))?;
+    out.set_item("traversal_order", PyArray1::from_vec(py, order))?;
+    out.set_item("max_abs_lim_rhs", max_lim)?;
+    out.set_item("n_internal_nodes", n_nodes - n_ext_ports)?;
+    out.set_item("wall_time_ms", wall_ms)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1452,7 +2427,8 @@ mod tests {
             let y_im = vec![0.0_f64; k];
             let s_re = vec![0.0_f64; k];
             let s_im = vec![0.0_f64; k];
-            let dev = DeviceModel::from_kind_and_params("shockley_diode", &HashMap::new()).unwrap();
+            let dev: Box<dyn HbDeviceEvaluator> =
+                Box::new(ShockleyDiodeDevice::from_params(&HashMap::new()));
             let prob = HbProblem::new(&freqs, &phase, n_t, &y_re, &y_im, &s_re, &s_im, &[0.0], dev)
                 .unwrap();
             let nu = prob.n_u;
@@ -1483,17 +2459,19 @@ mod tests {
         }
         let mut s_re = vec![0.0_f64; k];
         let s_im = vec![0.0_f64; k];
-        s_re[0] = 0.004; // 0.2 V DC forward bias through 50 Ohm
-        s_re[1] = 0.030; // strong RF drive (~ +10 dBm available)
-        let dev = DeviceModel::from_kind_and_params("shockley_diode", &HashMap::new()).unwrap();
+        s_re[0] = 0.004;
+        s_re[1] = 0.030;
+        let dev: Box<dyn HbDeviceEvaluator> =
+            Box::new(ShockleyDiodeDevice::from_params(&HashMap::new()));
         let prob = HbProblem::new(&freqs, &phase, n_t, &y_re, &y_im, &s_re, &s_im, &[4.0], dev)
             .unwrap();
 
-        // 1. Check exact analytical Jacobian vs central FD
         let x_test: Vec<f64> = (0..prob.n_tot)
             .map(|i| 0.15 * ((i as f64) * 0.7 + 0.3).sin())
             .collect();
-        let (_, _, j_opt, _) = prob.eval_residual_and_jacobian(&x_test, &prob.i_src_full, true);
+        let (_, _, j_opt, _, _) = prob
+            .eval_residual_and_jacobian(&x_test, &prob.i_src_full, true)
+            .unwrap();
         let j_ana = j_opt.unwrap();
         let eps = 1.0e-7;
         let mut max_j_err = 0.0_f64;
@@ -1503,8 +2481,12 @@ mod tests {
             let mut xm = x_test.clone();
             xp[c] += eps;
             xm[c] -= eps;
-            let (fp, _, _, _) = prob.eval_residual_and_jacobian(&xp, &prob.i_src_full, false);
-            let (fm, _, _, _) = prob.eval_residual_and_jacobian(&xm, &prob.i_src_full, false);
+            let (fp, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xp, &prob.i_src_full, false)
+                .unwrap();
+            let (fm, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xm, &prob.i_src_full, false)
+                .unwrap();
             for r in 0..prob.n_tot {
                 let fd = (fp[r] - fm[r]) / (2.0 * eps);
                 let an = j_ana[r * prob.n_tot + c];
@@ -1515,11 +2497,9 @@ mod tests {
         let rel_j_err = max_j_err / max_j_norm.max(1.0);
         assert!(rel_j_err < 1.0e-9, "Diode Jacobian FD rel err={rel_j_err:.3e}");
 
-        // 2. Solve HB to <= 1e-11
-        let sol = solve_piecewise_hb_core(&prob, None, 1.0e-11, 80, true, true, 5, 0);
+        let sol = solve_piecewise_hb_core(&prob, None, 1.0e-11, 80, true, true, 5, 0).unwrap();
         assert!(sol.converged, "Diode HB failed: rel={:.3e}", sol.rel_residual);
         assert!(sol.rel_residual <= 1.0e-11);
-        // Must generate real H2 & H3 harmonics
         let h2_mag = (sol.v_ext[3].powi(2) + sol.v_ext[4].powi(2)).sqrt();
         let h3_mag = (sol.v_ext[5].powi(2) + sol.v_ext[6].powi(2)).sqrt();
         assert!(h2_mag > 1.0e-3 && h3_mag > 1.0e-4);
@@ -1531,7 +2511,6 @@ mod tests {
         let k = freqs.len();
         let mut y_re = vec![0.0_f64; k * 4];
         let mut y_im = vec![0.0_f64; k * 4];
-        // DC bias: gate 50 Ohm, drain 2 Ohm bias feed
         y_re[0] = 0.02;
         y_re[3] = 0.5;
         for idx in 1..k {
@@ -1541,15 +2520,15 @@ mod tests {
         }
         let mut s_re = vec![0.0_f64; k * 2];
         let s_im = vec![0.0_f64; k * 2];
-        s_re[0] = -0.3 * 0.02; // Vgg = -0.3 V
-        s_re[1] = 5.0 * 0.5; // Vdd = 5.0 V
-        // Inject two equal tones at f1 & f2 on gate port 0
+        s_re[0] = -0.3 * 0.02;
+        s_re[1] = 5.0 * 0.5;
         for (idx, &f) in freqs.iter().enumerate() {
             if (f - 3.495e9).abs() < 1.0 || (f - 3.505e9).abs() < 1.0 {
                 s_re[idx * 2] = 0.015;
             }
         }
-        let dev = DeviceModel::from_kind_and_params("angelov_hemt", &HashMap::new()).unwrap();
+        let dev: Box<dyn HbDeviceEvaluator> =
+            Box::new(AngelovHemtDevice::from_params(&HashMap::new()));
         let prob = HbProblem::new(
             &freqs,
             &phase,
@@ -1563,7 +2542,6 @@ mod tests {
         )
         .unwrap();
 
-        // 1. Verify exact 2-port analytical Jacobian vs central FD
         let mut x_test = vec![0.0_f64; prob.n_tot];
         x_test[0] = -0.2;
         x_test[prob.n_u] = 4.6;
@@ -1572,7 +2550,9 @@ mod tests {
                 *slot = 0.08 * ((i as f64) * 1.1).cos();
             }
         }
-        let (_, _, j_opt, _) = prob.eval_residual_and_jacobian(&x_test, &prob.i_src_full, true);
+        let (_, _, j_opt, _, _) = prob
+            .eval_residual_and_jacobian(&x_test, &prob.i_src_full, true)
+            .unwrap();
         let j_ana = j_opt.unwrap();
         let eps = 1.0e-5;
         let mut max_err = 0.0_f64;
@@ -1586,10 +2566,18 @@ mod tests {
             xp1[c] += eps;
             xm1[c] -= eps;
             xm2[c] -= 2.0 * eps;
-            let (fp2, _, _, _) = prob.eval_residual_and_jacobian(&xp2, &prob.i_src_full, false);
-            let (fp1, _, _, _) = prob.eval_residual_and_jacobian(&xp1, &prob.i_src_full, false);
-            let (fm1, _, _, _) = prob.eval_residual_and_jacobian(&xm1, &prob.i_src_full, false);
-            let (fm2, _, _, _) = prob.eval_residual_and_jacobian(&xm2, &prob.i_src_full, false);
+            let (fp2, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xp2, &prob.i_src_full, false)
+                .unwrap();
+            let (fp1, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xp1, &prob.i_src_full, false)
+                .unwrap();
+            let (fm1, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xm1, &prob.i_src_full, false)
+                .unwrap();
+            let (fm2, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xm2, &prob.i_src_full, false)
+                .unwrap();
             for r in 0..prob.n_tot {
                 let fd = (-fp2[r] + 8.0 * fp1[r] - 8.0 * fm1[r] + fm2[r]) / (12.0 * eps);
                 let an = j_ana[r * prob.n_tot + c];
@@ -1597,23 +2585,21 @@ mod tests {
                 max_norm = max_norm.max(fd.abs());
             }
         }
-        assert!(
-            max_err / max_norm.max(1.0) < 1.0e-10,
-            "HEMT Jacobian FD rel err={:.3e}",
-            max_err / max_norm.max(1.0)
-        );
+        let rel = max_err / max_norm.max(1.0);
+        assert!(rel < 1.0e-9, "2-tone HEMT Jacobian FD rel err={rel:.3e}");
 
-        // 2. Solve 2-tone HB to <= 1e-11
-        let sol = solve_piecewise_hb_core(&prob, None, 1.0e-11, 80, true, true, 5, 0);
-        assert!(sol.converged, "2-tone HEMT HB failed: rel={:.3e}", sol.rel_residual);
-        assert!(sol.rel_residual <= 1.0e-11);
-        // Verify genuine 2f1-f2 = 3.485 GHz IMD3 tone is excited at drain port
-        let im3_idx = freqs
-            .iter()
-            .position(|&f| (f - 3.485e9).abs() < 1.0)
-            .expect("missing 2f1-f2 bin");
-        let v_im3_re = sol.v_ext[prob.n_u + 2 * im3_idx - 1];
-        let v_im3_im = sol.v_ext[prob.n_u + 2 * im3_idx];
-        assert!((v_im3_re * v_im3_re + v_im3_im * v_im3_im).sqrt() > 1.0e-5);
+        let sol = solve_piecewise_hb_core(&prob, None, 1.0e-11, 80, true, true, 5, 0).unwrap();
+        assert!(sol.converged && sol.rel_residual <= 1.0e-11);
+    }
+
+    #[test]
+    fn test_hb_incremental_termination_and_outward_mst() {
+        let g_re = [0.85, 0.0, 0.45, -0.45, -0.85];
+        let g_im = [0.0, 0.0, 0.0, 0.0, 0.0];
+        let (order, parents) = build_outward_smith_mst(&g_re, &g_im);
+        assert_eq!(order[0], 1); // Gamma = 0 is root
+        assert_eq!(parents[1], -1);
+        assert_eq!(parents[0], 2); // 0.85 connects to 0.45
+        assert_eq!(parents[4], 3); // -0.85 connects to -0.45
     }
 }

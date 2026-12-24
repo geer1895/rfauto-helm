@@ -533,7 +533,28 @@ def _solve_single_space(
                 )
             return pools[-1].factorize_values(u_eq)
         assert use_faer_pool
-        if prec_override is not None or not pools or not isinstance(pools[-1], FaerSymbolicPool):
+        if prec_override is not None:
+            # V2-10: Close stale lower-precision FaerSymbolicPool instances on c32->c128 promotion
+            stale_pools = [
+                p for p in pools if isinstance(p, FaerSymbolicPool) and p.precision != use_p
+            ]
+            if stale_pools:
+                stale_set = set(stale_pools)
+                for sp_old in stale_pools:
+                    sp_old.close()
+                pools[:] = [p for p in pools if p not in stale_set]
+                for a_fi in [
+                    k
+                    for k, ent in anchors.items()
+                    if getattr(ent.backend, "_pool", None) in stale_set
+                ]:
+                    del anchors[a_fi]
+        if (
+            prec_override is not None
+            or not pools
+            or not isinstance(pools[-1], FaerSymbolicPool)
+            or pools[-1].precision != use_p
+        ):
             A_csc = sparse.csr_matrix(
                 (u_eq, sa_template.ja_f, sa_template.ia_f), shape=(sa_template.n, sa_template.n)
             ).tocsc()
@@ -546,6 +567,7 @@ def _solve_single_space(
                     A_csc.indptr,
                     A_csc.indices,
                     precision=use_p,
+                    max_live_slots=2,
                 )
             )
             return pools[-1].factorize_values(A_csc.data)

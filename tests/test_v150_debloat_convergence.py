@@ -244,8 +244,8 @@ def test_v150_plugins_sweep_methods_session_api_and_rfpack(tmp_path: Path) -> No
     methods = sorted(list_sweep_methods())
     assert methods == ["ams", "direct_anchor", "ephi_low_freq", "febi", "oras_ddm", "prism_krylov"]
 
-    # 16 authentic v1/v2 .rfpack.zip payloads (nominal touchstone + 15 optional JSON keys)
-    assert len(RFPACK_ALL_REGISTERED_KEYS) == 15
+    # 17 authentic v1/v2 .rfpack.zip payloads (nominal touchstone + 16 optional JSON keys)
+    assert len(RFPACK_ALL_REGISTERED_KEYS) == 16
     receipt = rfauto_helm_solver.solve(
         {
             "case": "cavity_2p5d",

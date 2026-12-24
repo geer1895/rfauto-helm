@@ -58,12 +58,14 @@ class FaerSymbolicPool:
         row_idx: np.ndarray,
         *,
         precision: str = "complex128",
+        max_live_slots: int = 2,
     ) -> None:
         from rfauto_helm import _helm_core
 
         self._nrows = int(nrows)
         self._ncols = int(ncols)
         self._precision = precision
+        self._max_live_slots = max(1, int(max_live_slots))
         self._lock = threading.Lock()
         self._closed = False
         self._pool = _helm_core.FaerSparseSymbolicPool(
@@ -72,7 +74,36 @@ class FaerSymbolicPool:
             np.ascontiguousarray(col_ptr, dtype=np.int64),
             np.ascontiguousarray(row_idx, dtype=np.int64),
             precision,
+            self._max_live_slots,
         )
+
+    @property
+    def precision(self) -> str:
+        return self._precision
+
+    @property
+    def max_live_slots(self) -> int:
+        return self._max_live_slots
+
+    @property
+    def n_slots(self) -> int:
+        with self._lock:
+            return 0 if self._closed else int(self._pool.n_slots)
+
+    @property
+    def n_live_slots(self) -> int:
+        with self._lock:
+            return 0 if self._closed else int(self._pool.n_live_slots)
+
+    @property
+    def n_evictions(self) -> int:
+        with self._lock:
+            return 0 if self._closed else int(self._pool.n_evictions)
+
+    @property
+    def n_refactorizations(self) -> int:
+        with self._lock:
+            return 0 if self._closed else int(self._pool.n_refactorizations)
 
     def has_capacity(self) -> bool:
         return not self._closed

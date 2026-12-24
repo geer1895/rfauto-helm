@@ -736,39 +736,53 @@ class PrismBoardModel:
             if hints.get("suggested_tol_rel") is not None:
                 eff_tol_res = min(eff_tol_res, max(float(hints["suggested_tol_rel"]), 1.0e-10))
 
+        ruiz_pool: Any = None
+        ruiz_cp: np.ndarray | None = None
+        ruiz_ri: np.ndarray | None = None
+
         def _solve_anchor(f_hz: float) -> tuple[np.ndarray, np.ndarray]:
+            nonlocal ruiz_pool, ruiz_cp, ruiz_ri
             a_mat, da_mat = self.assemble_at(f_hz)
             b_mat = self.port_rhs_at(f_hz)
             cp, ri, vals = _full_sym_csr_to_upper_csc(a_mat)
-            res = _helm_core.ruiz_equilibrate_and_solve_sym_csc_rs(
-                self.n_free,
-                cp,
-                ri,
+            if (
+                ruiz_pool is None
+                or ruiz_cp is None
+                or ruiz_ri is None
+                or cp.shape != ruiz_cp.shape
+                or ri.shape != ruiz_ri.shape
+                or not (np.array_equal(cp, ruiz_cp) and np.array_equal(ri, ruiz_ri))
+            ):
+                if ruiz_pool is not None:
+                    ruiz_pool.clear()
+                ruiz_pool = _helm_core.RuizFaerSymbolicPool(
+                    self.n_free,
+                    cp,
+                    ri,
+                    precision,
+                    8,
+                    1.0e-11,
+                    8,
+                )
+                ruiz_cp = cp
+                ruiz_ri = ri
+
+            # V2-10: Reuse 1 SymbolicLu across all anchors & 1 numeric Lu across (x, dx)
+            ruiz_pool.factorize_anchor(
                 np.ascontiguousarray(vals.real, dtype=np.float64),
                 np.ascontiguousarray(vals.imag, dtype=np.float64),
+            )
+            res = ruiz_pool.solve_rhs(
                 np.ascontiguousarray(b_mat.real, dtype=np.float64),
                 np.ascontiguousarray(b_mat.imag, dtype=np.float64),
-                precision,
-                8,
-                1.0e-11,
-                8,
             )
             x = np.asarray(res["x_re"], dtype=np.float64) + 1j * np.asarray(
                 res["x_im"], dtype=np.float64
             )
             rhs_d = -(da_mat @ x)
-            res_d = _helm_core.ruiz_equilibrate_and_solve_sym_csc_rs(
-                self.n_free,
-                cp,
-                ri,
-                np.ascontiguousarray(vals.real, dtype=np.float64),
-                np.ascontiguousarray(vals.imag, dtype=np.float64),
+            res_d = ruiz_pool.solve_rhs(
                 np.ascontiguousarray(rhs_d.real, dtype=np.float64),
                 np.ascontiguousarray(rhs_d.imag, dtype=np.float64),
-                precision,
-                8,
-                1.0e-11,
-                8,
             )
             dx = np.asarray(res_d["x_re"], dtype=np.float64) + 1j * np.asarray(
                 res_d["x_im"], dtype=np.float64
@@ -788,31 +802,35 @@ class PrismBoardModel:
             "faces": np.asarray(self.tris, dtype=np.int64),
         }
 
-        return run_affine_rational_krylov_sweep(
-            freqs_hz,
-            self.affine_blocks,
-            self.eval_affine_coeffs,
-            self.non_port_mask,
-            self.port_rhs_at,
-            self.postprocess_s,
-            solve_anchor_fn=_solve_anchor,
-            dc_g_grad_csr=self.g_grad_free_csr,
-            dc_m_sigma_csr=self.m_total_free_csr,
-            dc_s_exact_fn=self.dc_s_matrix,
-            max_anchors=max_anchors,
-            min_anchors=min_anchors,
-            tol_poynting=tol_poynting,
-            tol_residual=eff_tol_res,
-            pml_wall_leakage_fn=(
-                self.pml_wall_leakage if self.pml_outer_free_dofs.size > 0 else None
-            ),
-            port_mode_vecs=self.port_mode_mat if self.n_ports > 0 else None,
-            port_amp_fn=self.port_amp_at if self.n_ports > 0 else None,
-            prefix_v_real=prefix_v_real,
-            seed_anchor_freqs_hz=eff_seed_freqs if eff_seed_freqs else None,
-            use_loewner_passivity_selection=use_loewner_passivity_selection,
-            dc_topology_mesh=dc_topo_mesh,
-        )
+        try:
+            return run_affine_rational_krylov_sweep(
+                freqs_hz,
+                self.affine_blocks,
+                self.eval_affine_coeffs,
+                self.non_port_mask,
+                self.port_rhs_at,
+                self.postprocess_s,
+                solve_anchor_fn=_solve_anchor,
+                dc_g_grad_csr=self.g_grad_free_csr,
+                dc_m_sigma_csr=self.m_total_free_csr,
+                dc_s_exact_fn=self.dc_s_matrix,
+                max_anchors=max_anchors,
+                min_anchors=min_anchors,
+                tol_poynting=tol_poynting,
+                tol_residual=eff_tol_res,
+                pml_wall_leakage_fn=(
+                    self.pml_wall_leakage if self.pml_outer_free_dofs.size > 0 else None
+                ),
+                port_mode_vecs=self.port_mode_mat if self.n_ports > 0 else None,
+                port_amp_fn=self.port_amp_at if self.n_ports > 0 else None,
+                prefix_v_real=prefix_v_real,
+                seed_anchor_freqs_hz=eff_seed_freqs if eff_seed_freqs else None,
+                use_loewner_passivity_selection=use_loewner_passivity_selection,
+                dc_topology_mesh=dc_topo_mesh,
+            )
+        finally:
+            if ruiz_pool is not None:
+                ruiz_pool.clear()
 
     def compute_buffer_ring_gradient(
         self,

@@ -809,6 +809,351 @@ pub fn list_sparse_direct_backends_rs<'py>(py: Python<'py>) -> PyResult<Bound<'p
     Ok(out)
 }
 
+/// Reusable pure-Rust `faer` Ruiz-equilibrated symbolic LU anchor pool (`V2-10`).
+///
+/// Computes `SymbolicLu` ONCE across all anchor frequencies of a board sweep and reuses
+/// a single active numerical `Lu` factor across multiple RHS solves (e.g., `(x, dx)`),
+/// dropping the previous anchor's numerical `Lu` before factorizing the next so peak RAM
+/// never exceeds 1 live numerical factor.
+#[pyclass]
+pub struct RuizFaerSymbolicPool {
+    dim: usize,
+    upper_col_ptr: Vec<usize>,
+    upper_row_idx: Vec<usize>,
+    full_col_ptr: Vec<usize>,
+    full_row_idx: Vec<usize>,
+    /// Mapping from each upper-CSC entry index to `(pos_upper, Option<pos_lower>)` in full CSC.
+    upper_to_full: Vec<(usize, Option<usize>)>,
+    symbolic: SymbolicLu<usize>,
+    precision: FactorPrecision,
+    num_ruiz_iters: usize,
+    tol_backward: f64,
+    max_gmres_iters: usize,
+    active_a_orig: Option<CscSymComplex>,
+    active_a_bal: Option<CscSymComplex>,
+    active_ruiz: Option<RuizScaling>,
+    active_backend: Option<FaerRuizDirectBackend>,
+    n_factorizations: usize,
+    n_solves: usize,
+}
+
+#[pymethods]
+impl RuizFaerSymbolicPool {
+    #[new]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        dim,
+        col_ptr,
+        row_idx,
+        precision = "c64_direct",
+        num_ruiz_iters = 8,
+        tol_backward = 1.0e-11,
+        max_gmres_iters = 8
+    ))]
+    pub fn new(
+        py: Python<'_>,
+        dim: usize,
+        col_ptr: PyReadonlyArray1<'_, i64>,
+        row_idx: PyReadonlyArray1<'_, i64>,
+        precision: &str,
+        num_ruiz_iters: usize,
+        tol_backward: f64,
+        max_gmres_iters: usize,
+    ) -> PyResult<Self> {
+        let cp: Vec<usize> = col_ptr.as_slice()?.iter().map(|&v| v as usize).collect();
+        let ri: Vec<usize> = row_idx.as_slice()?.iter().map(|&v| v as usize).collect();
+        let prec = match precision {
+            "c32_gmres_ir" | "complex64" => FactorPrecision::Complex32WithFp64GmresIr,
+            "c64_direct" | "complex128" => FactorPrecision::Complex64Direct,
+            other => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Unsupported precision {other:?}; expected 'c32_gmres_ir' or 'c64_direct'"
+                )));
+            }
+        };
+
+        let (full_cp, full_ri, upper_to_full, symbolic) = py
+            .allow_threads(|| -> Result<_, String> {
+                let dummy = vec![Complex64::new(0.0, 0.0); ri.len()];
+                let pat = CscSymComplex::new(dim, cp.clone(), ri.clone(), dummy)?;
+                let mut counts = vec![0usize; dim];
+                for j in 0..dim {
+                    for &i in &pat.row_idx[pat.col_ptr[j]..pat.col_ptr[j + 1]] {
+                        counts[j] += 1;
+                        if i < j {
+                            counts[i] += 1;
+                        }
+                    }
+                }
+                let mut f_cp = vec![0usize; dim + 1];
+                for j in 0..dim {
+                    f_cp[j + 1] = f_cp[j] + counts[j];
+                }
+                let full_nnz = f_cp[dim];
+                let mut f_ri = vec![0usize; full_nnz];
+                let mut cursor = f_cp[..dim].to_vec();
+                let mut u2f = vec![(0usize, None); ri.len()];
+                for j in 0..dim {
+                    for idx in pat.col_ptr[j]..pat.col_ptr[j + 1] {
+                        let i = pat.row_idx[idx];
+                        let pos = cursor[j];
+                        f_ri[pos] = i;
+                        u2f[idx].0 = pos;
+                        cursor[j] += 1;
+                    }
+                }
+                for j in 0..dim {
+                    for idx in pat.col_ptr[j]..pat.col_ptr[j + 1] {
+                        let i = pat.row_idx[idx];
+                        if i < j {
+                            let pos = cursor[i];
+                            f_ri[pos] = j;
+                            u2f[idx].1 = Some(pos);
+                            cursor[i] += 1;
+                        }
+                    }
+                }
+                let sym_mat = SymbolicSparseColMatRef::new_checked(dim, dim, &f_cp, None, &f_ri);
+                let sym = SymbolicLu::try_new(sym_mat)
+                    .map_err(|e| format!("RuizFaerSymbolicPool SymbolicLu failed: {e}"))?;
+                Ok((f_cp, f_ri, u2f, sym))
+            })
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+        Ok(Self {
+            dim,
+            upper_col_ptr: cp,
+            upper_row_idx: ri,
+            full_col_ptr: full_cp,
+            full_row_idx: full_ri,
+            upper_to_full,
+            symbolic,
+            precision: prec,
+            num_ruiz_iters,
+            tol_backward,
+            max_gmres_iters,
+            active_a_orig: None,
+            active_a_bal: None,
+            active_ruiz: None,
+            active_backend: None,
+            n_factorizations: 0,
+            n_solves: 0,
+        })
+    }
+
+    #[getter]
+    pub fn n_factorizations(&self) -> usize {
+        self.n_factorizations
+    }
+
+    #[getter]
+    pub fn n_solves(&self) -> usize {
+        self.n_solves
+    }
+
+    /// Equilibrate and numerically factorize one anchor reusing cached `SymbolicLu`.
+    /// Drops any previous anchor's numerical `Lu` BEFORE allocating the new one.
+    pub fn factorize_anchor<'py>(
+        &mut self,
+        py: Python<'py>,
+        val_re: PyReadonlyArray1<'py, f64>,
+        val_im: PyReadonlyArray1<'py, f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let vr = val_re.as_slice()?;
+        let vi = val_im.as_slice()?;
+        if vr.len() != self.upper_row_idx.len() || vi.len() != self.upper_row_idx.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "val_re/val_im length must match upper_row_idx length",
+            ));
+        }
+
+        // Release previous numerical Lu factor BEFORE allocating the next one (peak = 1 factor)
+        self.active_backend = None;
+        self.active_a_orig = None;
+        self.active_a_bal = None;
+        self.active_ruiz = None;
+
+        let vals: Vec<Complex64> = vr
+            .iter()
+            .zip(vi.iter())
+            .map(|(&r, &i)| Complex64::new(r, i))
+            .collect();
+        let dim = self.dim;
+        let cp = self.upper_col_ptr.clone();
+        let ri = self.upper_row_idx.clone();
+        let full_cp = &self.full_col_ptr;
+        let full_ri = &self.full_row_idx;
+        let u2f = &self.upper_to_full;
+        let sym = self.symbolic.clone();
+        let prec = self.precision;
+        let num_ruiz = self.num_ruiz_iters;
+
+        let (a_orig, a_bal, ruiz, backend) = py
+            .allow_threads(|| -> Result<_, String> {
+                let a_orig = CscSymComplex::new(dim, cp, ri, vals)?;
+                let mut a_bal = a_orig.clone();
+                let ruiz = a_bal.apply_ruiz_equilibration_in_place(num_ruiz);
+                let sym_mat = SymbolicSparseColMatRef::new_checked(dim, dim, full_cp, None, full_ri);
+                let full_nnz = full_ri.len();
+                let factor = match prec {
+                    FactorPrecision::Complex32WithFp64GmresIr => {
+                        let mut full_vals = vec![c32::new(0.0, 0.0); full_nnz];
+                        for (idx, &z) in a_bal.values.iter().enumerate() {
+                            let v = c32::new(z.re as f32, z.im as f32);
+                            let (p_u, p_l_opt) = u2f[idx];
+                            full_vals[p_u] = v;
+                            if let Some(p_l) = p_l_opt {
+                                full_vals[p_l] = v;
+                            }
+                        }
+                        let mat = SparseColMatRef::new(sym_mat, &full_vals);
+                        let lu = Lu::try_new_with_symbolic(sym, mat)
+                            .map_err(|e| format!("RuizFaerSymbolicPool Lu(c32) failed: {e}"))?;
+                        FaerFactor::C32(lu)
+                    }
+                    FactorPrecision::Complex64Direct => {
+                        let mut full_vals = vec![c64::new(0.0, 0.0); full_nnz];
+                        for (idx, &z) in a_bal.values.iter().enumerate() {
+                            let v = c64::new(z.re, z.im);
+                            let (p_u, p_l_opt) = u2f[idx];
+                            full_vals[p_u] = v;
+                            if let Some(p_l) = p_l_opt {
+                                full_vals[p_l] = v;
+                            }
+                        }
+                        let mat = SparseColMatRef::new(sym_mat, &full_vals);
+                        let lu = Lu::try_new_with_symbolic(sym, mat)
+                            .map_err(|e| format!("RuizFaerSymbolicPool Lu(c64) failed: {e}"))?;
+                        FaerFactor::C64(lu)
+                    }
+                };
+                let backend = FaerRuizDirectBackend {
+                    dim,
+                    precision: prec,
+                    factor: Some(factor),
+                };
+                Ok((a_orig, a_bal, ruiz, backend))
+            })
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+        let max_after = ruiz.max_row_norm_after;
+        let min_after = ruiz.min_row_norm_after;
+        self.active_a_orig = Some(a_orig);
+        self.active_a_bal = Some(a_bal);
+        self.active_ruiz = Some(ruiz);
+        self.active_backend = Some(backend);
+        self.n_factorizations += 1;
+
+        let out = PyDict::new(py);
+        out.set_item("max_row_norm_after", max_after)?;
+        out.set_item("min_row_norm_after", min_after)?;
+        out.set_item("n_factorizations", self.n_factorizations)?;
+        Ok(out)
+    }
+
+    /// Solve `A X = B` reusing the currently factorized anchor `Lu` + Ruiz scaling + GMRES-IR.
+    pub fn solve_rhs<'py>(
+        &mut self,
+        py: Python<'py>,
+        b_re: PyReadonlyArray2<'py, f64>,
+        b_im: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let br_arr = b_re.as_array();
+        let bi_arr = b_im.as_array();
+        let dim = self.dim;
+        if br_arr.nrows() != dim || bi_arr.shape() != br_arr.shape() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "b_re/b_im must have shape (dim, nrhs)",
+            ));
+        }
+        let nrhs = br_arr.ncols();
+        let mut b_col = Vec::with_capacity(dim * nrhs);
+        for c in 0..nrhs {
+            for r in 0..dim {
+                b_col.push(Complex64::new(br_arr[[r, c]], bi_arr[[r, c]]));
+            }
+        }
+
+        let a_orig = self.active_a_orig.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("factorize_anchor() must be called first")
+        })?;
+        let a_bal = self.active_a_bal.as_ref().unwrap();
+        let ruiz = self.active_ruiz.as_ref().unwrap();
+        let backend = self.active_backend.as_ref().unwrap();
+        let tol_bw = self.tol_backward;
+        let max_gmres = self.max_gmres_iters;
+
+        let (x_col, report, unscaled_err) = py
+            .allow_threads(|| -> Result<(Vec<Complex64>, SolveReport, f64), String> {
+                let mut b_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                for c in 0..nrhs {
+                    for i in 0..dim {
+                        b_bal[c * dim + i] = b_col[c * dim + i] * ruiz.diag[i];
+                    }
+                }
+                let mut y_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                let report = backend.solve_multi_rhs(
+                    a_bal,
+                    &b_bal,
+                    &mut y_bal,
+                    nrhs,
+                    tol_bw,
+                    max_gmres,
+                )?;
+                let mut x_col = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                let a_inf = a_orig.inf_norm().max(1e-30);
+                let mut ax = vec![Complex64::new(0.0, 0.0); dim];
+                let mut worst_unscaled = 0.0_f64;
+                for c in 0..nrhs {
+                    for i in 0..dim {
+                        x_col[c * dim + i] = y_bal[c * dim + i] * ruiz.diag[i];
+                    }
+                    let xc = &x_col[c * dim..(c + 1) * dim];
+                    let bc = &b_col[c * dim..(c + 1) * dim];
+                    a_orig.sym_matvec(xc, &mut ax);
+                    let mut r_inf = 0.0_f64;
+                    for i in 0..dim {
+                        r_inf = r_inf.max((bc[i] - ax[i]).norm());
+                    }
+                    let denom = a_inf * vec_inf_norm(xc) + vec_inf_norm(bc);
+                    if denom > 0.0 {
+                        worst_unscaled = worst_unscaled.max(r_inf / denom);
+                    }
+                }
+                Ok((x_col, report, worst_unscaled))
+            })
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+        self.n_solves += 1;
+
+        let mut xr_row = vec![0.0_f64; dim * nrhs];
+        let mut xi_row = vec![0.0_f64; dim * nrhs];
+        for c in 0..nrhs {
+            for r in 0..dim {
+                let z = x_col[c * dim + r];
+                xr_row[r * nrhs + c] = z.re;
+                xi_row[r * nrhs + c] = z.im;
+            }
+        }
+        let out = PyDict::new(py);
+        out.set_item("x_re", PyArray1::from_vec(py, xr_row).reshape([dim, nrhs])?)?;
+        out.set_item("x_im", PyArray1::from_vec(py, xi_row).reshape([dim, nrhs])?)?;
+        out.set_item("gmres_ir_steps", report.gmres_ir_steps)?;
+        out.set_item("rel_backward_error_bal_inf", report.rel_backward_error_inf)?;
+        out.set_item("rel_backward_error_inf", unscaled_err)?;
+        out.set_item("backend", report.backend.as_str())?;
+        out.set_item("precision", report.precision.as_str())?;
+        Ok(out)
+    }
+
+    pub fn clear(&mut self) {
+        self.active_backend = None;
+        self.active_a_orig = None;
+        self.active_a_bal = None;
+        self.active_ruiz = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

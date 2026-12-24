@@ -153,6 +153,6 @@ def test_agent_native_docs_classifier_skills_and_mcp_parity() -> None:
         nums = [int(m.group(1)) for m in re.finditer(r"^# (\d+)\.", qs_block, flags=re.M)]
         assert nums == list(range(8)), f"{readme_name} Quickstart numbering mismatch: {nums}"
 
-    # Verify MCP tool count stays strictly 7 (backward compatible)
+    # Verify MCP tool surface (8 tools including helm_load_pull)
     mcp_tools = [name for name in mcp_server.__all__ if name.startswith("helm_")]
-    assert len(mcp_tools) == 7
+    assert len(mcp_tools) == 8

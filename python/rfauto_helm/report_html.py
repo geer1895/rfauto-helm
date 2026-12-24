@@ -767,4 +767,624 @@ def write_sweep_report_html(
     return target
 
 
-__all__ = ["render_sweep_report_html", "write_sweep_report_html"]
+# ---------------------------------------------------------------------------
+# ENH-03: Zero-CDN Loop Bench Smith-Chart Load-Pull / Source-Pull HTML Report
+# ---------------------------------------------------------------------------
+
+
+def _triangulate_smith_points(pts: list[Mapping[str, Any]]) -> list[tuple[int, int, int]]:
+    """Deterministic triangulation of Smith points (polar ring connectivity or Delaunay)."""
+    n = len(pts)
+    if n < 3:
+        return []
+    coords = np.array([[float(p["gamma_re"]), float(p["gamma_im"])] for p in pts], dtype=np.float64)
+    try:
+        from scipy.spatial import Delaunay
+
+        tri = Delaunay(coords)
+        return [(int(a), int(b), int(c)) for a, b, c in tri.simplices]
+    except Exception:
+        return []
+
+
+def _marching_triangles_segments(
+    coords: np.ndarray,
+    values: np.ndarray,
+    tris: list[tuple[int, int, int]],
+    level: float,
+) -> list[tuple[float, float, float, float]]:
+    """Extract exact iso-contour line segments for `level` across a 2D triangulation."""
+    segs: list[tuple[float, float, float, float]] = []
+    for i0, i1, i2 in tris:
+        idx = (i0, i1, i2)
+        vs = (float(values[i0]), float(values[i1]), float(values[i2]))
+        if not (np.isfinite(vs[0]) and np.isfinite(vs[1]) and np.isfinite(vs[2])):
+            continue
+        cross: list[tuple[float, float]] = []
+        for a, b in ((0, 1), (1, 2), (2, 0)):
+            va, vb = vs[a], vs[b]
+            if (va < level <= vb) or (vb < level <= va):
+                denom = vb - va
+                if abs(denom) > 1.0e-30:
+                    t = (level - va) / denom
+                    xa, ya = float(coords[idx[a], 0]), float(coords[idx[a], 1])
+                    xb, yb = float(coords[idx[b], 0]), float(coords[idx[b], 1])
+                    cross.append((xa + t * (xb - xa), ya + t * (yb - ya)))
+        if len(cross) == 2:
+            segs.append((cross[0][0], cross[0][1], cross[1][0], cross[1][1]))
+    return segs
+
+
+def _build_smith_chart_layers(
+    points: list[Mapping[str, Any]],
+    *,
+    cx: float = 280.0,
+    cy: float = 270.0,
+    radius: float = 225.0,
+) -> dict[str, Any]:
+    """Precompute inline-SVG contours & adjoint gradient arrow data for PAE/Pout/Gain/IMD3."""
+    coords = np.array(
+        [[float(p["gamma_re"]), float(p["gamma_im"])] for p in points], dtype=np.float64
+    )
+    tris = _triangulate_smith_points(points)
+
+    def to_px(gx: float, gy: float) -> tuple[float, float]:
+        return cx + gx * radius, cy - gy * radius
+
+    metric_specs: list[tuple[str, str, str, str, str, list[float]]] = [
+        ("pae_pct", "PAE (%)", "d_pae_dre", "d_pae_dim", "%", [1.0, 3.0, 6.0, 10.0, 15.0]),
+        (
+            "p_out_dbm",
+            "Pout (dBm)",
+            "d_pout_dbm_dre",
+            "d_pout_dbm_dim",
+            "dBm",
+            [0.5, 1.0, 2.0, 3.0, 5.0],
+        ),
+        (
+            "gain_db",
+            "Gain (dB)",
+            "d_pout_dbm_dre",
+            "d_pout_dbm_dim",
+            "dB",
+            [0.5, 1.0, 2.0, 3.0, 5.0],
+        ),
+    ]
+    if any(p.get("imd3_dbc") is not None for p in points):
+        metric_specs.append(
+            (
+                "imd3_dbc",
+                "IMD3 (dBc)",
+                "d_imd3_dre",
+                "d_imd3_dim",
+                "dBc",
+                [2.0, 4.0, 6.0, 10.0, 15.0],
+            )
+        )
+
+    layers: dict[str, Any] = {}
+    palette = ["#FB923C", "#F59E0B", "#3DD68C", "#5CBCF5", "#818CF8"]
+    for mkey, mlabel, gx_k, gy_k, unit, offsets in metric_specs:
+        vals = np.array(
+            [float(p[mkey]) if p.get(mkey) is not None else np.nan for p in points],
+            dtype=np.float64,
+        )
+        finite = vals[np.isfinite(vals)]
+        if finite.size == 0:
+            continue
+        is_lower_better = mkey == "imd3_dbc"
+        best_val = float(np.min(finite)) if is_lower_better else float(np.max(finite))
+        worst_val = float(np.max(finite)) if is_lower_better else float(np.min(finite))
+        best_idx = int(np.nanargmin(vals) if is_lower_better else np.nanargmax(vals))
+
+        contour_groups: list[dict[str, Any]] = []
+        for c_idx, off in enumerate(offsets):
+            lvl = best_val + off if is_lower_better else best_val - off
+            if (is_lower_better and lvl > worst_val) or (not is_lower_better and lvl < worst_val):
+                continue
+            segs = _marching_triangles_segments(coords, vals, tris, lvl)
+            if not segs:
+                continue
+            d_parts: list[str] = []
+            for x0, y0, x1, y1 in segs:
+                px0, py0 = to_px(x0, y0)
+                px1, py1 = to_px(x1, y1)
+                d_parts.append(f"M{px0:.1f},{py0:.1f}L{px1:.1f},{py1:.1f}")
+            contour_groups.append(
+                {
+                    "level": round(lvl, 3),
+                    "label": f"{lvl:.1f} {unit}",
+                    "color": palette[c_idx % len(palette)],
+                    "path": "".join(d_parts),
+                }
+            )
+
+        # Normalized adjoint gradient arrows (pointing uphill for PAE/Pout/Gain, downhill for IMD3)
+        raw_grads = []
+        for p in points:
+            gxr = float(p.get(gx_k) or 0.0)
+            gyi = float(p.get(gy_k) or 0.0)
+            if is_lower_better:
+                gxr, gyi = -gxr, -gyi
+            raw_grads.append((gxr, gyi))
+        mags = [float(np.hypot(gx, gy)) for gx, gy in raw_grads]
+        med_mag = max(float(np.percentile(mags, 75)) if mags else 1.0, 1.0e-12)
+        arrows: list[dict[str, float]] = []
+        step = max(1, len(points) // 48)
+        for idx_p in range(0, len(points), step):
+            gx, gy = raw_grads[idx_p]
+            mag = float(np.hypot(gx, gy))
+            if mag <= 1.0e-12:
+                continue
+            # Arrow length bounded cleanly in Smith coordinates
+            alen = min(0.11, 0.03 + 0.07 * min(mag / med_mag, 1.5))
+            ux, uy = gx / mag, gy / mag
+            x0, y0 = float(coords[idx_p, 0]), float(coords[idx_p, 1])
+            px0, py0 = to_px(x0, y0)
+            px1, py1 = to_px(x0 + alen * ux, y0 + alen * uy)
+            arrows.append(
+                {
+                    "x0": round(px0, 1),
+                    "y0": round(py0, 1),
+                    "x1": round(px1, 1),
+                    "y1": round(py1, 1),
+                }
+            )
+
+        bx, by = to_px(float(coords[best_idx, 0]), float(coords[best_idx, 1]))
+        layers[mkey] = {
+            "label": mlabel,
+            "unit": unit,
+            "best_val": round(best_val, 4),
+            "best_idx": best_idx,
+            "best_px": [round(bx, 1), round(by, 1)],
+            "contours": contour_groups,
+            "arrows": arrows,
+        }
+    return layers
+
+
+def render_load_pull_report_html(
+    load_pull_out: Mapping[str, Any],
+    *,
+    title: str = "rfauto-helm Smith-Chart Load-Pull Report",
+) -> str:
+    """Render a self-contained Zero-CDN Loop Bench dual-theme bilingual Smith-Chart HTML report."""
+    import json as _json
+
+    safe_title = html.escape(title)
+    points: list[Mapping[str, Any]] = list(load_pull_out.get("points") or [])
+    opt_pae = dict(load_pull_out.get("opt_pae") or {})
+    opt_pout = dict(load_pull_out.get("opt_pout") or {})
+    pull_mode = str(load_pull_out.get("pull_mode", "load"))
+    f0_ghz = float(load_pull_out.get("f0_hz", 3.5e9)) / 1.0e9
+    z0_ohm = float(load_pull_out.get("z0_ohm", 50.0))
+    n_pts = int(load_pull_out.get("n_points", len(points)))
+    n_conv = int(load_pull_out.get("n_converged", n_pts))
+    gmax = float(load_pull_out.get("gamma_max", 0.90))
+    wall_ms = float(load_pull_out.get("wall_time_ms", 0.0))
+    max_res = float(load_pull_out.get("max_rel_residual", 0.0))
+    dev_kind = html.escape(str(load_pull_out.get("device_kind", "")))
+    case_name = html.escape(str(load_pull_out.get("case", "")))
+
+    cx, cy, radius = 280.0, 270.0, 225.0
+    layers = _build_smith_chart_layers(points, cx=cx, cy=cy, radius=radius)
+
+    # Constant resistance & constant reactance circles clipped to |Gamma| <= 1
+    r_circles: list[str] = []
+    for r_val in (0.2, 0.5, 1.0, 2.0, 5.0):
+        rcx = cx + (r_val / (1.0 + r_val)) * radius
+        rr = (1.0 / (1.0 + r_val)) * radius
+        r_circles.append(
+            f'<circle cx="{rcx:.1f}" cy="{cy:.1f}" r="{rr:.1f}" '
+            f'fill="none" stroke="var(--bezel)" stroke-width="0.9" opacity="0.75" />'
+        )
+    x_circles: list[str] = []
+    for x_val in (0.2, 0.5, 1.0, 2.0, 5.0):
+        xr = (1.0 / x_val) * radius
+        for sgn in (1.0, -1.0):
+            xcy = cy - sgn * xr
+            x_circles.append(
+                f'<circle cx="{cx + radius:.1f}" cy="{xcy:.1f}" r="{xr:.1f}" '
+                f'fill="none" stroke="var(--bezel)" stroke-width="0.8" '
+                f'stroke-dasharray="3 3" opacity="0.65" />'
+            )
+
+    # Pre-render default PAE contours & arrows into static SVG for static HTML viewers
+    def_key = "pae_pct" if "pae_pct" in layers else next(iter(layers), "p_out_dbm")
+    init_layer = layers.get(def_key, {"contours": [], "arrows": [], "best_px": [cx, cy]})
+    init_contours_svg = "".join(
+        f'<path d="{c["path"]}" fill="none" stroke="{c["color"]}" stroke-width="2" />'
+        for c in init_layer.get("contours", [])
+    )
+    init_arrows_svg = "".join(
+        f'<line x1="{a["x0"]}" y1="{a["y0"]}" x2="{a["x1"]}" y2="{a["y1"]}" '
+        f'stroke="var(--int)" stroke-width="1.4" marker-end="url(#gradArrow)" opacity="0.85" />'
+        for a in init_layer.get("arrows", [])
+    )
+
+    pts_js_list = [
+        {
+            "px": round(cx + float(p["gamma_re"]) * radius, 1),
+            "py": round(cy - float(p["gamma_im"]) * radius, 1),
+            "gr": round(float(p["gamma_re"]), 4),
+            "gi": round(float(p["gamma_im"]), 4),
+            "zr": round(float(p["z_re_ohm"]), 2),
+            "zi": round(float(p["z_im_ohm"]), 2),
+            "pae": round(float(p["pae_pct"]), 3),
+            "pout": round(float(p["p_out_dbm"]), 3),
+            "gain": round(float(p["gain_db"]), 3),
+            "imd3": None if p.get("imd3_dbc") is None else round(float(p["imd3_dbc"]), 3),
+            "dpae_r": round(float(p["d_pae_dre"]), 3),
+            "dpae_i": round(float(p["d_pae_dim"]), 3),
+            "dpout_r": round(float(p["d_pout_dbm_dre"]), 3),
+            "dpout_i": round(float(p["d_pout_dbm_dim"]), 3),
+            "ok": bool(p["converged"]),
+        }
+        for p in points
+    ]
+
+    z_pae_str = (
+        f"{opt_pae.get('z_re_ohm', z0_ohm):.2f} "
+        f"{'+' if opt_pae.get('z_im_ohm', 0.0) >= 0 else '-'} "
+        f"j{abs(opt_pae.get('z_im_ohm', 0.0)):.2f} Ω"
+    )
+    z_pout_str = (
+        f"{opt_pout.get('z_re_ohm', z0_ohm):.2f} "
+        f"{'+' if opt_pout.get('z_im_ohm', 0.0) >= 0 else '-'} "
+        f"j{abs(opt_pout.get('z_im_ohm', 0.0)):.2f} Ω"
+    )
+
+    i18n_lp = _json.dumps(
+        {
+            "zh": {
+                "hdr_badge": "零外部 CDN · 史密斯圆图 Load-Pull / 伴随梯度",
+                "opt_dark": "Bench Dark（深色台）",
+                "opt_light": "Lab Paper（浅色纸）",
+                "lang_btn": "EN",
+                "k_pae": "最大 PAE",
+                "k_pout": "最大输出功率 Pout",
+                "k_zpae": "最优 PAE 阻抗 Z_opt",
+                "k_zpout": "最优 Pout 阻抗 Z_opt",
+                "k_conv": "收敛点数 / 耗时",
+                "h_smith": "史密斯圆图等高线与伴随梯度矢量场（悬停采样点查看详情）",
+                "lbl_arrows": "显示伴随梯度箭头",
+                "h_summary": "最优点与求解元数据",
+                "hover_hint": "悬停史密斯圆图上的任意采样点查看 Γ、Z_L、PAE、Pout 与精确伴随梯度。",
+                "footer_note": (
+                    "由 rfauto-helm 生成 · 切线延拓 + 单次 LU 伴随 Load-Pull · 零外部 CDN"
+                ),
+            },
+            "en": {
+                "hdr_badge": "Zero-CDN · Smith-Chart Load-Pull & Adjoint Gradients",
+                "opt_dark": "Bench Dark",
+                "opt_light": "Lab Paper",
+                "lang_btn": "中文",
+                "k_pae": "Peak PAE",
+                "k_pout": "Peak Output Power",
+                "k_zpae": "Optimal Z_opt (PAE)",
+                "k_zpout": "Optimal Z_opt (Pout)",
+                "k_conv": "Converged / Wall Time",
+                "h_smith": "Smith-Chart Contours & Adjoint Gradient Vector Field (hover points)",
+                "lbl_arrows": "Show Adjoint Gradient Arrows",
+                "h_summary": "Optima & Continuation Metadata",
+                "hover_hint": (
+                    "Hover any Smith-chart sample to inspect Gamma, Z_L, PAE, Pout, "
+                    "and adjoint gradient."
+                ),
+                "footer_note": (
+                    "Generated by rfauto-helm · Tangent-Continuation + "
+                    "Single-LU Adjoint Load-Pull · Zero CDN"
+                ),
+            },
+        },
+        ensure_ascii=False,
+        allow_nan=False,
+    )
+    layers_json = _json.dumps(layers, allow_nan=False)
+    pts_json = _json.dumps(pts_js_list, allow_nan=False)
+    metric_btns = "".join(
+        f'<button type="button" class="m-btn{" active" if mk == def_key else ""}" '
+        f'data-metric="{mk}">{html.escape(layers[mk]["label"])}</button>'
+        for mk in layers
+    )
+    bx0, by0 = init_layer["best_px"]
+
+    g_pae_str = (
+        f"{float(opt_pae.get('gamma_re', 0.0)):+.4f} "
+        f"{float(opt_pae.get('gamma_im', 0.0)):+.4f}j"
+    )
+    g_pout_str = (
+        f"{float(opt_pout.get('gamma_re', 0.0)):+.4f} "
+        f"{float(opt_pout.get('gamma_im', 0.0)):+.4f}j"
+    )
+
+    return f"""<!DOCTYPE html>
+<html lang="zh" data-theme="dark">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'" />
+<title>{safe_title}</title>
+<style>
+  :root, [data-theme="dark"] {{
+    color-scheme: dark;
+    --canvas: #0B0F16; --surface: #121924; --raised: #1A2331; --plot: #070A10;
+    --bezel: #2B384B; --t1: #EEF3F9; --t2: #A9B6C8; --t3: #8C9BB1;
+    --accent: #FB923C; --int: #4D9DFF; --pass: #3DD68C;
+  }}
+  [data-theme="light"] {{
+    color-scheme: light;
+    --canvas: #F1F3F6; --surface: #FFFFFF; --raised: #F5F7FA; --plot: #FFFFFF;
+    --bezel: #D4DCE6; --t1: #0F141B; --t2: #48546A; --t3: #5E6B79;
+    --accent: #EA580C; --int: #1565D8; --pass: #0B6E46;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0; padding: 20px; background: var(--canvas); color: var(--t1);
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }}
+  .wrap {{ max-width: 1020px; margin: 0 auto; }}
+  header {{
+    display: flex; justify-content: space-between; align-items: center; gap: 12px;
+    border-bottom: 1px solid var(--bezel); padding-bottom: 12px; margin-bottom: 16px;
+    flex-wrap: wrap;
+  }}
+  .brand {{ border-left: 4px solid var(--accent); padding-left: 12px; }}
+  .brand h1 {{ margin: 0; font-size: 20px; }}
+  .brand small {{ color: var(--t3); display: block; margin-top: 2px; }}
+  .controls {{ display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }}
+  button, select {{
+    background: var(--raised); color: var(--t1); border: 1px solid var(--bezel);
+    border-radius: 6px; padding: 6px 10px; font-size: 12px; cursor: pointer;
+  }}
+  .m-btn.active {{ border-color: var(--accent); color: var(--accent); font-weight: 600; }}
+  .kpis {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px; margin-bottom: 16px;
+  }}
+  .card {{
+    background: var(--surface); border: 1px solid var(--bezel);
+    border-radius: 8px; padding: 14px;
+  }}
+  .kpi-label {{ color: var(--t3); font-size: 11px; margin-bottom: 4px; }}
+  .kpi-val {{ font-size: 18px; font-weight: 600; color: var(--accent); }}
+  .kpi-val.ok {{ color: var(--pass); }}
+  .smith-grid {{ display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; align-items: start; }}
+  @media (max-width: 820px) {{ .smith-grid {{ grid-template-columns: 1fr; }} }}
+  .panel {{ margin-bottom: 16px; }}
+  .panel h2 {{ margin: 0 0 10px 0; font-size: 14px; color: var(--t2); }}
+  .toolbar {{ display: flex; gap: 8px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }}
+  .legend {{
+    display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px;
+    color: var(--t2); margin-top: 8px;
+  }}
+  .leg-item {{ display: inline-flex; align-items: center; gap: 5px; }}
+  .leg-swatch {{ width: 14px; height: 3px; border-radius: 2px; display: inline-block; }}
+  .inspector {{
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    background: var(--plot); border: 1px solid var(--bezel); border-radius: 6px;
+    padding: 10px; line-height: 1.65; color: var(--t2); min-height: 150px;
+  }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 10px; }}
+  th, td {{ text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--bezel); }}
+  th {{ color: var(--t3); font-weight: 500; }}
+  svg {{ width: 100%; height: auto; display: block; }}
+  footer {{
+    margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--bezel);
+    color: var(--t3); font-size: 11px; text-align: center;
+  }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <h1>{safe_title}</h1>
+      <small>
+        rfauto-helm · {case_name} ({dev_kind}) · {pull_mode.upper()}-PULL @ {f0_ghz:.3f} GHz
+        · Z0={z0_ohm:.1f} Ω · <span data-i18n="hdr_badge">
+          零外部 CDN · 史密斯圆图 Load-Pull / 伴随梯度
+        </span>
+      </small>
+    </div>
+    <div class="controls">
+      <select id="themeSel" aria-label="Theme">
+        <option value="dark" data-i18n="opt_dark">Bench Dark（深色台）</option>
+        <option value="light" data-i18n="opt_light">Lab Paper（浅色纸）</option>
+      </select>
+      <button id="langBtn" type="button" data-i18n="lang_btn">EN</button>
+    </div>
+  </header>
+
+  <section class="kpis">
+    <div class="card"><div class="kpi-label" data-i18n="k_pae">最大 PAE</div>
+      <div class="kpi-val ok">{float(opt_pae.get("pae_pct", 0.0)):.2f}%</div></div>
+    <div class="card"><div class="kpi-label" data-i18n="k_pout">最大输出功率 Pout</div>
+      <div class="kpi-val">{float(opt_pout.get("p_out_dbm", 0.0)):.2f} dBm</div></div>
+    <div class="card"><div class="kpi-label" data-i18n="k_zpae">最优 PAE 阻抗 Z_opt</div>
+      <div class="kpi-val" style="font-size:15px">{html.escape(z_pae_str)}</div></div>
+    <div class="card"><div class="kpi-label" data-i18n="k_zpout">最优 Pout 阻抗 Z_opt</div>
+      <div class="kpi-val" style="font-size:15px">{html.escape(z_pout_str)}</div></div>
+    <div class="card"><div class="kpi-label" data-i18n="k_conv">收敛点数 / 耗时</div>
+      <div class="kpi-val ok">{n_conv}/{n_pts} · {wall_ms:.1f} ms</div></div>
+  </section>
+
+  <section class="card panel">
+    <h2 data-i18n="h_smith">史密斯圆图等高线与伴随梯度矢量场（悬停采样点查看详情）</h2>
+    <div class="toolbar">
+      {metric_btns}
+      <label style="font-size:12px;color:var(--t2);
+          display:inline-flex;align-items:center;gap:5px">
+        <input id="arrowChk" type="checkbox" checked />
+        <span data-i18n="lbl_arrows">显示伴随梯度箭头</span>
+      </label>
+    </div>
+    <div class="smith-grid">
+      <div>
+        <svg id="smithSvg" viewBox="0 0 560 540" role="img"
+          aria-label="Smith chart load-pull contours">
+          <defs>
+            <clipPath id="smithClip">
+              <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}" />
+            </clipPath>
+            <marker id="gradArrow" viewBox="0 0 8 8" refX="6" refY="4"
+              markerWidth="5" markerHeight="5" orient="auto">
+              <path d="M0,1 L7,4 L0,7 Z" fill="var(--int)" />
+            </marker>
+          </defs>
+          <rect x="0" y="0" width="560" height="540" fill="var(--plot)" rx="8" />
+          <g clip-path="url(#smithClip)">
+            {"".join(r_circles)}
+            {"".join(x_circles)}
+            <line x1="{cx - radius:.1f}" y1="{cy:.1f}" x2="{cx + radius:.1f}" y2="{cy:.1f}"
+              stroke="var(--bezel)" stroke-width="1" />
+            <g id="contourLayer">{init_contours_svg}</g>
+            <g id="arrowLayer">{init_arrows_svg}</g>
+          </g>
+          <circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius:.1f}"
+            fill="none" stroke="var(--t2)" stroke-width="1.5" />
+          <g id="ptsLayer"></g>
+          <g id="optMarker" transform="translate({bx0:.1f},{by0:.1f})">
+            <polygon points="0,-9 3,-3 9,0 3,3 0,9 -3,3 -9,0 -3,-3"
+              fill="var(--accent)" stroke="var(--t1)" stroke-width="1.2" />
+          </g>
+          <text x="{cx + radius + 6:.1f}" y="{cy + 4:.1f}"
+            fill="var(--t3)" font-size="11">∞</text>
+          <text x="{cx - radius - 14:.1f}" y="{cy + 4:.1f}"
+            fill="var(--t3)" font-size="11">0</text>
+          <text x="{cx:.1f}" y="{cy - radius - 8:.1f}" text-anchor="middle"
+            fill="var(--t3)" font-size="11">+j1</text>
+          <text x="{cx:.1f}" y="{cy + radius + 16:.1f}" text-anchor="middle"
+            fill="var(--t3)" font-size="11">-j1</text>
+        </svg>
+        <div id="contourLegend" class="legend"></div>
+      </div>
+      <div>
+        <div id="hoverBox" class="inspector" data-i18n="hover_hint">
+          悬停史密斯圆图上的任意采样点查看 Γ、Z_L、PAE、Pout 与精确伴随梯度。
+        </div>
+        <table>
+          <tr><th>|Γ|_max</th><td>{gmax:.3f}</td></tr>
+          <tr><th>Max Rel Residual</th><td>{max_res:.3e}</td></tr>
+          <tr><th>Γ_opt (PAE)</th><td>{g_pae_str}</td></tr>
+          <tr><th>Γ_opt (Pout)</th><td>{g_pout_str}</td></tr>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <footer data-i18n="footer_note">
+    由 rfauto-helm 生成 · 切线延拓 + 单次 LU 伴随 Load-Pull · 零外部 CDN
+  </footer>
+</div>
+<script>
+  const I18N = {i18n_lp};
+  const LAYERS = {layers_json};
+  const POINTS = {pts_json};
+  let lang = "zh";
+  let curMetric = "{def_key}";
+  const ns = document.getElementById("smithSvg").namespaceURI;
+
+  function renderMetric(mkey) {{
+    curMetric = mkey;
+    const layer = LAYERS[mkey];
+    if (!layer) return;
+    const cGrp = document.getElementById("contourLayer");
+    const aGrp = document.getElementById("arrowLayer");
+    const leg = document.getElementById("contourLegend");
+    cGrp.innerHTML = "";
+    aGrp.innerHTML = "";
+    leg.innerHTML = "";
+    for (const c of layer.contours) {{
+      const p = document.createElementNS(ns, "path");
+      p.setAttribute("d", c.path);
+      p.setAttribute("fill", "none");
+      p.setAttribute("stroke", c.color);
+      p.setAttribute("stroke-width", "2");
+      cGrp.appendChild(p);
+      const sp = document.createElement("span");
+      sp.className = "leg-item";
+      sp.innerHTML = `<span class="leg-swatch" style="background:${{c.color}}"></span>${{c.label}}`;
+      leg.appendChild(sp);
+    }}
+    const showArrows = document.getElementById("arrowChk").checked;
+    aGrp.style.display = showArrows ? "" : "none";
+    for (const a of layer.arrows) {{
+      const ln = document.createElementNS(ns, "line");
+      ln.setAttribute("x1", a.x0); ln.setAttribute("y1", a.y0);
+      ln.setAttribute("x2", a.x1); ln.setAttribute("y2", a.y1);
+      ln.setAttribute("stroke", "var(--int)");
+      ln.setAttribute("stroke-width", "1.4");
+      ln.setAttribute("marker-end", "url(#gradArrow)");
+      ln.setAttribute("opacity", "0.85");
+      aGrp.appendChild(ln);
+    }}
+    const mk = document.getElementById("optMarker");
+    mk.setAttribute("transform", `translate(${{layer.best_px[0]}},${{layer.best_px[1]}})`);
+    document.querySelectorAll(".m-btn").forEach((b) => {{
+      b.classList.toggle("active", b.getAttribute("data-metric") === mkey);
+    }});
+  }}
+
+  const pGrp = document.getElementById("ptsLayer");
+  const hBox = document.getElementById("hoverBox");
+  for (const pt of POINTS) {{
+    const c = document.createElementNS(ns, "circle");
+    c.setAttribute("cx", pt.px); c.setAttribute("cy", pt.py); c.setAttribute("r", "3.2");
+    c.setAttribute("fill", pt.ok ? "var(--t2)" : "#EF4444");
+    c.setAttribute("opacity", "0.75");
+    c.style.cursor = "pointer";
+    c.addEventListener("mouseenter", () => {{
+      const imdLine = pt.imd3 !== null ? `\\nIMD3 : ${{pt.imd3}} dBc` : "";
+      hBox.textContent =
+        `Gamma: ${{pt.gr >= 0 ? "+" : ""}}${{pt.gr}} ${{pt.gi >= 0 ? "+" : ""}}${{pt.gi}}j\\n` +
+        `Z_L  : ${{pt.zr}} ${{pt.zi >= 0 ? "+" : "-"}} j${{Math.abs(pt.zi).toFixed(2)}} Ohm\\n` +
+        `PAE  : ${{pt.pae}} %   (grad: ${{pt.dpae_r}}, ${{pt.dpae_i}})\\n` +
+        `Pout : ${{pt.pout}} dBm (grad: ${{pt.dpout_r}}, ${{pt.dpout_i}})\\n` +
+        `Gain : ${{pt.gain}} dB${{imdLine}}`;
+    }});
+    pGrp.appendChild(c);
+  }}
+
+  document.querySelectorAll(".m-btn").forEach((btn) => {{
+    btn.addEventListener("click", () => renderMetric(btn.getAttribute("data-metric")));
+  }});
+  document.getElementById("arrowChk").addEventListener("change", () => renderMetric(curMetric));
+  document.getElementById("themeSel").addEventListener("change", (e) => {{
+    document.documentElement.setAttribute("data-theme", e.target.value);
+  }});
+  document.getElementById("langBtn").addEventListener("click", () => {{
+    lang = lang === "zh" ? "en" : "zh";
+    document.documentElement.setAttribute("lang", lang);
+    const dict = I18N[lang];
+    document.querySelectorAll("[data-i18n]").forEach((el) => {{
+      const k = el.getAttribute("data-i18n");
+      if (k && dict[k]) el.textContent = dict[k];
+    }});
+  }});
+  renderMetric(curMetric);
+</script>
+</body>
+</html>
+"""
+
+
+def write_load_pull_report_html(
+    path: str | Path,
+    load_pull_out: Mapping[str, Any],
+    *,
+    title: str = "rfauto-helm Smith-Chart Load-Pull Report",
+) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(render_load_pull_report_html(load_pull_out, title=title), encoding="utf-8")
+    return target
+
+
+__all__ = [
+    "render_load_pull_report_html",
+    "render_sweep_report_html",
+    "write_load_pull_report_html",
+    "write_sweep_report_html",
+]

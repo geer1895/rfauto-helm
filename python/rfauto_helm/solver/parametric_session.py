@@ -370,6 +370,15 @@ class ParametricSweepSession:
         self._total_anchors += accounting.n_anchors
         self._total_skips += accounting.n_variational_skips
 
+        # V2-10: Release per-round numeric Lu factors while preserving cached SymbolicLu
+        # across parametric optimization rounds so peak RAM stays strictly bounded.
+        from rfauto_helm.backends.faer_sparse_backend import FaerSymbolicPool
+
+        for st in self._subspaces:
+            for pool in st.pools:
+                if isinstance(pool, FaerSymbolicPool):
+                    pool.clear_slots()
+
         receipt = SolveReceipt(
             engine_identity=EngineIdentity(
                 name="rfauto-helm",

@@ -295,9 +295,13 @@ def helm_solve_hb(
     pin_sweep: str | None = None,
     two_tone_df_mhz: float | None = None,
     compute_adjoint: bool = False,
+    osdi_lib: str | None = None,
+    osdi_model: str | None = None,
+    osdi_params: str | Mapping[str, float] | None = None,
+    em_snp: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
-    """Run clean-room multi-port Piecewise Harmonic Balance + optional 1-solve layout adjoint."""
+    """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI)."""
     from rfauto_helm.solver.piecewise_hb import run_hb_case
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
@@ -318,6 +322,10 @@ def helm_solve_hb(
         pin_sweep=pin_sweep,
         two_tone_df_hz=df_hz,
         compute_adjoint=bool(compute_adjoint),
+        osdi_lib=osdi_lib,
+        osdi_model=osdi_model,
+        osdi_params=osdi_params,
+        em_snp=em_snp,
     )
     hb_receipt = res["hb_receipt"]
 
@@ -383,6 +391,115 @@ def helm_solve_hb(
     }
 
 
+def helm_load_pull(
+    case: str = "hemt_pa_match",
+    *,
+    spec_path: str | None = None,
+    f0_ghz: float | None = None,
+    n_harmonics: int | None = None,
+    pin_dbm: float | None = None,
+    pull_mode: str = "load",
+    gamma_max: float = 0.90,
+    n_rings: int = 5,
+    n_angles: int = 12,
+    two_tone_df_mhz: float | None = None,
+    osdi_lib: str | None = None,
+    osdi_model: str | None = None,
+    osdi_params: str | Mapping[str, float] | None = None,
+    em_snp: str | None = None,
+    out_report_html: str | None = None,
+    out_rfpack: str | None = None,
+) -> dict[str, Any]:
+    """Run Smith-chart Load-Pull / Source-Pull with tangent continuation & adjoint gradients."""
+    from rfauto_helm.report_html import write_load_pull_report_html
+    from rfauto_helm.solver.piecewise_hb import run_hb_load_pull
+    from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
+
+    df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
+    f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
+    n_harm_arg = None if n_harmonics is None else int(n_harmonics)
+    lp = run_hb_load_pull(
+        case=str(case),
+        spec=spec_path,
+        f0_hz=f0_hz_arg,
+        n_harmonics=n_harm_arg,
+        pin_dbm=pin_dbm,
+        pull_mode=str(pull_mode),
+        gamma_max=float(gamma_max),
+        n_rings=int(n_rings),
+        n_angles=int(n_angles),
+        two_tone_df_hz=df_hz,
+        osdi_lib=osdi_lib,
+        osdi_model=osdi_model,
+        osdi_params=osdi_params,
+        em_snp=em_snp,
+    )
+    report_written: str | None = None
+    if out_report_html is not None:
+        report_written = str(write_load_pull_report_html(out_report_html, lp))
+    rfp_written: str | None = None
+    if out_rfpack is not None:
+        s_nom = lp["s_em_nominal"]
+        if s_nom is None:
+            raise ValueError(
+                "Cannot export .rfpack.zip: nominal EM S-parameter matrix "
+                "(`s_em_nominal`) unavailable"
+            )
+        n_p = int(s_nom.shape[1])
+        sparam = SParamData(
+            freqs_hz=np.asarray(lp["freqs_hz"], dtype=np.float64),
+            s_matrix=np.asarray(s_nom, dtype=np.complex128),
+            port_z=np.full(n_p, float(lp["z0_ohm"]), dtype=np.float64),
+            source=f"rfauto-helm:{__version__}:load_pull:{lp['case']}",
+        )
+        rec = SolveReceipt(
+            engine_identity=EngineIdentity(
+                name="rfauto-helm",
+                version=__version__,
+                engine="piecewise_harmonic_balance_load_pull",
+                backends=tuple(_probe_backends()),
+            ),
+            ir_hash="",
+            s_params=sparam,
+            measured_mask=None,
+            convergence={
+                "load_pull_receipt": lp["load_pull_receipt"],
+                "accuracy_certificate": {
+                    "schema_version": "3.0",
+                    "engine_version": __version__,
+                    "passed": bool(lp["all_converged"]),
+                    "max_rel_residual": float(lp["max_rel_residual"]),
+                },
+            },
+            artifacts={
+                "sparams": "memory:SParamData",
+                "load_pull_receipt": lp["load_pull_receipt"],
+            },
+            warnings=[],
+        )
+        rfp_written = str(
+            export_rfpack(out_rfpack, rec, load_pull_receipt=lp["load_pull_receipt"])
+        )
+    return {
+        "ok": bool(lp["all_converged"]),
+        "engine_version": __version__,
+        "case": str(lp["case"]),
+        "device_kind": str(lp["device_kind"]),
+        "pull_mode": str(lp["pull_mode"]),
+        "f0_hz": float(lp["f0_hz"]),
+        "gamma_max": float(lp["gamma_max"]),
+        "n_points": int(lp["n_points"]),
+        "n_converged": int(lp["n_converged"]),
+        "max_rel_residual": float(lp["max_rel_residual"]),
+        "wall_time_ms": float(lp["wall_time_ms"]),
+        "opt_pae": lp["opt_pae"],
+        "opt_pout": lp["opt_pout"],
+        "load_pull_receipt": lp["load_pull_receipt"],
+        "report_html_path": report_written,
+        "rfpack_path": rfp_written,
+    }
+
+
 def run_stdio_server() -> None:
     """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
     try:
@@ -400,6 +517,7 @@ def run_stdio_server() -> None:
     server.tool()(helm_solve_case)
     server.tool()(helm_solve_board)
     server.tool()(helm_solve_hb)
+    server.tool()(helm_load_pull)
     server.tool()(helm_export_rfpack)
     server.run(transport="stdio")
 
@@ -408,6 +526,7 @@ __all__ = [
     "helm_audit_snp",
     "helm_export_rfpack",
     "helm_info",
+    "helm_load_pull",
     "helm_recommend_plugins",
     "helm_solve_board",
     "helm_solve_case",
