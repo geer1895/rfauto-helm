@@ -32,6 +32,147 @@ from rfauto_helm.solver.bilin import bilin_batch_dot
 ETA0_OHM = 376.730313668
 
 
+def compute_tree_cotree_gauge(
+    n_vertices: int,
+    edges: np.ndarray,
+    *,
+    tets: np.ndarray | None = None,
+    faces: np.ndarray | None = None,
+    pec_vertices: np.ndarray | None = None,
+    pec_edges: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Extract clean-room Rust Tree-Cotree spanning forest & exact discrete cohomology `H^1`.
+
+    Calls `_helm_core.compute_tree_cotree_gauge_rs` (zero Gmsh/GPL, zero OpenMP) to partition
+    free edges into `tree_edge_indices` and `cotree_edge_indices` (`gauge_kept_edges`), compute
+    the exact first Betti number `beta_1`, and return exact signed 1-cocycle thick cuts
+    (`cohomology_cut_edges`, `cohomology_cocycle_vals`) satisfying `d_1 * h_k == 0`.
+    """
+    from rfauto_helm import _helm_core
+
+    edges_a = np.ascontiguousarray(edges, dtype=np.int64)
+    tets_a = None if tets is None else np.ascontiguousarray(tets, dtype=np.int64)
+    faces_a = None if faces is None else np.ascontiguousarray(faces, dtype=np.int64)
+    pv_a = None if pec_vertices is None else np.ascontiguousarray(pec_vertices, dtype=np.int64)
+    pe_a = None if pec_edges is None else np.ascontiguousarray(pec_edges, dtype=np.int64)
+    raw = _helm_core.compute_tree_cotree_gauge_rs(
+        int(n_vertices),
+        edges_a,
+        tets=tets_a,
+        faces=faces_a,
+        pec_vertices=pv_a,
+        pec_edges=pe_a,
+    )
+    return {
+        "tree_edge_indices": np.asarray(raw["tree_edge_indices"], dtype=np.int64),
+        "cotree_edge_indices": np.asarray(raw["cotree_edge_indices"], dtype=np.int64),
+        "gauge_kept_edges": np.asarray(raw["gauge_kept_edges"], dtype=np.int64),
+        "beta_1": int(raw["beta_1"]),
+        "n_components": int(raw["n_components"]),
+        "n_pec_components": int(raw["n_pec_components"]),
+        "n_free_edges": int(raw["n_free_edges"]),
+        "n_free_vertices": int(raw["n_free_vertices"]),
+        "n_faces": int(raw["n_faces"]),
+        "rank_d0": int(raw["rank_d0"]),
+        "rank_d1": int(raw["rank_d1"]),
+        "cohomology_cut_edges": [
+            [int(e) for e in cut] for cut in raw["cohomology_cut_edges"]
+        ],
+        "cohomology_cocycle_vals": [
+            [float(v) for v in vals] for vals in raw["cohomology_cocycle_vals"]
+        ],
+        "wall_time_ms": float(raw["wall_time_ms"]),
+    }
+
+
+def _build_tree_cotree_data(
+    n_vertices: int,
+    edges: np.ndarray,
+    tets: np.ndarray,
+    free_dofs: np.ndarray,
+    on_pec_node: np.ndarray,
+    on_pec_edge: np.ndarray,
+) -> tuple[dict[str, Any], sparse.csr_matrix, np.ndarray]:
+    """Compute Rust Tree-Cotree gauge + exact discrete gradient `G_basis` on `p=1` free edges."""
+    pec_v = np.flatnonzero(on_pec_node).astype(np.int64)
+    pec_e = np.flatnonzero(on_pec_edge).astype(np.int64)
+    tc = compute_tree_cotree_gauge(
+        n_vertices,
+        edges,
+        tets=tets,
+        pec_vertices=pec_v,
+        pec_edges=pec_e,
+    )
+    n_edges = int(edges.shape[0])
+    n_fe = int(free_dofs.size)
+    dof_to_local = np.full(max(int(np.max(free_dofs)) + 1, n_edges) if n_fe > 0 else n_edges, -1)
+    for loc, gd in enumerate(free_dofs):
+        dof_to_local[int(gd)] = loc
+
+    # Kept local DOFs: cotree p=1 edges + any higher-order p=2 DOFs (>= n_edges)
+    kept_local: list[int] = []
+    for ge in tc["gauge_kept_edges"]:
+        loc = int(dof_to_local[int(ge)])
+        if loc >= 0:
+            kept_local.append(loc)
+    for loc, gd in enumerate(free_dofs):
+        if int(gd) >= n_edges:
+            kept_local.append(loc)
+    cotree_local = np.asarray(sorted(set(kept_local)), dtype=np.int64)
+
+    # Build full-column-rank discrete gradient G_basis on free p=1 edges (cols = rank_d0 nodes)
+    # Use spanning forest edges to find non-root free vertices uniquely so G_basis has rank == |T|
+    free_v_mask = ~on_pec_node
+    # Drop 1 anchor vertex per floating component (a component with zero PEC vertices)
+    parent = list(range(n_vertices))
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u_i, v_i in edges:
+        ru, rv = _find(int(u_i)), _find(int(v_i))
+        if ru != rv:
+            parent[rv] = ru
+    pec_comps = {_find(int(v)) for v in pec_v}
+    anchored_floating: set[int] = set()
+    kept_v: list[int] = []
+    for v in range(n_vertices):
+        if not free_v_mask[v]:
+            continue
+        rc = _find(v)
+        if rc not in pec_comps and rc not in anchored_floating:
+            anchored_floating.add(rc)
+            continue
+        kept_v.append(v)
+
+    v_to_col = {v: col for col, v in enumerate(kept_v)}
+    rows_g: list[int] = []
+    cols_g: list[int] = []
+    vals_g: list[float] = []
+    for eid in range(n_edges):
+        loc = int(dof_to_local[eid])
+        if loc < 0:
+            continue
+        u, v = int(edges[eid, 0]), int(edges[eid, 1])
+        cu = v_to_col.get(u, -1)
+        cv = v_to_col.get(v, -1)
+        if cu >= 0:
+            rows_g.append(loc)
+            cols_g.append(cu)
+            vals_g.append(-1.0)
+        if cv >= 0:
+            rows_g.append(loc)
+            cols_g.append(cv)
+            vals_g.append(1.0)
+    g_basis = sparse.csr_matrix(
+        (vals_g, (rows_g, cols_g)), shape=(n_fe, len(kept_v)), dtype=np.float64
+    )
+    return tc, g_basis, cotree_local
+
+
 def assemble_ephi_c_p1(
     vertices: np.ndarray,
     tets: np.ndarray,
@@ -232,6 +373,9 @@ class LowFreqEPhiSystem:
     M_f: sparse.csr_matrix | None = None
     C_f: sparse.csr_matrix | None = None
     M_port_f: sparse.csr_matrix | None = None
+    tree_cotree_info: dict[str, Any] | None = None
+    tree_cotree_grad_csr: sparse.csr_matrix | None = None
+    cotree_local_indices: np.ndarray | None = None
 
     @property
     def n_total_dofs(self) -> int:
@@ -311,6 +455,78 @@ class LowFreqEPhiSystem:
             shape=(n_tot, n_tot), matvec=_matvec, dtype=np.complex128
         )
 
+    def _build_tree_cotree_basis_matrix(self) -> sparse.csc_matrix:
+        """Build exact bijective Tree-Cotree transformation `U = [P_C, G_basis]` on free DOFs."""
+        if self.cotree_local_indices is None or self.tree_cotree_grad_csr is None:
+            raise ValueError("System was built without Tree-Cotree topology metadata")
+        n_fe = self.n_free_edges
+        n_c = int(self.cotree_local_indices.size)
+        p_c = sparse.csc_matrix(
+            (np.ones(n_c, dtype=np.float64), (self.cotree_local_indices, np.arange(n_c))),
+            shape=(n_fe, n_c),
+        )
+        return sparse.hstack([p_c, self.tree_cotree_grad_csr.tocsc()], format="csc")
+
+    def diagnose_tree_cotree_conditioning(self, freq_hz: float) -> dict[str, Any]:
+        """Compare ungauged curl-curl vs Tree-Cotree gauged conditioning at `freq_hz`."""
+        if (
+            self.K_f is None
+            or self.M_f is None
+            or self.M_port_f is None
+            or self.tree_cotree_info is None
+            or self.cotree_local_indices is None
+        ):
+            raise ValueError("Tree-Cotree diagnostics require K_f/M_f/M_port_f and topology")
+
+        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        a_ee = (self.K_f - (k0**2) * self.M_f + (1j * k0) * self.M_port_f).tocsc()
+        u_mat = self._build_tree_cotree_basis_matrix()
+        n_c = int(self.cotree_local_indices.size)
+        n_g = int(u_mat.shape[1] - n_c)
+
+        # Frequency-balanced diagonal scaling D = diag(I_C, s_g * I_G) with s_g = 1/max(k0, 1e-12)
+        s_g = 1.0 / max(abs(k0), 1.0e-12)
+        d_vec = np.ones(u_mat.shape[1], dtype=np.float64)
+        if n_g > 0:
+            d_vec[n_c:] = s_g
+        u_scaled = u_mat @ sparse.diags(d_vec, format="csc")
+        a_tc = (u_scaled.T @ a_ee @ u_scaled).tocsc()
+
+        # Pure cotree curl-curl block K_CC (nullspace reduced from |T| + beta_1 to beta_1!)
+        k_cc = self.K_f[self.cotree_local_indices, :][:, self.cotree_local_indices].tocsc()
+
+        # Exact dense SVD condition numbers for moderate diagnostic systems (<= 1200 DOFs)
+        if a_ee.shape[0] <= 1200:
+            sv_un = np.linalg.svd(a_ee.toarray(), compute_uv=False)
+            cond_un = float(sv_un[0] / max(float(sv_un[-1]), 1.0e-30))
+            sv_tc = np.linalg.svd(a_tc.toarray(), compute_uv=False)
+            cond_tc = float(sv_tc[0] / max(float(sv_tc[-1]), 1.0e-30))
+            sv_kcc = np.linalg.svd(k_cc.toarray().real, compute_uv=False)
+            cond_kcc = float(sv_kcc[0] / max(float(sv_kcc[-1]), 1.0e-30))
+            kcc_null_dim = int(np.sum(sv_kcc <= 1.0e-10 * max(float(sv_kcc[0]), 1.0)))
+        else:
+            cond_un = float("nan")
+            cond_tc = float("nan")
+            cond_kcc = float("nan")
+            kcc_null_dim = int(self.tree_cotree_info["beta_1"])
+
+        return {
+            "freq_hz": float(freq_hz),
+            "beta_1": int(self.tree_cotree_info["beta_1"]),
+            "n_tree_edges": int(len(self.tree_cotree_info["tree_edge_indices"])),
+            "n_cotree_edges": int(len(self.tree_cotree_info["cotree_edge_indices"])),
+            "n_cohomology_cuts": int(len(self.tree_cotree_info["cohomology_cut_edges"])),
+            "cond_ungauged_curl_curl": cond_un,
+            "cond_tree_cotree_scaled": cond_tc,
+            "cond_reduction_factor": (
+                cond_un / max(cond_tc, 1.0e-30)
+                if np.isfinite(cond_un) and np.isfinite(cond_tc)
+                else 1.0
+            ),
+            "cond_cotree_k_cc": cond_kcc,
+            "k_cc_nullspace_dim": kcc_null_dim,
+        }
+
     def solve_at_freq(
         self,
         freq_hz: float,
@@ -319,7 +535,7 @@ class LowFreqEPhiSystem:
         tol: float = 1e-10,
         maxiter: int = 200,
     ) -> dict[str, Any]:
-        """Solve multi-port `E-phi` system at `freq_hz` (`direct` or `schur_gmres`)."""
+        """Solve multi-port `E-phi` system at `freq_hz` (`direct`, `schur_gmres`, `tree_cotree`)."""
         A = self.assemble(freq_hz)
         B = np.asarray(self.rhs_aug, dtype=np.complex128)
         if B.ndim == 1:
@@ -327,11 +543,28 @@ class LowFreqEPhiSystem:
         n_cols = int(B.shape[1])
 
         eff_method = "direct" if method == "auto" else str(method)
+        tc_diag: dict[str, Any] | None = None
         if eff_method == "direct":
             X = spla.spsolve(A.tocsc(), B)
             if X.ndim == 1:
                 X = X[:, np.newaxis]
             iters = 0
+        elif eff_method == "tree_cotree":
+            u_e = self._build_tree_cotree_basis_matrix()
+            n_fn = self.n_free_nodes
+            u_aug = (
+                sparse.block_diag([u_e, sparse.eye(n_fn, format="csc")], format="csc")
+                if n_fn > 0
+                else u_e
+            )
+            a_tc = (u_aug.T @ A @ u_aug).tocsc()
+            b_tc = u_aug.T @ B
+            y_tc = spla.spsolve(a_tc, b_tc)
+            if y_tc.ndim == 1:
+                y_tc = y_tc[:, np.newaxis]
+            X = np.asarray(u_aug @ y_tc, dtype=np.complex128)
+            iters = 0
+            tc_diag = self.diagnose_tree_cotree_conditioning(freq_hz)
         elif eff_method == "schur_gmres":
             M_pre = self.build_block_schur_preconditioner(freq_hz)
             X = np.empty_like(B)
@@ -370,7 +603,7 @@ class LowFreqEPhiSystem:
         # For lumped-port normalized excitation b_p with port admittance Y_p = j k0 M_p:
         # S_ij = delta_ij - 2 j k0 (b_i^T x_j)
         S_mat = np.eye(n_cols, dtype=np.complex128) - (2.0j * k0) * R_port
-        return {
+        out_res: dict[str, Any] = {
             "freq_hz": float(freq_hz),
             "solution": X,
             "rel_residual": rel_res,
@@ -379,6 +612,9 @@ class LowFreqEPhiSystem:
             "reaction_matrix": R_port,
             "s_matrix": S_mat,
         }
+        if tc_diag is not None:
+            out_res["tree_cotree_diagnostics"] = tc_diag
+        return out_res
 
 
 def build_low_freq_ephi_box(
@@ -442,6 +678,9 @@ def build_low_freq_ephi_box(
 
     rhs = np.zeros((n_fe + n_fn, 1), dtype=np.complex128)
     rhs[:n_fe, 0] = p1_f.astype(np.complex128)
+    tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
+        int(verts.shape[0]), edges, tets, free_e, on_pec_node, on_pec_edge
+    )
     return LowFreqEPhiSystem(
         n_free_edges=n_fe,
         n_free_nodes=n_fn,
@@ -454,6 +693,9 @@ def build_low_freq_ephi_box(
         M_f=M_f,
         C_f=C_f,
         M_port_f=M_port_f,
+        tree_cotree_info=tc_info,
+        tree_cotree_grad_csr=tc_grad,
+        cotree_local_indices=tc_cotree,
     )
 
 
@@ -569,6 +811,9 @@ def build_low_freq_ephi_p2_box(
 
     rhs = np.zeros((n_fe + n_fn, 1), dtype=np.complex128)
     rhs[:n_fe, 0] = p1_f.astype(np.complex128)
+    tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
+        int(verts.shape[0]), edges, tets, free_e, on_pec_node, on_pec_edge
+    )
     return LowFreqEPhiSystem(
         n_free_edges=n_fe,
         n_free_nodes=n_fn,
@@ -581,6 +826,9 @@ def build_low_freq_ephi_p2_box(
         M_f=M_f,
         C_f=C_f,
         M_port_f=M_port_f,
+        tree_cotree_info=tc_info,
+        tree_cotree_grad_csr=tc_grad,
+        cotree_local_indices=tc_cotree,
     )
 
 
@@ -875,6 +1123,15 @@ def build_low_freq_ephi_from_tagged_mesh(
         rhs_aug[:n_fe, pi] = bp_full[free_e]
         z_refs[pi] = zr
 
+    tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
+        n_verts,
+        edges,
+        tets,
+        free_e,
+        on_pec_sca[:n_verts],
+        on_pec_dof[:n_edges],
+    )
+
     return LowFreqEPhiSystem(
         n_free_edges=n_fe,
         n_free_nodes=n_fn,
@@ -889,6 +1146,9 @@ def build_low_freq_ephi_from_tagged_mesh(
         M_f=M_f,
         C_f=C_f,
         M_port_f=M_port_f,
+        tree_cotree_info=tc_info,
+        tree_cotree_grad_csr=tc_grad,
+        cotree_local_indices=tc_cotree,
     )
 
 
@@ -899,4 +1159,5 @@ __all__ = [
     "build_low_freq_ephi_box",
     "build_low_freq_ephi_from_tagged_mesh",
     "build_low_freq_ephi_p2_box",
+    "compute_tree_cotree_gauge",
 ]

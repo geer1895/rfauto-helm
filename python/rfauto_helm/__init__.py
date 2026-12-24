@@ -16,7 +16,7 @@ from rfauto_helm.solver.roussopoulos_gate import (
     evaluate_roussopoulos_gate,
 )
 
-__version__ = "1.8.0"
+__version__ = "1.8.1"
 
 
 def load_session_api() -> dict[str, Any]:

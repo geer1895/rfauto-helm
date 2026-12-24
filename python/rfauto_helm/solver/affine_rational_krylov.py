@@ -84,6 +84,7 @@ class AffineRationalKrylovResult:
     loewner_anchor_picks: int = 0
     anchor_selection_reasons: list[str] = field(default_factory=list)
     certified_all_freqs: bool = True
+    dc_topology: dict[str, Any] | None = None
 
 
 def solve_dc_conduction_anchor(
@@ -92,12 +93,41 @@ def solve_dc_conduction_anchor(
     port_rhs_cols: np.ndarray,
     *,
     ground_scalar_node: int = 0,
+    topology_mesh: dict[str, Any] | None = None,
+    topology_out: dict[str, Any] | None = None,
 ) -> np.ndarray:
     """Compute 0th-order `0 Hz` DC conduction state `e_dc = -G Phi` via `G^T M_sigma G Phi = I`.
 
     Strictly 0th-order only: completely immune to Djordjevic-Sarkar `ln(omega)` branch points
     at `omega = 0`! Returns real basis snapshot matrix of shape `(n_vec_dofs, n_ports)`.
+    When `topology_mesh` (`n_vertices`, `edges`, `faces`/`tets`, optional PEC sets) is provided,
+    also runs Rust `compute_tree_cotree_gauge_rs` (`ABS-001b`) to populate exact `beta_1` /
+    multi-connected DC loop cohomology diagnostics into `topology_out`.
     """
+    if topology_mesh is not None and topology_out is not None:
+        from rfauto_helm.fem.low_freq_ephi import compute_tree_cotree_gauge
+
+        tc = compute_tree_cotree_gauge(
+            int(topology_mesh["n_vertices"]),
+            np.asarray(topology_mesh["edges"], dtype=np.int64),
+            tets=topology_mesh.get("tets"),
+            faces=topology_mesh.get("faces"),
+            pec_vertices=topology_mesh.get("pec_vertices"),
+            pec_edges=topology_mesh.get("pec_edges"),
+        )
+        topology_out.update(
+            {
+                "beta_1": int(tc["beta_1"]),
+                "n_components": int(tc["n_components"]),
+                "n_pec_components": int(tc["n_pec_components"]),
+                "n_tree_edges": int(tc["tree_edge_indices"].size),
+                "n_cotree_edges": int(tc["cotree_edge_indices"].size),
+                "n_cohomology_cuts": int(len(tc["cohomology_cut_edges"])),
+                "rank_d0": int(tc["rank_d0"]),
+                "rank_d1": int(tc["rank_d1"]),
+                "wall_time_ms": float(tc["wall_time_ms"]),
+            }
+        )
     n_vec, n_sc = g_grad_csr.shape
     if n_sc <= 1:
         return np.zeros((n_vec, port_rhs_cols.shape[1]), dtype=np.float64)
@@ -687,6 +717,7 @@ def run_affine_rational_krylov_sweep(
     prefix_v_real: np.ndarray | None = None,
     seed_anchor_freqs_hz: Sequence[float] | None = None,
     use_loewner_passivity_selection: bool = True,
+    dc_topology_mesh: dict[str, Any] | None = None,
 ) -> AffineRationalKrylovResult:
     """Run real-orthogonal affine rational Krylov sweep from `0 Hz` (optional DC) to `f_max`.
 
@@ -741,6 +772,7 @@ def run_affine_rational_krylov_sweep(
     anchor_reasons: list[str] = []
     n_factorizations = 0
     has_dc_anchor = False
+    dc_topology_info: dict[str, Any] | None = None
     prefix_hit_rate = 0.0
     loewner_picks = 0
 
@@ -846,7 +878,16 @@ def run_affine_rational_krylov_sweep(
         # 1b. Optional 0 Hz DC conduction Poisson anchor (0th-order: immune to log branch point)
         if np.any(freqs == 0.0) and dc_g_grad_csr is not None and dc_m_sigma_csr is not None:
             b_ref = np.asarray(port_rhs_fn(f_rf_first), dtype=np.complex128)
-            e_dc = solve_dc_conduction_anchor(dc_g_grad_csr, dc_m_sigma_csr, b_ref)
+            topo_buf: dict[str, Any] | None = {} if dc_topology_mesh is not None else None
+            e_dc = solve_dc_conduction_anchor(
+                dc_g_grad_csr,
+                dc_m_sigma_csr,
+                b_ref,
+                topology_mesh=dc_topology_mesh,
+                topology_out=topo_buf,
+            )
+            if topo_buf:
+                dc_topology_info = topo_buf
             snapshots.append(e_dc)
             anchor_freqs.append(0.0)
             anchor_reasons.append("dc_poisson_anchor")
@@ -963,6 +1004,7 @@ def run_affine_rational_krylov_sweep(
         loewner_anchor_picks=loewner_picks,
         anchor_selection_reasons=anchor_reasons,
         certified_all_freqs=bool(gram_res_max <= tol_residual and cert.passed),
+        dc_topology=dc_topology_info,
     )
 
 

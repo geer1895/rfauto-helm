@@ -717,6 +717,19 @@ class PrismBoardModel:
                 return np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
             return np.eye(self.n_ports, dtype=np.complex128)
 
+        # Extract unique 2D mesh edges for ABS-001b Tree-Cotree DC topology diagnostics
+        edge_set_2d: set[tuple[int, int]] = set()
+        for tri in self.tris:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                edge_set_2d.add((u, v) if u < v else (v, u))
+        edges_2d = np.asarray(sorted(edge_set_2d), dtype=np.int64)
+        dc_topo_mesh: dict[str, Any] = {
+            "n_vertices": int(self.verts_2d_m.shape[0]),
+            "edges": edges_2d,
+            "faces": np.asarray(self.tris, dtype=np.int64),
+        }
+
         return run_affine_rational_krylov_sweep(
             freqs_hz,
             self.affine_blocks,
@@ -740,6 +753,7 @@ class PrismBoardModel:
             prefix_v_real=prefix_v_real,
             seed_anchor_freqs_hz=eff_seed_freqs if eff_seed_freqs else None,
             use_loewner_passivity_selection=use_loewner_passivity_selection,
+            dc_topology_mesh=dc_topo_mesh,
         )
 
     def compute_buffer_ring_gradient(

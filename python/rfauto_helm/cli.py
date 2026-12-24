@@ -1599,6 +1599,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "sensitivity_map_out": sens_out_str,
         "rfpack": rfpack_str,
         "poynting_audit": poy_dict,
+        "dc_topology": sw.dc_topology,
         "electrostatic_prior": res.get("electrostatic_prior"),
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "spice_rom": res["spice_rom"],

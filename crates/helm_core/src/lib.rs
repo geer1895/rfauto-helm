@@ -108,6 +108,7 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_surface_mass_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p1_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(ephi_asm::compute_tree_cotree_gauge_rs, m)?)?;
 
     // rayon-parallel ORAS subdomain pool & complex128 symmetric Gauss-Seidel smoother
     m.add_class::<oras_ddm::OrasSubdomainPool>()?;

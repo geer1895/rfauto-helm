@@ -2,6 +2,20 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.8.1] - 2026-12-24 — Pure-Rust Tree-Cotree Spanning Forest & Discrete Cohomology `beta_1` Cuts (Wave 3: `ABS-001b` / `C-181-W3-CLOSURE`)
+
+### Pure-Rust Tree-Cotree & Exact Relative Discrete Cohomology (`crates/helm_core/src/ephi_asm.rs`, `64` Active PyO3 Exports, Zero Unused)
+- **`crates/helm_core/src/ephi_asm.rs`, `lib.rs`**: added pure-Rust clean-room `compute_tree_cotree_gauge_rs` (`64th` active PyO3 export across `29` `.rs` files, `0` unused, `41/41` Rust unit tests, zero Gmsh/GPL/OpenMP). Builds a deterministic PEC-anchored spanning forest $T$ via Union-Find (collapsing PEC components into a virtual ground super-node so relative $H^1(K, K_{\text{PEC}})$ captures TEM multi-conductor modes cleanly without merging disconnected PEC conductors across dielectric gap edges) and extracts an exact integral basis of $H^1(K, K_{\text{PEC}})$ via sparse Markowitz minimum-degree elimination over $\mathbb{F}_p$ ($p = 10^9 + 7$) lifted to signed integer 1-cocycles $h_k$ ($d_1 h_k = 0$ over $\mathbb{R}$, strictly non-bounding vs $\operatorname{im}(d_0)$).
+- **Verified Topology & Conditioning Across Simply- and Multi-Connected 3D Meshes**:
+  - Simply-connected graded 3D box (`nx=2, ny=2, nz=3`, `1 kHz`): `beta_1 = 0`, `n_tree_edges = 4`, `n_cotree_edges = 55` (`0.102 ms`), `k_cc_nullspace_dim = 0` (`cond(K_cc) = 243.5`), cutting ungauged 1 kHz curl-curl conditioning `3.07e15 -> 7.45e4` (**`4.12e10×`** reduction) with `rel_res = 1.56e-15`, `sol_diff = 7.93e-12`, and `s_diff = 2.12e-21` vs direct `E-phi` LU;
+  - Multi-connected coaxial O-grid (`r_inner=0.65 mm`, `r_outer=2.15 mm`, `n_radial=2`, `1 kHz`): `n_pec_components = 2`, `beta_1 = 1`, `1` exact signed `{-1, +1}` cohomology cut (`80` edges, `0.232 ms`), exact 3D FEM stiffness nullspace `||K_f @ h|| / (||K_f|| ||h||) = 7.49e-18`, `k_cc_nullspace_dim` reduced from `25` to exact `beta_1 = 1`, `cond_ungauged = 4.60e17 -> 1.15e11` (**`4.00e6×`** reduction), `rel_res = 6.66e-15`, `sol_diff = 1.84e-8`, `s_diff = 2.94e-22`;
+  - 2-hole figure-8 3D tet slab: exact `beta_1 = 2` with `2` linearly independent curl-free integer 1-cocycles (`||d_1 H||_max < 1e-12`, `rank(H) == 2`).
+
+### Entry-Point Wiring & Verification (`low_freq_ephi.py`, `affine_rational_krylov.py`, `prism_board_solver.py`, `cli.py`, `mcp_server.py`)
+- **`python/rfauto_helm/fem/low_freq_ephi.py`**: added `compute_tree_cotree_gauge`, automatic Tree-Cotree gauge metadata on `LowFreqEPhiSystem` across box (`p=1`/`p=2`) and arbitrary `tagged_mesh` builders, `diagnose_tree_cotree_conditioning(freq_hz)`, and `solve_at_freq(..., method="tree_cotree")`.
+- **`python/rfauto_helm/solver/affine_rational_krylov.py`, `fem/prism_board_solver.py`, `cli.py`, `mcp_server.py`**: wired `compute_tree_cotree_gauge` into `solve_dc_conduction_anchor` and `PrismBoardModel.sweep_affine_krylov`, emitting `dc_topology` (`stripline_50ohm`: `beta_1 = 0`, `n_tree_edges = 44`, `n_cotree_edges = 64`, `0.046 ms`) in CLI `rfauto-helm solve-board --json` and MCP `helm_solve_board`.
+- **Verification**: added `tests/test_v181_tree_cotree_cohomology.py` (`4/4 PASS`), synchronized Python `1.8.1` == Cargo `1.8.1` (`41/41` Rust tests, `64` active PyO3 exports / `0` unused, `VDOT_AST_NODES = 0`, `unreachable = 0`, `AccuracyCertificate schema_version = "3.0"`, `.rfpack.zip manifest.schema_version = "1.0"`).
+
 ## [1.8.0] - 2026-12-24 — Clean-Room Multi-Port Piecewise Harmonic Balance & End-to-End Layout Adjoint (Wave 2: `C-180-HB`)
 
 ### Pure-Rust Multi-Port Piecewise HB Kernel (`crates/helm_core/src/hb_kernel.rs`, `63` Active PyO3 Exports, Zero Unused)

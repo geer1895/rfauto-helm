@@ -257,6 +257,7 @@ def helm_solve_board(
         "prefix_hit_rate": float(sw.prefix_hit_rate),
         "saved_factorizations": int(sw.saved_factorizations),
         "poynting_audit": poy_dict,
+        "dc_topology": sw.dc_topology,
         "electrostatic_prior": res.get("electrostatic_prior"),
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "fsi_early_kill": res.get("fsi_early_kill"),
