@@ -52,11 +52,16 @@ def test_capabilities_and_version_single_source() -> None:
         "wr90_3d_fem",
         "parallel_plate_3d",
         "cavity_2p5d",
+        "prism_coupled_filter",
+        "prism_microstrip_50ohm",
+        "prism_stripline_50ohm",
+        "prism_waveguide_cavity",
     }
     assert set(caps["adjoint_modes"]) == {
         "exact_operator_adjoint",
         "exact_3d_geometric_adjoint",
         "exact_2p5d_parametric_adjoint",
+        "exact_prism_buffer_ring_adjoint",
     }
 
 

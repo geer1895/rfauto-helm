@@ -19,7 +19,7 @@ import numpy as np
 from rfauto_helm.io.neutral_contract import write_touchstone
 from rfauto_helm.spi import SolveReceipt
 
-# Authentic v1/v2 `.rfpack.zip` optional payload keys (14 total including nominal touchstone)
+# Authentic v1/v2 `.rfpack.zip` optional payload keys (15 total including nominal touchstone)
 RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "accuracy_certificate",
     "gradients",
@@ -34,6 +34,7 @@ RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "thermal_drift",
     "calibration_profile",
     "causal_receipt",
+    "poynting_audit",
 )
 
 
@@ -184,16 +185,18 @@ def export_rfpack(
     calibration_profile: dict[str, Any] | None = None,
     causal_receipt_path: str | Path | None = None,
     causal_receipt: dict[str, Any] | None = None,
+    poynting_audit_path: str | Path | None = None,
+    poynting_audit: dict[str, Any] | None = None,
     extra_payloads: Mapping[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
     """Create a §10 ``RFAuto Portable Bundle`` (``.rfpack.zip``) with SHA-256 verification.
 
-    Maintains `schema_version = "1.0"` backward compatibility with 14 authentic v1/v2
+    Maintains `schema_version = "1.0"` backward compatibility with 15 authentic v1/v2
     payloads (`touchstone`, `accuracy_certificate`, `gradients`, `corner_manifest`,
     `contract_mask`, `contract_report`, `kb_provenance`, `mesh_quality`, `geometry_spec`,
-    `farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, `causal_receipt`)
-    plus safe `extra_payloads` unknown-key passthrough (`allow_nan=False`, strict relative paths).
+    `farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, `causal_receipt`,
+    `poynting_audit`) plus safe `extra_payloads` unknown-key passthrough.
     """
     target = Path(out_zip)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -235,6 +238,7 @@ def export_rfpack(
         ("thermal_drift", "thermal_drift.json", thermal_drift_path),
         ("calibration_profile", "calibration_profile.json", calibration_profile_path),
         ("causal_receipt", "causal_receipt.json", causal_receipt_path),
+        ("poynting_audit", "poynting_audit.json", poynting_audit_path),
     ]
     for key, member_name, src_path in optional_inputs:
         if src_path is not None:
@@ -250,6 +254,7 @@ def export_rfpack(
         ("thermal_drift", "thermal_drift.json", thermal_drift),
         ("calibration_profile", "calibration_profile.json", calibration_profile),
         ("causal_receipt", "causal_receipt.json", causal_receipt),
+        ("poynting_audit", "poynting_audit.json", poynting_audit),
     ]
     for key, member_name, payload_dict in optional_dicts:
         if payload_dict is not None and key not in files_map:

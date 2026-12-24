@@ -223,6 +223,32 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Broadband kHz/MHz-to-GHz packaging, PDN, and SI/PI full-wave sweeps.",
         potential_overhead="Adds scalar nodal Lagrange multiplier DOFs.",
     ),
+    "prism_2p5d_board_solver": PluginDescriptor(
+        name="prism_2p5d_board_solver",
+        category="specialized",
+        default_enabled=False,
+        summary=(
+            "Board-level 2.5D conforming triangular prism FEM with Snap-Rounding, dual-sided "
+            "GSTC thin copper, Ruiz c32/c64 GMRES-IR, and Schur hotbox / Woodbury updates."
+        ),
+        when_to_enable=(
+            "Planar RF/mmWave PCBs, striplines, microstrips, and coupled planar filters."
+        ),
+        potential_overhead="Extruded 2.5D prism topology specialized for layered planar boards.",
+    ),
+    "affine_rational_krylov_rom": PluginDescriptor(
+        name="affine_rational_krylov_rom",
+        category="specialized",
+        default_enabled=False,
+        summary=(
+            "DC-anchored real-orthogonal affine rational Krylov sweep with online Complex Poynting "
+            "power audit and opt-in passive first-order G-C SPICE .subckt export."
+        ),
+        when_to_enable="0 Hz-to-mmWave dispersive sweeps and opt-in transient SPICE macromodels.",
+        potential_overhead=(
+            "Projects affine real sparse blocks onto V_real and runs Hamiltonian check."
+        ),
+    ),
 }
 
 
@@ -302,6 +328,22 @@ def load_plugin(name: str) -> dict[str, Any]:
         from rfauto_helm.solver import nonlinear_eigen
 
         return {"nonlinear_eigen": nonlinear_eigen}
+    if name == "prism_2p5d_board_solver":
+        from rfauto_helm.fem import prism_board_solver
+        from rfauto_helm.signoff import poynting_audit
+
+        return {
+            "prism_board_solver": prism_board_solver,
+            "poynting_audit": poynting_audit,
+        }
+    if name == "affine_rational_krylov_rom":
+        from rfauto_helm.io import passive_spice_rom
+        from rfauto_helm.solver import affine_rational_krylov
+
+        return {
+            "affine_rational_krylov": affine_rational_krylov,
+            "passive_spice_rom": passive_spice_rom,
+        }
     raise ValueError(f"No loader bound for plugin {name!r}")
 
 
@@ -336,6 +378,8 @@ class AccelerationFlags:
     epr_loss_analysis: bool = False
     nonlinear_dispersive_eigen: bool = False
     broadband_ephi_p2_gauge: bool = False
+    prism_2p5d_board_solver: bool = False
+    affine_rational_krylov_rom: bool = False
 
     def to_dict(self) -> dict[str, bool]:
         return {f.name: bool(getattr(self, f.name)) for f in fields(self)}
@@ -377,6 +421,8 @@ class ProblemDescriptor:
     has_curved_geometry: bool = False
     needs_ddm_interface_precond: bool = False
     needs_dispersive_eigen: bool = False
+    is_planar_board: bool = False
+    needs_dc_to_ghz_spice_rom: bool = False
 
 
 @dataclass(slots=True)
@@ -487,6 +533,16 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         rec.append("broadband_ephi_p2_gauge")
         reasons["broadband_ephi_p2_gauge"] = (
             "Broadband kHz-to-GHz sweeps benefit from order-2 mixed E-phi gauge stabilization."
+        )
+    if problem.is_planar_board or problem.is_multilayer_package:
+        rec.append("prism_2p5d_board_solver")
+        reasons["prism_2p5d_board_solver"] = (
+            "Planar layered board/package stackups match 2.5D prism FEM with dual-sided GSTC."
+        )
+    if problem.needs_dc_to_ghz_spice_rom or problem.min_freq_hz < 10.0e6:
+        rec.append("affine_rational_krylov_rom")
+        reasons["affine_rational_krylov_rom"] = (
+            "Broadband DC/kHz-to-GHz dispersive sweeps / opt-in SPICE ROMs match affine Krylov."
         )
 
     return PluginRecommendation(

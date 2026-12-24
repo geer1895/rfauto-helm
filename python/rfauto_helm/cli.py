@@ -47,15 +47,33 @@ def _cmd_info(args: argparse.Namespace) -> int:
         "capabilities": {
             "universal_plugins": n_univ,
             "specialized_opt_in_plugins": n_spec,
-            "boundaries": ["pec", "pmc", "waveport_affine_pod", "lumped_port", "abc", "huray_sibc"],
+            "boundaries": [
+                "pec",
+                "pmc",
+                "waveport_affine_pod",
+                "lumped_port",
+                "abc",
+                "huray_sibc",
+                "dual_sided_gstc_copper",
+            ],
             "materials": ["isotropic", "anisotropic", "djordjevic_sarkar", "debye", "cfs_pml_eim"],
             "amr": ["rust_3d_red_green_conforming", "max_delta_s_loop"],
-            "signoff": ["trl_deembed", "open_short_deembed", "mixed_mode", "kramers_kronig_audit"],
+            "signoff": [
+                "trl_deembed",
+                "open_short_deembed",
+                "mixed_mode",
+                "kramers_kronig_audit",
+                "poynting_active_power_audit",
+            ],
             "interchange": [
                 "solve_mesh",
+                "solve_board",
                 "mesh_gen",
                 "solve_geom",
                 "rf_mesher_v120_spade_cdt",
+                "prism_2p5d_snap_rounding",
+                "affine_rational_krylov_dc",
+                "passive_spice_rom_opt_in",
                 "harmonic_ale_adjoint",
                 "febi_aca_blrm",
                 "contract_mask_v1",
@@ -1298,6 +1316,186 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_solve_board(args: argparse.Namespace) -> int:
+    from rfauto_helm.fem.prism_board_solver import run_board_case
+    from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
+    from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
+
+    f_start = float(args.f_start)
+    f_stop = float(args.f_stop)
+    n_freqs = int(args.n_freqs)
+    if (
+        not math.isfinite(f_start)
+        or not math.isfinite(f_stop)
+        or f_start < 0.0
+        or f_stop <= f_start
+        or n_freqs < 2
+    ):
+        print(
+            "Invalid frequency sweep range: require 0.0 <= f_start < f_stop and n_freqs >= 2",
+            file=sys.stderr,
+        )
+        return 2
+
+    spec_overrides: dict[str, Any] = {}
+    case_name = str(args.case)
+    if args.spec:
+        try:
+            raw_spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error reading board spec {args.spec!r}: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(raw_spec, dict):
+            print("Board --spec JSON must be an object", file=sys.stderr)
+            return 2
+        if "case" in raw_spec and isinstance(raw_spec["case"], str):
+            case_name = raw_spec["case"]
+        spec_overrides = dict(raw_spec)
+
+    freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
+    try:
+        res = run_board_case(
+            case_name,
+            freqs,
+            compute_adjoint=bool(args.adjoint),
+            export_spice_subckt_path=args.spice_out,
+            max_anchors=int(args.max_anchors),
+            spec_overrides=spec_overrides,
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error running solve-board case {case_name!r}: {exc}", file=sys.stderr)
+        return 2
+
+    model = res["model"]
+    sw = res["sweep"]
+    poy = res["poynting_audit"]
+    poy_dict = poy.to_dict()
+
+    sparam = SParamData(
+        freqs_hz=sw.freqs_hz,
+        s_matrix=sw.s_matrices,
+        port_z=np.full(model.n_ports, model.z0_ohms, dtype=np.float64),
+        source=f"rfauto-helm:{__version__}:solve_board:{model.name}",
+    )
+    out_ts_str: str | None = None
+    if args.out:
+        out_ts_str = str(write_touchstone(args.out, sparam))
+
+    poy_out_str: str | None = None
+    if args.poynting_out:
+        pp = Path(args.poynting_out)
+        pp.parent.mkdir(parents=True, exist_ok=True)
+        pp.write_text(json.dumps(poy_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        poy_out_str = str(pp)
+
+    artifacts: dict[str, Any] = {
+        "sparams": out_ts_str or "memory:SParamData",
+        "poynting_audit": poy_dict,
+    }
+    conv: dict[str, Any] = {
+        "poynting_audit": poy_dict,
+        "has_dc_anchor": bool(sw.has_dc_anchor),
+        "n_factorizations": int(sw.n_factorizations),
+        "subspace_dim": int(sw.subspace_dim),
+        "online_sweep_ms": float(sw.online_sweep_ms),
+        "accuracy_certificate": {
+            "schema_version": "3.0",
+            "engine_version": __version__,
+            "passed": bool(poy.passed),
+            "max_power_balance_residual": float(poy.max_power_balance_residual),
+            "max_s_singular_value": float(poy.max_s_singular_value),
+        },
+    }
+    adj_summary: dict[str, Any] | None = None
+    if res["adjoint"] is not None:
+        adj = res["adjoint"]
+        ds_single = np.asarray(adj["dS_dp"], dtype=np.complex128)
+        ds_3d = np.repeat(ds_single[np.newaxis, :, :], freqs.size, axis=0)
+        artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_3d}
+        artifacts["gradients"] = {"buffer_shape_param": float(np.linalg.norm(ds_single))}
+        adj_summary = {
+            "mode": "exact_prism_buffer_ring_adjoint",
+            "freq_hz": float(adj["freq_hz"]),
+            "n_active_tris": int(adj["n_active_tris"]),
+            "min_det_ratio": float(adj["min_det_ratio"]),
+            "max_det_ratio": float(adj["max_det_ratio"]),
+            "max_abs_dS_dp": float(np.max(np.abs(ds_single))),
+        }
+        conv["adjoint"] = adj_summary
+
+    rec = SolveReceipt(
+        engine_identity=EngineIdentity(
+            name="rfauto-helm",
+            version=__version__,
+            engine="prism_2p5d_krylov",
+            backends=tuple(_probe_backends()),
+        ),
+        ir_hash="",
+        s_params=sparam,
+        measured_mask=None,
+        convergence=conv,
+        artifacts=artifacts,
+        warnings=[],
+    )
+
+    grad_out_str: str | None = None
+    if args.gradients_out and "adjoint_dS_dp" in rec.artifacts:
+        grad_out_str = str(export_gradients_json(rec, args.gradients_out, case=case_name))
+
+    rfpack_str: str | None = None
+    if args.rfpack:
+        tmp_td: tempfile.TemporaryDirectory[str] | None = None
+        grad_src: str | Path | None = grad_out_str
+        if grad_src is None and "adjoint_dS_dp" in rec.artifacts:
+            tmp_td = tempfile.TemporaryDirectory()
+            grad_src = export_gradients_json(
+                rec, Path(tmp_td.name) / "gradients.json", case=case_name
+            )
+        try:
+            rfpack_str = str(
+                export_rfpack(
+                    args.rfpack,
+                    rec,
+                    touchstone_path=out_ts_str,
+                    gradients_path=grad_src,
+                    poynting_audit=poy_dict,
+                )
+            )
+        finally:
+            if tmp_td is not None:
+                tmp_td.cleanup()
+
+    payload: dict[str, Any] = {
+        "schema_version": "3.0",
+        "ok": bool(poy.passed),
+        "engine_version": __version__,
+        "case": case_name,
+        "n_free_dofs": int(model.n_free),
+        "n_ports": int(model.n_ports),
+        "n_freqs": int(sw.freqs_hz.size),
+        "n_factorizations": int(sw.n_factorizations),
+        "has_dc_anchor": bool(sw.has_dc_anchor),
+        "subspace_dim": int(sw.subspace_dim),
+        "online_sweep_ms": float(sw.online_sweep_ms),
+        "out": out_ts_str,
+        "poynting_out": poy_out_str,
+        "gradients_out": grad_out_str,
+        "rfpack": rfpack_str,
+        "poynting_audit": poy_dict,
+        "spice_rom": res["spice_rom"],
+        "adjoint": adj_summary,
+    }
+    if args.json:
+        print(json.dumps(payload, allow_nan=False, indent=2))
+    else:
+        print(
+            f"Solved board {case_name}: {model.n_free} DOFs, {sw.n_factorizations} anchors, "
+            f"Poynting={'PASS' if poy.passed else 'FAIL'} "
+            f"(res={poy.max_power_balance_residual:.2e})"
+        )
+    return 0 if poy.passed else 1
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from rfauto_helm.mcp_server import run_stdio_server
 
@@ -1479,6 +1677,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--farfield", type=str, default=None)
     p_sg.add_argument("--json", action="store_true")
 
+    p_sb = sub.add_parser(
+        "solve-board",
+        help="Board-level 2.5D triangular prism FEM + DC-anchored Krylov + Poynting audit",
+    )
+    p_sb.add_argument(
+        "--case",
+        choices=("microstrip_50ohm", "stripline_50ohm", "coupled_filter", "waveguide_prism"),
+        default="microstrip_50ohm",
+    )
+    p_sb.add_argument("--spec", type=str, default=None, help="Optional JSON board spec overrides")
+    p_sb.add_argument("--f-start", type=float, default=0.0)
+    p_sb.add_argument("--f-stop", type=float, default=20.0e9)
+    p_sb.add_argument("--n-freqs", type=int, default=51)
+    p_sb.add_argument("--max-anchors", type=int, default=8)
+    p_sb.add_argument("--out", type=str, default=None, help="Optional output Touchstone .s2p")
+    p_sb.add_argument("--poynting-out", type=str, default=None, help="Optional poynting_audit.json")
+    p_sb.add_argument(
+        "--spice-out",
+        type=str,
+        default=None,
+        help="Optional opt-in passive G-C SPICE .subckt export (never mutates .sNp)",
+    )
+    p_sb.add_argument("--adjoint", action="store_true")
+    p_sb.add_argument("--gradients-out", type=str, default=None)
+    p_sb.add_argument("--rfpack", type=str, default=None)
+    p_sb.add_argument("--json", action="store_true")
+
     sub.add_parser("mcp", help="Run optional stdio MCP server (requires mcp>=1.2.0)")
     return p
 
@@ -1506,6 +1731,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_mesh_gen(args)
     if args.command == "solve-geom":
         return _cmd_solve_geom(args)
+    if args.command == "solve-board":
+        return _cmd_solve_board(args)
     if args.command == "mcp":
         return _cmd_mcp(args)
     return 2

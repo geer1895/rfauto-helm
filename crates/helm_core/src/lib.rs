@@ -9,16 +9,20 @@ pub mod assembly_cpu;
 pub mod assembly_p2;
 pub mod batch_r2;
 pub mod coloring;
+pub mod csc_ruiz;
 pub mod curved_p2;
 pub mod ephi_asm;
 pub mod error_est;
 pub mod febi_aca;
+pub mod gstc_thin_copper;
 pub mod hilbert;
 pub mod mesh_io;
 pub mod mkl_bridge;
 pub mod oras_ddm;
+pub mod prism_2p5d;
 pub mod rf_mesher;
 pub mod roofline_fsm;
+pub mod schur_hotbox;
 pub mod simd_kernels;
 pub mod small_dense;
 pub mod sparse_lu_faer;
@@ -130,5 +134,32 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rf_mesher::extrude_tri_mesh_dompierre_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::generate_coax_ogrid_tet_mesh_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::audit_tet_mesh_quality_rs, m)?)?;
+
+    // v1.6.0 Board-level 2.5D Prism FEM, Snap-Rounding, GSTC Thin Copper, Ruiz GMRES-IR & Schur Hotbox
+    m.add_function(wrap_pyfunction!(
+        gstc_thin_copper::eval_dual_sided_gstc_weights_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        csc_ruiz::ruiz_equilibrate_and_solve_sym_csc_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(csc_ruiz::list_sparse_direct_backends_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        prism_2p5d::snap_round_and_triangulate_2d_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(prism_2p5d::assemble_prism_2p5d_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        prism_2p5d::assemble_prism_buffer_ring_delta_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        schur_hotbox::compute_reciprocal_port_s_gradient_rs,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(schur_hotbox::woodbury_update_sym_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(schur_hotbox::extract_dense_schur_sym_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(schur_hotbox::solve_schur_hotbox_rs, m)?)?;
     Ok(())
 }

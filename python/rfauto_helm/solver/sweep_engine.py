@@ -2048,12 +2048,110 @@ class _EPhiLowFreqSweepPlugin:
         )
 
 
+class _PrismKrylovSweepPlugin:
+    name = "prism_krylov"
+    description = (
+        "Board-level 2.5D triangular prism FEM + DC-anchored real-orthogonal affine rational "
+        "Krylov sweep with online Complex Poynting active-power self-audit"
+    )
+
+    def run(
+        self,
+        freqs_hz: np.ndarray,
+        target: Any,
+        *,
+        config: SolverConfig | None = None,
+        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
+        cancel_token: Any | None = None,
+        **kwargs: Any,
+    ) -> tuple[SolveReceipt, SweepAccounting]:
+        from rfauto_helm.fem.prism_board_solver import PrismBoardModel, run_board_case
+
+        if _is_cancelled(cancel_token):
+            raise SweepCancelledError("Prism Krylov sweep cancelled before launch.")
+        cfg = config or SolverConfig()
+        freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
+        if freqs.size < 2:
+            raise ValueError("freqs_hz must have at least 2 frequency points")
+
+        max_anchors = int(kwargs.get("max_anchors", 8))
+        min_anchors = int(kwargs.get("min_anchors", 5))
+        precision = str(kwargs.get("precision", "c64_direct"))
+
+        t0 = time.perf_counter()
+        if isinstance(target, PrismBoardModel):
+            model = target
+            sw = model.sweep_affine_krylov(
+                freqs,
+                max_anchors=max_anchors,
+                min_anchors=min_anchors,
+                precision=precision,
+            )
+        elif isinstance(target, str):
+            res = run_board_case(
+                target,
+                freqs,
+                max_anchors=max_anchors,
+                spec_overrides=kwargs.get("spec_overrides"),
+            )
+            model = res["model"]
+            sw = res["sweep"]
+        else:
+            raise TypeError(
+                "prism_krylov target must be a PrismBoardModel instance or canonical case name"
+            )
+        elapsed = time.perf_counter() - t0
+
+        acc = SweepAccounting(
+            t_anchor_factor_s=max(0.0, elapsed - sw.online_sweep_ms * 1e-3),
+            t_draft_s=sw.online_sweep_ms * 1e-3,
+            t_total_e2e_s=elapsed,
+            n_freqs=int(freqs.size),
+            n_anchors=int(sw.n_factorizations),
+            n_variational_skips=max(0, int(freqs.size) - int(sw.n_factorizations)),
+            max_rel_residual=float(sw.poynting_audit.max_power_balance_residual),
+            backend_name="rust_faer_ruiz_prism_krylov",
+            is_complex_symmetric=True,
+        )
+        rec, acc_out = _finalize_unified_receipt(
+            method_name=self.name,
+            freqs=freqs,
+            s_total=sw.s_matrices,
+            port_z=np.full(model.n_ports, model.z0_ohms, dtype=np.float64),
+            accounting=acc,
+            cfg=cfg,
+            source=kwargs.get("source", f"rfauto-helm:{__version__}:prism_krylov:{model.name}"),
+            ir_hash=str(kwargs.get("ir_hash", "")),
+            extra_convergence={
+                "poynting_audit": sw.poynting_audit.to_dict(),
+                "has_dc_anchor": bool(sw.has_dc_anchor),
+                "subspace_dim": int(sw.subspace_dim),
+                "anchor_freqs_hz": [float(f) for f in sw.anchor_freqs_hz],
+                "online_sweep_ms": float(sw.online_sweep_ms),
+            },
+            progress_cb=progress_cb,
+        )
+        new_artifacts = dict(rec.artifacts)
+        new_artifacts["poynting_audit"] = sw.poynting_audit.to_dict()
+        rec_out = SolveReceipt(
+            engine_identity=rec.engine_identity,
+            ir_hash=rec.ir_hash,
+            s_params=rec.s_params,
+            measured_mask=rec.measured_mask,
+            convergence=rec.convergence,
+            artifacts=new_artifacts,
+            warnings=rec.warnings,
+        )
+        return rec_out, acc_out
+
+
 SWEEP_DISPATCH_REGISTRY: dict[str, SweepMethodPlugin] = {
     "direct_anchor": _DirectAnchorSweepPlugin(),
     "febi": _FEBISweepPlugin(),
     "oras_ddm": _ORASDDMSweepPlugin(),
     "ams": _AMSP2SweepPlugin(),
     "ephi_low_freq": _EPhiLowFreqSweepPlugin(),
+    "prism_krylov": _PrismKrylovSweepPlugin(),
 }
 
 

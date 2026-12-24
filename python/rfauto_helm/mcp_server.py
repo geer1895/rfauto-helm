@@ -1,6 +1,6 @@
 """Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
 
-All 5 tools are direct-callable deterministic Python functions returning JSON-serializable
+All 6 tools are direct-callable deterministic Python functions returning JSON-serializable
 dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
 package unless :func:`run_stdio_server` is invoked.
 """
@@ -152,6 +152,116 @@ def helm_export_rfpack(
     }
 
 
+def helm_solve_board(
+    case: str = "microstrip_50ohm",
+    f_start_hz: float = 0.0,
+    f_stop_hz: float = 20.0e9,
+    n_freqs: int = 51,
+    *,
+    compute_adjoint: bool = False,
+    out_touchstone: str | None = None,
+    out_poynting: str | None = None,
+    out_spice: str | None = None,
+    out_rfpack: str | None = None,
+) -> dict[str, Any]:
+    """Run a 2.5D board-level prism FEM + DC-anchored affine rational Krylov sweep."""
+    import json
+
+    from rfauto_helm.fem.prism_board_solver import run_board_case
+    from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
+
+    if n_freqs < 2:
+        raise ValueError("n_freqs must be >= 2")
+    if f_start_hz < 0.0 or f_stop_hz <= f_start_hz:
+        raise ValueError("Require 0.0 <= f_start_hz < f_stop_hz")
+    freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
+    res = run_board_case(
+        str(case),
+        freqs,
+        compute_adjoint=bool(compute_adjoint),
+        export_spice_subckt_path=out_spice,
+    )
+    model = res["model"]
+    sw = res["sweep"]
+    poy = res["poynting_audit"]
+    poy_dict = poy.to_dict()
+
+    sparam = SParamData(
+        freqs_hz=sw.freqs_hz,
+        s_matrix=sw.s_matrices,
+        port_z=np.full(model.n_ports, model.z0_ohms, dtype=np.float64),
+        source=f"rfauto-helm:{__version__}:solve_board:{model.name}",
+    )
+    ts_written: str | None = None
+    if out_touchstone is not None:
+        ts_written = str(write_touchstone(out_touchstone, sparam))
+    poy_written: str | None = None
+    if out_poynting is not None:
+        pp = Path(out_poynting)
+        pp.parent.mkdir(parents=True, exist_ok=True)
+        pp.write_text(json.dumps(poy_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        poy_written = str(pp)
+    rfp_written: str | None = None
+    if out_rfpack is not None:
+        rec = SolveReceipt(
+            engine_identity=EngineIdentity(
+                name="rfauto-helm",
+                version=__version__,
+                engine="prism_2p5d_krylov",
+                backends=tuple(_probe_backends()),
+            ),
+            ir_hash="",
+            s_params=sparam,
+            measured_mask=None,
+            convergence={
+                "poynting_audit": poy_dict,
+                "accuracy_certificate": {
+                    "schema_version": "3.0",
+                    "engine_version": __version__,
+                    "passed": bool(poy.passed),
+                    "max_power_balance_residual": float(poy.max_power_balance_residual),
+                },
+            },
+            artifacts={"sparams": "memory:SParamData", "poynting_audit": poy_dict},
+            warnings=[],
+        )
+        rfp_written = str(
+            export_rfpack(
+                out_rfpack,
+                rec,
+                touchstone_path=ts_written,
+                poynting_audit=poy_dict,
+            )
+        )
+
+    out: dict[str, Any] = {
+        "ok": bool(poy.passed),
+        "engine_version": __version__,
+        "case": str(case),
+        "n_freqs": int(sw.freqs_hz.size),
+        "n_ports": int(model.n_ports),
+        "n_free_dofs": int(model.n_free),
+        "n_factorizations": int(sw.n_factorizations),
+        "has_dc_anchor": bool(sw.has_dc_anchor),
+        "subspace_dim": int(sw.subspace_dim),
+        "online_sweep_ms": float(sw.online_sweep_ms),
+        "poynting_audit": poy_dict,
+        "touchstone_path": ts_written,
+        "poynting_path": poy_written,
+        "rfpack_path": rfp_written,
+        "spice_rom": res["spice_rom"],
+    }
+    if res["adjoint"] is not None:
+        out["adjoint"] = {
+            "freq_hz": float(res["adjoint"]["freq_hz"]),
+            "n_active_tris": int(res["adjoint"]["n_active_tris"]),
+            "min_det_ratio": float(res["adjoint"]["min_det_ratio"]),
+            "max_det_ratio": float(res["adjoint"]["max_det_ratio"]),
+            "max_abs_dS_dp": float(np.max(np.abs(res["adjoint"]["dS_dp"]))),
+        }
+    return out
+
+
 def run_stdio_server() -> None:
     """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
     try:
@@ -167,6 +277,7 @@ def run_stdio_server() -> None:
     server.tool()(helm_recommend_plugins)
     server.tool()(helm_audit_snp)
     server.tool()(helm_solve_case)
+    server.tool()(helm_solve_board)
     server.tool()(helm_export_rfpack)
     server.run(transport="stdio")
 
@@ -176,6 +287,7 @@ __all__ = [
     "helm_export_rfpack",
     "helm_info",
     "helm_recommend_plugins",
+    "helm_solve_board",
     "helm_solve_case",
     "run_stdio_server",
 ]

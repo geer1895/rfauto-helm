@@ -600,6 +600,153 @@ impl RustMklSymbolicPool64 {
     }
 }
 
+/// Extract dense complex-symmetric `m x m` Schur complement via dynamic Intel oneMKL
+/// `pardiso_64` (`mtype = 6`, upper-triangular CSR/CSC, `iparm[35] = 2` native Schur export).
+///
+/// Strictly runtime-loaded via `libloading`; returns `Err(...)` without panicking if MKL is
+/// unavailable so callers automatically fall back to pure-Rust `faer::sparse`.
+pub fn extract_schur_mkl64_sym(
+    lib_path: &str,
+    a_sym: &crate::csc_ruiz::CscSymComplex,
+    n_schur: usize,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    if n_schur == 0 || n_schur > a_sym.dim {
+        return Err(format!("Invalid n_schur={n_schur} for dim={}", a_sym.dim));
+    }
+    let lib = unsafe { Library::new(lib_path) }
+        .map_err(|e| format!("Failed to load MKL library {lib_path:?}: {e}"))?;
+    let pardiso_64: Pardiso64Fn = unsafe {
+        *lib.get::<Pardiso64Fn>(b"pardiso_64\0")
+            .map_err(|e| format!("Missing pardiso_64 symbol: {e}"))?
+    };
+    let pardisoinit: PardisoInitFn = unsafe {
+        *lib.get::<PardisoInitFn>(b"pardisoinit\0")
+            .map_err(|e| format!("Missing pardisoinit symbol: {e}"))?
+    };
+
+    // Convert upper-triangular CSC (col j, row i <= j) into upper-triangular CSR (row i, col j >= i)
+    // Because A^T == A, upper-triangular CSC IS lower-triangular CSR; its transpose is upper CSR!
+    let n = a_sym.dim;
+    let mut row_counts = vec![0usize; n];
+    for j in 0..n {
+        for idx in a_sym.col_ptr[j]..a_sym.col_ptr[j + 1] {
+            row_counts[a_sym.row_idx[idx]] += 1;
+        }
+    }
+    let mut ia = vec![0i64; n + 1];
+    for i in 0..n {
+        ia[i + 1] = ia[i] + (row_counts[i] as i64);
+    }
+    let nnz = ia[n] as usize;
+    let mut ja = vec![0i64; nnz];
+    let mut a_vals = vec![[0.0_f64; 2]; nnz];
+    let mut cursor: Vec<usize> = ia[..n].iter().map(|&v| v as usize).collect();
+    for j in 0..n {
+        for idx in a_sym.col_ptr[j]..a_sym.col_ptr[j + 1] {
+            let i = a_sym.row_idx[idx];
+            let pos = cursor[i];
+            ja[pos] = j as i64;
+            let z = a_sym.values[idx];
+            a_vals[pos] = [z.re, z.im];
+            cursor[i] += 1;
+        }
+    }
+
+    let mut pt = [0usize; 64];
+    let mut iparm32 = [0i32; 64];
+    let mtype32 = 6i32; // Complex-symmetric (A^T = A)
+    unsafe {
+        pardisoinit(
+            pt.as_mut_ptr() as *mut *mut c_void,
+            &mtype32,
+            iparm32.as_mut_ptr(),
+        );
+    }
+    let mut iparm = [0i64; 64];
+    for k in 0..64 {
+        iparm[k] = i64::from(iparm32[k]);
+    }
+    iparm[0] = 1; // Use non-default iparm
+    iparm[1] = 3; // Parallel nested dissection
+    iparm[9] = 8; // Pivot perturbation 1e-8 for complex-symmetric indefinite
+    iparm[34] = 1; // 0-based C indexing
+    iparm[35] = 2; // Return dense Schur complement for trailing perm[i] == 1 DOFs
+
+    let n_int = n - n_schur;
+    let mut perm = vec![0i64; n];
+    for p in perm.iter_mut().skip(n_int) {
+        *p = 1;
+    }
+
+    let maxfct = 1i64;
+    let mnum = 1i64;
+    let mtype = 6i64;
+    let n_i64 = n as i64;
+    let nrhs = 0i64;
+    let msglvl = 0i64;
+    let mut err = 0i64;
+    let mut schur_buf = vec![[0.0_f64; 2]; n_schur * n_schur];
+
+    // Phase 12: symbolic + numerical factorization producing dense Schur complement in x (= schur_buf)
+    let phase12 = 12i64;
+    unsafe {
+        pardiso_64(
+            pt.as_mut_ptr() as *mut *mut c_void,
+            &maxfct,
+            &mnum,
+            &mtype,
+            &phase12,
+            &n_i64,
+            a_vals.as_ptr() as *const c_void,
+            ia.as_ptr(),
+            ja.as_ptr(),
+            perm.as_mut_ptr(),
+            &nrhs,
+            iparm.as_mut_ptr(),
+            &msglvl,
+            std::ptr::null_mut(),
+            schur_buf.as_mut_ptr() as *mut c_void,
+            &mut err,
+        );
+    }
+
+    // Always release PARDISO internal memory (phase = -1)
+    let phase_rel = -1i64;
+    let mut err_rel = 0i64;
+    unsafe {
+        pardiso_64(
+            pt.as_mut_ptr() as *mut *mut c_void,
+            &maxfct,
+            &mnum,
+            &mtype,
+            &phase_rel,
+            &n_i64,
+            std::ptr::null(),
+            ia.as_ptr(),
+            ja.as_ptr(),
+            perm.as_mut_ptr(),
+            &nrhs,
+            iparm.as_mut_ptr(),
+            &msglvl,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut err_rel,
+        );
+    }
+
+    if err != 0 {
+        return Err(format!("MKL pardiso_64 Schur phase=12 failed err={err}"));
+    }
+
+    let mut sr = Vec::with_capacity(n_schur * n_schur);
+    let mut si = Vec::with_capacity(n_schur * n_schur);
+    for z in &schur_buf {
+        sr.push(z[0]);
+        si.push(z[1]);
+    }
+    Ok((sr, si))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

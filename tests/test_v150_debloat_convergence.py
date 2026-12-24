@@ -193,15 +193,15 @@ def test_cli_mesh_gen_kicad_layout_file_and_bad_suffix(
 
 @pytest.mark.rust_ext
 def test_v150_version_parity_and_self_test(capsys: pytest.CaptureFixture[str]) -> None:
-    assert rfauto_helm.__version__ == "1.5.0"
+    assert rfauto_helm.__version__ == "1.6.0"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     cargo_text = (REPO_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
     m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.M)
     m_rs = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.M)
     assert m_py is not None and m_rs is not None
-    assert m_py.group(1) == "1.5.0"
-    assert _normalize_version_pep440(m_rs.group(1)) == "1.5.0"
+    assert m_py.group(1) == "1.6.0"
+    assert _normalize_version_pep440(m_rs.group(1)) == "1.6.0"
 
     for removed_extra in ("gpu-triton", "gpu-wgpu", "mpi =", "diff =", "data =", "warp-lang"):
         assert removed_extra not in pyproject_text
@@ -210,17 +210,17 @@ def test_v150_version_parity_and_self_test(capsys: pytest.CaptureFixture[str]) -
     assert rc == 0
     st = json.loads(capsys.readouterr().out)
     assert st["ok"] is True
-    assert st["version"] == "1.5.0"
-    assert st["checks"]["rust_core"]["version"] == "1.5.0"
+    assert st["version"] == "1.6.0"
+    assert st["checks"]["rust_core"]["version"] == "1.6.0"
     assert st["checks"]["rust_core"]["version_match"] is True
 
 
 def test_v150_plugins_sweep_methods_session_api_and_rfpack(tmp_path: Path) -> None:
-    # 24 authentic plugins (6 universal + 18 specialized), all lazily loadable
-    assert len(PLUGIN_REGISTRY) == 24
+    # 26 authentic plugins (6 universal + 20 specialized), all lazily loadable
+    assert len(PLUGIN_REGISTRY) == 26
     n_univ = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "universal")
     n_spec = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "specialized")
-    assert n_univ == 6 and n_spec == 18
+    assert n_univ == 6 and n_spec == 20
     for pname in PLUGIN_REGISTRY:
         loaded = load_plugin(pname)
         assert isinstance(loaded, dict) and len(loaded) >= 1
@@ -240,12 +240,12 @@ def test_v150_plugins_sweep_methods_session_api_and_rfpack(tmp_path: Path) -> No
     ):
         assert sym in api
 
-    # 5 surviving sweep methods (p3_static_cond removed)
+    # 6 surviving sweep methods (p3_static_cond removed; prism_krylov added in v1.6.0)
     methods = sorted(list_sweep_methods())
-    assert methods == ["ams", "direct_anchor", "ephi_low_freq", "febi", "oras_ddm"]
+    assert methods == ["ams", "direct_anchor", "ephi_low_freq", "febi", "oras_ddm", "prism_krylov"]
 
-    # 14 authentic v1/v2 .rfpack.zip payloads (nominal touchstone + 13 optional JSON keys)
-    assert len(RFPACK_ALL_REGISTERED_KEYS) == 13
+    # 15 authentic v1/v2 .rfpack.zip payloads (nominal touchstone + 14 optional JSON keys)
+    assert len(RFPACK_ALL_REGISTERED_KEYS) == 14
     receipt = rfauto_helm_solver.solve(
         {
             "case": "cavity_2p5d",

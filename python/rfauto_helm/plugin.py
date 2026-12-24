@@ -84,6 +84,9 @@ class RfAutoHelmSolverPlugin:
             "supports_solver_hints": True,
             "supports_rfpack": True,
             "supports_solve_mesh": True,
+            "supports_solve_board": True,
+            "supports_poynting_audit": True,
+            "supports_passive_spice_rom": True,
             "supports_deembed": True,
             "supports_corners": True,
             "supports_mcp": True,
@@ -94,11 +97,16 @@ class RfAutoHelmSolverPlugin:
                 "wr90_3d_fem",
                 "parallel_plate_3d",
                 "cavity_2p5d",
+                "prism_coupled_filter",
+                "prism_microstrip_50ohm",
+                "prism_stripline_50ohm",
+                "prism_waveguide_cavity",
             ],
             "adjoint_modes": [
                 "exact_operator_adjoint",
                 "exact_3d_geometric_adjoint",
                 "exact_2p5d_parametric_adjoint",
+                "exact_prism_buffer_ring_adjoint",
             ],
             "backends": _probe_backends(),
             "features": [
@@ -115,6 +123,11 @@ class RfAutoHelmSolverPlugin:
                 "rf_signoff",
                 "affine_pod_waveports",
                 "causal_dispersive_materials",
+                "prism_2p5d_board_solver",
+                "dual_sided_gstc_thin_copper",
+                "affine_rational_krylov_dc",
+                "complex_poynting_audit",
+                "schur_hotbox_woodbury",
             ],
             "plugins": {
                 k: {"category": v.category, "default_enabled": v.default_enabled}
@@ -199,6 +212,72 @@ class RfAutoHelmSolverPlugin:
             from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
             case_name = str(spec["case"])
+            board_cases = {
+                "prism_microstrip_50ohm",
+                "prism_stripline_50ohm",
+                "prism_coupled_filter",
+                "prism_waveguide_cavity",
+                "microstrip_50ohm",
+                "stripline_50ohm",
+                "coupled_filter",
+                "waveguide_prism",
+            }
+            if case_name in board_cases:
+                from rfauto_helm.fem.prism_board_solver import run_board_case
+                from rfauto_helm.solver.sweep_engine import run_unified_frequency_sweep
+
+                freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
+                cfg = spec.get("config") or SolverConfig()
+                res_b = run_board_case(
+                    case_name,
+                    freqs_hz,
+                    compute_adjoint=eff_compute_adjoint,
+                    export_spice_subckt_path=spec.get("export_spice_subckt_path"),
+                    max_anchors=int(spec.get("max_anchors", 8)),
+                    spec_overrides=spec.get("spec_overrides"),
+                )
+                receipt, _ = run_unified_frequency_sweep(
+                    "prism_krylov",
+                    freqs_hz,
+                    res_b["model"],
+                    config=cfg,
+                    max_anchors=int(spec.get("max_anchors", 8)),
+                    source=str(spec.get("source", f"{self.name}:{self.version}:{case_name}")),
+                    ir_hash=str(spec.get("ir_hash", kwargs.get("ir_hash", ""))),
+                    progress_cb=progress_cb,
+                    cancel_token=cancel_token,
+                )
+                board_artifacts = dict(receipt.artifacts)
+                board_conv = dict(receipt.convergence)
+                if res_b.get("adjoint") is not None:
+                    adj = res_b["adjoint"]
+                    ds_single = np.asarray(adj["dS_dp"], dtype=np.complex128)
+                    ds_3d = np.repeat(ds_single[np.newaxis, :, :], freqs_hz.size, axis=0)
+                    board_artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_3d}
+                    board_artifacts["gradients"] = {
+                        "buffer_shape_param": float(np.linalg.norm(ds_single))
+                    }
+                    board_conv["adjoint"] = {
+                        "mode": "exact_prism_buffer_ring_adjoint",
+                        "supported": True,
+                        "case": case_name,
+                        "freq_hz": float(adj["freq_hz"]),
+                        "n_active_tris": int(adj["n_active_tris"]),
+                        "min_det_ratio": float(adj["min_det_ratio"]),
+                        "max_det_ratio": float(adj["max_det_ratio"]),
+                    }
+                if res_b.get("spice_rom") is not None:
+                    board_conv["spice_rom"] = res_b["spice_rom"]
+                return SolveReceipt(
+                    engine_identity=receipt.engine_identity,
+                    ir_hash=receipt.ir_hash,
+                    s_params=receipt.s_params,
+                    measured_mask=receipt.measured_mask,
+                    convergence=board_conv,
+                    artifacts=board_artifacts,
+                    warnings=receipt.warnings,
+                )
+
             cavity_kwargs: dict[str, Any] = {}
             if case_name == "cavity_2p5d":
                 cavity_kwargs = {
