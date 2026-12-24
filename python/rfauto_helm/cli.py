@@ -1619,6 +1619,105 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     return 0 if poy.passed else 1
 
 
+def _cmd_solve_hb(args: argparse.Namespace) -> int:
+    from rfauto_helm.io.rfpack import export_rfpack
+    from rfauto_helm.plugin import _probe_backends
+    from rfauto_helm.solver.piecewise_hb import run_hb_case
+    from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
+
+    if args.f0_ghz <= 0.0 or args.n_harmonics < 1:
+        print("Require --f0-ghz > 0 and --n-harmonics >= 1", file=sys.stderr)
+        return 2
+
+    df_hz = None if args.two_tone_df_mhz is None else float(args.two_tone_df_mhz) * 1.0e6
+    try:
+        res = run_hb_case(
+            case=str(args.case),
+            spec=args.spec,
+            f0_hz=float(args.f0_ghz) * 1.0e9,
+            n_harmonics=int(args.n_harmonics),
+            pin_dbm=args.pin_dbm,
+            pin_sweep=args.pin_sweep,
+            two_tone_df_hz=df_hz,
+            compute_adjoint=bool(args.adjoint),
+        )
+    except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"solve-hb invalid input: {exc}", file=sys.stderr)
+        return 2
+
+    hb_receipt = res["hb_receipt"]
+    rfpack_str: str | None = None
+    if args.rfpack:
+        s_nom = res["s_em_nominal"]
+        if s_nom is None:
+            s_nom = np.zeros((res["freqs_hz"].size, 2, 2), dtype=np.complex128)
+        n_p = int(s_nom.shape[1])
+        sparam = SParamData(
+            freqs_hz=np.asarray(res["freqs_hz"], dtype=np.float64),
+            s_matrix=np.asarray(s_nom, dtype=np.complex128),
+            port_z=np.full(n_p, float(res["z0_ohm"]), dtype=np.float64),
+            source=f"rfauto-helm:{__version__}:solve_hb:{res['case']}",
+        )
+        rec = SolveReceipt(
+            engine_identity=EngineIdentity(
+                name="rfauto-helm",
+                version=__version__,
+                engine="piecewise_harmonic_balance",
+                backends=tuple(_probe_backends()),
+            ),
+            ir_hash="",
+            s_params=sparam,
+            measured_mask=None,
+            convergence={
+                "hb_receipt": hb_receipt,
+                "accuracy_certificate": {
+                    "schema_version": "3.0",
+                    "engine_version": __version__,
+                    "passed": bool(res["converged"]),
+                    "max_rel_residual": float(res["rel_residual"]),
+                },
+            },
+            artifacts={"sparams": "memory:SParamData", "hb_receipt": hb_receipt},
+            warnings=[],
+        )
+        rfpack_str = str(export_rfpack(args.rfpack, rec, hb_receipt=hb_receipt))
+
+    payload: dict[str, Any] = {
+        "schema_version": "3.0",
+        "ok": bool(res["converged"]),
+        "engine_version": __version__,
+        "case": str(res["case"]),
+        "device_kind": str(res["device_kind"]),
+        "f0_hz": float(res["f0_hz"]),
+        "n_harmonics": int(res["n_harmonics"]),
+        "has_dc_anchor": True,
+        "converged": bool(res["converged"]),
+        "residual_norm": float(res["residual_norm"]),
+        "rel_residual": float(res["rel_residual"]),
+        "newton_iters": int(res["newton_iters"]),
+        "anderson_accepts": int(res["anderson_accepts"]),
+        "source_steps_taken": int(res["source_steps_taken"]),
+        "wall_time_ms": float(res["wall_time_ms"]),
+        "continuation_strategy": str(res["continuation_strategy"]),
+        "metrics": hb_receipt["metrics"],
+        "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
+        "pin_sweep": res.get("pin_sweep"),
+        "two_tone": res.get("two_tone"),
+        "hb_receipt": hb_receipt,
+        "rfpack": rfpack_str,
+    }
+    if args.json:
+        print(json.dumps(payload, allow_nan=False, indent=2))
+    else:
+        mm = hb_receipt["metrics"]
+        print(
+            f"Solved HB {res['case']} ({res['device_kind']}): "
+            f"Pout={mm['p_out_dbm']:.2f} dBm, Gain={mm['gain_db']:.2f} dB, "
+            f"PAE={mm['pae_pct']:.2f}%, rel_res={res['rel_residual']:.2e}"
+        )
+    return 0 if res["converged"] else 1
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from rfauto_helm.mcp_server import run_stdio_server
 
@@ -1870,13 +1969,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--rfpack", type=str, default=None)
     p_sb.add_argument("--json", action="store_true")
 
+    p_hb = sub.add_parser(
+        "solve-hb",
+        help="Clean-room multi-port Piecewise Harmonic Balance + end-to-end EM layout adjoint",
+    )
+    p_hb.add_argument(
+        "--case",
+        choices=("diode_mixer_match", "hemt_pa_match"),
+        default="hemt_pa_match",
+    )
+    p_hb.add_argument("--spec", type=str, default=None, help="Optional JSON spec with Y_EM/S_EM")
+    p_hb.add_argument("--f0-ghz", type=float, default=3.5)
+    p_hb.add_argument("--n-harmonics", type=int, default=5)
+    p_hb.add_argument("--pin-dbm", type=float, default=None)
+    p_hb.add_argument(
+        "--pin-sweep",
+        type=str,
+        default=None,
+        help="Optional Pin sweep 'start:stop:step' or CSV dBm list for P1dB extraction",
+    )
+    p_hb.add_argument(
+        "--two-tone-df-mhz",
+        type=float,
+        default=None,
+        help="Optional two-tone spacing df (MHz) for genuine 2-tone quasi-periodic IMD3",
+    )
+    p_hb.add_argument("--adjoint", action="store_true")
+    p_hb.add_argument("--rfpack", type=str, default=None)
+    p_hb.add_argument("--json", action="store_true")
+
     sub.add_parser("mcp", help="Run optional stdio MCP server (requires mcp>=1.2.0)")
     return p
 
 
+def _normalize_negative_option_values(argv: Sequence[str] | None) -> list[str] | None:
+    """Allow negative numeric ranges such as `--pin-sweep -16:18:4` cleanly in argparse."""
+    if argv is None:
+        return None
+    raw = list(argv)
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        tok = raw[i]
+        if tok == "--pin-sweep" and i + 1 < len(raw) and raw[i + 1].startswith("-"):
+            out.append(f"{tok}={raw[i + 1]}")
+            i += 2
+        else:
+            out.append(tok)
+            i += 1
+    return out
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    norm_argv = _normalize_negative_option_values(
+        sys.argv[1:] if argv is None else argv
+    )
+    args = parser.parse_args(norm_argv)
     if args.command == "info":
         return _cmd_info(args)
     if args.command == "plugins":
@@ -1899,6 +2048,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_solve_geom(args)
     if args.command == "solve-board":
         return _cmd_solve_board(args)
+    if args.command == "solve-hb":
+        return _cmd_solve_hb(args)
     if args.command == "mcp":
         return _cmd_mcp(args)
     return 2

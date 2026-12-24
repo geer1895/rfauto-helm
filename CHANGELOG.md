@@ -2,6 +2,21 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.8.0] - 2026-12-24 — Clean-Room Multi-Port Piecewise Harmonic Balance & End-to-End Layout Adjoint (Wave 2: `C-180-HB`)
+
+### Pure-Rust Multi-Port Piecewise HB Kernel (`crates/helm_core/src/hb_kernel.rs`, `63` Active PyO3 Exports, Zero Unused)
+- **`crates/helm_core/src/hb_kernel.rs`, `lib.rs`**: added pure-Rust Apache-2.0 multi-port Harmonic Balance kernel (`solve_piecewise_hb_rs`, `eval_hb_residual_and_jacobian_rs`, `solve_hb_adjoint_rs` — `63` active PyO3 exports across `29` `.rs` files, `0` unused, `39/39` Rust unit tests, zero GPL/OpenMP/`HyperDual`). Supports unified exact real DFT/IDFT synthesis & analysis for both single-tone (`k = 0..H`, `N_t >= 4H + 2`) and genuine two-tone quasi-periodic diamond grids (`k1*f1 + k2*f2`, capturing exact `2f1 - f2` and `2f2 - f1` `IMD3`), strictly enforcing the mandatory `k = 0` DC bias anchor.
+- **Clean-room analytical nonlinear device evaluators & exact conversion-matrix Jacobians**:
+  - 1-port **Shockley Schottky diode** (`I_d(V_j)` with smooth $C^1$ linear clamp above `V_crit` + SPICE-identical depletion charge/capacitance `C_j(V_j)` + exact series `R_s`);
+  - 2-port **Angelov-style tanh RF HEMT** (`I_ds(V_gs, V_ds)` + gate Schottky clamp diode + exact-charge nonlinear `C_gs(V_gs)` / `C_gd(V_gd)` + `C_ds0` + optional port `R_s`), verified against 5-point central FD to `3.15e-11` (`< 1e-9`).
+- **Strong-nonlinearity convergence engine**: implemented joint DC+RF **Source Stepping** with secant continuation predictor + **Damped Newton-Raphson** (Armijo backtracking) + **Residual-Guarded Type-II Anderson / Pulay Acceleration** (`faer` LU/QR), converging to `<= 1e-11` (`1.67e-15` on `hemt_pa_match` in `0.62 ms`; `2.83e-15` on `diode_mixer_match` in `0.14 ms`) and rescuing extreme stiff overdrive regimes where single-shot damped Newton stalls.
+
+### Python EM-Coupled HB Driver, 1-Solve Large-Signal Layout Adjoint & Full Entry-Point Wiring
+- **`python/rfauto_helm/solver/piecewise_hb.py`**: exact multi-port `S -> Y` and chain-rule `dS/dp -> dY/dp` embedding coupling live `PrismBoardModel` matching networks (strictly with `k = 0` DC anchor) to built-in `diode_mixer_match` and `hemt_pa_match` plus generic `--spec <json>` (`y_em`/`s_em` for external out-of-process blind verification). Computes `P_out_dbm`, `Gain_db`, `PAE_pct`, `H2_dbm`/`H3_dbm`, exact Brent-refined `P1dB` via `--pin-sweep`, and genuine 2-tone `IMD3_dbc` via `--two-tone-df-mhz`.
+- **Single-factorization real-transpose layout adjoint (`J_HB^T * Lambda = dG/dX`, zero `.vdot(`)**: backpropagates exact large-signal derivatives directly through `dY_EM(k*omega_0)/dp` to `PrismBoardModel.compute_buffer_ring_gradient` (including implicit-function-theorem `dP1dB/dp` with zero extra sweeps), verified against 5-point central FD on live `PrismBoardModel`: `dPout/dp = 1.97e-8`, `dPAE/dp = 1.93e-8`, `dP1dB/dp = 2.08e-8`, `dIMD3/dp = 2.33e-8` (all `< 1e-5`).
+- **Full Entry-Point & Interchange Wiring**: added CLI **`rfauto-helm solve-hb`**, 7th MCP tool **`helm_solve_hb`** (`mcp_server.py`), 27th plugin **`piecewise_harmonic_balance`** (`plugins_registry.py`: `6` universal + `21` specialized), and optional `.rfpack.zip` payload **`hb_receipt.json`** (`io/rfpack.py`, preserving `manifest.schema_version = "1.0"` with `files_sha256` verification across 16 authentic v1/v2 payloads; `AccuracyCertificate` stays `"3.0"`). Documented honestly in `docs/FIDELITY.md` that OSDI/GPLv3 `OpenVAF` dynamic loading stays deferred pending external tool availability & process-boundary isolation.
+- **Verification**: added `tests/test_v180_piecewise_hb_adjoint.py` (`6/6 PASS`), synchronized Python `1.8.0` == Cargo `1.8.0` (`39/39` Rust tests, `63` active PyO3 exports / `0` unused, `VDOT_AST_NODES = 0`, `unreachable = 0`).
+
 ## [1.7.0] - 2026-12-24 — Pure-Math & Geometry Convergence Acceleration (Wave 1: Voronoi LFS, Electrostatic Prior, Cascadic `p=1→p=2` DWR, Affine Gram/Loewner/Prefix Krylov, Adjoint Attribution, Homotopy Damping, DRC+ALE-CBF & Etch Minimax)
 
 ### Pure-Rust Dual-Voronoi LFS Sizing (`ABS-012`, `60` Active PyO3 Exports, Zero Unused)

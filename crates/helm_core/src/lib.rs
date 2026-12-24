@@ -15,6 +15,7 @@ pub mod ephi_asm;
 pub mod error_est;
 pub mod febi_aca;
 pub mod gstc_thin_copper;
+pub mod hb_kernel;
 pub mod hilbert;
 pub mod mesh_io;
 pub mod mkl_bridge;
@@ -162,5 +163,10 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(schur_hotbox::woodbury_update_sym_rs, m)?)?;
     m.add_function(wrap_pyfunction!(schur_hotbox::extract_dense_schur_sym_rs, m)?)?;
     m.add_function(wrap_pyfunction!(schur_hotbox::solve_schur_hotbox_rs, m)?)?;
+
+    // v1.8.0 Clean-room multi-port Piecewise Harmonic Balance & transpose adjoint
+    m.add_function(wrap_pyfunction!(hb_kernel::solve_piecewise_hb_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(hb_kernel::eval_hb_residual_and_jacobian_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_adjoint_rs, m)?)?;
     Ok(())
 }

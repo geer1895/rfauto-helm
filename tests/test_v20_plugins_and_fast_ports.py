@@ -67,6 +67,7 @@ def test_t34a_plugin_defaults_and_recommendation_detector() -> None:
         has_curved_geometry=True,
         needs_ddm_interface_precond=True,
         needs_dispersive_eigen=True,
+        has_nonlinear_devices=True,
     )
     rec = recommend_plugins(prob)
     assert set(rec.recommended_specialized) == {

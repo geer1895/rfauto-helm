@@ -257,6 +257,18 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
             "Projects affine real blocks onto V_real and runs Gram/Poynting/Hamiltonian checks."
         ),
     ),
+    "piecewise_harmonic_balance": PluginDescriptor(
+        name="piecewise_harmonic_balance",
+        category="specialized",
+        default_enabled=False,
+        summary=(
+            "Clean-room multi-port Piecewise Harmonic Balance (1-tone & 2-tone quasi-periodic) "
+            "coupling DC-anchored Y_EM(k*omega_0) to Shockley diode & Angelov HEMT models via "
+            "Source Stepping + Damped Newton + Guarded Anderson + 1-solve layout adjoint."
+        ),
+        when_to_enable="Nonlinear RF PAs, mixers, multipliers, P1dB/PAE/IMD3 & layout adjoints.",
+        potential_overhead="Evaluates Y_EM(k*omega_0) at k=0..H and runs compact dense HB Newton.",
+    ),
 }
 
 
@@ -352,6 +364,10 @@ def load_plugin(name: str) -> dict[str, Any]:
             "affine_rational_krylov": affine_rational_krylov,
             "passive_spice_rom": passive_spice_rom,
         }
+    if name == "piecewise_harmonic_balance":
+        from rfauto_helm.solver import piecewise_hb
+
+        return {"piecewise_hb": piecewise_hb}
     raise ValueError(f"No loader bound for plugin {name!r}")
 
 
@@ -388,6 +404,7 @@ class AccelerationFlags:
     broadband_ephi_p2_gauge: bool = False
     prism_2p5d_board_solver: bool = False
     affine_rational_krylov_rom: bool = False
+    piecewise_harmonic_balance: bool = False
 
     def to_dict(self) -> dict[str, bool]:
         return {f.name: bool(getattr(self, f.name)) for f in fields(self)}
@@ -431,6 +448,7 @@ class ProblemDescriptor:
     needs_dispersive_eigen: bool = False
     is_planar_board: bool = False
     needs_dc_to_ghz_spice_rom: bool = False
+    has_nonlinear_devices: bool = False
 
 
 @dataclass(slots=True)
@@ -551,6 +569,11 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         rec.append("affine_rational_krylov_rom")
         reasons["affine_rational_krylov_rom"] = (
             "Broadband DC/kHz-to-GHz dispersive sweeps / opt-in SPICE ROMs match affine Krylov."
+        )
+    if problem.has_nonlinear_devices or problem.high_power_watts >= 1.0:
+        rec.append("piecewise_harmonic_balance")
+        reasons["piecewise_harmonic_balance"] = (
+            "Active/nonlinear or high-power PA/mixer circuits match DC-anchored Piecewise HB."
         )
 
     return PluginRecommendation(

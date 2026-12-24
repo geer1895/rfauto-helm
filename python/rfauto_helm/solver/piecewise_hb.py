@@ -1,0 +1,1717 @@
+"""Clean-room multi-port Piecewise Harmonic Balance (HB) & end-to-end EM layout adjoint.
+
+Couples linear multi-port EM admittance matrices ``Y_EM(k * omega_0)`` (strictly requiring
+the ``k = 0`` DC bias anchor!) from :class:`~rfauto_helm.fem.prism_board_solver.PrismBoardModel`
+or user JSON specs with clean-room nonlinear device kernels in ``_helm_core.hb_kernel``:
+
+- ``shockley_diode``: 1-port Shockley Schottky diode with SPICE-identical depletion ``C_j(V_j)``
+  and optional series resistance ``R_s``;
+- ``angelov_hemt``: 2-port Angelov-style tanh RF HEMT with gate Schottky clamp, exact-charge
+  nonlinear ``C_gs(V_gs)`` / ``C_gd(V_gd)``, ``C_ds0``, and optional port series resistances.
+
+Supports both single-tone (``k = 0..H``) and genuine two-tone quasi-periodic (``k1*f1 + k2*f2``,
+yielding true ``2*f1 - f2`` / ``2*f2 - f1`` ``IMD3``) Harmonic Balance, solved via adaptive
+two-phase Source Stepping + Damped Newton-Raphson + Residual-Guarded Type-II Anderson
+Acceleration in Rust ``faer``, plus single-factorization transpose adjoint backpropagation
+``J_HB^T * lambda = (dg/dX)^T`` straight to ``PrismBoardModel.compute_buffer_ring_gradient``.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy.optimize import brentq
+
+from rfauto_helm import _helm_core
+from rfauto_helm.fem.prism_board_solver import (
+    PrismBoardModel,
+    build_prism_coupled_filter,
+    build_prism_stripline_50ohm,
+)
+
+LN10 = math.log(10.0)
+
+
+# ---------------------------------------------------------------------------
+# Default clean-room device parameter sets (100% expressible as SPICE B-sources)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SHOCKLEY_DIODE_PARAMS: dict[str, float] = {
+    "i_s": 5.0e-6,
+    "n_ideality": 1.05,
+    "v_t": 0.02585199,
+    "v_crit": 0.85,
+    "g_min": 0.0,
+    "c_j0": 0.15e-12,
+    "v_bi": 0.70,
+    "m_grad": 0.50,
+    "fc": 0.85,
+}
+
+DEFAULT_ANGELOV_HEMT_PARAMS: dict[str, float] = {
+    "i_pk": 0.32,
+    "v_pk": -0.30,
+    "p1": 2.20,
+    "p2": 0.0,
+    "p3": 0.0,
+    "alpha": 1.60,
+    "lambda_ch": 0.02,
+    "g_ds0": 0.0,
+    "i_g_s": 1.0e-9,
+    "n_g": 1.20,
+    "v_t": 0.02585199,
+    "v_g_crit": 0.85,
+    "g_gs_min": 0.0,
+    "c_gs0": 0.14e-12,
+    "c_gs1": 0.04e-12,
+    "beta_gs": 1.50,
+    "v_gsp": -0.30,
+    "c_gd0": 0.015e-12,
+    "c_gd1": 0.005e-12,
+    "beta_gd": 1.20,
+    "v_gdp": -2.0,
+    "c_ds0": 0.06e-12,
+}
+
+
+# ---------------------------------------------------------------------------
+# Harmonic grids (1-tone uniform & 2-tone quasi-periodic diamond truncation)
+# ---------------------------------------------------------------------------
+
+
+def build_single_tone_grid(f0_hz: float, n_harmonics: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(freqs_hz, phase_angles)` for `k = 0..n_harmonics` with `N_t >= 4*H + 2`."""
+    f0 = float(f0_hz)
+    h = int(n_harmonics)
+    if f0 <= 0.0:
+        raise ValueError(f"f0_hz must be > 0, got {f0}")
+    if h < 1:
+        raise ValueError(f"n_harmonics must be >= 1, got {h}")
+    k_freqs = h + 1
+    min_nt = max(4 * h + 2, 16)
+    n_t = 1 << (min_nt - 1).bit_length()
+    freqs_hz = np.arange(k_freqs, dtype=np.float64) * f0
+    k_idx = np.arange(k_freqs, dtype=np.float64)[:, np.newaxis]
+    n_idx = np.arange(n_t, dtype=np.float64)[np.newaxis, :]
+    phase_angles = (2.0 * math.pi / float(n_t)) * (k_idx * n_idx)
+    return np.ascontiguousarray(freqs_hz), np.ascontiguousarray(phase_angles)
+
+
+def build_two_tone_grid(
+    f0_hz: float,
+    df_hz: float,
+    max_order: int = 3,
+) -> tuple[np.ndarray, np.ndarray, list[tuple[int, int]], dict[str, int]]:
+    """Build exact 2D quasi-periodic grid for `f1 = f0 - df/2`, `f2 = f0 + df/2`."""
+    f0 = float(f0_hz)
+    df = float(df_hz)
+    order = int(max_order)
+    if f0 <= 0.0 or df <= 0.0 or 0.5 * df >= f0:
+        raise ValueError(f"Invalid two-tone frequencies: f0_hz={f0}, df_hz={df}")
+    if order < 3:
+        raise ValueError(f"two-tone max_order must be >= 3 to capture IMD3, got {order}")
+
+    f1 = f0 - 0.5 * df
+    f2 = f0 + 0.5 * df
+    pairs: list[tuple[int, int, float]] = [(0, 0, 0.0)]
+    for k1 in range(-order, order + 1):
+        for k2 in range(-order, order + 1):
+            if (k1 == 0 and k2 == 0) or abs(k1) + abs(k2) > order:
+                continue
+            fk = k1 * f1 + k2 * f2
+            if fk > 0.0:
+                pairs.append((k1, k2, fk))
+    pairs.sort(key=lambda item: item[2])
+
+    m_grid = 2 * order + 4
+    n_t = m_grid * m_grid
+    k_freqs = len(pairs)
+    freqs_hz = np.array([p[2] for p in pairs], dtype=np.float64)
+    phase_angles = np.zeros((k_freqs, n_t), dtype=np.float64)
+
+    n1 = np.repeat(np.arange(m_grid, dtype=np.float64), m_grid)
+    n2 = np.tile(np.arange(m_grid, dtype=np.float64), m_grid)
+    scale = 2.0 * math.pi / float(m_grid)
+    for idx, (k1, k2, _fk) in enumerate(pairs):
+        phase_angles[idx, :] = scale * (k1 * n1 + k2 * n2)
+
+    hk_list = [(p[0], p[1]) for p in pairs]
+    idx_map: dict[str, int] = {}
+    lookup = {pair: i for i, pair in enumerate(hk_list)}
+    for name, key in (
+        ("dc", (0, 0)),
+        ("f1", (1, 0)),
+        ("f2", (0, 1)),
+        ("im3_lo", (2, -1)),
+        ("im3_hi", (-1, 2)),
+        ("h2_f1", (2, 0)),
+        ("h3_f1", (3, 0)),
+    ):
+        if key in lookup:
+            idx_map[name] = lookup[key]
+    return freqs_hz, np.ascontiguousarray(phase_angles), hk_list, idx_map
+
+
+# ---------------------------------------------------------------------------
+# Exact S -> Y conversion & chain-rule derivative dS/dp -> dY/dp
+# ---------------------------------------------------------------------------
+
+
+def sparam_to_yparam(s_mat: np.ndarray, z0_ohm: float | np.ndarray = 50.0) -> np.ndarray:
+    """Convert S-matrix `(P, P)` or `(K, P, P)` to `Y = Z0^{-1/2}(I-S)(I+S)^{-1}Z0^{-1/2}`."""
+    s = np.asarray(s_mat, dtype=np.complex128)
+    if s.ndim == 2:
+        p = int(s.shape[0])
+        z0 = (
+            np.full(p, float(z0_ohm), dtype=np.float64)
+            if np.ndim(z0_ohm) == 0
+            else np.asarray(z0_ohm, dtype=np.float64)
+        )
+        inv_sq = 1.0 / np.sqrt(z0)
+        eye = np.eye(p, dtype=np.complex128)
+        # (I - S) (I + S)^{-1} = solve((I + S)^T, (I - S)^T)^T
+        y_norm = np.linalg.solve((eye + s).T, (eye - s).T).T
+        return (inv_sq[:, np.newaxis] * y_norm) * inv_sq[np.newaxis, :]
+    if s.ndim == 3:
+        out = np.empty_like(s)
+        for k in range(s.shape[0]):
+            out[k] = sparam_to_yparam(s[k], z0_ohm=z0_ohm)
+        return out
+    raise ValueError(f"Expected 2D or 3D S-matrix, got shape {s.shape}")
+
+
+def dsparam_to_dyparam(
+    s_mat: np.ndarray,
+    ds_dp: np.ndarray,
+    z0_ohm: float | np.ndarray = 50.0,
+) -> np.ndarray:
+    """Chain-rule derivative `dY/dp = -2 Z0^{-1/2} (I+S)^{-1} (dS/dp) (I+S)^{-1} Z0^{-1/2}`."""
+    s = np.asarray(s_mat, dtype=np.complex128)
+    ds = np.asarray(ds_dp, dtype=np.complex128)
+    if s.shape != ds.shape:
+        raise ValueError(f"Shape mismatch: s_mat {s.shape} vs ds_dp {ds.shape}")
+    if s.ndim == 2:
+        p = int(s.shape[0])
+        z0 = (
+            np.full(p, float(z0_ohm), dtype=np.float64)
+            if np.ndim(z0_ohm) == 0
+            else np.asarray(z0_ohm, dtype=np.float64)
+        )
+        inv_sq = 1.0 / np.sqrt(z0)
+        eye = np.eye(p, dtype=np.complex128)
+        inv_ips = np.linalg.inv(eye + s)
+        dy_norm = -2.0 * (inv_ips @ ds @ inv_ips)
+        return (inv_sq[:, np.newaxis] * dy_norm) * inv_sq[np.newaxis, :]
+    if s.ndim == 3:
+        out = np.empty_like(s)
+        for k in range(s.shape[0]):
+            out[k] = dsparam_to_dyparam(s[k], ds[k], z0_ohm=z0_ohm)
+        return out
+    raise ValueError(f"Expected 2D or 3D S-matrix, got shape {s.shape}")
+
+
+# ---------------------------------------------------------------------------
+# Linear EM multi-port Schur embedding helpers (exact Y_eq, I_eq, H_L & d/dp)
+# ---------------------------------------------------------------------------
+
+
+def _power_dbm_to_watts(p_dbm: float) -> float:
+    return 1.0e-3 * (10.0 ** (float(p_dbm) / 10.0))
+
+
+def _watts_to_dbm(p_w: float) -> float:
+    return 10.0 * math.log10(max(float(p_w), 1.0e-30) * 1.0e3)
+
+
+def embed_2port_em_for_1port_diode(
+    freqs_hz: np.ndarray,
+    y_net: np.ndarray,
+    *,
+    pin_dbm: float,
+    drive_bins: Sequence[int] = (1,),
+    v_bias_dc: float = 0.25,
+    z0_ohm: float = 50.0,
+    r_dc_source: float = 50.0,
+    r_dc_load: float = 50.0,
+    dy_net_dp: Mapping[str, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Schur-reduce a 2-port EM network driving a 1-port nonlinear diode + parallel load."""
+    k_freqs = int(freqs_hz.size)
+    y_n = np.asarray(y_net, dtype=np.complex128)
+    if y_n.shape != (k_freqs, 2, 2):
+        raise ValueError(f"Expected y_net shape ({k_freqs}, 2, 2), got {y_n.shape}")
+
+    y_s = np.full(k_freqs, 1.0 / float(z0_ohm), dtype=np.complex128)
+    y_s[0] = 1.0 / float(r_dc_source)
+    y_l = np.full(k_freqs, 1.0 / float(z0_ohm), dtype=np.complex128)
+    y_l[0] = 1.0 / float(r_dc_load)
+
+    i_s = np.zeros(k_freqs, dtype=np.complex128)
+    i_s[0] = float(v_bias_dc) / float(r_dc_source)
+    p_tone_w = _power_dbm_to_watts(pin_dbm)
+    i_rf_amp = math.sqrt(8.0 * p_tone_w / float(z0_ohm))
+    for b in drive_bins:
+        i_s[int(b)] = i_rf_amp
+
+    y_eq = np.zeros((k_freqs, 1, 1), dtype=np.complex128)
+    i_eq = np.zeros((k_freqs, 1), dtype=np.complex128)
+    h_load = np.ones(k_freqs, dtype=np.complex128)
+    g_load = np.real(y_l).astype(np.float64)
+
+    a00 = y_n[:, 0, 0] + y_s
+    t_inv = 1.0 / a00
+    y_eq[:, 0, 0] = y_n[:, 1, 1] + y_l - y_n[:, 1, 0] * t_inv * y_n[:, 0, 1]
+    i_eq[:, 0] = -y_n[:, 1, 0] * t_inv * i_s
+
+    d_y_eq: dict[str, np.ndarray] = {}
+    d_i_eq: dict[str, np.ndarray] = {}
+    d_h_load: dict[str, np.ndarray] = {}
+    if dy_net_dp:
+        for pname, dy in dy_net_dp.items():
+            dy_arr = np.asarray(dy, dtype=np.complex128)
+            dy_eq_p = np.zeros((k_freqs, 1, 1), dtype=np.complex128)
+            di_eq_p = np.zeros((k_freqs, 1), dtype=np.complex128)
+            dy_eq_p[:, 0, 0] = (
+                dy_arr[:, 1, 1]
+                - dy_arr[:, 1, 0] * t_inv * y_n[:, 0, 1]
+                + y_n[:, 1, 0] * (t_inv * dy_arr[:, 0, 0] * t_inv) * y_n[:, 0, 1]
+                - y_n[:, 1, 0] * t_inv * dy_arr[:, 0, 1]
+            )
+            di_eq_p[:, 0] = (
+                -dy_arr[:, 1, 0] * t_inv * i_s
+                + y_n[:, 1, 0] * (t_inv * dy_arr[:, 0, 0] * t_inv) * i_s
+            )
+            d_y_eq[str(pname)] = dy_eq_p
+            d_i_eq[str(pname)] = di_eq_p
+            d_h_load[str(pname)] = np.zeros(k_freqs, dtype=np.complex128)
+
+    return {
+        "y_em": y_eq,
+        "i_src": i_eq,
+        "h_load": h_load,
+        "g_load": g_load,
+        "load_port": 0,
+        "d_y_em": d_y_eq,
+        "d_i_src": d_i_eq,
+        "d_h_load": d_h_load,
+        "p_in_tone_w": p_tone_w,
+        "p_dc_const": 0.0,
+        "p_dc_v_coeff": 0.0,
+        "dp_dc_const_dp": {},
+        "dp_dc_v_coeff_dp": {},
+    }
+
+
+def embed_2port_em_networks_for_hemt(
+    freqs_hz: np.ndarray,
+    y_in: np.ndarray,
+    y_out: np.ndarray,
+    *,
+    pin_dbm: float,
+    drive_bins: Sequence[int] = (1,),
+    v_gg_dc: float = -0.30,
+    v_dd_dc: float = 5.00,
+    z0_ohm: float = 50.0,
+    r_gate_bias: float = 50.0,
+    r_dc_feed: float = 2.0,
+    dy_in_dp: Mapping[str, np.ndarray] | None = None,
+    dy_out_dp: Mapping[str, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Schur-reduce input & output 2-port EM networks around a 2-port RF HEMT with DC anchor."""
+    k_freqs = int(freqs_hz.size)
+    yin = np.asarray(y_in, dtype=np.complex128)
+    yout = np.asarray(y_out, dtype=np.complex128)
+    if yin.shape != (k_freqs, 2, 2) or yout.shape != (k_freqs, 2, 2):
+        raise ValueError("y_in and y_out must have shape (k_freqs, 2, 2)")
+
+    # External input terminations (Port 0 of y_in): DC bias Vgg + RF source
+    y_s = np.full(k_freqs, 1.0 / float(z0_ohm), dtype=np.complex128)
+    y_s[0] = 1.0 / float(r_gate_bias)
+    i_s = np.zeros(k_freqs, dtype=np.complex128)
+    i_s[0] = float(v_gg_dc) / float(r_gate_bias)
+    p_tone_w = _power_dbm_to_watts(pin_dbm)
+    i_rf_amp = math.sqrt(8.0 * p_tone_w / float(z0_ohm))
+    for b in drive_bins:
+        i_s[int(b)] = i_rf_amp
+
+    # External output terminations (Port 1 of y_out): DC supply Vdd @ k=0, 50 Ohm load @ k>=1
+    g_dc = 1.0 / float(r_dc_feed)
+    y_l = np.full(k_freqs, 1.0 / float(z0_ohm), dtype=np.complex128)
+    y_l[0] = g_dc
+    i_l = np.zeros(k_freqs, dtype=np.complex128)
+    i_l[0] = float(v_dd_dc) * g_dc
+
+    a_in = yin[:, 0, 0] + y_s
+    t_in = 1.0 / a_in
+    a_out = yout[:, 1, 1] + y_l
+    t_out = 1.0 / a_out
+
+    y_eq = np.zeros((k_freqs, 2, 2), dtype=np.complex128)
+    i_eq = np.zeros((k_freqs, 2), dtype=np.complex128)
+    y_eq[:, 0, 0] = yin[:, 1, 1] - yin[:, 1, 0] * t_in * yin[:, 0, 1]
+    i_eq[:, 0] = -yin[:, 1, 0] * t_in * i_s
+
+    y_eq[:, 1, 1] = yout[:, 0, 0] - yout[:, 0, 1] * t_out * yout[:, 1, 0]
+    i_eq[:, 1] = -yout[:, 0, 1] * t_out * i_l
+
+    h_load = -yout[:, 1, 0] * t_out
+    g_load = np.real(y_l).astype(np.float64)
+
+    # Exact DC power drawn from V_dd supply:
+    #   V_L(0) = (G_dc*V_dd - Y_out_10(0)*V_d(0)) / (Y_out_11(0) + G_dc)
+    #   P_DC   = V_dd * G_dc * (V_dd - V_L(0)) = p_dc_const + p_dc_v_coeff * V_d(0)
+    a0_out = float(np.real(a_out[0]))
+    y10_0 = float(np.real(yout[0, 1, 0]))
+    p_dc_const = float(v_dd_dc * g_dc * v_dd_dc * (1.0 - g_dc / a0_out))
+    p_dc_v_coeff = float(v_dd_dc * g_dc * (y10_0 / a0_out))
+
+    all_pnames: set[str] = set()
+    if dy_in_dp:
+        all_pnames.update(str(k) for k in dy_in_dp)
+    if dy_out_dp:
+        all_pnames.update(str(k) for k in dy_out_dp)
+
+    d_y_eq: dict[str, np.ndarray] = {}
+    d_i_eq: dict[str, np.ndarray] = {}
+    d_h_load: dict[str, np.ndarray] = {}
+    dp_dc_const: dict[str, float] = {}
+    dp_dc_v_coeff: dict[str, float] = {}
+
+    for pname in sorted(all_pnames):
+        dy_eq_p = np.zeros((k_freqs, 2, 2), dtype=np.complex128)
+        di_eq_p = np.zeros((k_freqs, 2), dtype=np.complex128)
+        dh_l_p = np.zeros(k_freqs, dtype=np.complex128)
+        d_const_p = 0.0
+        d_coeff_p = 0.0
+
+        if dy_in_dp and pname in dy_in_dp:
+            dyi = np.asarray(dy_in_dp[pname], dtype=np.complex128)
+            dy_eq_p[:, 0, 0] = (
+                dyi[:, 1, 1]
+                - dyi[:, 1, 0] * t_in * yin[:, 0, 1]
+                + yin[:, 1, 0] * (t_in * dyi[:, 0, 0] * t_in) * yin[:, 0, 1]
+                - yin[:, 1, 0] * t_in * dyi[:, 0, 1]
+            )
+            di_eq_p[:, 0] = (
+                -dyi[:, 1, 0] * t_in * i_s
+                + yin[:, 1, 0] * (t_in * dyi[:, 0, 0] * t_in) * i_s
+            )
+
+        if dy_out_dp and pname in dy_out_dp:
+            dyo = np.asarray(dy_out_dp[pname], dtype=np.complex128)
+            dy_eq_p[:, 1, 1] = (
+                dyo[:, 0, 0]
+                - dyo[:, 0, 1] * t_out * yout[:, 1, 0]
+                + yout[:, 0, 1] * (t_out * dyo[:, 1, 1] * t_out) * yout[:, 1, 0]
+                - yout[:, 0, 1] * t_out * dyo[:, 1, 0]
+            )
+            di_eq_p[:, 1] = (
+                -dyo[:, 0, 1] * t_out * i_l
+                + yout[:, 0, 1] * (t_out * dyo[:, 1, 1] * t_out) * i_l
+            )
+            dh_l_p = -dyo[:, 1, 0] * t_out + yout[:, 1, 0] * (t_out * dyo[:, 1, 1] * t_out)
+            da0 = float(np.real(dyo[0, 1, 1]))
+            dy10_0 = float(np.real(dyo[0, 1, 0]))
+            d_const_p = float(v_dd_dc * g_dc * v_dd_dc * (g_dc * da0 / (a0_out * a0_out)))
+            d_coeff_p = float(
+                v_dd_dc * g_dc * (dy10_0 * a0_out - y10_0 * da0) / (a0_out * a0_out)
+            )
+
+        d_y_eq[pname] = dy_eq_p
+        d_i_eq[pname] = di_eq_p
+        d_h_load[pname] = dh_l_p
+        dp_dc_const[pname] = d_const_p
+        dp_dc_v_coeff[pname] = d_coeff_p
+
+    return {
+        "y_em": y_eq,
+        "i_src": i_eq,
+        "h_load": h_load,
+        "g_load": g_load,
+        "load_port": 1,
+        "d_y_em": d_y_eq,
+        "d_i_src": d_i_eq,
+        "d_h_load": d_h_load,
+        "p_in_tone_w": p_tone_w,
+        "p_dc_const": p_dc_const,
+        "p_dc_v_coeff": p_dc_v_coeff,
+        "dp_dc_const_dp": dp_dc_const,
+        "dp_dc_v_coeff_dp": dp_dc_v_coeff,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Core Rust HB wrapper + Exact single-factorization transpose adjoint
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class HBResult:
+    """Converged multi-port Piecewise Harmonic Balance state and accounting."""
+
+    freqs_hz: np.ndarray
+    v_ext: np.ndarray  # complex128 (K, P)
+    v_int: np.ndarray  # complex128 (K, P)
+    i_nl: np.ndarray  # complex128 (K, P)
+    x_vec: np.ndarray  # float64 (N,)
+    residual_vec: np.ndarray  # float64 (N,)
+    j_hb: np.ndarray  # float64 (N, N)
+    j_nl: np.ndarray  # float64 (N, N)
+    r_series: np.ndarray  # float64 (P,)
+    converged: bool
+    residual_norm: float
+    rel_residual: float
+    newton_iters: int
+    anderson_accepts: int
+    source_steps_taken: int
+    wall_time_ms: float
+    continuation_strategy: str
+    has_dc_anchor: bool = True
+    metrics: dict[str, Any] = field(default_factory=dict)
+    layout_adjoint_gradients: dict[str, dict[str, float]] = field(default_factory=dict)
+
+
+def solve_piecewise_hb(
+    freqs_hz: np.ndarray,
+    phase_angles: np.ndarray,
+    y_em: np.ndarray,
+    i_src: np.ndarray,
+    *,
+    device_kind: str = "angelov_hemt",
+    device_params: Mapping[str, float] | None = None,
+    r_series: Sequence[float] | None = None,
+    v_init: np.ndarray | None = None,
+    tol_rel: float = 1.0e-11,
+    max_newton_iters: int = 80,
+    use_source_stepping: bool = True,
+    use_anderson: bool = True,
+    anderson_m: int = 5,
+    n_source_steps: int = 0,
+) -> HBResult:
+    """Invoke pure-Rust `hb_kernel.solve_piecewise_hb_rs` with mandatory `k=0` DC anchor."""
+    f_arr = np.ascontiguousarray(freqs_hz, dtype=np.float64).ravel()
+    if f_arr.size < 2 or abs(float(f_arr[0])) > 0.0:
+        raise ValueError(
+            f"Mandatory k=0 DC anchor required: freqs_hz[0] must be 0.0, got {f_arr[:2]!r}"
+        )
+    ph = np.ascontiguousarray(phase_angles, dtype=np.float64)
+    y_c = np.asarray(y_em, dtype=np.complex128)
+    s_c = np.asarray(i_src, dtype=np.complex128)
+    n_ports = int(y_c.shape[1])
+
+    base_params = (
+        dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
+        if device_kind == "shockley_diode"
+        else dict(DEFAULT_ANGELOV_HEMT_PARAMS)
+    )
+    if device_params:
+        for k, v in device_params.items():
+            base_params[str(k)] = float(v)
+
+    rs_list = [0.0] * n_ports if r_series is None else [float(r) for r in r_series]
+    vi_re = None if v_init is None else np.ascontiguousarray(np.real(v_init), dtype=np.float64)
+    vi_im = None if v_init is None else np.ascontiguousarray(np.imag(v_init), dtype=np.float64)
+
+    raw = _helm_core.solve_piecewise_hb_rs(
+        f_arr,
+        ph,
+        np.ascontiguousarray(y_c.real, dtype=np.float64),
+        np.ascontiguousarray(y_c.imag, dtype=np.float64),
+        np.ascontiguousarray(s_c.real, dtype=np.float64),
+        np.ascontiguousarray(s_c.imag, dtype=np.float64),
+        str(device_kind),
+        base_params,
+        rs_list,
+        vi_re,
+        vi_im,
+        float(tol_rel),
+        int(max_newton_iters),
+        bool(use_source_stepping),
+        bool(use_anderson),
+        int(anderson_m),
+        int(n_source_steps),
+    )
+
+    v_ext = np.asarray(raw["v_ext_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["v_ext_im"], dtype=np.float64
+    )
+    v_int = np.asarray(raw["v_int_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["v_int_im"], dtype=np.float64
+    )
+    i_nl = np.asarray(raw["i_nl_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["i_nl_im"], dtype=np.float64
+    )
+    return HBResult(
+        freqs_hz=f_arr,
+        v_ext=v_ext,
+        v_int=v_int,
+        i_nl=i_nl,
+        x_vec=np.asarray(raw["x_vec"], dtype=np.float64),
+        residual_vec=np.asarray(raw["residual_vec"], dtype=np.float64),
+        j_hb=np.asarray(raw["j_hb"], dtype=np.float64),
+        j_nl=np.asarray(raw["j_nl"], dtype=np.float64),
+        r_series=np.asarray(rs_list, dtype=np.float64),
+        converged=bool(raw["converged"]),
+        residual_norm=float(raw["residual_norm"]),
+        rel_residual=float(raw["rel_residual"]),
+        newton_iters=int(raw["newton_iters"]),
+        anderson_accepts=int(raw["anderson_accepts"]),
+        source_steps_taken=int(raw["source_steps_taken"]),
+        wall_time_ms=float(raw["wall_time_ms"]),
+        continuation_strategy=str(raw["continuation_strategy"]),
+        has_dc_anchor=True,
+    )
+
+
+def eval_hb_residual_and_jacobian(
+    freqs_hz: np.ndarray,
+    phase_angles: np.ndarray,
+    y_em: np.ndarray,
+    i_src: np.ndarray,
+    x_vec: np.ndarray,
+    *,
+    device_kind: str = "angelov_hemt",
+    device_params: Mapping[str, float] | None = None,
+    r_series: Sequence[float] | None = None,
+) -> dict[str, np.ndarray]:
+    """Evaluate HB residual & exact analytical Jacobian at arbitrary state `x_vec`."""
+    f_arr = np.ascontiguousarray(freqs_hz, dtype=np.float64).ravel()
+    ph = np.ascontiguousarray(phase_angles, dtype=np.float64)
+    y_c = np.asarray(y_em, dtype=np.complex128)
+    s_c = np.asarray(i_src, dtype=np.complex128)
+    n_ports = int(y_c.shape[1])
+    base_params = (
+        dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
+        if device_kind == "shockley_diode"
+        else dict(DEFAULT_ANGELOV_HEMT_PARAMS)
+    )
+    if device_params:
+        for k, v in device_params.items():
+            base_params[str(k)] = float(v)
+    rs_list = [0.0] * n_ports if r_series is None else [float(r) for r in r_series]
+
+    raw = _helm_core.eval_hb_residual_and_jacobian_rs(
+        f_arr,
+        ph,
+        np.ascontiguousarray(y_c.real, dtype=np.float64),
+        np.ascontiguousarray(y_c.imag, dtype=np.float64),
+        np.ascontiguousarray(s_c.real, dtype=np.float64),
+        np.ascontiguousarray(s_c.imag, dtype=np.float64),
+        str(device_kind),
+        base_params,
+        rs_list,
+        np.ascontiguousarray(x_vec, dtype=np.float64).ravel(),
+    )
+    return {
+        "residual_vec": np.asarray(raw["residual_vec"], dtype=np.float64),
+        "j_hb": np.asarray(raw["j_hb"], dtype=np.float64),
+        "j_nl": np.asarray(raw["j_nl"], dtype=np.float64),
+    }
+
+
+def _pack_df_dp_vec(
+    v_ext: np.ndarray,
+    dy_em: np.ndarray,
+    di_src: np.ndarray,
+) -> np.ndarray:
+    """Pack `dF/dp = dY_EM * V_ext - dI_src` into real HB state order `(P * N_u,)`."""
+    k_freqs, n_ports = v_ext.shape
+    n_u = 1 + 2 * (k_freqs - 1)
+    out = np.zeros(n_ports * n_u, dtype=np.float64)
+    # k = 0 DC (strictly real)
+    dc_vec = np.real(dy_em[0] @ v_ext[0] - di_src[0])
+    for p in range(n_ports):
+        out[p * n_u] = float(dc_vec[p])
+    for k in range(1, k_freqs):
+        z = dy_em[k] @ v_ext[k] - di_src[k]
+        for p in range(n_ports):
+            out[p * n_u + 2 * k - 1] = float(z[p].real)
+            out[p * n_u + 2 * k] = float(z[p].imag)
+    return out
+
+
+def _map_dg_dvext_to_dg_dx(
+    dg_dvext: np.ndarray,
+    j_nl: np.ndarray,
+    r_series: np.ndarray,
+    k_freqs: int,
+) -> np.ndarray:
+    """Pull back gradient from `V_ext` to intrinsic `X` via `(I + diag(R_s) * J_nl)^T`."""
+    if not np.any(r_series != 0.0):
+        return dg_dvext
+    n_u = 1 + 2 * (k_freqs - 1)
+    rs_diag = np.repeat(r_series, n_u)
+    return np.asarray(dg_dvext + j_nl.T @ (rs_diag[:, np.newaxis] * dg_dvext), dtype=np.float64)
+
+
+def _tone_power_and_grad(
+    v_ext: np.ndarray,
+    h_load: np.ndarray,
+    g_load: np.ndarray,
+    load_port: int,
+    bin_idx: int,
+    d_h_load_dp: Mapping[str, np.ndarray],
+) -> tuple[float, np.ndarray, dict[str, float]]:
+    """Compute RF load power `0.5 * G_L * |H_L * V_ext|^2`, `dP_k/dV_ext`, and `dP_k/dp`."""
+    k_freqs, n_ports = v_ext.shape
+    n_u = 1 + 2 * (k_freqs - 1)
+    v_k = complex(v_ext[bin_idx, load_port])
+    hl = complex(h_load[bin_idx])
+    gl = float(g_load[bin_idx])
+    hl_sq = hl.real * hl.real + hl.imag * hl.imag
+    v_sq = v_k.real * v_k.real + v_k.imag * v_k.imag
+    p_w = 0.5 * gl * hl_sq * v_sq
+
+    dg = np.zeros(n_ports * n_u, dtype=np.float64)
+    base = load_port * n_u
+    dg[base + 2 * bin_idx - 1] = gl * hl_sq * v_k.real
+    dg[base + 2 * bin_idx] = gl * hl_sq * v_k.imag
+
+    exp_dp: dict[str, float] = {}
+    for pname, dhl_arr in d_h_load_dp.items():
+        dhl = complex(dhl_arr[bin_idx])
+        # d(|H_L|^2)/dp = 2 * (H_L.re * dH_L.re + H_L.im * dH_L.im)
+        exp_dp[pname] = gl * v_sq * (hl.real * dhl.real + hl.imag * dhl.imag)
+    return p_w, dg, exp_dp
+
+
+def compute_single_tone_metrics_and_adjoint(
+    res: HBResult,
+    embed: Mapping[str, Any],
+    *,
+    compute_adjoint: bool = False,
+) -> tuple[dict[str, Any], dict[str, dict[str, float]], np.ndarray | None]:
+    """Compute Pout, Gain, PAE, H2/H3 and exact 1-solve transpose layout adjoints."""
+    k_freqs, n_ports = res.v_ext.shape
+    n_u = 1 + 2 * (k_freqs - 1)
+    load_port = int(embed["load_port"])
+    h_load = np.asarray(embed["h_load"], dtype=np.complex128)
+    g_load = np.asarray(embed["g_load"], dtype=np.float64)
+    d_h_load: Mapping[str, np.ndarray] = embed.get("d_h_load", {})
+    p_in_w = float(embed["p_in_tone_w"])
+
+    p1_w, dg_p1_dv, exp_p1 = _tone_power_and_grad(
+        res.v_ext, h_load, g_load, load_port, 1, d_h_load
+    )
+    h2_w = (
+        _tone_power_and_grad(res.v_ext, h_load, g_load, load_port, 2, {})[0]
+        if k_freqs > 2
+        else 0.0
+    )
+    h3_w = (
+        _tone_power_and_grad(res.v_ext, h_load, g_load, load_port, 3, {})[0]
+        if k_freqs > 3
+        else 0.0
+    )
+
+    p_dc_const = float(embed.get("p_dc_const", 0.0))
+    p_dc_v_coeff = float(embed.get("p_dc_v_coeff", 0.0))
+    p_dc_w = p_dc_const + p_dc_v_coeff * float(res.v_ext[0, load_port].real)
+    dg_pdc_dv = np.zeros(n_ports * n_u, dtype=np.float64)
+    if p_dc_v_coeff != 0.0:
+        dg_pdc_dv[load_port * n_u] = p_dc_v_coeff
+
+    p_in_dbm = _watts_to_dbm(p_in_w)
+    p_out_dbm = _watts_to_dbm(p1_w)
+    gain_db = p_out_dbm - p_in_dbm
+    pae_pct = 100.0 * (p1_w - p_in_w) / p_dc_w if p_dc_w > 1.0e-12 else 0.0
+
+    metrics: dict[str, Any] = {
+        "p_in_dbm": p_in_dbm,
+        "p_out_dbm": p_out_dbm,
+        "p_out_w": p1_w,
+        "gain_db": gain_db,
+        "p_dc_w": p_dc_w,
+        "pae_pct": pae_pct,
+        "h2_dbm": _watts_to_dbm(h2_w) if h2_w > 0.0 else -300.0,
+        "h3_dbm": _watts_to_dbm(h3_w) if h3_w > 0.0 else -300.0,
+        "v_dc_v": [float(res.v_ext[0, p].real) for p in range(n_ports)],
+        "i_dc_a": [float(res.i_nl[0, p].real) for p in range(n_ports)],
+    }
+
+    grads: dict[str, dict[str, float]] = {
+        "d_pout_dbm_dp": {},
+        "d_gain_db_dp": {},
+        "d_pae_dp": {},
+    }
+    lam_p1: np.ndarray | None = None
+    d_y_em: Mapping[str, np.ndarray] = embed.get("d_y_em", {})
+    d_i_src: Mapping[str, np.ndarray] = embed.get("d_i_src", {})
+    if compute_adjoint:
+        dg_cols_dv = np.column_stack([dg_p1_dv, dg_pdc_dv])
+        dg_cols_dx = _map_dg_dvext_to_dg_dx(dg_cols_dv, res.j_nl, res.r_series, k_freqs)
+        # Single faer LU factorization of J_HB^T for ALL single-tone metrics simultaneously!
+        lam_cols = np.asarray(
+            _helm_core.solve_hb_adjoint_rs(
+                np.ascontiguousarray(res.j_hb, dtype=np.float64),
+                np.ascontiguousarray(dg_cols_dx, dtype=np.float64),
+            ),
+            dtype=np.float64,
+        )
+        lam_p1 = lam_cols[:, 0]
+        lam_pdc = lam_cols[:, 1]
+        dp_dc_const: Mapping[str, float] = embed.get("dp_dc_const_dp", {})
+        dp_dc_coeff: Mapping[str, float] = embed.get("dp_dc_v_coeff_dp", {})
+
+        for pname in sorted(d_y_em):
+            df_dp = _pack_df_dp_vec(res.v_ext, d_y_em[pname], d_i_src[pname])
+            # Strictly real dot product (zero .vdot)
+            dp1_dp = float(exp_p1.get(pname, 0.0) - np.sum(lam_p1 * df_dp))
+            dpdc_exp = float(
+                dp_dc_const.get(pname, 0.0)
+                + dp_dc_coeff.get(pname, 0.0) * float(res.v_ext[0, load_port].real)
+            )
+            dpdc_dp = float(dpdc_exp - np.sum(lam_pdc * df_dp))
+            dpout_dbm_dp = (10.0 / (LN10 * max(p1_w, 1.0e-30))) * dp1_dp
+            grads["d_pout_dbm_dp"][pname] = float(dpout_dbm_dp)
+            grads["d_gain_db_dp"][pname] = float(dpout_dbm_dp)
+            if p_dc_w > 1.0e-12:
+                dpae = (100.0 / p_dc_w) * dp1_dp - (
+                    100.0 * (p1_w - p_in_w) / (p_dc_w * p_dc_w)
+                ) * dpdc_dp
+                grads["d_pae_dp"][pname] = float(dpae)
+            else:
+                grads["d_pae_dp"][pname] = 0.0
+    return metrics, grads, lam_p1
+
+
+def compute_two_tone_imd3_and_adjoint(
+    res: HBResult,
+    embed: Mapping[str, Any],
+    idx_map: Mapping[str, int],
+    *,
+    compute_adjoint: bool = False,
+) -> tuple[dict[str, float], dict[str, float]]:
+    """Compute genuine 2-tone `IMD3_dbc` (`2f1-f2`, `2f2-f1`) and exact 1-solve `dIMD3/dp`."""
+    k_freqs, _n_ports = res.v_ext.shape
+    load_port = int(embed["load_port"])
+    h_load = np.asarray(embed["h_load"], dtype=np.complex128)
+    g_load = np.asarray(embed["g_load"], dtype=np.float64)
+    d_h_load: Mapping[str, np.ndarray] = embed.get("d_h_load", {})
+
+    pf1, dg_f1, exp_f1 = _tone_power_and_grad(
+        res.v_ext, h_load, g_load, load_port, idx_map["f1"], d_h_load
+    )
+    pf2, dg_f2, exp_f2 = _tone_power_and_grad(
+        res.v_ext, h_load, g_load, load_port, idx_map["f2"], d_h_load
+    )
+    pim_lo, dg_lo, exp_lo = _tone_power_and_grad(
+        res.v_ext, h_load, g_load, load_port, idx_map["im3_lo"], d_h_load
+    )
+    pim_hi, dg_hi, exp_hi = _tone_power_and_grad(
+        res.v_ext, h_load, g_load, load_port, idx_map["im3_hi"], d_h_load
+    )
+
+    p_fund = 0.5 * (pf1 + pf2)
+    p_im3 = 0.5 * (pim_lo + pim_hi)
+    imd3_dbc = 10.0 * math.log10(max(p_im3, 1.0e-30) / max(p_fund, 1.0e-30))
+    im3_lo_dbc = 10.0 * math.log10(max(pim_lo, 1.0e-30) / max(pf1, 1.0e-30))
+    im3_hi_dbc = 10.0 * math.log10(max(pim_hi, 1.0e-30) / max(pf2, 1.0e-30))
+
+    out_m = {
+        "imd3_dbc": float(imd3_dbc),
+        "im3_lo_dbc": float(im3_lo_dbc),
+        "im3_hi_dbc": float(im3_hi_dbc),
+        "p_fund_tone_dbm": _watts_to_dbm(p_fund),
+        "p_im3_tone_dbm": _watts_to_dbm(p_im3),
+    }
+
+    d_imd3_dp: dict[str, float] = {}
+    d_y_em: Mapping[str, np.ndarray] = embed.get("d_y_em", {})
+    d_i_src: Mapping[str, np.ndarray] = embed.get("d_i_src", {})
+    if compute_adjoint and d_y_em:
+        dg_fund_dv = 0.5 * (dg_f1 + dg_f2)
+        dg_im3_dv = 0.5 * (dg_lo + dg_hi)
+        dg_cols_dx = _map_dg_dvext_to_dg_dx(
+            np.column_stack([dg_fund_dv, dg_im3_dv]), res.j_nl, res.r_series, k_freqs
+        )
+        lam_cols = np.asarray(
+            _helm_core.solve_hb_adjoint_rs(
+                np.ascontiguousarray(res.j_hb, dtype=np.float64),
+                np.ascontiguousarray(dg_cols_dx, dtype=np.float64),
+            ),
+            dtype=np.float64,
+        )
+        lam_f = lam_cols[:, 0]
+        lam_im = lam_cols[:, 1]
+        for pname in sorted(d_y_em):
+            df_dp = _pack_df_dp_vec(res.v_ext, d_y_em[pname], d_i_src[pname])
+            exp_f = 0.5 * (exp_f1.get(pname, 0.0) + exp_f2.get(pname, 0.0))
+            exp_i = 0.5 * (exp_lo.get(pname, 0.0) + exp_hi.get(pname, 0.0))
+            dpf_dp = float(exp_f - np.sum(lam_f * df_dp))
+            dpim_dp = float(exp_i - np.sum(lam_im * df_dp))
+            d_imd3_dp[pname] = float(
+                (10.0 / LN10) * (dpim_dp / max(p_im3, 1.0e-30) - dpf_dp / max(p_fund, 1.0e-30))
+            )
+    return out_m, d_imd3_dp
+
+
+# ---------------------------------------------------------------------------
+# Built-in EM-coupled PrismBoardModel evaluation & P1dB implicit adjoint
+# ---------------------------------------------------------------------------
+
+
+def _eval_prism_y_and_dy(
+    model: PrismBoardModel,
+    freqs_hz: np.ndarray,
+    *,
+    vel: np.ndarray | None = None,
+    param_name: str = "gap_shift_m",
+    max_anchors: int = 8,
+) -> tuple[np.ndarray, dict[str, np.ndarray], np.ndarray]:
+    """Solve `PrismBoardModel` at `freqs_hz` (incl. `k=0` DC) & compute `Y_EM`, `dY_EM/dp`."""
+    f_arr = np.ascontiguousarray(freqs_hz, dtype=np.float64).ravel()
+    k_freqs = int(f_arr.size)
+    if k_freqs < 2 or abs(float(f_arr[0])) > 0.0:
+        raise ValueError("freqs_hz must begin with 0.0 Hz DC anchor")
+
+    # Use direct Ruiz solves at the small discrete harmonic set for full machine precision (<1e-12)
+    # and exact buffer-ring adjoint consistency (while DC k=0 uses exact PrismBoardModel DC anchor).
+    sw_dc = model.sweep_affine_krylov(
+        np.array([0.0, float(f_arr[1])], dtype=np.float64),
+        max_anchors=max(2, min(max_anchors, 4)),
+        min_anchors=2,
+        precision="c64_direct",
+    )
+    s_mats = np.zeros((k_freqs, model.n_ports, model.n_ports), dtype=np.complex128)
+    s_mats[0] = sw_dc.s_matrices[0]
+
+    ds_mats = (
+        np.zeros((k_freqs, model.n_ports, model.n_ports), dtype=np.complex128)
+        if vel is not None
+        else None
+    )
+    for k in range(1, k_freqs):
+        fk = float(f_arr[k])
+        sol = model.solve_direct_ruiz(fk, precision="c64_direct")
+        s_mats[k] = sol["s"]
+        if vel is not None and ds_mats is not None:
+            grad = model.compute_buffer_ring_gradient(fk, sol["x"], vel, fd_step=1.0e-7)
+            ds_mats[k] = grad["dS_dp"]
+
+    y_mats = sparam_to_yparam(s_mats, z0_ohm=model.z0_ohms)
+    dy_map: dict[str, np.ndarray] = {}
+    if ds_mats is not None:
+        dy_map[param_name] = dsparam_to_dyparam(s_mats, ds_mats, z0_ohm=model.z0_ohms)
+    return y_mats, dy_map, s_mats
+
+
+def _pack_rf_source_vec(i_src: np.ndarray) -> np.ndarray:
+    """Pack ONLY the RF (`k >= 1`) part of `i_src` into real HB state order (DC = 0)."""
+    k_freqs, n_ports = i_src.shape
+    n_u = 1 + 2 * (k_freqs - 1)
+    out = np.zeros(n_ports * n_u, dtype=np.float64)
+    for k in range(1, k_freqs):
+        for p in range(n_ports):
+            out[p * n_u + 2 * k - 1] = float(i_src[k, p].real)
+            out[p * n_u + 2 * k] = float(i_src[k, p].imag)
+    return out
+
+
+def compute_pin_sweep_and_p1db(
+    freqs_hz: np.ndarray,
+    phase_angles: np.ndarray,
+    embed_at_pin_fn: Any,
+    *,
+    device_kind: str,
+    device_params: Mapping[str, float],
+    r_series: Sequence[float],
+    pin_sweep_dbm: Sequence[float],
+    compute_adjoint: bool = False,
+    tol_rel: float = 1.0e-11,
+) -> dict[str, Any]:
+    """Sweep `Pin` with warm starts, locate exact `P1dB` via Brent root, & compute `dP1dB/dp`."""
+    # 1. Small-signal reference gain G0 at Pin_small = -35 dBm
+    p_small = -35.0
+    emb0 = embed_at_pin_fn(p_small)
+    res0 = solve_piecewise_hb(
+        freqs_hz,
+        phase_angles,
+        emb0["y_em"],
+        emb0["i_src"],
+        device_kind=device_kind,
+        device_params=device_params,
+        r_series=r_series,
+        tol_rel=tol_rel,
+    )
+    m0, g0_grads, _ = compute_single_tone_metrics_and_adjoint(
+        res0, emb0, compute_adjoint=compute_adjoint
+    )
+    g0_db = float(m0["gain_db"])
+
+    # 2. Power sweep with warm starts
+    sweep_rows: list[dict[str, float]] = []
+    v_warm: np.ndarray | None = res0.v_int
+    bracket: tuple[float, float] | None = None
+    prev_pin: float | None = None
+    prev_phi: float | None = None
+
+    for pin in [float(p) for p in pin_sweep_dbm]:
+        emb = embed_at_pin_fn(pin)
+        res = solve_piecewise_hb(
+            freqs_hz,
+            phase_angles,
+            emb["y_em"],
+            emb["i_src"],
+            device_kind=device_kind,
+            device_params=device_params,
+            r_series=r_series,
+            v_init=v_warm,
+            tol_rel=tol_rel,
+        )
+        v_warm = res.v_int
+        mm, _, _ = compute_single_tone_metrics_and_adjoint(res, emb, compute_adjoint=False)
+        phi = float(mm["gain_db"]) - (g0_db - 1.0)
+        sweep_rows.append(
+            {
+                "p_in_dbm": pin,
+                "p_out_dbm": float(mm["p_out_dbm"]),
+                "gain_db": float(mm["gain_db"]),
+                "pae_pct": float(mm["pae_pct"]),
+                "compression_db": float(g0_db - mm["gain_db"]),
+                "rel_residual": float(res.rel_residual),
+            }
+        )
+        if (
+            bracket is None
+            and prev_pin is not None
+            and prev_phi is not None
+            and prev_phi > 0.0
+            and phi <= 0.0
+        ):
+            bracket = (prev_pin, pin)
+        prev_pin = pin
+        prev_phi = phi
+
+    p_in_1db: float | None = None
+    p_out_1db: float | None = None
+    d_pin_1db_dp: dict[str, float] = {}
+    d_pout_1db_dp: dict[str, float] = {}
+
+    if bracket is not None:
+        v_cache: list[np.ndarray | None] = [res0.v_int]
+
+        def _phi_eval(p_val: float) -> float:
+            emb_b = embed_at_pin_fn(float(p_val))
+            res_b = solve_piecewise_hb(
+                freqs_hz,
+                phase_angles,
+                emb_b["y_em"],
+                emb_b["i_src"],
+                device_kind=device_kind,
+                device_params=device_params,
+                r_series=r_series,
+                v_init=v_cache[0],
+                tol_rel=min(tol_rel, 1.0e-12),
+            )
+            v_cache[0] = res_b.v_int
+            mb, _, _ = compute_single_tone_metrics_and_adjoint(res_b, emb_b, compute_adjoint=False)
+            return float(mb["gain_db"]) - (g0_db - 1.0)
+
+        p_star = float(brentq(_phi_eval, bracket[0], bracket[1], xtol=1.0e-10, rtol=1.0e-11))
+        p_in_1db = p_star
+        p_out_1db = p_star + g0_db - 1.0
+
+        if compute_adjoint:
+            emb_star = embed_at_pin_fn(p_star)
+            res_star = solve_piecewise_hb(
+                freqs_hz,
+                phase_angles,
+                emb_star["y_em"],
+                emb_star["i_src"],
+                device_kind=device_kind,
+                device_params=device_params,
+                r_series=r_series,
+                v_init=v_cache[0],
+                tol_rel=min(tol_rel, 1.0e-12),
+            )
+            m_star, g_star, lam_p1 = compute_single_tone_metrics_and_adjoint(
+                res_star, emb_star, compute_adjoint=True
+            )
+            assert lam_p1 is not None
+            p1_w_star = float(m_star["p_out_w"])
+            i_rf_vec = _pack_rf_source_vec(emb_star["i_src"])
+            # Exact analytic dG/dPin = (lam_p1^T * I_src_rf) / (2 * P_out) - 1.0
+            dg_dpin = float(np.sum(lam_p1 * i_rf_vec)) / (2.0 * max(p1_w_star, 1.0e-30)) - 1.0
+            for pname, dg_dp_star in g_star["d_gain_db_dp"].items():
+                dg0_dp = float(g0_grads["d_gain_db_dp"].get(pname, 0.0))
+                if abs(dg_dpin) > 1.0e-15:
+                    dpin = -(float(dg_dp_star) - dg0_dp) / dg_dpin
+                    d_pin_1db_dp[pname] = float(dpin)
+                    d_pout_1db_dp[pname] = float(dpin + dg0_dp)
+
+    return {
+        "small_signal_gain_db": g0_db,
+        "p_in_1db_dbm": p_in_1db,
+        "p_out_1db_dbm": p_out_1db,
+        "d_pin_1db_dp": d_pin_1db_dp,
+        "d_pout_1db_dp": d_pout_1db_dp,
+        "sweep": sweep_rows,
+    }
+
+
+def parse_pin_sweep_arg(spec: str | Sequence[float] | None) -> list[float] | None:
+    """Parse `--pin-sweep` string `'start:stop:step'` or comma-separated list."""
+    if spec is None:
+        return None
+    if not isinstance(spec, str):
+        return [float(x) for x in spec]
+    text = spec.strip()
+    if not text:
+        return None
+    if ":" in text:
+        parts = [float(p) for p in text.split(":")]
+        if len(parts) == 2:
+            start, stop, step = parts[0], parts[1], 2.0
+        elif len(parts) == 3:
+            start, stop, step = parts
+        else:
+            raise ValueError(f"Invalid --pin-sweep range {spec!r}; use start:stop:step")
+        if step <= 0.0 or stop < start:
+            raise ValueError(f"Invalid --pin-sweep range {spec!r}")
+        vals: list[float] = []
+        cur = start
+        while cur <= stop + 1.0e-9:
+            vals.append(round(cur, 6))
+            cur += step
+        return vals
+    return [float(p.strip()) for p in text.split(",") if p.strip()]
+
+
+# ---------------------------------------------------------------------------
+# High-level runner for built-in PrismBoardModel cases & generic JSON specs
+# ---------------------------------------------------------------------------
+
+
+def build_hb_receipt(run_out: Mapping[str, Any]) -> dict[str, Any]:
+    """Format a `CONTRACT_MATRIX.md §34.1` compliant `hb_receipt.json` payload."""
+    m = run_out["metrics"]
+    adj = run_out.get("layout_adjoint_gradients") or {}
+    receipt: dict[str, Any] = {
+        "schema_version": "1.0",
+        "source_method": "piecewise_harmonic_balance_mna",
+        "case": str(run_out.get("case", "custom_spec")),
+        "device_kind": str(run_out["device_kind"]),
+        "f0_hz": float(run_out["f0_hz"]),
+        "n_harmonics": int(run_out["n_harmonics"]),
+        "has_dc_anchor": True,
+        "converged": bool(run_out["converged"]),
+        "residual_norm": float(run_out["residual_norm"]),
+        "rel_residual": float(run_out["rel_residual"]),
+        "newton_iters": int(run_out["newton_iters"]),
+        "anderson_accepts": int(run_out["anderson_accepts"]),
+        "source_steps_taken": int(run_out["source_steps_taken"]),
+        "wall_time_ms": float(run_out["wall_time_ms"]),
+        "continuation_strategy": str(run_out["continuation_strategy"]),
+        "metrics": {
+            "p_in_dbm": float(m["p_in_dbm"]),
+            "p_out_dbm": float(m["p_out_dbm"]),
+            "gain_db": float(m["gain_db"]),
+            "pae_pct": float(m["pae_pct"]),
+            "p_dc_w": float(m["p_dc_w"]),
+            "h2_dbm": float(m["h2_dbm"]),
+            "h3_dbm": float(m["h3_dbm"]),
+            "p1db_dbm": m.get("p1db_dbm"),
+            "p_in_1db_dbm": m.get("p_in_1db_dbm"),
+            "imd3_dbc": m.get("imd3_dbc"),
+        },
+        "layout_adjoint_gradients": {
+            "d_pae_dp": dict(adj.get("d_pae_dp", {})),
+            "d_pout_dbm_dp": dict(adj.get("d_pout_dbm_dp", {})),
+            "d_p1db_dp": dict(adj.get("d_p1db_dp", {})),
+            "d_imd3_dp": dict(adj.get("d_imd3_dp", {})),
+        },
+        "derived": True,
+        "is_health_verdict": False,
+    }
+    return receipt
+
+
+def _run_custom_spec(
+    spec: Mapping[str, Any],
+    *,
+    f0_hz_override: float | None = None,
+    n_harmonics_override: int | None = None,
+    pin_dbm_override: float | None = None,
+    pin_sweep: Sequence[float] | None = None,
+    two_tone_df_hz: float | None = None,
+    compute_adjoint: bool = False,
+    tol_rel: float = 1.0e-11,
+    use_source_stepping: bool = True,
+    use_anderson: bool = True,
+) -> dict[str, Any]:
+    """Run Piecewise HB from an explicit JSON/dict spec (ideal for external blind checks)."""
+    device_kind = str(spec.get("device_kind", "angelov_hemt"))
+    device_params = dict(spec.get("device_params") or {})
+    f0_hz = float(
+        f0_hz_override
+        if f0_hz_override is not None
+        else spec.get("f0_hz", float(spec.get("f0_ghz", 3.5)) * 1.0e9)
+    )
+    n_harm = int(
+        n_harmonics_override if n_harmonics_override is not None else spec.get("n_harmonics", 5)
+    )
+    pin_dbm = float(
+        pin_dbm_override if pin_dbm_override is not None else spec.get("pin_dbm", 10.0)
+    )
+    z0_ohm = float(spec.get("z0_ohm", 50.0))
+    n_ports = 1 if device_kind == "shockley_diode" else 2
+    r_series = [float(x) for x in spec.get("r_series", [0.0] * n_ports)]
+
+    freqs_hz, phase_angles = build_single_tone_grid(f0_hz, n_harm)
+    k_freqs = int(freqs_hz.size)
+
+    if "y_em_re" in spec:
+        y_re = np.asarray(spec["y_em_re"], dtype=np.float64)
+        y_im = np.asarray(spec.get("y_em_im", np.zeros_like(y_re)), dtype=np.float64)
+        y_em = y_re + 1j * y_im
+    elif "s_em_re" in spec:
+        s_re = np.asarray(spec["s_em_re"], dtype=np.float64)
+        s_im = np.asarray(spec.get("s_em_im", np.zeros_like(s_re)), dtype=np.float64)
+        y_em = sparam_to_yparam(s_re + 1j * s_im, z0_ohm=z0_ohm)
+    else:
+        raise ValueError("Custom HB spec must provide 'y_em_re' or 's_em_re' of shape (K, P, P)")
+
+    if y_em.shape != (k_freqs, n_ports, n_ports):
+        raise ValueError(f"Expected y_em shape ({k_freqs}, {n_ports}, {n_ports}), got {y_em.shape}")
+
+    def _build_direct_embed(p_dbm: float) -> dict[str, Any]:
+        p_w = _power_dbm_to_watts(p_dbm)
+        if "i_src_re" in spec and p_dbm == pin_dbm:
+            sr = np.asarray(spec["i_src_re"], dtype=np.float64)
+            si = np.asarray(spec.get("i_src_im", np.zeros_like(sr)), dtype=np.float64)
+            i_src = sr + 1j * si
+        else:
+            i_src = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+            if device_kind == "shockley_diode":
+                v_bias = float(spec.get("v_bias_dc", 0.25))
+                i_src[0, 0] = v_bias * float(y_em[0, 0, 0].real)
+                i_src[1, 0] = math.sqrt(8.0 * p_w / z0_ohm)
+            else:
+                v_gg = float(spec.get("v_gg_dc", -0.30))
+                v_dd = float(spec.get("v_dd_dc", 5.00))
+                i_src[0, 0] = v_gg * float(y_em[0, 0, 0].real)
+                i_src[0, 1] = v_dd * float(y_em[0, 1, 1].real)
+                i_src[1, 0] = math.sqrt(8.0 * p_w / z0_ohm)
+
+        h_l = (
+            np.asarray(spec["h_load_re"], dtype=np.float64)
+            + 1j * np.asarray(spec.get("h_load_im", np.zeros(k_freqs)), dtype=np.float64)
+            if "h_load_re" in spec
+            else np.ones(k_freqs, dtype=np.complex128)
+        )
+        g_l = (
+            np.asarray(spec["g_load_s"], dtype=np.float64)
+            if "g_load_s" in spec
+            else np.full(k_freqs, 1.0 / z0_ohm, dtype=np.float64)
+        )
+        load_port = int(spec.get("load_port", n_ports - 1))
+        if device_kind == "angelov_hemt":
+            g_dc_eff = float(y_em[0, 1, 1].real)
+            v_dd_eff = (
+                float(i_src[0, 1].real) / g_dc_eff
+                if g_dc_eff > 1.0e-12
+                else float(spec.get("v_dd_dc", 5.0))
+            )
+            p_dc_const = v_dd_eff * float(i_src[0, 1].real)
+            p_dc_v_coeff = -v_dd_eff * g_dc_eff
+        else:
+            p_dc_const = 0.0
+            p_dc_v_coeff = 0.0
+
+        d_y_map: dict[str, np.ndarray] = {}
+        d_i_map: dict[str, np.ndarray] = {}
+        d_h_map: dict[str, np.ndarray] = {}
+        if "d_y_em_dp" in spec and isinstance(spec["d_y_em_dp"], Mapping):
+            for pname, entry in spec["d_y_em_dp"].items():
+                dyr = np.asarray(entry["re"], dtype=np.float64)
+                dyi = np.asarray(entry.get("im", np.zeros_like(dyr)), dtype=np.float64)
+                d_y_map[str(pname)] = dyr + 1j * dyi
+                d_i_map[str(pname)] = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+                d_h_map[str(pname)] = np.zeros(k_freqs, dtype=np.complex128)
+
+        return {
+            "y_em": y_em,
+            "i_src": i_src,
+            "h_load": h_l,
+            "g_load": g_l,
+            "load_port": load_port,
+            "d_y_em": d_y_map,
+            "d_i_src": d_i_map,
+            "d_h_load": d_h_map,
+            "p_in_tone_w": p_w,
+            "p_dc_const": p_dc_const,
+            "p_dc_v_coeff": p_dc_v_coeff,
+            "dp_dc_const_dp": {},
+            "dp_dc_v_coeff_dp": {},
+        }
+
+    emb = _build_direct_embed(pin_dbm)
+    res = solve_piecewise_hb(
+        freqs_hz,
+        phase_angles,
+        emb["y_em"],
+        emb["i_src"],
+        device_kind=device_kind,
+        device_params=device_params,
+        r_series=r_series,
+        tol_rel=tol_rel,
+        use_source_stepping=use_source_stepping,
+        use_anderson=use_anderson,
+    )
+    metrics, grads, _ = compute_single_tone_metrics_and_adjoint(
+        res, emb, compute_adjoint=compute_adjoint
+    )
+    pin_sweep_out: dict[str, Any] | None = None
+    if pin_sweep:
+        pin_sweep_out = compute_pin_sweep_and_p1db(
+            freqs_hz,
+            phase_angles,
+            _build_direct_embed,
+            device_kind=device_kind,
+            device_params=device_params,
+            r_series=r_series,
+            pin_sweep_dbm=pin_sweep,
+            compute_adjoint=compute_adjoint,
+            tol_rel=tol_rel,
+        )
+        metrics["p1db_dbm"] = pin_sweep_out["p_out_1db_dbm"]
+        metrics["p_in_1db_dbm"] = pin_sweep_out["p_in_1db_dbm"]
+        grads["d_p1db_dp"] = pin_sweep_out["d_pout_1db_dp"]
+    else:
+        metrics["p1db_dbm"] = None
+        metrics["p_in_1db_dbm"] = None
+        grads["d_p1db_dp"] = {}
+
+    metrics["imd3_dbc"] = None
+    grads["d_imd3_dp"] = {}
+
+    # Optional 2-tone on constant/interpolated Y_EM from spec
+    if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
+        f2, ph2, _pairs, imap = build_two_tone_grid(f0_hz, float(two_tone_df_hz), max_order=3)
+        # Nearest-harmonic admittance evaluation for explicit spec arrays
+        k2 = int(f2.size)
+        y2 = np.zeros((k2, n_ports, n_ports), dtype=np.complex128)
+        for i, fk in enumerate(f2):
+            nearest = int(np.argmin(np.abs(freqs_hz - fk)))
+            y2[i] = y_em[nearest]
+        s2 = np.zeros((k2, n_ports), dtype=np.complex128)
+        s2[0] = emb["i_src"][0]
+        p_tone_2 = _power_dbm_to_watts(pin_dbm)
+        s2[imap["f1"], 0] = math.sqrt(8.0 * p_tone_2 / z0_ohm)
+        s2[imap["f2"], 0] = math.sqrt(8.0 * p_tone_2 / z0_ohm)
+        emb2 = {
+            "y_em": y2,
+            "i_src": s2,
+            "h_load": np.ones(k2, dtype=np.complex128),
+            "g_load": np.full(k2, 1.0 / z0_ohm, dtype=np.float64),
+            "load_port": int(emb["load_port"]),
+            "d_y_em": {},
+            "d_i_src": {},
+            "d_h_load": {},
+        }
+        res2 = solve_piecewise_hb(
+            f2,
+            ph2,
+            y2,
+            s2,
+            device_kind=device_kind,
+            device_params=device_params,
+            r_series=r_series,
+            tol_rel=tol_rel,
+            use_source_stepping=use_source_stepping,
+            use_anderson=use_anderson,
+        )
+        m2, _g2 = compute_two_tone_imd3_and_adjoint(res2, emb2, imap, compute_adjoint=False)
+        metrics["imd3_dbc"] = m2["imd3_dbc"]
+
+    out: dict[str, Any] = {
+        "case": str(spec.get("name", "custom_spec")),
+        "device_kind": device_kind,
+        "f0_hz": f0_hz,
+        "n_harmonics": n_harm,
+        "has_dc_anchor": True,
+        "converged": res.converged,
+        "residual_norm": res.residual_norm,
+        "rel_residual": res.rel_residual,
+        "newton_iters": res.newton_iters,
+        "anderson_accepts": res.anderson_accepts,
+        "source_steps_taken": res.source_steps_taken,
+        "wall_time_ms": res.wall_time_ms,
+        "continuation_strategy": res.continuation_strategy,
+        "freqs_hz": freqs_hz,
+        "s_em_nominal": None,
+        "z0_ohm": z0_ohm,
+        "result": res,
+        "metrics": metrics,
+        "layout_adjoint_gradients": grads,
+        "pin_sweep": pin_sweep_out,
+    }
+    out["hb_receipt"] = build_hb_receipt(out)
+    return out
+
+
+def run_hb_case(
+    case: str = "hemt_pa_match",
+    *,
+    spec: str | Path | Mapping[str, Any] | None = None,
+    f0_hz: float | None = None,
+    n_harmonics: int | None = None,
+    pin_dbm: float | None = None,
+    pin_sweep: str | Sequence[float] | None = None,
+    two_tone_df_hz: float | None = None,
+    compute_adjoint: bool = False,
+    tol_rel: float = 1.0e-11,
+    use_source_stepping: bool = True,
+    use_anderson: bool = True,
+    model_override: PrismBoardModel | None = None,
+    vel_override: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Run an end-to-end EM-coupled Piecewise Harmonic Balance case (`PrismBoardModel` or spec)."""
+    spec_dict: dict[str, Any] | None = None
+    if isinstance(spec, (str, Path)):
+        spec_dict = json.loads(Path(spec).read_text(encoding="utf-8"))
+    elif isinstance(spec, Mapping):
+        spec_dict = dict(spec)
+
+    pin_sweep_list = parse_pin_sweep_arg(pin_sweep)
+
+    if spec_dict is not None and ("y_em_re" in spec_dict or "s_em_re" in spec_dict):
+        return _run_custom_spec(
+            spec_dict,
+            f0_hz_override=f0_hz,
+            n_harmonics_override=n_harmonics,
+            pin_dbm_override=pin_dbm,
+            pin_sweep=pin_sweep_list,
+            two_tone_df_hz=two_tone_df_hz,
+            compute_adjoint=compute_adjoint,
+            tol_rel=tol_rel,
+            use_source_stepping=use_source_stepping,
+            use_anderson=use_anderson,
+        )
+
+    eff_case = str(spec_dict.get("case", case)) if spec_dict else str(case)
+    if eff_case not in ("diode_mixer_match", "hemt_pa_match"):
+        raise ValueError(
+            f"Unknown HB case {eff_case!r}; expected 'diode_mixer_match' or 'hemt_pa_match'"
+        )
+
+    eff_f0 = float(
+        f0_hz
+        if f0_hz is not None
+        else (spec_dict.get("f0_hz", 3.5e9) if spec_dict else 3.5e9)
+    )
+    eff_h = int(
+        n_harmonics
+        if n_harmonics is not None
+        else (spec_dict.get("n_harmonics", 5) if spec_dict else 5)
+    )
+    default_pin = 10.0 if eff_case == "diode_mixer_match" else 6.0
+    eff_pin = float(
+        pin_dbm
+        if pin_dbm is not None
+        else (spec_dict.get("pin_dbm", default_pin) if spec_dict else default_pin)
+    )
+    dev_overrides = dict(spec_dict.get("device_params") or {}) if spec_dict else {}
+
+    freqs_hz, phase_angles = build_single_tone_grid(eff_f0, eff_h)
+
+    if model_override is not None:
+        m_cf = model_override
+        vel_cf = vel_override
+    else:
+        m_cf, vel_cf = build_prism_coupled_filter()
+
+    param_name = "coupled_filter_gap_m"
+    y_cf, dy_cf, s_cf = _eval_prism_y_and_dy(
+        m_cf,
+        freqs_hz,
+        vel=vel_cf if compute_adjoint else None,
+        param_name=param_name,
+    )
+
+    if eff_case == "diode_mixer_match":
+        device_kind = "shockley_diode"
+        device_params = {**DEFAULT_SHOCKLEY_DIODE_PARAMS, **dev_overrides}
+        r_series = [float(spec_dict.get("r_s", 4.0)) if spec_dict else 4.0]
+        v_bias = float(spec_dict.get("v_bias_dc", 0.35)) if spec_dict else 0.35
+
+        def _embed_diode(p_val: float) -> dict[str, Any]:
+            return embed_2port_em_for_1port_diode(
+                freqs_hz,
+                y_cf,
+                pin_dbm=p_val,
+                drive_bins=(1,),
+                v_bias_dc=v_bias,
+                z0_ohm=m_cf.z0_ohms,
+                dy_net_dp=dy_cf if compute_adjoint else None,
+            )
+
+        emb_nom = _embed_diode(eff_pin)
+        res_nom = solve_piecewise_hb(
+            freqs_hz,
+            phase_angles,
+            emb_nom["y_em"],
+            emb_nom["i_src"],
+            device_kind=device_kind,
+            device_params=device_params,
+            r_series=r_series,
+            tol_rel=tol_rel,
+            use_source_stepping=use_source_stepping,
+            use_anderson=use_anderson,
+        )
+        metrics, grads, _ = compute_single_tone_metrics_and_adjoint(
+            res_nom, emb_nom, compute_adjoint=compute_adjoint
+        )
+        pin_sweep_out: dict[str, Any] | None = None
+        if pin_sweep_list:
+            pin_sweep_out = compute_pin_sweep_and_p1db(
+                freqs_hz,
+                phase_angles,
+                _embed_diode,
+                device_kind=device_kind,
+                device_params=device_params,
+                r_series=r_series,
+                pin_sweep_dbm=pin_sweep_list,
+                compute_adjoint=compute_adjoint,
+                tol_rel=tol_rel,
+            )
+            metrics["p1db_dbm"] = pin_sweep_out["p_out_1db_dbm"]
+            metrics["p_in_1db_dbm"] = pin_sweep_out["p_in_1db_dbm"]
+            grads["d_p1db_dp"] = pin_sweep_out["d_pout_1db_dp"]
+        else:
+            metrics["p1db_dbm"] = None
+            metrics["p_in_1db_dbm"] = None
+            grads["d_p1db_dp"] = {}
+
+        metrics["imd3_dbc"] = None
+        grads["d_imd3_dp"] = {}
+        two_tone_out: dict[str, Any] | None = None
+        if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
+            f2, ph2, _pairs, imap = build_two_tone_grid(eff_f0, float(two_tone_df_hz), max_order=3)
+            y_cf2, dy_cf2, _ = _eval_prism_y_and_dy(
+                m_cf, f2, vel=vel_cf if compute_adjoint else None, param_name=param_name
+            )
+            emb2 = embed_2port_em_for_1port_diode(
+                f2,
+                y_cf2,
+                pin_dbm=eff_pin,
+                drive_bins=(imap["f1"], imap["f2"]),
+                v_bias_dc=v_bias,
+                z0_ohm=m_cf.z0_ohms,
+                dy_net_dp=dy_cf2 if compute_adjoint else None,
+            )
+            res2 = solve_piecewise_hb(
+                f2,
+                ph2,
+                emb2["y_em"],
+                emb2["i_src"],
+                device_kind=device_kind,
+                device_params=device_params,
+                r_series=r_series,
+                tol_rel=tol_rel,
+                use_source_stepping=use_source_stepping,
+                use_anderson=use_anderson,
+            )
+            m2, g2 = compute_two_tone_imd3_and_adjoint(
+                res2, emb2, imap, compute_adjoint=compute_adjoint
+            )
+            metrics["imd3_dbc"] = m2["imd3_dbc"]
+            grads["d_imd3_dp"] = g2
+            two_tone_out = {
+                "metrics": m2,
+                "converged": res2.converged,
+                "rel_residual": res2.rel_residual,
+            }
+
+        out_d: dict[str, Any] = {
+            "case": eff_case,
+            "device_kind": device_kind,
+            "f0_hz": eff_f0,
+            "n_harmonics": eff_h,
+            "has_dc_anchor": True,
+            "converged": res_nom.converged,
+            "residual_norm": res_nom.residual_norm,
+            "rel_residual": res_nom.rel_residual,
+            "newton_iters": res_nom.newton_iters,
+            "anderson_accepts": res_nom.anderson_accepts,
+            "source_steps_taken": res_nom.source_steps_taken,
+            "wall_time_ms": res_nom.wall_time_ms,
+            "continuation_strategy": res_nom.continuation_strategy,
+            "freqs_hz": freqs_hz,
+            "s_em_nominal": s_cf,
+            "z0_ohm": m_cf.z0_ohms,
+            "result": res_nom,
+            "metrics": metrics,
+            "layout_adjoint_gradients": grads,
+            "pin_sweep": pin_sweep_out,
+            "two_tone": two_tone_out,
+        }
+        out_d["hb_receipt"] = build_hb_receipt(out_d)
+        return out_d
+
+    # Case 2: hemt_pa_match (Angelov HEMT between stripline input & coupled-filter output EM)
+    device_kind = "angelov_hemt"
+    device_params = {**DEFAULT_ANGELOV_HEMT_PARAMS, **dev_overrides}
+    r_series = (
+        [float(x) for x in spec_dict["r_series"]]
+        if spec_dict and "r_series" in spec_dict
+        else [1.0, 0.5]
+    )
+    v_gg = float(spec_dict.get("v_gg_dc", -0.30)) if spec_dict else -0.30
+    v_dd = float(spec_dict.get("v_dd_dc", 5.00)) if spec_dict else 5.00
+    r_dc_feed = float(spec_dict.get("r_dc_feed", 2.0)) if spec_dict else 2.0
+
+    m_in = build_prism_stripline_50ohm()
+    y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
+
+    def _embed_hemt(p_val: float) -> dict[str, Any]:
+        return embed_2port_em_networks_for_hemt(
+            freqs_hz,
+            y_in,
+            y_cf,
+            pin_dbm=p_val,
+            drive_bins=(1,),
+            v_gg_dc=v_gg,
+            v_dd_dc=v_dd,
+            z0_ohm=m_cf.z0_ohms,
+            r_dc_feed=r_dc_feed,
+            dy_out_dp=dy_cf if compute_adjoint else None,
+        )
+
+    emb_nom = _embed_hemt(eff_pin)
+    res_nom = solve_piecewise_hb(
+        freqs_hz,
+        phase_angles,
+        emb_nom["y_em"],
+        emb_nom["i_src"],
+        device_kind=device_kind,
+        device_params=device_params,
+        r_series=r_series,
+        tol_rel=tol_rel,
+        use_source_stepping=use_source_stepping,
+        use_anderson=use_anderson,
+    )
+    metrics, grads, _ = compute_single_tone_metrics_and_adjoint(
+        res_nom, emb_nom, compute_adjoint=compute_adjoint
+    )
+
+    pin_sweep_out = None
+    if pin_sweep_list:
+        pin_sweep_out = compute_pin_sweep_and_p1db(
+            freqs_hz,
+            phase_angles,
+            _embed_hemt,
+            device_kind=device_kind,
+            device_params=device_params,
+            r_series=r_series,
+            pin_sweep_dbm=pin_sweep_list,
+            compute_adjoint=compute_adjoint,
+            tol_rel=tol_rel,
+        )
+        metrics["p1db_dbm"] = pin_sweep_out["p_out_1db_dbm"]
+        metrics["p_in_1db_dbm"] = pin_sweep_out["p_in_1db_dbm"]
+        grads["d_p1db_dp"] = pin_sweep_out["d_pout_1db_dp"]
+    else:
+        metrics["p1db_dbm"] = None
+        metrics["p_in_1db_dbm"] = None
+        grads["d_p1db_dp"] = {}
+
+    metrics["imd3_dbc"] = None
+    grads["d_imd3_dp"] = {}
+    two_tone_out = None
+    if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
+        f2, ph2, _pairs, imap = build_two_tone_grid(eff_f0, float(two_tone_df_hz), max_order=3)
+        y_in2, _, _ = _eval_prism_y_and_dy(m_in, f2, vel=None)
+        y_cf2, dy_cf2, _ = _eval_prism_y_and_dy(
+            m_cf, f2, vel=vel_cf if compute_adjoint else None, param_name=param_name
+        )
+        emb2 = embed_2port_em_networks_for_hemt(
+            f2,
+            y_in2,
+            y_cf2,
+            pin_dbm=eff_pin,
+            drive_bins=(imap["f1"], imap["f2"]),
+            v_gg_dc=v_gg,
+            v_dd_dc=v_dd,
+            z0_ohm=m_cf.z0_ohms,
+            r_dc_feed=r_dc_feed,
+            dy_out_dp=dy_cf2 if compute_adjoint else None,
+        )
+        res2 = solve_piecewise_hb(
+            f2,
+            ph2,
+            emb2["y_em"],
+            emb2["i_src"],
+            device_kind=device_kind,
+            device_params=device_params,
+            r_series=r_series,
+            tol_rel=tol_rel,
+            use_source_stepping=use_source_stepping,
+            use_anderson=use_anderson,
+        )
+        m2, g2 = compute_two_tone_imd3_and_adjoint(
+            res2, emb2, imap, compute_adjoint=compute_adjoint
+        )
+        metrics["imd3_dbc"] = m2["imd3_dbc"]
+        grads["d_imd3_dp"] = g2
+        two_tone_out = {
+            "metrics": m2,
+            "converged": res2.converged,
+            "rel_residual": res2.rel_residual,
+            "newton_iters": res2.newton_iters,
+            "wall_time_ms": res2.wall_time_ms,
+        }
+
+    out_h: dict[str, Any] = {
+        "case": eff_case,
+        "device_kind": device_kind,
+        "f0_hz": eff_f0,
+        "n_harmonics": eff_h,
+        "has_dc_anchor": True,
+        "converged": res_nom.converged,
+        "residual_norm": res_nom.residual_norm,
+        "rel_residual": res_nom.rel_residual,
+        "newton_iters": res_nom.newton_iters,
+        "anderson_accepts": res_nom.anderson_accepts,
+        "source_steps_taken": res_nom.source_steps_taken,
+        "wall_time_ms": res_nom.wall_time_ms,
+        "continuation_strategy": res_nom.continuation_strategy,
+        "freqs_hz": freqs_hz,
+        "s_em_nominal": s_cf,
+        "z0_ohm": m_cf.z0_ohms,
+        "result": res_nom,
+        "metrics": metrics,
+        "layout_adjoint_gradients": grads,
+        "pin_sweep": pin_sweep_out,
+        "two_tone": two_tone_out,
+    }
+    out_h["hb_receipt"] = build_hb_receipt(out_h)
+    return out_h
+
+
+__all__ = [
+    "DEFAULT_ANGELOV_HEMT_PARAMS",
+    "DEFAULT_SHOCKLEY_DIODE_PARAMS",
+    "HBResult",
+    "build_hb_receipt",
+    "build_single_tone_grid",
+    "build_two_tone_grid",
+    "compute_pin_sweep_and_p1db",
+    "compute_single_tone_metrics_and_adjoint",
+    "compute_two_tone_imd3_and_adjoint",
+    "dsparam_to_dyparam",
+    "embed_2port_em_for_1port_diode",
+    "embed_2port_em_networks_for_hemt",
+    "eval_hb_residual_and_jacobian",
+    "parse_pin_sweep_arg",
+    "run_hb_case",
+    "solve_piecewise_hb",
+    "sparam_to_yparam",
+]

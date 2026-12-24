@@ -1,6 +1,6 @@
 """Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
 
-All 6 tools are direct-callable deterministic Python functions returning JSON-serializable
+All 7 tools are direct-callable deterministic Python functions returning JSON-serializable
 dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
 package unless :func:`run_stdio_server` is invoked.
 """
@@ -285,6 +285,94 @@ def helm_solve_board(
     return out
 
 
+def helm_solve_hb(
+    case: str = "hemt_pa_match",
+    *,
+    spec_path: str | None = None,
+    f0_ghz: float = 3.5,
+    n_harmonics: int = 5,
+    pin_dbm: float | None = None,
+    pin_sweep: str | None = None,
+    two_tone_df_mhz: float | None = None,
+    compute_adjoint: bool = False,
+    out_rfpack: str | None = None,
+) -> dict[str, Any]:
+    """Run clean-room multi-port Piecewise Harmonic Balance + optional 1-solve layout adjoint."""
+    from rfauto_helm.solver.piecewise_hb import run_hb_case
+    from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
+
+    df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
+    res = run_hb_case(
+        case=str(case),
+        spec=spec_path,
+        f0_hz=float(f0_ghz) * 1.0e9,
+        n_harmonics=int(n_harmonics),
+        pin_dbm=pin_dbm,
+        pin_sweep=pin_sweep,
+        two_tone_df_hz=df_hz,
+        compute_adjoint=bool(compute_adjoint),
+    )
+    hb_receipt = res["hb_receipt"]
+
+    rfp_written: str | None = None
+    if out_rfpack is not None:
+        s_nom = res["s_em_nominal"]
+        if s_nom is None:
+            s_nom = np.zeros((res["freqs_hz"].size, 2, 2), dtype=np.complex128)
+        n_p = int(s_nom.shape[1])
+        sparam = SParamData(
+            freqs_hz=np.asarray(res["freqs_hz"], dtype=np.float64),
+            s_matrix=np.asarray(s_nom, dtype=np.complex128),
+            port_z=np.full(n_p, float(res["z0_ohm"]), dtype=np.float64),
+            source=f"rfauto-helm:{__version__}:solve_hb:{res['case']}",
+        )
+        rec = SolveReceipt(
+            engine_identity=EngineIdentity(
+                name="rfauto-helm",
+                version=__version__,
+                engine="piecewise_harmonic_balance",
+                backends=tuple(_probe_backends()),
+            ),
+            ir_hash="",
+            s_params=sparam,
+            measured_mask=None,
+            convergence={
+                "hb_receipt": hb_receipt,
+                "accuracy_certificate": {
+                    "schema_version": "3.0",
+                    "engine_version": __version__,
+                    "passed": bool(res["converged"]),
+                    "max_rel_residual": float(res["rel_residual"]),
+                },
+            },
+            artifacts={"sparams": "memory:SParamData", "hb_receipt": hb_receipt},
+            warnings=[],
+        )
+        rfp_written = str(export_rfpack(out_rfpack, rec, hb_receipt=hb_receipt))
+
+    return {
+        "ok": bool(res["converged"]),
+        "engine_version": __version__,
+        "case": str(res["case"]),
+        "device_kind": str(res["device_kind"]),
+        "f0_hz": float(res["f0_hz"]),
+        "n_harmonics": int(res["n_harmonics"]),
+        "has_dc_anchor": True,
+        "converged": bool(res["converged"]),
+        "residual_norm": float(res["residual_norm"]),
+        "rel_residual": float(res["rel_residual"]),
+        "newton_iters": int(res["newton_iters"]),
+        "anderson_accepts": int(res["anderson_accepts"]),
+        "source_steps_taken": int(res["source_steps_taken"]),
+        "wall_time_ms": float(res["wall_time_ms"]),
+        "continuation_strategy": str(res["continuation_strategy"]),
+        "metrics": hb_receipt["metrics"],
+        "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
+        "hb_receipt": hb_receipt,
+        "rfpack_path": rfp_written,
+    }
+
+
 def run_stdio_server() -> None:
     """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
     try:
@@ -301,6 +389,7 @@ def run_stdio_server() -> None:
     server.tool()(helm_audit_snp)
     server.tool()(helm_solve_case)
     server.tool()(helm_solve_board)
+    server.tool()(helm_solve_hb)
     server.tool()(helm_export_rfpack)
     server.run(transport="stdio")
 
@@ -312,5 +401,6 @@ __all__ = [
     "helm_recommend_plugins",
     "helm_solve_board",
     "helm_solve_case",
+    "helm_solve_hb",
     "run_stdio_server",
 ]

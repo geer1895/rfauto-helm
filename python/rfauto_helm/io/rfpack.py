@@ -19,7 +19,7 @@ import numpy as np
 from rfauto_helm.io.neutral_contract import write_touchstone
 from rfauto_helm.spi import SolveReceipt
 
-# Authentic v1/v2 `.rfpack.zip` optional payload keys (15 total including nominal touchstone)
+# Authentic v1/v2 `.rfpack.zip` optional payload keys (16 total including nominal touchstone)
 RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "accuracy_certificate",
     "gradients",
@@ -35,6 +35,7 @@ RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "calibration_profile",
     "causal_receipt",
     "poynting_audit",
+    "hb_receipt",
 )
 
 
@@ -187,16 +188,18 @@ def export_rfpack(
     causal_receipt: dict[str, Any] | None = None,
     poynting_audit_path: str | Path | None = None,
     poynting_audit: dict[str, Any] | None = None,
+    hb_receipt_path: str | Path | None = None,
+    hb_receipt: dict[str, Any] | None = None,
     extra_payloads: Mapping[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
     """Create a §10 ``RFAuto Portable Bundle`` (``.rfpack.zip``) with SHA-256 verification.
 
-    Maintains `schema_version = "1.0"` backward compatibility with 15 authentic v1/v2
+    Maintains `schema_version = "1.0"` backward compatibility with 16 authentic v1/v2
     payloads (`touchstone`, `accuracy_certificate`, `gradients`, `corner_manifest`,
     `contract_mask`, `contract_report`, `kb_provenance`, `mesh_quality`, `geometry_spec`,
     `farfield`, `budget_context`, `thermal_drift`, `calibration_profile`, `causal_receipt`,
-    `poynting_audit`) plus safe `extra_payloads` unknown-key passthrough.
+    `poynting_audit`, `hb_receipt`) plus safe `extra_payloads` unknown-key passthrough.
     """
     target = Path(out_zip)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -239,6 +242,7 @@ def export_rfpack(
         ("calibration_profile", "calibration_profile.json", calibration_profile_path),
         ("causal_receipt", "causal_receipt.json", causal_receipt_path),
         ("poynting_audit", "poynting_audit.json", poynting_audit_path),
+        ("hb_receipt", "hb_receipt.json", hb_receipt_path),
     ]
     for key, member_name, src_path in optional_inputs:
         if src_path is not None:
@@ -255,6 +259,7 @@ def export_rfpack(
         ("calibration_profile", "calibration_profile.json", calibration_profile),
         ("causal_receipt", "causal_receipt.json", causal_receipt),
         ("poynting_audit", "poynting_audit.json", poynting_audit),
+        ("hb_receipt", "hb_receipt.json", hb_receipt),
     ]
     for key, member_name, payload_dict in optional_dicts:
         if payload_dict is not None and key not in files_map:
@@ -284,6 +289,12 @@ def export_rfpack(
             files_map[key_s] = safe_name
             extra_entries.append((safe_name, payload_bytes))
 
+    files_sha256: dict[str, str] = {}
+    member_to_bytes = {mname: pbytes for mname, pbytes in extra_entries}
+    for key, mname in files_map.items():
+        if mname in member_to_bytes:
+            files_sha256[key] = _sha256_bytes(member_to_bytes[mname])
+
     manifest: dict[str, Any] = {
         "schema_version": "1.0",
         "bundle_type": "rfauto_rfpack",
@@ -292,6 +303,7 @@ def export_rfpack(
         "touchstone": ts_member,
         "touchstone_sha256": ts_sha,
         "files": files_map,
+        "files_sha256": files_sha256,
     }
     manifest_bytes = (json.dumps(manifest, allow_nan=False, indent=2) + "\n").encode("utf-8")
 
@@ -335,12 +347,21 @@ def load_rfpack(zip_path: str | Path) -> dict[str, Any]:
 
         parsed_files: dict[str, Any] = {}
         files_map = manifest.get("files", {})
+        files_sha = manifest.get("files_sha256")
         if isinstance(files_map, dict):
             for key, member in files_map.items():
                 safe_m = _validate_rel_member(str(member))
                 if safe_m not in zf.namelist():
                     raise ValueError(f"rfpack {p} is missing declared file {safe_m!r}")
                 raw = zf.read(safe_m)
+                if isinstance(files_sha, dict) and key in files_sha:
+                    exp_fsha = str(files_sha[key]).lower()
+                    act_fsha = _sha256_bytes(raw).lower()
+                    if act_fsha != exp_fsha:
+                        raise ValueError(
+                            f"rfpack file {key!r} SHA-256 mismatch: "
+                            f"expected {exp_fsha}, got {act_fsha}"
+                        )
                 if safe_m.lower().endswith(".json"):
                     parsed_files[str(key)] = json.loads(raw.decode("utf-8"))
                 else:

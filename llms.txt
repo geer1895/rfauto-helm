@@ -19,6 +19,7 @@
 - `rfauto-helm plugins --json`
 - `rfauto-helm self-test --json`
 - `rfauto-helm solve-board --case {microstrip_50ohm,stripline_50ohm,coupled_filter,waveguide_prism} --f-start 0 --f-stop 20e9 --n-freqs 51 --out board.s2p [--use-voronoi-lfs --poynting-out poynting_audit.json --spice-out rom.subckt --adjoint --sensitivity-map sens.json --optimize --homotopy-alpha 1.5e9 --etch-corners-um 15 --etch-out-dir etch_out --solver-hints hints.json --contract-mask mask.json --rfpack board.rfpack.zip] --json`
+- `rfauto-helm solve-hb --case {diode_mixer_match,hemt_pa_match} [--spec spec.json] --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 [--pin-sweep -16:18:4 --two-tone-df-mhz 10 --adjoint --rfpack hb.rfpack.zip] --json`
 - `rfauto-helm mesh-gen [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--layout-file board.gds] [--use-voronoi-lfs] --out out.msh --quality-out qa.json --json`
 - `rfauto-helm solve-geom [--archetype patch_antenna] [--layout-file board.kicad_pcb] [--cascadic-dwr --use-voronoi-lfs] --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json`
 - `rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --manifest run.json --json`
@@ -26,8 +27,8 @@
 - `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json`
 - `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json`
 - `rfauto-helm audit-snp out.s2p --json`
-- `rfauto-helm mcp` (optional stdio MCP server, requires `.[mcp]`)
+- `rfauto-helm mcp` (optional stdio MCP server, 7 tools including `helm_solve_hb`, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — v1.7.0)
-- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.7.0
+## Installation (GitHub-Only, No PyPI — v1.8.0)
+- Download portable `cp311-abi3` wheels (`manylinux_2_28` x86_64/aarch64, Windows x64, macOS arm64) from https://github.com/geer1895/rfauto-helm/releases/tag/v1.8.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`
