@@ -790,12 +790,17 @@ pub fn list_sparse_direct_backends_rs<'py>(py: Python<'py>) -> PyResult<Bound<'p
     d_mkl.set_item("license", "runtime_dlopen")?;
     out.set_item(BackendKind::MklPardisoDynamicPlugin.as_str(), d_mkl)?;
 
+    let sp_probe = crate::strumpack_bridge::probe_strumpack_rocm_core(None);
     let d_strum = PyDict::new(py);
-    d_strum.set_item("available", false)?;
-    d_strum.set_item("interface_only", true)?;
+    d_strum.set_item("available", sp_probe.available)?;
+    d_strum.set_item("interface_only", sp_probe.interface_only)?;
     d_strum.set_item("supports_native_schur", true)?;
     d_strum.set_item("license", "BSD-3-Clause")?;
-    d_strum.set_item("target_hardware", "CPU / AMD RX 9070 XT ROCm-HIP (deferred until HW test)")?;
+    d_strum.set_item("library_path", sp_probe.library_path)?;
+    d_strum.set_item(
+        "target_hardware",
+        "CPU / AMD RX 9070 XT ROCm-HIP (gfx1201, BLR c32 + c128 GMRES-IR)",
+    )?;
     out.set_item(BackendKind::StrumpackRocm.as_str(), d_strum)?;
 
     let d_cudss = PyDict::new(py);

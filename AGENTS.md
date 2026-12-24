@@ -1,27 +1,28 @@
 # AGENTS.md — rfauto-helm 架构宪法与工程铁律
 
 ## AI Coding Agent 快速入口
-- **定位**：RFAuto 开源家族的物理算力层（`v1.8.1`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
+- **定位**：RFAuto 开源家族的物理算力层（`v2.0.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
 - **常用命令（建议优先带 `--json`）**：
 
 | 任务 | 命令 |
 | :--- | :--- |
-| 探测环境、ISA 与可用后端 | `rfauto-helm info --json` |
+| 探测环境、ISA 与可用后端（含动态 `strumpack_rocm` 探测） | `rfauto-helm info --json` |
 | 查看通用默认（6）与专属按需（21）插件 | `rfauto-helm plugins --json` |
 | 导出 CLI `--spec` 的 JSON Schema 与最小可运行样例（含 `examples/specs/` 模板） | `rfauto-helm schema --target {board,hb,geom,all} [--out spec_schema.json]` |
 | 运行数学与物理内置自检 | `rfauto-helm self-test --json` |
 | 审计 Touchstone `.sNp` 无源/互易/因果 | `rfauto-helm audit-snp out.s2p --json` |
-| 板级 2.5D 三棱柱 FEM + Voronoi LFS + DC/Tree-Cotree 拓扑/Gram/Loewner Krylov + 归因/同伦/刻蚀角点 + Poynting 自检 + 可选 SPICE `.subckt`（模板见 `examples/specs/board_microstrip_min.json`） | `rfauto-helm solve-board --case {microstrip_50ohm,stripline_50ohm,coupled_filter,waveguide_prism} [--spec spec.json] --f-start 0 --f-stop 20e9 --n-freqs 51 --out out.s2p [--use-voronoi-lfs --poynting-out poynting_audit.json --spice-out rom.subckt --adjoint --gradients-out g.json --sensitivity-map sens.json --optimize --homotopy-alpha 1.5e9 --etch-corners-um 15 --etch-out-dir etch_out --solver-hints hints.json --contract-mask mask.json --rfpack out.rfpack.zip] --json` |
-| 净室多端口分块谐波平衡（Piecewise HB，内置解析 Shockley 二极管 / Angelov HEMT，暂不支持 Verilog-A/OSDI）+ 单次求解大信号版图伴随（`dPAE/dp`·`dP1dB/dp`·`dIMD3/dp`）+ `hb_receipt.json`（模板见 `examples/specs/hb_diode_min.json`） | `rfauto-helm solve-hb --case {diode_mixer_match,hemt_pa_match} [--spec spec.json] [--f0-ghz 3.5 --n-harmonics 5] --pin-dbm 6.0 [--pin-sweep -16:18:4 --two-tone-df-mhz 10 --adjoint --rfpack hb.rfpack.zip] --json` |
+| 板级 2.5D 三棱柱 FEM + 精确非均匀 2D QTEM 端口 + 脏版图 `i_overlay` 布尔清洗/自动抗焊盘/SMD 集总/自动端口（`--layout-file`）+ Voronoi LFS + DC/Tree-Cotree/Gram/Loewner Krylov + 归因/同伦/刻蚀角点 + Poynting 自检 + 可选 SPICE `.subckt`（模板见 `examples/specs/board_microstrip_min.json`） | `rfauto-helm solve-board [--case {microstrip_50ohm,stripline_50ohm,coupled_filter,waveguide_prism}] [--layout-file board.kicad_pcb] [--ports-out layout_ports.json] [--spec spec.json] --f-start 0 --f-stop 20e9 --n-freqs 51 --out out.s2p [--use-voronoi-lfs --poynting-out poynting_audit.json --spice-out rom.subckt --adjoint --gradients-out g.json --sensitivity-map sens.json --optimize --homotopy-alpha 1.5e9 --etch-corners-um 15 --etch-out-dir etch_out --solver-hints hints.json --contract-mask mask.json --rfpack out.rfpack.zip] --json` |
+| 净室多端口分块谐波平衡（内置解析 Shockley 二极管 / Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 `--osdi-lib` + 外部 `.sNp` `--em-snp`）+ 史密斯圆图 Load-Pull / Source-Pull（`--load-pull` + 零 CDN HTML 报告 `--report`）+ 单次求解大信号版图/负载伴随（`dPAE/dp`·`dP1dB/dp`·`dIMD3/dp`·`grad_{Gamma_L}`）+ `hb_receipt.json`/`load_pull_receipt.json`（模板见 `examples/specs/hb_diode_min.json`） | `rfauto-helm solve-hb --case {diode_mixer_match,hemt_pa_match} [--spec spec.json] [--osdi-lib model.osdi --osdi-model name --osdi-params p.json] [--em-snp net.s2p] [--f0-ghz 3.5 --n-harmonics 5] --pin-dbm 6.0 [--pin-sweep -16:18:4 --two-tone-df-mhz 10 --load-pull --report load_pull.html --adjoint --rfpack hb.rfpack.zip] --json` |
 | 执行 2.5D PML / 器件扫频并导出报告、梯度、rfpack 与清单 | `rfauto-helm benchmark --case {cavity_2p5d,wr90_waveguide,combline_cavity,microstrip_filter,wr90_3d_fem,parallel_plate_3d} --n-freqs 101 --out out.s2p --report report.html --manifest run.json [--adjoint --gradients-out g.json --rfpack out.rfpack.zip --contract-mask mask.json --solver-hints hints.json] --json` |
-| 生成并质检净室 3D 射频四面体网格（4 类原型 / Layout IR / `.gds`·`.oas`·`.kicad_pcb`，可选 Voronoi LFS；模板见 `examples/specs/geom_waveguide_min.json`） | `rfauto-helm mesh-gen [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.gds] [--use-voronoi-lfs] --out model.msh --quality-out qa.json --json` |
-| 端到端参数化 3D 射频几何或版图求解（含级联 `p=1→p=2` 互易 DWR、远场、调和 ALE 伴随与 rfpack；模板见 `examples/specs/geom_waveguide_min.json`） | `rfauto-helm solve-geom [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.kicad_pcb] [--cascadic-dwr --use-voronoi-lfs] --n-freqs 21 --out out.s1p [--farfield ff.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip] --json` |
+| 生成并质检净室 3D 射频四面体网格（4 类原型 / Layout IR / `.gds`·`.oas`·`.kicad_pcb` / 并行 3D Delaunay CDT-3D，可选 Voronoi LFS；模板见 `examples/specs/geom_waveguide_min.json`） | `rfauto-helm mesh-gen [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.gds] [--use-voronoi-lfs] --out model.msh --quality-out qa.json --json` |
+| 端到端参数化 3D 射频几何或版图求解（含级联 `p=1→p=2` 互易 DWR、仅边界柱/平面曲面 `P2`、远场、调和 ALE 伴随与 rfpack；模板见 `examples/specs/geom_waveguide_min.json`） | `rfauto-helm solve-geom [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.kicad_pcb] [--cascadic-dwr --use-voronoi-lfs] --n-freqs 21 --out out.s1p [--farfield ff.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip] --json` |
 | 求解外部标签化 Gmsh v4.1 网格 | `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p --json` |
 | 生成名义 + 高斯角点 `.s2p` 与 `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
-| 60 秒公开擂台基准 / 进程外沙盒模板 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v1.8.1"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.0.0`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
-| 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples`、`mypy python`、`pytest -v` |
+| 可选零 LLM stdio MCP 服务（8 项工具，含 `helm_solve_hb`、`helm_load_pull`） | `rfauto-helm mcp` |
+| 60 秒公开擂台基准 / 进程外沙盒 / RX 9070 XT STRUMPACK 探测 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` / `python scripts/verify_rx9070xt_strumpack.py` |
+| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.0.0"`（可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.1.0`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
+| 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples scripts`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。
 - **最小 Python API**：

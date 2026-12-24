@@ -827,7 +827,7 @@ def _load_geometry_target(
             raw_map = raw_cfg.get("layer_y_map", {"F.Cu": top_sub_y, "B.Cu": 0.0})
             str_map = {str(k): float(v) for k, v in raw_map.items()}
             ir = import_kicad_pcb_to_layout_ir(
-                lp, str_map, layers, name=lp.stem, margin_x_m=margin_x_m
+                lp, str_map, layers, name=lp.stem, margin_x_m=margin_x_m, clean_boolean=True
             )
         else:
             raise ValueError(
@@ -1445,6 +1445,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         res = run_board_case(
             case_name,
             freqs,
+            layout_file=getattr(args, "layout_file", None),
             compute_adjoint=bool(args.adjoint),
             compute_sensitivity_map=bool(sens_map_path is not None),
             export_spice_subckt_path=args.spice_out,
@@ -1492,6 +1493,17 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         pp.parent.mkdir(parents=True, exist_ok=True)
         pp.write_text(json.dumps(poy_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8")
         poy_out_str = str(pp)
+
+    ports_out_str: str | None = None
+    layout_ports_dict = res.get("layout_ports")
+    ports_out_arg = getattr(args, "ports_out", None)
+    if ports_out_arg and layout_ports_dict is not None:
+        lpp = Path(ports_out_arg)
+        lpp.parent.mkdir(parents=True, exist_ok=True)
+        lpp.write_text(
+            json.dumps(layout_ports_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
+        ports_out_str = str(lpp)
 
     artifacts: dict[str, Any] = {
         "sparams": out_ts_str or "memory:SParamData",
@@ -1565,6 +1577,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
                     touchstone_path=out_ts_str,
                     gradients_path=grad_src,
                     poynting_audit=poy_dict,
+                    layout_ports=layout_ports_dict,
                 )
             )
         finally:
@@ -1589,10 +1602,12 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "loewner_anchor_picks": int(sw.loewner_anchor_picks),
         "out": out_ts_str,
         "poynting_out": poy_out_str,
+        "ports_out": ports_out_str,
         "gradients_out": grad_out_str,
         "sensitivity_map_out": sens_out_str,
         "rfpack": rfpack_str,
         "poynting_audit": poy_dict,
+        "layout_ports": layout_ports_dict,
         "dc_topology": sw.dc_topology,
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "spice_rom": res["spice_rom"],
@@ -1936,6 +1951,15 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "nx": {"type": "integer", "minimum": 2},
             "ny": {"type": "integer", "minimum": 2},
             "p_z": {"type": "integer", "enum": [1, 2]},
+            "layout_file": {
+                "type": "string",
+                "description": (
+                    "Optional .kicad_pcb / .gds / .oas board layout cleaned via i_overlay."
+                ),
+            },
+            "max_2d_tris": {"type": "integer", "minimum": 64, "default": 2400},
+            "clean_boolean": {"type": "boolean", "default": True},
+            "simplify_tol_m": {"type": "number", "minimum": 0.0, "default": 0.0},
         },
         "x-allowed-keys-by-case": {
             "microstrip_50ohm": [
@@ -2504,6 +2528,18 @@ def build_parser() -> argparse.ArgumentParser:
             "Optional JSON board spec overrides (run `rfauto-helm schema --target board` "
             "or see examples/specs/board_microstrip_min.json)"
         ),
+    )
+    p_sb.add_argument(
+        "--layout-file",
+        type=str,
+        default=None,
+        help="Optional .kicad_pcb / .gds / .oas layout cleaned via i_overlay for 2.5D prism solve",
+    )
+    p_sb.add_argument(
+        "--ports-out",
+        type=str,
+        default=None,
+        help="Optional output JSON path for auto-generated net-aware layout_ports.json",
     )
     p_sb.add_argument("--f-start", type=float, default=0.0)
     p_sb.add_argument("--f-stop", type=float, default=20.0e9)

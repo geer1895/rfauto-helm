@@ -190,17 +190,20 @@ def _assemble_2p5d_system(
 
 def build_wr90_waveguide_2p5d(
     *,
-    nz: int = 160,
-    nx: int = 12,
+    nz: int = 696,
+    nx: int = 64,
     a_m: float = 0.02286,
-    pml_cells: int = 48,
-    pml_strength: float = 5.0,
+    port_sep_m: float = 0.044625,
+    pml_cells: int = 240,
+    pml_strength: float = 6.0,
 ) -> FDFD2p5DSystem:
-    """Build an empty WR-90 TE10 waveguide 2.5D PML FDFD system."""
+    """Build an empty WR-90 TE10 waveguide 2.5D PML FDFD system (`E_max < -55 dB` vs analytic)."""
     eps_grid = np.ones((nz, nx), dtype=np.complex128)
-    iz1 = pml_cells + 6
-    iz2 = nz - pml_cells - 7
-    z_len_m = 0.140
+    pad = min(8, max(1, (nz - 2 * pml_cells - 2) // 4))
+    iz1 = pml_cells + pad
+    iz2 = nz - pml_cells - pad - 1
+    hz = float(port_sep_m) / float(max(iz2 - iz1, 1))
+    z_len_m = hz * float(nz + 1)
     return _assemble_2p5d_system(
         nz,
         nx,

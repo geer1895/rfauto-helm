@@ -160,7 +160,7 @@ def _build_pslg_triangulation(
         float(min_angle_deg),
         float(max_area),
         None,
-        8000,
+        0,
         False,
         bool(use_voronoi_lfs),
         float(lfs_scale),
@@ -202,6 +202,8 @@ class TraceRect:
     z_min_m: float
     z_max_m: float
     y_m: float
+    net: str = ""
+    layer_name: str = ""
 
 
 @dataclass(slots=True)
@@ -212,6 +214,18 @@ class TracePoly:
     vertices_xz_m: list[tuple[float, float]]
     y_m: float
     cutouts_xz_m: list[list[tuple[float, float]]] = field(default_factory=list)
+    net: str = ""
+    layer_name: str = ""
+
+
+@dataclass(slots=True)
+class KeepoutPoly:
+    """Copper keepout exclusion polygon on horizontal plane ``y = y_m``."""
+
+    name: str
+    vertices_xz_m: list[tuple[float, float]]
+    y_m: float
+    layer_name: str = ""
 
 
 @dataclass(slots=True)
@@ -237,6 +251,39 @@ class ViaCyl:
     y_top_m: float
     radius_m: float
     n_sides: int = 16
+    net: str = ""
+
+
+@dataclass(slots=True)
+class LumpedElement:
+    """2-terminal passive SMD lumped impedance element (`R`, `L`, `C`) (`ENH-01`)."""
+
+    name: str
+    kind: str  # "R", "L", or "C"
+    value_si: float  # Ohms (R), Henries (L), or Farads (C)
+    pad1_xz_m: tuple[float, float]
+    pad2_xz_m: tuple[float, float]
+    y_m: float
+    net1: str = ""
+    net2: str = ""
+    width_m: float = 0.5e-3
+    layer_name: str = ""
+
+
+@dataclass(slots=True)
+class AutoPortSpec:
+    """Net-aware automatic RF excitation port paired with its nearest GND reference (`V2-05`)."""
+
+    port_id: int
+    name: str
+    signal_net: str
+    ref_gnd_net: str
+    signal_xz_m: tuple[float, float]
+    ref_gnd_xz_m: tuple[float, float]
+    y_m: float
+    z0_ohm: float = 50.0
+    source: str = "auto_connector"
+    layer_name: str = ""
 
 
 @dataclass(slots=True)
@@ -251,9 +298,30 @@ class LayoutDesignIR:
     vias: list[ViaCyl] = field(default_factory=list)
     trace_polys: list[TracePoly] = field(default_factory=list)
     antipads: list[CircularAntipad] = field(default_factory=list)
+    keepouts: list[KeepoutPoly] = field(default_factory=list)
+    lumped_elements: list[LumpedElement] = field(default_factory=list)
+    ports: list[AutoPortSpec] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
+
+    def layout_ports_receipt(self) -> dict[str, Any]:
+        """Format a `.rfpack.zip`-compatible `layout_ports.json` (`schema_version = "1.0"`)."""
+        return {
+            "schema_version": "1.0",
+            "source_method": "net_aware_auto_port_v205",
+            "layout_name": str(self.name),
+            "x_span_m": float(self.x_span_m),
+            "z_span_m": float(self.z_span_m),
+            "n_ports": len(self.ports),
+            "n_lumped_elements": len(self.lumped_elements),
+            "n_antipads": len(self.antipads),
+            "n_vias": len(self.vias),
+            "ports": [asdict(p) for p in self.ports],
+            "lumped_elements": [asdict(le) for le in self.lumped_elements],
+            "derived": True,
+            "is_health_verdict": False,
+        }
 
     @classmethod
     def from_json(cls, text: str) -> LayoutDesignIR:
@@ -270,6 +338,8 @@ class LayoutDesignIR:
                     vertices_xz_m=verts_xz,
                     y_m=float(d["y_m"]),
                     cutouts_xz_m=cutouts_xz,
+                    net=str(d.get("net", "")),
+                    layer_name=str(d.get("layer_name", "")),
                 )
             )
         antipads = [
@@ -292,8 +362,48 @@ class LayoutDesignIR:
                 y_top_m=float(d["y_top_m"]),
                 radius_m=float(d["radius_m"]),
                 n_sides=int(d.get("n_sides", 16)),
+                net=str(d.get("net", "")),
             )
             for d in raw.get("vias", [])
+        ]
+        keepouts = [
+            KeepoutPoly(
+                name=str(d["name"]),
+                vertices_xz_m=[(float(p[0]), float(p[1])) for p in d.get("vertices_xz_m", [])],
+                y_m=float(d["y_m"]),
+                layer_name=str(d.get("layer_name", "")),
+            )
+            for d in raw.get("keepouts", [])
+        ]
+        lumped = [
+            LumpedElement(
+                name=str(d["name"]),
+                kind=str(d["kind"]),
+                value_si=float(d["value_si"]),
+                pad1_xz_m=(float(d["pad1_xz_m"][0]), float(d["pad1_xz_m"][1])),
+                pad2_xz_m=(float(d["pad2_xz_m"][0]), float(d["pad2_xz_m"][1])),
+                y_m=float(d["y_m"]),
+                net1=str(d.get("net1", "")),
+                net2=str(d.get("net2", "")),
+                width_m=float(d.get("width_m", 0.5e-3)),
+                layer_name=str(d.get("layer_name", "")),
+            )
+            for d in raw.get("lumped_elements", [])
+        ]
+        ports = [
+            AutoPortSpec(
+                port_id=int(d["port_id"]),
+                name=str(d["name"]),
+                signal_net=str(d["signal_net"]),
+                ref_gnd_net=str(d["ref_gnd_net"]),
+                signal_xz_m=(float(d["signal_xz_m"][0]), float(d["signal_xz_m"][1])),
+                ref_gnd_xz_m=(float(d["ref_gnd_xz_m"][0]), float(d["ref_gnd_xz_m"][1])),
+                y_m=float(d["y_m"]),
+                z0_ohm=float(d.get("z0_ohm", 50.0)),
+                source=str(d.get("source", "auto_connector")),
+                layer_name=str(d.get("layer_name", "")),
+            )
+            for d in raw.get("ports", [])
         ]
         return cls(
             name=str(raw["name"]),
@@ -304,6 +414,9 @@ class LayoutDesignIR:
             vias=vias,
             trace_polys=trace_polys,
             antipads=antipads,
+            keepouts=keepouts,
+            lumped_elements=lumped,
+            ports=ports,
         )
 
 
@@ -836,8 +949,11 @@ def build_layout_3d_system(
 
 
 __all__ = [
+    "AutoPortSpec",
     "CircularAntipad",
+    "KeepoutPoly",
     "LayoutDesignIR",
+    "LumpedElement",
     "StackupLayer",
     "TracePoly",
     "TraceRect",

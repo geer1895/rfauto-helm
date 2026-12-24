@@ -146,6 +146,54 @@ def compute_voronoi_lfs_sizing(
     }
 
 
+def generate_delaunay_3d_mesh(
+    points: np.ndarray,
+    *,
+    surface_tris: np.ndarray | None = None,
+    surface_tags: np.ndarray | None = None,
+    improve_quality: bool = True,
+    min_dihedral_target_deg: float = 15.0,
+    volume_names: dict[int, str] | None = None,
+    surface_names: dict[int, str] | None = None,
+) -> dict[str, Any]:
+    """Generate a 3D tetrahedral mesh via clean-room parallel Rust Delaunay / CDT-3D (`V2-06`).
+
+    Uses 3D Hilbert SFC bucketing, lock-free multi-round `rayon` insertion, exact Shewchuk
+    predicates (`robust 1.2`), CDT-3D boundary recovery, and 2-3/3-2/SPR sliver removal.
+    """
+    from rfauto_helm import _helm_core
+
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    st = None if surface_tris is None else np.ascontiguousarray(surface_tris, dtype=np.int64)
+    tg = None if surface_tags is None else np.ascontiguousarray(surface_tags, dtype=np.int64)
+    raw = _helm_core.tetrahedralize_3d_delaunay_rs(
+        pts, st, tg, bool(improve_quality), float(min_dihedral_target_deg)
+    )
+    tets = np.asarray(raw["tets"], dtype=np.int64)
+    return {
+        "vertices": np.asarray(raw["vertices"], dtype=np.float64),
+        "tets": tets,
+        "tet_tags": np.ones(tets.shape[0], dtype=np.int64),
+        "tris": np.asarray(raw["surface_tris"], dtype=np.int64),
+        "tri_tags": np.asarray(raw["surface_tags"], dtype=np.int64),
+        "volume_names": dict(volume_names) if volume_names else {1: "domain"},
+        "surface_names": dict(surface_names) if surface_names else {10: "boundary"},
+        "mesher_backend": "parallel_delaunay_3d_rs",
+        "delaunay_stats": {
+            "n_tets": int(raw["n_tets"]),
+            "n_vertices": int(raw["n_vertices"]),
+            "min_dihedral_deg": float(raw["min_dihedral_deg"]),
+            "max_dihedral_deg": float(raw["max_dihedral_deg"]),
+            "n_inverted": int(raw["n_inverted"]),
+            "n_flips": int(raw["n_flips"]),
+            "n_spr_removals": int(raw["n_spr_removals"]),
+            "n_parallel_inserted": int(raw["n_parallel_inserted"]),
+            "n_deferred_inserted": int(raw["n_deferred_inserted"]),
+            "wall_time_ms": float(raw["wall_time_ms"]),
+        },
+    }
+
+
 def triangulate_pslg_2d(
     points: np.ndarray,
     segments: np.ndarray,

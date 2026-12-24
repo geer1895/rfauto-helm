@@ -11,12 +11,14 @@ pub mod batch_r2;
 pub mod coloring;
 pub mod csc_ruiz;
 pub mod curved_p2;
+pub mod delaunay_3d;
 pub mod ephi_asm;
 pub mod error_est;
 pub mod febi_aca;
 pub mod gstc_thin_copper;
 pub mod hb_kernel;
 pub mod hilbert;
+pub mod layout_boolean;
 pub mod mesh_io;
 pub mod mkl_bridge;
 pub mod oras_ddm;
@@ -28,6 +30,7 @@ pub mod schur_hotbox;
 pub mod simd_kernels;
 pub mod small_dense;
 pub mod sparse_lu_faer;
+pub mod strumpack_bridge;
 pub mod surface_asm;
 pub mod symmetry;
 pub mod thermal_cpu;
@@ -173,5 +176,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hb_kernel::eval_hb_residual_and_jacobian_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_adjoint_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_load_pull_rs, m)?)?;
+
+    // v2.0 Wave C: i_overlay integer layout boolean, parallel 3D Delaunay/CDT-3D, STRUMPACK ROCm
+    m.add_function(wrap_pyfunction!(layout_boolean::clean_layout_polygons_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout_boolean::expand_round_cap_path_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(delaunay_3d::tetrahedralize_3d_delaunay_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(strumpack_bridge::probe_strumpack_rocm_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(strumpack_bridge::solve_strumpack_rocm_csc_rs, m)?)?;
     Ok(())
 }

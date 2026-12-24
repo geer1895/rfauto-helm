@@ -431,6 +431,9 @@ pub struct Prism2p5DAssembly {
     /// Per-plane horizontal DOF maps (`top`/`bot` sides on each `z_plane`).
     pub plane_bot_edge_dofs: Vec<Vec<[usize; 2]>>,
     pub plane_top_edge_dofs: Vec<Vec<[usize; 2]>>,
+    /// Per-layer vertical DOF maps (`layer_vert_dofs[ell][l][0..n_v]` = vertex z-DOFs,
+    /// `[n_v..n_v+n_e]` = edge-midpoint z-DOFs) for 2.5D via-barrel & lumped port enforcement.
+    pub layer_vert_dofs: Vec<Vec<Vec<usize>>>,
 }
 
 /// Assemble a complete conforming 2.5D triangular prism FEM model with frozen upper-triangular
@@ -1097,6 +1100,7 @@ pub fn assemble_prism_2p5d_core(
         y_max_dofs: to_sorted(y_max_set),
         plane_bot_edge_dofs,
         plane_top_edge_dofs,
+        layer_vert_dofs,
     })
 }
 
@@ -1123,20 +1127,6 @@ fn point_in_polygon_2d(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
         j = i;
     }
     inside
-}
-
-#[inline]
-fn point_to_segment_dist_proj(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f64) {
-    let dx = b[0] - a[0];
-    let dy = b[1] - a[1];
-    let len2 = dx * dx + dy * dy;
-    if len2 <= 1e-30 {
-        return (((p[0] - a[0]).hypot(p[1] - a[1])), 0.0);
-    }
-    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
-    let qx = a[0] + t * dx;
-    let qy = a[1] + t * dy;
-    ((p[0] - qx).hypot(p[1] - qy), t)
 }
 
 /// Deterministic cross-layer Snap-Rounding + copper-edge geometric grading (`q = 1.8`) +
@@ -1262,109 +1252,43 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 }
             }
 
-            // 3. Snap-Rounding: 1D coordinate clustering along x and y within `eps_snap_m`
-            //    so cross-layer parallel edges separated by <= eps_snap_m snap to identical lines!
-            let snap_axis = |vals: &mut [f64], lo: f64, hi: f64, eps: f64| -> usize {
-                let mut order: Vec<usize> = (0..vals.len()).collect();
-                order.sort_by(|&a, &b| vals[a].total_cmp(&vals[b]));
-                let mut merges = 0usize;
-                let mut i = 0usize;
-                while i < order.len() {
-                    let mut j = i + 1;
-                    while j < order.len() && (vals[order[j]] - vals[order[j - 1]]).abs() <= eps {
-                        j += 1;
-                    }
-                    if j - i > 1 {
-                        // Prefer outer domain wall if present in cluster; otherwise cluster mean
-                        let mut pinned: Option<f64> = None;
-                        let mut sum = 0.0;
-                        for &idx in &order[i..j] {
-                            let v = vals[idx];
-                            if (v - lo).abs() <= eps {
-                                pinned = Some(lo);
-                            } else if (v - hi).abs() <= eps {
-                                pinned = Some(hi);
-                            }
-                            sum += v;
-                        }
-                        let rep = pinned.unwrap_or(sum / ((j - i) as f64));
-                        for &idx in &order[i..j] {
-                            vals[idx] = rep;
-                        }
-                        merges += j - i - 1;
-                    }
-                    i = j;
-                }
-                merges
-            };
+            // 3-5. V2-05 True 2D `i64` integer planarization & snap-rounding (replaces 1D X/Y
+            //      `snap_axis` clustering so 45-deg miters & circular arcs are preserved intact
+            //      and crossing segments are cleanly split before `spade` CDT!).
+            let raw_segs_i64: Vec<[i64; 2]> = raw_segs
+                .iter()
+                .map(|&(a, b)| [a as i64, b as i64])
+                .collect();
+            let (canon_pts, clean_segs, n_merges_2d, _n_splits) =
+                crate::layout_boolean::planarize_pslg_2d_core(
+                    &raw_pts,
+                    &raw_segs_i64,
+                    eps_snap_m,
+                    Some([x_min, x_max, y_min, y_max]),
+                )?;
+            let merges_x = n_merges_2d;
+            let merges_y = 0usize;
+            let merges_2d = 0usize;
 
-            let mut xs: Vec<f64> = raw_pts.iter().map(|p| p[0]).collect();
-            let mut ys: Vec<f64> = raw_pts.iter().map(|p| p[1]).collect();
-            let merges_x = snap_axis(&mut xs, x_min, x_max, eps_snap_m);
-            let merges_y = snap_axis(&mut ys, y_min, y_max, eps_snap_m);
-            for i in 0..raw_pts.len() {
-                raw_pts[i] = [xs[i], ys[i]];
-            }
-
-            // 4. 2D vertex deduplication within `eps_snap_m` (union-find style greedy canonicalization)
-            let mut canon_pts: Vec<[f64; 2]> = Vec::new();
-            let mut remap = vec![0usize; raw_pts.len()];
-            let mut merges_2d = 0usize;
-            for (i, &p) in raw_pts.iter().enumerate() {
-                if let Some(found) = canon_pts
-                    .iter()
-                    .position(|q| (p[0] - q[0]).hypot(p[1] - q[1]) <= eps_snap_m)
-                {
-                    remap[i] = found;
-                    merges_2d += 1;
-                } else {
-                    remap[i] = canon_pts.len();
-                    canon_pts.push(p);
-                }
-            }
-
-            // 5. Hot-pixel segment splitting: any vertex within `eps_snap_m` of a segment interior
-            //    splits that segment cleanly so `spade` never sees near-collinear micro-slivers!
-            let mut seg_set: HashSet<(usize, usize)> = HashSet::new();
-            let mut clean_segs: Vec<[i64; 2]> = Vec::new();
-            for &(a0, b0) in &raw_segs {
-                let a = remap[a0];
-                let b = remap[b0];
-                if a == b {
-                    continue;
-                }
-                let pa = canon_pts[a];
-                let pb = canon_pts[b];
-                let mut splits: Vec<(f64, usize)> = vec![(0.0, a), (1.0, b)];
-                for (vid, &pv) in canon_pts.iter().enumerate() {
-                    if vid == a || vid == b {
-                        continue;
-                    }
-                    let (dist, t) = point_to_segment_dist_proj(pv, pa, pb);
-                    if dist <= eps_snap_m && t > 1e-6 && t < 1.0 - 1e-6 {
-                        splits.push((t, vid));
-                    }
-                }
-                splits.sort_by(|u, v| u.0.total_cmp(&v.0));
-                for w in splits.windows(2) {
-                    let u = w[0].1;
-                    let v = w[1].1;
-                    if u == v {
-                        continue;
-                    }
-                    let key = if u < v { (u, v) } else { (v, u) };
-                    if seg_set.insert(key) {
-                        clean_segs.push([key.0 as i64, key.1 as i64]);
-                    }
-                }
-            }
-
-            // Build snapped polygons from canonicalized vertices before moving `canon_pts`
+            // Keep original polygon vertices snapped only onto outer bounds for clean point-in-poly
             let snapped_polys: Vec<Vec<[f64; 2]>> = poly_raw_ranges
                 .iter()
                 .map(|rng_opt| match *rng_opt {
                     Some((start, len)) => (0..len)
-                        .map(|k| canon_pts[remap[start + k]])
+                        .map(|k| {
+                            let mut p = raw_pts[start + k];
+                            if (p[0] - x_min).abs() <= eps_snap_m {
+                                p[0] = x_min;
+                            } else if (p[0] - x_max).abs() <= eps_snap_m {
+                                p[0] = x_max;
+                            }
+                            if (p[1] - y_min).abs() <= eps_snap_m {
+                                p[1] = y_min;
+                            } else if (p[1] - y_max).abs() <= eps_snap_m {
+                                p[1] = y_max;
+                            }
+                            p
+                        })
                         .collect(),
                     None => Vec::new(),
                 })
@@ -1411,7 +1335,7 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 min_angle_deg.max(22.0),
                 Some(eff_max_area),
                 None,
-                8000,
+                0,
                 false,
             )?;
 
@@ -1629,6 +1553,20 @@ pub fn assemble_prism_2p5d_rs<'py>(
     }
     out.set_item("plane_bot_edge_dofs", pb_list)?;
     out.set_item("plane_top_edge_dofs", pt_list)?;
+
+    // Per-layer vertical DOF lists for 2.5D via-barrel PEC & lumped SMD excitation
+    let lv_list = PyList::empty(py);
+    for layer_vds in asm.layer_vert_dofs {
+        let sub = PyList::empty(py);
+        for vd in layer_vds {
+            sub.append(PyArray1::from_vec(
+                py,
+                vd.into_iter().map(|x| x as i64).collect(),
+            ))?;
+        }
+        lv_list.append(sub)?;
+    }
+    out.set_item("layer_vert_dofs", lv_list)?;
 
     // Prism global DOF lists for local buffer-ring deformation assembly
     let pd_list = PyList::empty(py);

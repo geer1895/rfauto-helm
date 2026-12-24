@@ -7,6 +7,8 @@ covariant Piola pullbacks `E = J^{-T} E_hat` and `curl E = (1/det J) J curl_hat 
 
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 from scipy import sparse
 
@@ -104,21 +106,393 @@ def curve_cylindrical_surface_nodes(
     radius_m: float,
     *,
     tol_rel: float = 0.08,
+    tets10: np.ndarray | None = None,
+    boundary_tris: np.ndarray | None = None,
+    axis: int = 2,
 ) -> int:
-    """Project `P2` mid-edge nodes lying near a circular cylinder wall onto exact radius."""
+    """Project `P2` boundary mid-edge nodes lying on a circular cylinder wall onto exact radius.
+
+    When `boundary_tris` or `tets10` is supplied, strictly restricts projection to mid-edge nodes
+    lying on exterior/tagged boundary faces — NEVER distorting interior tet edges (`V2-07`).
+    """
     cx, cy = float(center_xy[0]), float(center_xy[1])
     r = float(radius_m)
+    ax0, ax1 = (1, 2) if axis == 0 else ((0, 2) if axis == 1 else (0, 1))
+
+    candidate_nodes: set[int] | None = None
+    if tets10 is not None:
+        t10 = np.asarray(tets10, dtype=np.int64)
+        b_edges: set[tuple[int, int]] = set()
+        if boundary_tris is not None:
+            btr = np.asarray(boundary_tris, dtype=np.int64)
+            for row in btr:
+                a, b, c = int(row[0]), int(row[1]), int(row[2])
+                for u, v in ((a, b), (b, c), (c, a)):
+                    b_edges.add((u, v) if u < v else (v, u))
+        else:
+            # Extract exterior boundary faces (count == 1) directly from tets10[:, :4]
+            face_cnt: dict[tuple[int, int, int], int] = {}
+            for row in t10[:, :4]:
+                for fa, fb, fc in LOCAL_FACES:
+                    vals = sorted((int(row[fa]), int(row[fb]), int(row[fc])))
+                    fk = (vals[0], vals[1], vals[2])
+                    face_cnt[fk] = face_cnt.get(fk, 0) + 1
+            for fk, cnt in face_cnt.items():
+                if cnt == 1:
+                    a, b, c = fk
+                    for u, v in ((a, b), (b, c), (c, a)):
+                        b_edges.add((u, v) if u < v else (v, u))
+
+        candidate_nodes = set()
+        for row in t10:
+            for loc, (ea, eb) in enumerate(LOCAL_EDGES):
+                u, v = int(row[ea]), int(row[eb])
+                ek = (u, v) if u < v else (v, u)
+                if ek in b_edges:
+                    candidate_nodes.add(int(row[4 + loc]))
+
+    indices = sorted(candidate_nodes) if candidate_nodes is not None else range(verts10.shape[0])
     moved = 0
-    for i in range(verts10.shape[0]):
-        dx = float(verts10[i, 0]) - cx
-        dy = float(verts10[i, 1]) - cy
+    for i in indices:
+        dx = float(verts10[i, ax0]) - cx
+        dy = float(verts10[i, ax1]) - cy
         rho = float(np.hypot(dx, dy))
         if rho > 1e-18 and abs(rho - r) <= tol_rel * r:
             scale = r / rho
-            verts10[i, 0] = cx + dx * scale
-            verts10[i, 1] = cy + dy * scale
+            verts10[i, ax0] = cx + dx * scale
+            verts10[i, ax1] = cy + dy * scale
             moved += 1
     return moved
+
+
+def _taubin_circle_fit_2d(uv: np.ndarray) -> tuple[float, float, float, float]:
+    """Algebraic Taubin 2D circle fit returning `(uc, vc, radius, rms_rel)`."""
+    n = int(uv.shape[0])
+    if n < 4:
+        return 0.0, 0.0, 0.0, float("inf")
+    mu = uv.mean(axis=0)
+    x = uv[:, 0] - mu[0]
+    y = uv[:, 1] - mu[1]
+    z = x * x + y * y
+    z_mean = float(np.mean(z))
+    if z_mean <= 1e-30:
+        return float(mu[0]), float(mu[1]), 0.0, float("inf")
+    z0 = (z - z_mean) / (2.0 * np.sqrt(z_mean))
+    design = np.column_stack([z0, x, y])
+    _, _, vt = np.linalg.svd(design, full_matrices=False)
+    a_vec = vt[-1]
+    a0 = float(a_vec[0]) / (2.0 * np.sqrt(z_mean))
+    if abs(a0) <= 1e-18:
+        return float(mu[0]), float(mu[1]), 0.0, float("inf")
+    uc_loc = -float(a_vec[1]) / (2.0 * a0)
+    vc_loc = -float(a_vec[2]) / (2.0 * a0)
+    r_sq = uc_loc * uc_loc + vc_loc * vc_loc + z_mean
+    if r_sq <= 1e-30:
+        return float(mu[0]), float(mu[1]), 0.0, float("inf")
+    rad = float(np.sqrt(r_sq))
+    uc = float(mu[0]) + uc_loc
+    vc = float(mu[1]) + vc_loc
+    dists = np.hypot(uv[:, 0] - uc, uv[:, 1] - vc)
+    rms_rel = float(np.sqrt(np.mean((dists - rad) ** 2)) / max(rad, 1e-18))
+    return uc, vc, rad, rms_rel
+
+
+def _orthonormal_basis_from_axis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    a = np.asarray(axis, dtype=np.float64)
+    a = a / max(float(np.linalg.norm(a)), 1e-30)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(a[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(a, ref)
+    e1 /= max(float(np.linalg.norm(e1)), 1e-30)
+    e2 = np.cross(a, e1)
+    return a, e1, e2
+
+
+def fit_boundary_planes_and_cylinders(
+    vertices: np.ndarray,
+    tris: np.ndarray,
+    tri_tags: np.ndarray,
+    *,
+    plane_tol_rel: float = 2.0e-3,
+    cyl_tol_rel: float = 2.5e-2,
+    ransac_pairs: int = 32,
+) -> dict[int, dict[str, Any]]:
+    """Classify each tagged boundary patch as a `plane`, `cylinder`, or `general` (`V2-07`).
+
+    Strictly scoped to planes + circular cylinders via SVD planarity check followed by
+    normal-cross RANSAC + algebraic Taubin circle fitting.
+    """
+    verts = np.asarray(vertices, dtype=np.float64)
+    tr = np.asarray(tris, dtype=np.int64)
+    tg = np.asarray(tri_tags, dtype=np.int64)
+    out: dict[int, dict[str, Any]] = {}
+
+    for tag_val in sorted({int(x) for x in tg.tolist()}):
+        idx_t = np.flatnonzero(tg == tag_val)
+        if idx_t.size < 2:
+            out[tag_val] = {"kind": "general", "n_tris": int(idx_t.size)}
+            continue
+        patch_tris = tr[idx_t]
+        v_ids = np.unique(patch_tris.ravel())
+        pts = verts[v_ids]
+        if pts.shape[0] < 4:
+            out[tag_val] = {"kind": "plane", "n_tris": int(idx_t.size), "rms_rel": 0.0}
+            continue
+
+        mu = pts.mean(axis=0)
+        centered = pts - mu
+        span = float(np.max(np.linalg.norm(centered, axis=1)))
+        if span <= 1e-18:
+            out[tag_val] = {"kind": "general", "n_tris": int(idx_t.size)}
+            continue
+
+        # 1. Plane check via SVD
+        _, svals, vt = np.linalg.svd(centered, full_matrices=False)
+        n_plane = vt[-1]
+        plane_rms = float(np.sqrt(np.mean((centered @ n_plane) ** 2)) / span)
+        if plane_rms <= plane_tol_rel:
+            out[tag_val] = {
+                "kind": "plane",
+                "origin": mu.tolist(),
+                "normal": n_plane.tolist(),
+                "rms_rel": plane_rms,
+                "n_tris": int(idx_t.size),
+            }
+            continue
+
+        # 2. Circular cylinder check: candidate axes from coordinate axes + PCA + normal cross pairs
+        cand_axes: list[np.ndarray] = [
+            np.array([0.0, 0.0, 1.0]),
+            np.array([0.0, 1.0, 0.0]),
+            np.array([1.0, 0.0, 0.0]),
+            vt[0],
+            vt[1],
+            vt[2],
+        ]
+        # Compute triangle unit normals for RANSAC axis hypothesis generation
+        p0 = verts[patch_tris[:, 0]]
+        p1 = verts[patch_tris[:, 1]]
+        p2 = verts[patch_tris[:, 2]]
+        nrms = np.cross(p1 - p0, p2 - p0)
+        nlen = np.linalg.norm(nrms, axis=1, keepdims=True)
+        valid_n = (nlen[:, 0] > 1e-24)
+        nrms = nrms[valid_n] / nlen[valid_n]
+        if nrms.shape[0] >= 2:
+            m_n = int(nrms.shape[0])
+            step = max(1, m_n // max(1, int(np.sqrt(ransac_pairs))))
+            for i0 in range(0, m_n, step):
+                for i1 in range(i0 + step, m_n, step):
+                    c = np.cross(nrms[i0], nrms[i1])
+                    cn = float(np.linalg.norm(c))
+                    if cn > 0.15:
+                        cand_axes.append(c / cn)
+                    if len(cand_axes) >= 6 + ransac_pairs:
+                        break
+                if len(cand_axes) >= 6 + ransac_pairs:
+                    break
+
+        best_cyl: dict[str, Any] | None = None
+        best_rms = float("inf")
+        for ax in cand_axes:
+            a_hat, e1, e2 = _orthonormal_basis_from_axis(ax)
+            uv = np.column_stack([centered @ e1, centered @ e2])
+            uc, vc, rad, rms_rel = _taubin_circle_fit_2d(uv)
+            if not np.isfinite(rms_rel) or rad <= 1e-12 or rad > 20.0 * span:
+                continue
+            # Require angular arc span >= 30 deg so flat/near-flat strips aren't misclassified
+            angs = np.unwrap(np.sort(np.arctan2(uv[:, 1] - vc, uv[:, 0] - uc)))
+            ang_span = float(angs[-1] - angs[0]) if angs.size >= 2 else 0.0
+            if ang_span < np.radians(30.0):
+                continue
+            if rms_rel < best_rms:
+                best_rms = rms_rel
+                center_3d = mu + uc * e1 + vc * e2
+                best_cyl = {
+                    "kind": "cylinder",
+                    "axis": a_hat.tolist(),
+                    "center": center_3d.tolist(),
+                    "radius_m": float(rad),
+                    "rms_rel": float(rms_rel),
+                    "n_tris": int(idx_t.size),
+                }
+
+        if best_cyl is not None and best_rms <= cyl_tol_rel:
+            out[tag_val] = best_cyl
+        else:
+            out[tag_val] = {"kind": "general", "n_tris": int(idx_t.size), "rms_rel": best_rms}
+    return out
+
+
+def _eval_tet10_min_keast_det_ratio(
+    verts10: np.ndarray, tets10: np.ndarray, elem_ids: np.ndarray
+) -> float:
+    """Compute minimum `det(J(q)) / det_lin` across all 11 Keast points on selected curved tets."""
+    dN = _p2_geom_grad_shape(_KEAST_11_PTS)
+    min_ratio = float("inf")
+    for e in elem_ids:
+        coords = verts10[tets10[int(e)]]
+        det_lin = float(
+            np.dot(coords[1] - coords[0], np.cross(coords[2] - coords[0], coords[3] - coords[0]))
+        )
+        if abs(det_lin) <= 1e-36:
+            return -1.0
+        for q in range(11):
+            J = coords.T @ dN[q]
+            det_j = float(np.linalg.det(J))
+            ratio = det_j / det_lin
+            if ratio < min_ratio:
+                min_ratio = ratio
+    return min_ratio
+
+
+def curve_p2_mesh_boundary_cylinders_and_planes(
+    vertices: np.ndarray,
+    tets: np.ndarray,
+    tris: np.ndarray,
+    tri_tags: np.ndarray,
+    *,
+    min_det_ratio: float = 0.25,
+    strict_positive_det: bool = True,
+) -> dict[str, Any]:
+    """Upgrade a linear tet mesh to boundary-only curved `P2` on fitted cylinders (`V2-07`).
+
+    1. Fits planes & circular cylinders per tagged patch (`fit_boundary_planes_and_cylinders`);
+    2. Projects ONLY boundary-face mid-edge nodes belonging to `"cylinder"` patches onto exact
+       cylinder radii (NEVER touches interior edges during boundary projection!);
+    3. Applies elastic/CBF interior-edge relaxation + bisection verifying `det(J) > 0` at ALL 11
+       Keast quadrature points (and runs Rust `assemble_curved_nedelec_p2_csr` sign check).
+    """
+    verts = np.asarray(vertices, dtype=np.float64)
+    tets_a = np.asarray(tets, dtype=np.int64)
+    tr = np.asarray(tris, dtype=np.int64)
+    tg = np.asarray(tri_tags, dtype=np.int64)
+
+    verts10, tets10 = build_p2_curved_geometry_nodes(verts, tets_a)
+    verts10_lin = verts10.copy()
+    patches = fit_boundary_planes_and_cylinders(verts, tr, tg)
+
+    # Map undirected corner edge (u, v) -> mid-edge node ID + incident tets
+    edge_to_mid: dict[tuple[int, int], int] = {}
+    mid_to_tets: dict[int, list[int]] = {}
+    for e in range(tets10.shape[0]):
+        row = tets10[e]
+        for loc, (a, b) in enumerate(LOCAL_EDGES):
+            u, v = int(row[a]), int(row[b])
+            ek = (u, v) if u < v else (v, u)
+            mid_id = int(row[4 + loc])
+            edge_to_mid[ek] = mid_id
+            mid_to_tets.setdefault(mid_id, []).append(e)
+
+    # Identify strictly boundary-face edges on fitted cylinder patches (skip plane-only edges)
+    plane_edges: set[tuple[int, int]] = set()
+    cyl_edge_targets: dict[tuple[int, int], np.ndarray] = {}
+    for tag_val, pinfo in patches.items():
+        if pinfo.get("kind") == "plane":
+            for row in tr[tg == tag_val]:
+                a, b, c = int(row[0]), int(row[1]), int(row[2])
+                for u, v in ((a, b), (b, c), (c, a)):
+                    plane_edges.add((u, v) if u < v else (v, u))
+
+    for tag_val, pinfo in patches.items():
+        if pinfo.get("kind") != "cylinder":
+            continue
+        ax = np.asarray(pinfo["axis"], dtype=np.float64)
+        ax /= max(float(np.linalg.norm(ax)), 1e-30)
+        cen = np.asarray(pinfo["center"], dtype=np.float64)
+        rad = float(pinfo["radius_m"])
+        for row in tr[tg == tag_val]:
+            a, b, c = int(row[0]), int(row[1]), int(row[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                ek = (u, v) if u < v else (v, u)
+                if ek not in edge_to_mid:
+                    continue
+                mid_id = edge_to_mid[ek]
+                pm = verts10_lin[mid_id]
+                rel = pm - cen
+                axial = float(np.dot(rel, ax)) * ax
+                radial = rel - axial
+                rho = float(np.linalg.norm(radial))
+                if rho > 1e-18:
+                    # Keep endcap-cylinder shared circle edges curved (lie on both plane & cyl)
+                    cyl_edge_targets[ek] = cen + axial + radial * (rad / rho)
+
+    # Project ONLY boundary-face cylinder mid-edge nodes, guarded by per-tet 11-pt Keast det(J)
+    curved_mids: list[int] = []
+    affected_tets_set: set[int] = set()
+    for ek, p_target in cyl_edge_targets.items():
+        mid_id = edge_to_mid[ek]
+        verts10[mid_id] = p_target
+        curved_mids.append(mid_id)
+        affected_tets_set.update(mid_to_tets.get(mid_id, ()))
+
+    affected_tets = np.array(sorted(affected_tets_set), dtype=np.int64)
+    n_relaxed = 0
+    min_ratio = (
+        _eval_tet10_min_keast_det_ratio(verts10, tets10, affected_tets)
+        if affected_tets.size > 0
+        else 1.0
+    )
+
+    # Elastic/CBF guard: if any curved tet dips below `min_det_ratio`, relax adjacent interior
+    # mid-edge nodes first, then damp boundary curvature via CBF bisection if still needed!
+    if affected_tets.size > 0 and min_ratio < min_det_ratio:
+        curved_set = set(curved_mids)
+        b_all_mids = {
+            edge_to_mid[ek]
+            for row in tr
+            for ek in (
+                (min(int(row[0]), int(row[1])), max(int(row[0]), int(row[1]))),
+                (min(int(row[1]), int(row[2])), max(int(row[1]), int(row[2]))),
+                (min(int(row[2]), int(row[0])), max(int(row[2]), int(row[0]))),
+            )
+            if ek in edge_to_mid
+        }
+        # Elastic propagation: shift interior mid-edges of affected tets by average boundary disp
+        for e in affected_tets:
+            row = tets10[int(e)]
+            disps = [
+                verts10[int(row[4 + loc])] - verts10_lin[int(row[4 + loc])]
+                for loc in range(6)
+                if int(row[4 + loc]) in curved_set
+            ]
+            if not disps:
+                continue
+            avg_d = 0.25 * np.mean(disps, axis=0)
+            for loc in range(6):
+                mid_id = int(row[4 + loc])
+                if mid_id not in b_all_mids:
+                    verts10[mid_id] = verts10_lin[mid_id] + avg_d
+                    n_relaxed += 1
+        min_ratio = _eval_tet10_min_keast_det_ratio(verts10, tets10, affected_tets)
+
+        # CBF bisection damping if any badly skewed element still violates min_det_ratio
+        if min_ratio < min_det_ratio:
+            disp_full = verts10 - verts10_lin
+            lo_a, hi_a = 0.0, 1.0
+            for _ in range(16):
+                mid_a = 0.5 * (lo_a + hi_a)
+                v_try = verts10_lin + mid_a * disp_full
+                mr = _eval_tet10_min_keast_det_ratio(v_try, tets10, affected_tets)
+                if mr >= min_det_ratio:
+                    lo_a = mid_a
+                else:
+                    hi_a = mid_a
+            verts10 = verts10_lin + lo_a * disp_full
+            min_ratio = _eval_tet10_min_keast_det_ratio(verts10, tets10, affected_tets)
+
+    # Hard verification through Rust 11-point Keast Jacobian guard when strict_positive_det=True
+    if strict_positive_det and tets10.shape[0] > 0:
+        assemble_curved_p2_nedelec_csr(verts10, tets10, strict_positive_det=True, use_rust=True)
+
+    return {
+        "verts10": verts10,
+        "tets10": tets10,
+        "patches": patches,
+        "n_curved_boundary_midedges": len(curved_mids),
+        "n_interior_midedges_projected": 0,
+        "n_relaxed_interior_midedges": n_relaxed,
+        "min_keast_det_ratio": float(min_ratio),
+        "all_keast_positive": bool(min_ratio > 0.0),
+    }
 
 
 def _ref_p2_tet_basis_and_curl(

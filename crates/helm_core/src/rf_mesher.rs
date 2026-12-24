@@ -496,13 +496,24 @@ pub fn triangulate_pslg_2d_core(
     let inv_scale = 1.0 / scale;
     let inv_area_scale = inv_scale * inv_scale;
 
+    // Pre-planarize PSLG on exact i64/i128 integer grid so crossing/self-intersecting dirty
+    // KiCad/GDS polygons are split BEFORE entering spade (prevents spade cdt.rs:978 panics!).
+    let eps_pre = (1e-8 * scale).max(1e-9);
+    let (clean_pts, clean_segs, _, _) = crate::layout_boolean::planarize_pslg_2d_core(
+        points,
+        segments,
+        eps_pre,
+        Some([u_min, u_max, v_min, v_max]),
+    )?;
+    let n_clean = clean_pts.len();
+
     // Deduplicate near-coincident points in normalized coordinates before inserting into spade
     let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> =
         ConstrainedDelaunayTriangulation::new();
-    let mut pt_map: HashMap<(i64, i64), FixedVertexHandle> = HashMap::with_capacity(n_pts);
-    let mut pt_handles: Vec<FixedVertexHandle> = Vec::with_capacity(n_pts);
-    let q_scale = 1e10_f64;
-    for &[u, v] in points {
+    let mut pt_map: HashMap<(i64, i64), FixedVertexHandle> = HashMap::with_capacity(n_clean);
+    let mut pt_handles: Vec<FixedVertexHandle> = Vec::with_capacity(n_clean);
+    let q_scale = 1e9_f64;
+    for &[u, v] in &clean_pts {
         let nu = (u - u_min) * inv_scale;
         let nv = (v - v_min) * inv_scale;
         let key = ((nu * q_scale).round() as i64, (nv * q_scale).round() as i64);
@@ -518,11 +529,12 @@ pub fn triangulate_pslg_2d_core(
         pt_handles.push(h);
     }
 
-    // Add all unique non-degenerate constraint segments, auto-splitting any intersections
-    let mut seen_segs: HashSet<(usize, usize)> = HashSet::with_capacity(segments.len());
-    for &[a, b] in segments {
-        if a < 0 || b < 0 || (a as usize) >= n_pts || (b as usize) >= n_pts {
-            return Err(format!("PSLG segment index [{a}, {b}] out of range 0..{n_pts}"));
+    // Add all unique non-degenerate constraint segments; guard against any residual floating-point
+    // degeneracy in spade's constraint splitter with non-panicking `catch_unwind`.
+    let mut seen_segs: HashSet<(usize, usize)> = HashSet::with_capacity(clean_segs.len());
+    for &[a, b] in &clean_segs {
+        if a < 0 || b < 0 || (a as usize) >= n_clean || (b as usize) >= n_clean {
+            continue;
         }
         let ha = pt_handles[a as usize];
         let hb = pt_handles[b as usize];
@@ -535,15 +547,26 @@ pub fn triangulate_pslg_2d_core(
             (hb.index(), ha.index())
         };
         if seen_segs.insert((k0, k1)) {
-            let _ = cdt.add_constraint_and_split(ha, hb, |p| p);
+            if cdt.can_add_constraint(ha, hb) {
+                let _ = cdt.add_constraint(ha, hb);
+            } else {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = cdt.add_constraint_and_split(ha, hb, |p| p);
+                }));
+            }
         }
     }
 
-    // Ruppert Delaunay quality refinement in normalized coordinates
+    // Ruppert Delaunay quality refinement in normalized coordinates (dynamic budget when 0)
+    let eff_max_add = if max_additional_vertices == 0 {
+        (n_clean * 4).max(32_000)
+    } else {
+        max_additional_vertices
+    };
     let clamped_angle = min_angle_deg.clamp(0.0, 30.0);
     let mut params = RefinementParameters::<f64>::new()
         .with_angle_limit(AngleLimit::from_deg(clamped_angle))
-        .with_max_additional_vertices(max_additional_vertices)
+        .with_max_additional_vertices(eff_max_add)
         .exclude_outer_faces(exclude_outer_faces);
     if let Some(ma) = max_area {
         if ma.is_finite() && ma > 0.0 {
@@ -585,7 +608,7 @@ pub fn triangulate_pslg_2d_core(
 
     let mut min_tri_angle_deg = 180.0f64;
     let mut max_tri_area = 0.0f64;
-    let min_area_eps = 1e-24 * scale * scale;
+    let min_area_eps = 1e-20 * scale * scale;
 
     for face in cdt.inner_faces() {
         if exclude_outer_faces && excluded.contains(&face.fix()) {
@@ -654,7 +677,7 @@ pub fn triangulate_pslg_2d_core(
 /// rather than excluded by even-odd parity.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (points, segments, min_angle_deg = 22.0, max_area = None, min_area = None, max_additional_vertices = 8000, exclude_outer_faces = false, use_voronoi_lfs = false, lfs_scale = 1.0))]
+#[pyo3(signature = (points, segments, min_angle_deg = 22.0, max_area = None, min_area = None, max_additional_vertices = 0, exclude_outer_faces = false, use_voronoi_lfs = false, lfs_scale = 1.0))]
 pub fn triangulate_pslg_2d_rs<'py>(
     py: Python<'py>,
     points: PyReadonlyArray2<'py, f64>,
@@ -879,6 +902,20 @@ pub fn extrude_tri_mesh_dompierre_core(
         }
     }
 
+    // Compute 2D domain span for scale-invariant positive-area check (fixes sub-mm PCB crash!)
+    let mut u_lo = f64::INFINITY;
+    let mut u_hi = f64::NEG_INFINITY;
+    let mut v_lo = f64::INFINITY;
+    let mut v_hi = f64::NEG_INFINITY;
+    for &[u, v] in uv_verts {
+        u_lo = u_lo.min(u);
+        u_hi = u_hi.max(u);
+        v_lo = v_lo.min(v);
+        v_hi = v_hi.max(v);
+    }
+    let uv_scale = (u_hi - u_lo).max(v_hi - v_lo).max(1e-9);
+    let min_area2_eps = 1e-24 * uv_scale * uv_scale;
+
     // Pre-orient every base triangle positively in 2D and cyclically rotate so smallest ID is first
     let mut canon_tris: Vec<([i64; 3], bool)> = Vec::with_capacity(n_tri);
     for &[a, mut b, mut c] in base_tris {
@@ -889,7 +926,7 @@ pub fn extrude_tri_mesh_dompierre_core(
         let p1 = uv_verts[b as usize];
         let p2 = uv_verts[c as usize];
         let area2 = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0]);
-        if area2.abs() <= 1e-24 {
+        if area2.abs() <= min_area2_eps {
             return Err("Degenerate zero-area base triangle in Dompierre extrusion".into());
         }
         if area2 < 0.0 {
@@ -1597,6 +1634,39 @@ pub fn audit_tet_mesh_quality_rs<'py>(
             .max(1e-9);
         let tol = (1e-7 * span).max(1e-12);
 
+        // V2-06: O(N) 3D spatial voxel hash replacing quadratic O(N_bfaces * N_bverts) scan!
+        // Choose cell size ~ mean boundary edge length (bounded to keep ~O(1) vertices per cell).
+        let mut edge_sum = 0.0_f64;
+        let sample_n = bfaces.len().min(4096);
+        let step_s = (bfaces.len() / sample_n.max(1)).max(1);
+        let mut n_samp = 0usize;
+        for idx in (0..bfaces.len()).step_by(step_s) {
+            let (a, b, c) = bfaces[idx];
+            let p0 = verts[a as usize];
+            let p1 = verts[b as usize];
+            let p2 = verts[c as usize];
+            edge_sum += norm3(sub3(p1, p0)) + norm3(sub3(p2, p1)) + norm3(sub3(p0, p2));
+            n_samp += 3;
+        }
+        let mean_edge = if n_samp > 0 {
+            edge_sum / (n_samp as f64)
+        } else {
+            span / ((bverts.len().max(1) as f64).cbrt().max(1.0))
+        };
+        let cell_h = mean_edge.clamp(span / 256.0, span).max(tol * 16.0);
+        let inv_cell_h = 1.0 / cell_h;
+        let mut voxel_grid: HashMap<(i64, i64, i64), Vec<i64>> =
+            HashMap::with_capacity(bverts.len());
+        for &vid in &bverts {
+            let pv = verts[vid as usize];
+            let key = (
+                ((pv[0] - lo_all[0]) * inv_cell_h).floor() as i64,
+                ((pv[1] - lo_all[1]) * inv_cell_h).floor() as i64,
+                ((pv[2] - lo_all[2]) * inv_cell_h).floor() as i64,
+            );
+            voxel_grid.entry(key).or_default().push(vid);
+        }
+
         let hanging_sets: Vec<Vec<i64>> = bfaces
             .par_iter()
             .map(|&(a, b, c)| {
@@ -1627,10 +1697,20 @@ pub fn audit_tet_mesh_quality_rs<'py>(
                 if denom.abs() <= 1e-36 {
                     return Vec::new();
                 }
+                let ix0 = ((flo[0] - lo_all[0]) * inv_cell_h).floor() as i64;
+                let ix1 = ((fhi[0] - lo_all[0]) * inv_cell_h).floor() as i64;
+                let iy0 = ((flo[1] - lo_all[1]) * inv_cell_h).floor() as i64;
+                let iy1 = ((fhi[1] - lo_all[1]) * inv_cell_h).floor() as i64;
+                let iz0 = ((flo[2] - lo_all[2]) * inv_cell_h).floor() as i64;
+                let iz1 = ((fhi[2] - lo_all[2]) * inv_cell_h).floor() as i64;
+                let n_cells = ((ix1 - ix0 + 1).max(0) as u64)
+                    .saturating_mul((iy1 - iy0 + 1).max(0) as u64)
+                    .saturating_mul((iz1 - iz0 + 1).max(0) as u64);
+
                 let mut found = Vec::new();
-                for &vid in &bverts {
+                let mut check_vid = |vid: i64| {
                     if vid == a || vid == b || vid == c {
-                        continue;
+                        return;
                     }
                     let pv = verts[vid as usize];
                     if pv[0] < flo[0]
@@ -1640,11 +1720,11 @@ pub fn audit_tet_mesh_quality_rs<'py>(
                         || pv[2] < flo[2]
                         || pv[2] > fhi[2]
                     {
-                        continue;
+                        return;
                     }
                     let vp = sub3(pv, p0);
                     if dot3(vp, nvec).abs() / nlen > tol {
-                        continue;
+                        return;
                     }
                     let d20 = dot3(vp, e0);
                     let d21 = dot3(vp, e1);
@@ -1657,6 +1737,25 @@ pub fn audit_tet_mesh_quality_rs<'py>(
                             .min(norm3(sub3(pv, p2)));
                         if d_c > tol {
                             found.push(vid);
+                        }
+                    }
+                };
+
+                // If a single unusually huge face spans > 4096 cells, scan `bverts`; else O(1) cells
+                if n_cells > 4096 {
+                    for &vid in &bverts {
+                        check_vid(vid);
+                    }
+                } else {
+                    for ix in ix0..=ix1 {
+                        for iy in iy0..=iy1 {
+                            for iz in iz0..=iz1 {
+                                if let Some(bucket) = voxel_grid.get(&(ix, iy, iz)) {
+                                    for &vid in bucket {
+                                        check_vid(vid);
+                                    }
+                                }
+                            }
                         }
                     }
                 }

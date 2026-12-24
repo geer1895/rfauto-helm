@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rfauto-helm"
-version = "1.8.1"
+version = "2.0.0"
 description = "Apache-2.0 clean-room frequency-domain Maxwell/Helmholtz electromagnetic acceleration engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -75,6 +75,7 @@ include = [
     "Cargo.toml",
     "crates/helm_core/**/*",
     "python/rfauto_helm/**/*",
+    "examples/specs/**/*",
     "assets/helm-architecture-dark.svg",
     "assets/helm-architecture-light.svg",
     "assets/helm-architecture-zh-dark.svg",

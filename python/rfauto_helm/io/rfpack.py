@@ -19,7 +19,7 @@ import numpy as np
 from rfauto_helm.io.neutral_contract import write_touchstone
 from rfauto_helm.spi import SolveReceipt
 
-# Authentic v1/v2 `.rfpack.zip` optional payload keys (17 total including nominal touchstone)
+# Authentic v1/v2 `.rfpack.zip` optional payload keys (18 total including nominal touchstone)
 RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "accuracy_certificate",
     "gradients",
@@ -37,6 +37,7 @@ RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "poynting_audit",
     "hb_receipt",
     "load_pull_receipt",
+    "layout_ports",
 )
 
 
@@ -197,6 +198,8 @@ def export_rfpack(
     hb_receipt: dict[str, Any] | None = None,
     load_pull_receipt_path: str | Path | None = None,
     load_pull_receipt: dict[str, Any] | None = None,
+    layout_ports_path: str | Path | None = None,
+    layout_ports: dict[str, Any] | None = None,
     extra_payloads: Mapping[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
@@ -251,6 +254,7 @@ def export_rfpack(
         ("poynting_audit", "poynting_audit.json", poynting_audit_path),
         ("hb_receipt", "hb_receipt.json", hb_receipt_path),
         ("load_pull_receipt", "load_pull_receipt.json", load_pull_receipt_path),
+        ("layout_ports", "layout_ports.json", layout_ports_path),
     ]
     for key, member_name, src_path in optional_inputs:
         if src_path is not None:
@@ -269,6 +273,7 @@ def export_rfpack(
         ("poynting_audit", "poynting_audit.json", poynting_audit),
         ("hb_receipt", "hb_receipt.json", hb_receipt),
         ("load_pull_receipt", "load_pull_receipt.json", load_pull_receipt),
+        ("layout_ports", "layout_ports.json", layout_ports),
     ]
     for key, member_name, payload_dict in optional_dicts:
         if payload_dict is not None and key not in files_map:
