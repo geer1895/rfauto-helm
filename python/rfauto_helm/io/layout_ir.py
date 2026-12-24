@@ -646,9 +646,15 @@ def export_layout_ir_to_gmsh_geo(ir: LayoutDesignIR, out_path: str | Path) -> Pa
     for idx, tr in enumerate(ir.traces, start=1):
         dx = tr.x_max_m - tr.x_min_m
         dz = tr.z_max_m - tr.z_min_m
+        sid = 100 + idx
         lines.append(
-            f"Rectangle({100 + idx}) = {{{tr.x_min_m:.12g}, {tr.y_m:.12g}, {tr.z_min_m:.12g}, "
+            f"Rectangle({sid}) = {{{tr.x_min_m:.12g}, {tr.y_m:.12g}, {tr.z_min_m:.12g}, "
             f"{dx:.12g}, {dz:.12g}}};"
+        )
+        # Rotate default OpenCASCADE X-Y Rectangle by +Pi/2 around +X into horizontal X-Z plane
+        lines.append(
+            f"Rotate {{{{1, 0, 0}}, {{{tr.x_min_m:.12g}, {tr.y_m:.12g}, {tr.z_min_m:.12g}}}, "
+            f"Pi/2}} {{ Surface{{{sid}}}; }}"
         )
     for idx, v in enumerate(ir.vias, start=1):
         dy = v.y_top_m - v.y_bot_m
@@ -673,9 +679,15 @@ def export_layout_ir_to_gmsh_geo(ir: LayoutDesignIR, out_path: str | Path) -> Pa
             lines.append(f"Curve Loop({300 + idx}) = {{{', '.join(map(str, l_ids))}}};")
             lines.append(f"Plane Surface({300 + idx}) = {{{300 + idx}}};")
     for idx, ap in enumerate(ir.antipads, start=1):
+        did = 400 + idx
         lines.append(
-            f"Disk({400 + idx}) = {{{ap.x_m:.12g}, {ap.y_m:.12g}, {ap.z_m:.12g}, "
+            f"Disk({did}) = {{{ap.x_m:.12g}, {ap.y_m:.12g}, {ap.z_m:.12g}, "
             f"{ap.radius_m:.12g}, {ap.radius_m:.12g}}};"
+        )
+        # Rotate default OpenCASCADE X-Y Disk by +Pi/2 around +X into horizontal X-Z plane
+        lines.append(
+            f"Rotate {{{{1, 0, 0}}, {{{ap.x_m:.12g}, {ap.y_m:.12g}, {ap.z_m:.12g}}}, "
+            f"Pi/2}} {{ Surface{{{did}}}; }}"
         )
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)

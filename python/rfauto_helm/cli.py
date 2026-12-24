@@ -1506,8 +1506,9 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     if res["adjoint"] is not None:
         adj = res["adjoint"]
         ds_single = np.asarray(adj["dS_dp"], dtype=np.complex128)
-        ds_3d = np.repeat(ds_single[np.newaxis, :, :], freqs.size, axis=0)
-        artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_3d}
+        ds_1f = ds_single[np.newaxis, :, :]
+        artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_1f}
+        artifacts["adjoint_freqs_hz"] = np.array([float(adj["freq_hz"])], dtype=np.float64)
         artifacts["gradients"] = {"buffer_shape_param": float(np.linalg.norm(ds_single))}
         adj_summary = {
             "mode": "exact_prism_buffer_ring_adjoint",
@@ -1609,17 +1610,22 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     from rfauto_helm.solver.piecewise_hb import run_hb_case
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
-    if args.f0_ghz <= 0.0 or args.n_harmonics < 1:
-        print("Require --f0-ghz > 0 and --n-harmonics >= 1", file=sys.stderr)
+    if args.f0_ghz is not None and args.f0_ghz <= 0.0:
+        print("Require --f0-ghz > 0", file=sys.stderr)
+        return 2
+    if args.n_harmonics is not None and args.n_harmonics < 1:
+        print("Require --n-harmonics >= 1", file=sys.stderr)
         return 2
 
     df_hz = None if args.two_tone_df_mhz is None else float(args.two_tone_df_mhz) * 1.0e6
+    f0_hz_arg = None if args.f0_ghz is None else float(args.f0_ghz) * 1.0e9
+    n_harm_arg = None if args.n_harmonics is None else int(args.n_harmonics)
     try:
         res = run_hb_case(
             case=str(args.case),
             spec=args.spec,
-            f0_hz=float(args.f0_ghz) * 1.0e9,
-            n_harmonics=int(args.n_harmonics),
+            f0_hz=f0_hz_arg,
+            n_harmonics=n_harm_arg,
             pin_dbm=args.pin_dbm,
             pin_sweep=args.pin_sweep,
             two_tone_df_hz=df_hz,
@@ -1634,7 +1640,12 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     if args.rfpack:
         s_nom = res["s_em_nominal"]
         if s_nom is None:
-            s_nom = np.zeros((res["freqs_hz"].size, 2, 2), dtype=np.complex128)
+            print(
+                "solve-hb cannot export --rfpack: nominal EM S-parameter matrix "
+                "(`s_em_nominal`) is unavailable for this HB specification.",
+                file=sys.stderr,
+            )
+            return 2
         n_p = int(s_nom.shape[1])
         sparam = SParamData(
             freqs_hz=np.asarray(res["freqs_hz"], dtype=np.float64),
@@ -1963,8 +1974,18 @@ def build_parser() -> argparse.ArgumentParser:
         default="hemt_pa_match",
     )
     p_hb.add_argument("--spec", type=str, default=None, help="Optional JSON spec with Y_EM/S_EM")
-    p_hb.add_argument("--f0-ghz", type=float, default=3.5)
-    p_hb.add_argument("--n-harmonics", type=int, default=5)
+    p_hb.add_argument(
+        "--f0-ghz",
+        type=float,
+        default=None,
+        help="Fundamental frequency in GHz (defaults to spec['f0_hz'] or 3.5 GHz)",
+    )
+    p_hb.add_argument(
+        "--n-harmonics",
+        type=int,
+        default=None,
+        help="Number of harmonics H >= 1 (defaults to spec['n_harmonics'] or 5)",
+    )
     p_hb.add_argument("--pin-dbm", type=float, default=None)
     p_hb.add_argument(
         "--pin-sweep",

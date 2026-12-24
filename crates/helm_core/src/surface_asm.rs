@@ -1346,6 +1346,7 @@ pub fn extract_huygens_currents_p2_rs<'py>(
                         return rows;
                     };
                     let (fa, fb, fc) = LOCAL_FACES_TET[fl];
+                    let f_opp = 6 - (fa + fb + fc);
                     let vs = [
                         verts_vec[nd[0] as usize],
                         verts_vec[nd[1] as usize],
@@ -1355,6 +1356,7 @@ pub fn extract_huygens_currents_p2_rs<'py>(
                     let p0 = vs[fa];
                     let p1 = vs[fb];
                     let p2 = vs[fc];
+                    let v_opp = vs[f_opp];
                     let cen = [
                         (p0[0] + p1[0] + p2[0]) / 3.0,
                         (p0[1] + p1[1] + p2[1]) / 3.0,
@@ -1369,10 +1371,17 @@ pub fn extract_huygens_currents_p2_rs<'py>(
                         return rows;
                     }
                     let mut unit_n = [nv[0] / nl, nv[1] / nl, nv[2] / nl];
+                    // Use exact owning-tet opposite interior vertex when outward_center is omitted
+                    // (robust on non-convex meshes); honor explicit outward_center for interior boxes.
+                    let ref_pt = if outward_center.is_some() {
+                        box_cen
+                    } else {
+                        v_opp
+                    };
                     let diff_c = [
-                        cen[0] - box_cen[0],
-                        cen[1] - box_cen[1],
-                        cen[2] - box_cen[2],
+                        cen[0] - ref_pt[0],
+                        cen[1] - ref_pt[1],
+                        cen[2] - ref_pt[2],
                     ];
                     if dot3(unit_n, diff_c) < 0.0 {
                         unit_n = [-unit_n[0], -unit_n[1], -unit_n[2]];

@@ -289,8 +289,8 @@ def helm_solve_hb(
     case: str = "hemt_pa_match",
     *,
     spec_path: str | None = None,
-    f0_ghz: float = 3.5,
-    n_harmonics: int = 5,
+    f0_ghz: float | None = None,
+    n_harmonics: int | None = None,
     pin_dbm: float | None = None,
     pin_sweep: str | None = None,
     two_tone_df_mhz: float | None = None,
@@ -301,12 +301,19 @@ def helm_solve_hb(
     from rfauto_helm.solver.piecewise_hb import run_hb_case
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
+    if f0_ghz is not None and f0_ghz <= 0.0:
+        raise ValueError("f0_ghz must be > 0")
+    if n_harmonics is not None and n_harmonics < 1:
+        raise ValueError("n_harmonics must be >= 1")
+
     df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
+    f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
+    n_harm_arg = None if n_harmonics is None else int(n_harmonics)
     res = run_hb_case(
         case=str(case),
         spec=spec_path,
-        f0_hz=float(f0_ghz) * 1.0e9,
-        n_harmonics=int(n_harmonics),
+        f0_hz=f0_hz_arg,
+        n_harmonics=n_harm_arg,
         pin_dbm=pin_dbm,
         pin_sweep=pin_sweep,
         two_tone_df_hz=df_hz,

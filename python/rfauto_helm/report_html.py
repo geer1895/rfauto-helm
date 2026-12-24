@@ -104,8 +104,10 @@ def _svg_line_path(xs: np.ndarray, ys: np.ndarray) -> str:
 
 
 def _build_sparam_svg(receipt: SolveReceipt) -> str:
-    freqs_ghz = receipt.s_params.freqs_hz / 1e9
-    s_mat = receipt.s_params.s_matrix
+    freqs_ghz = np.asarray(receipt.s_params.freqs_hz, dtype=np.float64) / 1e9
+    s_mat = np.asarray(receipt.s_params.s_matrix, dtype=np.complex128)
+    if freqs_ghz.size == 0 or s_mat.size == 0:
+        return '<div class="timing-note">No S-parameter frequency samples available.</div>'
     n_ports = int(s_mat.shape[1])
 
     w, h = 760, 290
@@ -116,8 +118,29 @@ def _build_sparam_svg(receipt: SolveReceipt) -> str:
     f_min = float(freqs_ghz[0])
     f_max = float(freqs_ghz[-1]) if freqs_ghz.size > 1 else f_min + 1.0
     f_span = max(f_max - f_min, 1e-12)
-    y_min, y_max = -60.0, 2.0
-    y_span = y_max - y_min
+
+    traces: list[tuple[str, str, np.ndarray]] = [
+        ("S11", "var(--s11)", s_mat[:, 0, 0]),
+    ]
+    if n_ports >= 2:
+        traces.append(("S21", "var(--s21)", s_mat[:, 1, 0]))
+        traces.append(("S12", "var(--s12)", s_mat[:, 0, 1]))
+        traces.append(("S22", "var(--s22)", s_mat[:, 1, 1]))
+
+    trace_dbs: list[np.ndarray] = []
+    max_data_db = 0.0
+    for _, _, vals in traces:
+        mag = np.abs(vals)
+        mag = np.where(np.isfinite(mag), mag, 1e-6)
+        db = 20.0 * np.log10(np.maximum(mag, 1e-6))
+        trace_dbs.append(db)
+        if db.size > 0:
+            max_data_db = max(max_data_db, float(np.max(db)))
+
+    y_min = -60.0
+    # Expand ceiling when |S| > +2 dB so active/violating responses are never silently clipped
+    y_max = max(2.0, float(np.ceil(max_data_db / 5.0) * 5.0))
+    y_span = max(y_max - y_min, 1.0)
 
     xs = pad_l + (freqs_ghz - f_min) / f_span * pw
 
@@ -126,7 +149,10 @@ def _build_sparam_svg(receipt: SolveReceipt) -> str:
         return pad_t + (y_max - clipped) / y_span * ph
 
     grid_lines: list[str] = []
-    for y_db in (-60, -45, -30, -15, 0):
+    grid_ticks = [-60, -45, -30, -15, 0]
+    if y_max > 5.0:
+        grid_ticks.append(int(round(y_max)))
+    for y_db in grid_ticks:
         yy = float(to_y(np.array([float(y_db)]))[0])
         grid_lines.append(
             f'<line x1="{pad_l}" y1="{yy:.1f}" x2="{w - pad_r}" y2="{yy:.1f}" '
@@ -146,18 +172,9 @@ def _build_sparam_svg(receipt: SolveReceipt) -> str:
             f'fill="var(--t3)" font-size="11">{fv:.2f} GHz</text>'
         )
 
-    traces: list[tuple[str, str, np.ndarray]] = [
-        ("S11", "var(--s11)", s_mat[:, 0, 0]),
-    ]
-    if n_ports >= 2:
-        traces.append(("S21", "var(--s21)", s_mat[:, 1, 0]))
-        traces.append(("S12", "var(--s12)", s_mat[:, 0, 1]))
-        traces.append(("S22", "var(--s22)", s_mat[:, 1, 1]))
-
     paths_svg: list[str] = []
     legend_svg: list[str] = []
-    for idx, (label, color, vals) in enumerate(traces):
-        db = 20.0 * np.log10(np.maximum(np.abs(vals), 1e-6))
+    for idx, ((label, color, _vals), db) in enumerate(zip(traces, trace_dbs, strict=True)):
         d_str = _svg_line_path(xs, to_y(db))
         dash = ' stroke-dasharray="5 3"' if label in ("S12", "S22") else ""
         paths_svg.append(
@@ -280,6 +297,12 @@ def _build_hotspot_canvas_section(
     pts = np.asarray(pts_raw, dtype=np.float64).reshape(-1, 3)
     vals = np.asarray(val_raw, dtype=np.float64).ravel()
     if pts.shape[0] == 0 or pts.shape[0] != vals.size:
+        return ""
+    # Drop non-finite coordinates/values so JS array literals never emit nan/inf
+    finite_mask = np.all(np.isfinite(pts), axis=1) & np.isfinite(vals)
+    pts = pts[finite_mask]
+    vals = vals[finite_mask]
+    if pts.shape[0] == 0:
         return ""
     if pts.shape[0] > 800:
         idx = np.argsort(-vals)[:800]

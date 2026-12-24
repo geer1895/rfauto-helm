@@ -349,22 +349,31 @@ def _enforce_passivity_first_order_hamiltonian(
     iters = 0
     while not is_pass and iters < max_iters:
         iters += 1
-        # Select at most ONE peak frequency per Hamiltonian violation interval.
+        # Select at most ONE peak frequency per Hamiltonian violation interval (incl. odd-length!)
         peak_omegas: list[float] = []
-        if len(viol_w) >= 2:
+        intervals: list[tuple[float, float]] = []
+        if len(viol_w) == 1:
+            w0 = float(viol_w[0])
+            intervals.append((0.0, max(w0, 1.0)))
+            intervals.append((w0, max(2.0 * w0, w_scale)))
+        elif len(viol_w) >= 2:
             for k in range(len(viol_w) - 1):
-                w_lo, w_hi = viol_w[k], viol_w[k + 1]
-                sub_ws = np.linspace(w_lo, w_hi, 5)[1:-1]
-                best_w = 0.5 * (w_lo + w_hi)
-                best_sv = 0.0
-                for sw in sub_ws:
-                    s_w = D.astype(np.complex128) + C @ np.linalg.solve(1j * sw * eye_n - A, B)
-                    sv0 = float(np.linalg.svd(s_w, compute_uv=False)[0])
-                    if sv0 > best_sv:
-                        best_sv = sv0
-                        best_w = float(sw)
-                if best_sv > 1.0 - 0.1 * margin:
-                    peak_omegas.append(best_w)
+                intervals.append((float(viol_w[k]), float(viol_w[k + 1])))
+            if len(viol_w) % 2 == 1:
+                w_last = float(viol_w[-1])
+                intervals.append((w_last, max(2.0 * w_last, w_scale)))
+        for w_lo, w_hi in intervals:
+            sub_ws = np.linspace(w_lo, w_hi, 5)[1:-1]
+            best_w = 0.5 * (w_lo + w_hi)
+            best_sv = 0.0
+            for sw in sub_ws:
+                s_w = D.astype(np.complex128) + C @ np.linalg.solve(1j * sw * eye_n - A, B)
+                sv0 = float(np.linalg.svd(s_w, compute_uv=False)[0])
+                if sv0 > best_sv:
+                    best_sv = sv0
+                    best_w = float(sw)
+            if best_sv > 1.0 - 0.1 * margin:
+                peak_omegas.append(best_w)
         worst_grid_sv = 0.0
         worst_grid_w = 0.0
         for gw in probe_grid:
@@ -462,6 +471,14 @@ def build_passive_spice_rom(
     if freqs.ndim != 1 or s_arr.ndim != 3 or s_arr.shape[0] != freqs.size:
         raise ValueError("freqs_hz (F,) and s_samples (F, P, P) shape mismatch")
     n_ports = int(s_arr.shape[1])
+    if n_ports > 1:
+        recip_err = float(np.max(np.abs(s_arr - np.swapaxes(s_arr, 1, 2))))
+        if recip_err > 1.0e-3:
+            raise ValueError(
+                "build_passive_spice_rom expects reciprocal S-parameters "
+                f"(max|S - S^T|={recip_err:.3e} > 1e-3); "
+                "refusing to silently symmetrize non-reciprocal data"
+            )
 
     f_pos = freqs[freqs > 0.0]
     f_max = float(np.max(f_pos)) if f_pos.size > 0 else 1.0e9
@@ -548,20 +565,21 @@ def export_passive_spice_subckt(
         lines.append(f"RPORT{kp} P{kp} NINT{kp} {z0:.12g}")
         lines.append(f"VMEAS{kp} NINT{kp} NSRC{kp} 0")
         lines.append(
-            f"EA{kp} WA{kp} GND VALUE={{0.5*{inv_sqrt_z0:.12g}*(V(P{kp})+{z0:.12g}*I(VMEAS{kp}))}}"
+            f"EA{kp} WA{kp} GND "
+            f"VALUE={{0.5*{inv_sqrt_z0:.12g}*(V(P{kp},GND)+{z0:.12g}*I(VMEAS{kp}))}}"
         )
         b_terms: list[str] = []
         for j in range(p):
             dij = float(rom.D[k, j])
             if abs(dij) > 1.0e-15:
-                b_terms.append(f"({dij:.12e})*V(WA{j + 1})")
+                b_terms.append(f"({dij:.12e})*V(WA{j + 1},GND)")
         for m in range(n):
             ckm = float(rom.C[k, m])
             if abs(ckm) > 1.0e-15:
-                b_terms.append(f"({ckm:.12e})*V(X{m + 1})")
+                b_terms.append(f"({ckm:.12e})*V(X{m + 1},GND)")
         b_expr = " + ".join(b_terms) if b_terms else "0"
         lines.append(f"EB{kp} WB{kp} GND VALUE={{{b_expr}}}")
-        lines.append(f"ESRC{kp} NSRC{kp} GND VALUE={{2.0*{sqrt_z0:.12g}*V(WB{kp})}}")
+        lines.append(f"ESRC{kp} NSRC{kp} GND VALUE={{2.0*{sqrt_z0:.12g}*V(WB{kp},GND)}}")
 
     lines.append("* Companion G-C states: d(X_i)/dt = sum_j A_ij X_j + sum_k B_ik a_k")
     for i in range(n):
@@ -571,11 +589,11 @@ def export_passive_spice_subckt(
         for j in range(n):
             aij = float(rom.A[i, j])
             if abs(aij) > 1.0e-15:
-                rhs_terms.append(f"({aij:.12e})*V(X{j + 1})")
+                rhs_terms.append(f"({aij:.12e})*V(X{j + 1},GND)")
         for k in range(p):
             bik = float(rom.B[i, k])
             if abs(bik) > 1.0e-15:
-                rhs_terms.append(f"({bik:.12e})*V(WA{k + 1})")
+                rhs_terms.append(f"({bik:.12e})*V(WA{k + 1},GND)")
         rhs_expr = " + ".join(rhs_terms) if rhs_terms else "0"
         lines.append(f"GX{ip} GND X{ip} VALUE={{{rhs_expr}}}")
 

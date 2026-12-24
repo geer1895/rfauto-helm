@@ -199,36 +199,40 @@ def audit_sparam_physics(
     if not is_recip:
         warnings.append(f"Non-reciprocity detected: max|S - S^T|={rec_err:.4e}")
 
-    # 3. Kramers-Kronig discrete causality check via conjugate-symmetric full-spectrum IFFT
-    # A causal real-time impulse response h(t) vanishes for t < 0 (second half of IFFT).
+    # 3. Kramers-Kronig / negative-time causality check (P0-35)
+    # - Baseband sweeps (f_start <= 1.5*df): full conjugate-symmetric Hermitian IFFT.
+    # - Band-limited sweeps (f_start > 1.5*df): complex baseband-envelope IFFT (avoids treating
+    #   f_start as DC 0 Hz while still isolating negative-time anti-causal advances exp(+j*w*tau)).
     if freqs.size >= 8:
         n_f = int(freqs.size)
         n_p = int(S.shape[1])
-        # Build uniform grid if input is slightly non-uniform
         f_uni = np.linspace(float(freqs[0]), float(freqs[-1]), n_f)
+        df_uni = max((float(freqs[-1]) - float(freqs[0])) / max(n_f - 1, 1), 1.0)
+        is_baseband = float(freqs[0]) <= 1.5 * df_uni
+        win = signal.windows.hann(n_f)
         caus_errs: list[float] = []
         for i in range(n_p):
             for j in range(n_p):
                 h_re = np.interp(f_uni, freqs, S[:, i, j].real)
                 h_im = np.interp(f_uni, freqs, S[:, i, j].imag)
-                h_spec = h_re + 1j * h_im
-                # Apply gentle Hann window to reduce spectral truncation ringing
-                win = signal.windows.hann(n_f)
-                h_win = h_spec * win
-                # Full two-sided Hermitian spectrum -> impulse response
-                spec_full = np.concatenate([h_win, np.conj(h_win[-2:0:-1])])
-                imp = np.fft.ifft(spec_full).real
-                n_tot = int(imp.size)
-                # Strictly anti-causal window excludes small band-truncation guard around t=0
-                guard = max(2, n_tot // 8)
-                e_tot = float(np.sum(imp * imp))
+                h_win = (h_re + 1j * h_im) * win
+                if is_baseband:
+                    spec_full = np.concatenate([h_win, np.conj(h_win[-2:0:-1])])
+                    imp_sq = np.abs(np.fft.ifft(spec_full).real) ** 2
+                else:
+                    imp_sq = np.abs(np.fft.ifft(h_win)) ** 2
+                n_tot = int(imp_sq.size)
+                # Tiny 2-sample numerical wrap guard at t=0^- (never hides real anti-causal shifts!)
+                guard = 2
+                e_tot = float(np.sum(imp_sq))
                 if e_tot <= 1e-24:
                     caus_errs.append(0.0)
                 else:
-                    e_ac = float(np.sum(imp[n_tot // 2 + guard : n_tot - guard] ** 2))
+                    ac_start = n_tot // 2 + 1
+                    ac_end = max(ac_start, n_tot - guard)
+                    e_ac = float(np.sum(imp_sq[ac_start:ac_end]))
                     caus_errs.append(float(np.sqrt(e_ac / e_tot)))
         caus_rms = float(np.sqrt(np.mean(np.square(caus_errs))))
-        # Note: pure delay/band-limited responses have small guard-excluded leakage
         kk_score = float(np.clip(1.0 - caus_rms, 0.0, 1.0))
         if caus_rms > 0.25:
             warnings.append(f"Possible causality violation: anti-causal energy RMS={caus_rms:.3f}")

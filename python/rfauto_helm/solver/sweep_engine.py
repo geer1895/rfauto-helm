@@ -2132,7 +2132,22 @@ class _PrismKrylovSweepPlugin:
 
         t0 = time.perf_counter()
         fsi_out: dict[str, Any] | None = None
-        if isinstance(target, PrismBoardModel):
+        precomputed_elapsed_s = kwargs.get("precomputed_elapsed_s")
+        if isinstance(target, Mapping) and "model" in target and "sweep" in target:
+            # Reuse an already-executed `run_board_case(...)` result to avoid a redundant sweep.
+            model = target["model"]
+            sw = target["sweep"]
+            fsi_out = target.get("fsi_early_kill")
+            if fsi_out is None and contract_mask is not None:
+                from rfauto_helm.solver.contract_mask import (
+                    evaluate_fsi_early_kill,
+                    load_contract_mask,
+                )
+
+                fsi_out = evaluate_fsi_early_kill(
+                    sw.freqs_hz, sw.s_matrices, load_contract_mask(contract_mask)
+                )
+        elif isinstance(target, PrismBoardModel):
             model = target
             sw = model.sweep_affine_krylov(
                 freqs,
@@ -2166,9 +2181,14 @@ class _PrismKrylovSweepPlugin:
             fsi_out = res.get("fsi_early_kill")
         else:
             raise TypeError(
-                "prism_krylov target must be a PrismBoardModel instance or canonical case name"
+                "prism_krylov target must be a PrismBoardModel instance, canonical case name, "
+                "or precomputed run_board_case result mapping"
             )
-        elapsed = time.perf_counter() - t0
+        elapsed = (
+            float(precomputed_elapsed_s)
+            if precomputed_elapsed_s is not None
+            else (time.perf_counter() - t0)
+        )
 
         acc = SweepAccounting(
             t_anchor_factor_s=max(0.0, elapsed - sw.online_sweep_ms * 1e-3),

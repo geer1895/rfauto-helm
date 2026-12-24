@@ -76,7 +76,11 @@ def export_gradients_json(
     adj_meta = receipt.convergence.get("adjoint", {})
     eff_mode = str(mode if mode is not None else adj_meta.get("mode", "exact_adjoint"))
     eff_case = str(case or adj_meta.get("case", ""))
-    freqs_hz = [float(f) for f in receipt.s_params.freqs_hz]
+    adj_freqs_raw = receipt.artifacts.get("adjoint_freqs_hz")
+    if adj_freqs_raw is not None:
+        freqs_hz = [float(f) for f in np.asarray(adj_freqs_raw, dtype=np.float64).ravel()]
+    else:
+        freqs_hz = [float(f) for f in receipt.s_params.freqs_hz]
 
     params_payload: dict[str, dict[str, Any]] = {}
     for pname, dS_raw in dS_map.items():
@@ -273,11 +277,17 @@ def export_rfpack(
     if extra_payloads is not None:
         for raw_key, raw_val in extra_payloads.items():
             key_s = str(raw_key)
-            if key_s in files_map or raw_val is None:
+            if raw_val is None:
                 continue
+            if key_s.strip().lower() in ("manifest", "manifest.json"):
+                raise ValueError("Cannot overwrite reserved rfpack member 'manifest.json'")
             safe_name = _validate_rel_member(
                 key_s if key_s.lower().endswith(".json") else f"{key_s}.json"
             )
+            if safe_name.lower() == "manifest.json":
+                raise ValueError("Cannot overwrite reserved rfpack member 'manifest.json'")
+            if key_s in files_map:
+                continue
             if isinstance(raw_val, (str, Path)):
                 payload_bytes = Path(raw_val).read_bytes()
             elif isinstance(raw_val, bytes):

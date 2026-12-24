@@ -72,11 +72,9 @@ def evaluate_huygens_farfield(
 
     # Radiation intensity U(theta, phi) = (|E_th|^2 + |E_ph|^2) / (2 * eta0)
     U = (np.abs(E_th) ** 2 + np.abs(E_ph) ** 2) / (2.0 * ETA0_OHM)
-    # Exact Poynting flux radiated through the closed Huygens surface:
+    # Exact Poynting flux radiated through closed Huygens surface (never fabricate mean(U)*4pi!)
     p_rad = float(np.sum(0.5 * np.real(np.sum(np.cross(et, np.conj(ht)) * nrm, axis=1)) * w))
-    if p_rad <= 1e-30:
-        p_rad = max(float(np.mean(U)) * 4.0 * np.pi, 1e-30)
-    dir_lin = (4.0 * np.pi * U) / p_rad
+    dir_lin = 4.0 * np.pi * U / p_rad if p_rad > 1e-30 else np.zeros_like(U, dtype=np.float64)
     dir_dbi = 10.0 * np.log10(np.maximum(dir_lin, 1e-30))
 
     # Axial ratio from polarization ellipse invariants
@@ -253,13 +251,16 @@ def extract_huygens_currents_p2(
         if len(f_loc) != 3:
             continue
         p0, p1, p2 = vs[f_loc[0]], vs[f_loc[1]], vs[f_loc[2]]
+        f_opp = 6 - (f_loc[0] + f_loc[1] + f_loc[2])
+        v_opp = vs[f_opp]
         cen = (p0 + p1 + p2) / 3.0
         nv = np.cross(p1 - p0, p2 - p0)
         nl = float(np.linalg.norm(nv))
         if nl <= 1e-24:
             continue
         unit_n = nv / nl
-        if float(np.dot(unit_n, cen - box_cen)) < 0.0:
+        ref_pt = box_cen if outward_center is not None else v_opp
+        if float(np.dot(unit_n, cen - ref_pt)) < 0.0:
             unit_n = -unit_n
         tri_area = 0.5 * nl
 
@@ -357,9 +358,10 @@ def compute_radiation_efficiency_and_gain(
 ) -> tuple[float, np.ndarray]:
     """Compute radiation efficiency `eta_rad = P_rad / P_acc` and realized gain [dBi]."""
     p_acc = max(float(accepted_power_w), 1e-30)
-    eta_rad = float(np.clip(ff.radiated_power_w / p_acc, 0.0, 1.0))
+    # Report radiation efficiency honestly (never silently clip eta_rad > 1.0!)
+    eta_rad = float(ff.radiated_power_w / p_acc)
     mismatch = float(np.clip(1.0 - float(reflection_coeff_mag) ** 2, 1e-12, 1.0))
-    gain_lin = np.maximum(ff.directivity_linear * eta_rad * mismatch, 1e-30)
+    gain_lin = np.maximum(ff.directivity_linear * max(eta_rad, 0.0) * mismatch, 1e-30)
     return eta_rad, 10.0 * np.log10(gain_lin)
 
 

@@ -223,11 +223,20 @@ class RfAutoHelmSolverPlugin:
                 "waveguide_prism",
             }
             if case_name in board_cases:
-                from rfauto_helm.fem.prism_board_solver import run_board_case
-                from rfauto_helm.solver.sweep_engine import run_unified_frequency_sweep
+                import time
 
+                from rfauto_helm.fem.prism_board_solver import run_board_case
+                from rfauto_helm.solver.sweep_engine import (
+                    SweepCancelledError,
+                    _is_cancelled,
+                    run_unified_frequency_sweep,
+                )
+
+                if _is_cancelled(cancel_token):
+                    raise SweepCancelledError("Prism Krylov sweep cancelled before launch.")
                 freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
                 cfg = spec.get("config") or SolverConfig()
+                t0_board = time.perf_counter()
                 res_b = run_board_case(
                     case_name,
                     freqs_hz,
@@ -236,12 +245,14 @@ class RfAutoHelmSolverPlugin:
                     max_anchors=int(spec.get("max_anchors", 8)),
                     spec_overrides=spec.get("spec_overrides"),
                 )
+                elapsed_board = time.perf_counter() - t0_board
                 receipt, _ = run_unified_frequency_sweep(
                     "prism_krylov",
                     freqs_hz,
-                    res_b["model"],
+                    res_b,
                     config=cfg,
                     max_anchors=int(spec.get("max_anchors", 8)),
+                    precomputed_elapsed_s=elapsed_board,
                     source=str(spec.get("source", f"{self.name}:{self.version}:{case_name}")),
                     ir_hash=str(spec.get("ir_hash", kwargs.get("ir_hash", ""))),
                     progress_cb=progress_cb,
@@ -252,8 +263,11 @@ class RfAutoHelmSolverPlugin:
                 if res_b.get("adjoint") is not None:
                     adj = res_b["adjoint"]
                     ds_single = np.asarray(adj["dS_dp"], dtype=np.complex128)
-                    ds_3d = np.repeat(ds_single[np.newaxis, :, :], freqs_hz.size, axis=0)
-                    board_artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_3d}
+                    ds_1f = ds_single[np.newaxis, :, :]
+                    board_artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_1f}
+                    board_artifacts["adjoint_freqs_hz"] = np.array(
+                        [float(adj["freq_hz"])], dtype=np.float64
+                    )
                     board_artifacts["gradients"] = {
                         "buffer_shape_param": float(np.linalg.norm(ds_single))
                     }

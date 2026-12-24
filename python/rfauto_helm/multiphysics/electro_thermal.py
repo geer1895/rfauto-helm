@@ -452,10 +452,14 @@ def solve_radiation_thermal(
             # Safeguarded damping keeping T_K > 1 K and monotone residual decrease
             alpha = 1.0
             res_nrm = float(np.linalg.norm(res_f))
+            rhs_nrm = max(float(np.linalg.norm(rhs_f)), 1.0)
+            accepted_step = False
+            cand_best = dT_f
+            res_after = res_nrm
             for _ in range(8):
                 cand = dT_f + alpha * delta
                 T_k_c = float(t_ambient_c) + cand + 273.15
-                if float(np.min(T_k_c)) <= 1.0:
+                if not bool(np.all(np.isfinite(T_k_c))) or float(np.min(T_k_c)) <= 1.0:
                     alpha *= 0.5
                     continue
                 q_r_c = rad_f * (T_k_c**4 - t_amb_k**4)
@@ -465,12 +469,21 @@ def solve_radiation_thermal(
                     T_fc[free] = float(t_ambient_c) + cand
                     q_c_c = np.asarray(cht_flux_hook(T_fc)[0], dtype=np.float64).ravel()[free]
                 res_try = float(np.linalg.norm((K_ff @ cand) + q_r_c + q_c_c - rhs_f))
-                if res_try <= res_nrm * (1.0 + 1e-12) or res_try <= 1e-14:
+                if np.isfinite(res_try) and (
+                    res_try <= res_nrm * (1.0 + 1e-12) or res_try <= 1e-14
+                ):
+                    accepted_step = True
+                    cand_best = cand
+                    res_after = res_try
                     break
                 alpha *= 0.5
-            dT_f = dT_f + alpha * delta
+            if not accepted_step:
+                step_inf = float("inf")
+                converged = False
+                break
+            dT_f = cand_best
             step_inf = float(np.max(np.abs(alpha * delta)))
-            if step_inf <= float(tol_c):
+            if step_inf <= float(tol_c) and res_after <= max(1e-10, 1e-8 * rhs_nrm):
                 converged = True
                 break
         T_node[free] = float(t_ambient_c) + dT_f
@@ -494,15 +507,21 @@ def compute_waveport_field_power_scale(
     p_in_watts: float,
     freq_hz: float,
     port_beta_rad_per_m: float,
+    *,
+    affine_pod_ports: bool = False,
 ) -> float:
-    """Exact Poynting-theorem `|E_phys|^2 / |x|^2` scale for `mesh_solver_3d` unit-RHS fields.
+    """Exact Poynting-theorem `|E_phys|^2 / |x|^2` scale for `mesh_solver_3d` waveport fields.
 
-    For a unit-RHS solve `(K - k0^2 M + j beta M_port) x = b_p` where `int |e_mode|^2 dS = 1`,
-    incident power `P_in = 0.5 * (beta / (omega * mu0)) * |a_inc|^2` implies
-    `E_phys = (2 j beta * a_inc) * x`, so `|E_phys|^2 = (8 * P_in * omega * mu0 * beta) * |x|^2`.
+    - Standard bordered waveport (`affine_pod_ports=False`): unit-RHS solve satisfies
+      `E_phys = (2 j beta * a_inc) * x` => `|E_phys|^2 = (8 * P_in * omega * mu0 * beta) * |x|^2`.
+    - Affine-POD waveport (`affine_pod_ports=True`): constant-RHS solve scales field by
+      `x_pod = -j beta * x_unit` => `|E_phys|^2 = (8 * P_in * omega * mu0 / beta) * |x_pod|^2`.
     """
     omega = 2.0 * np.pi * float(freq_hz)
-    return 8.0 * float(p_in_watts) * omega * MU0_H_PER_M * max(float(port_beta_rad_per_m), 1e-12)
+    beta = max(float(port_beta_rad_per_m), 1e-12)
+    if affine_pod_ports:
+        return (8.0 * float(p_in_watts) * omega * MU0_H_PER_M) / beta
+    return 8.0 * float(p_in_watts) * omega * MU0_H_PER_M * beta
 
 
 def project_em_losses_p2_to_thermal(
@@ -520,6 +539,7 @@ def project_em_losses_p2_to_thermal(
     sibc_sigma_s_per_m: float = 5.8e7,
     field_power_scale: float | None = None,
     port_beta_rad_per_m: float | None = None,
+    affine_pod_ports: bool = False,
 ) -> dict[str, Any]:
     """Project 3D `p=2` dielectric volume loss & SIBC surface Joule loss onto `P1` thermal loads.
 
@@ -608,13 +628,21 @@ def project_em_losses_p2_to_thermal(
             q_surf_raw[int(st[ti, 1])] += p_node
             q_surf_raw[int(st[ti, 2])] += p_node
 
-    # Scale field power via explicit override, exact waveport Poynting theorem, or 0.5 W unit ref
+    # Scale field power strictly via explicit override or exact waveport Poynting theorem (P0-29)
     if field_power_scale is not None:
         p_scale = float(field_power_scale)
     elif port_beta_rad_per_m is not None:
-        p_scale = compute_waveport_field_power_scale(p_in_watts, freq_hz, port_beta_rad_per_m)
+        p_scale = compute_waveport_field_power_scale(
+            p_in_watts,
+            freq_hz,
+            port_beta_rad_per_m,
+            affine_pod_ports=bool(affine_pod_ports),
+        )
     else:
-        p_scale = float(p_in_watts) / 0.5
+        raise ValueError(
+            "project_em_losses_p2_to_thermal requires explicit field_power_scale or "
+            "port_beta_rad_per_m for Poynting power calibration"
+        )
     q_vol = q_vol_raw * p_scale
     q_surf = q_surf_raw * p_scale
     p_diel_w = float(np.sum(q_vol * tet_vols))
@@ -715,7 +743,7 @@ class EMThermalFixedPointResult:
             "yield_strength_mpa": ym,
             "safety_factor": sf,
             "thermal_mode": str(ss.get("thermal_mode", thermal_mode)),
-            "source": str(ss.get("source", "3d_p2_thermo_elastic_fea")),
+            "source": str(ss.get("source", "analytical_1d_estimate")),
         }
 
 
@@ -761,11 +789,13 @@ class ElectroThermalCoupler:
         max_dt = float(np.max(np.abs(dT_node))) if dT_node.size > 0 else 0.0
         strain = abs(self.alpha_cte) * max_dt
         vm_mpa = self.youngs_modulus_gpa * 1e3 * strain
-        return ThermoElasticStressSummary(
+        out_s = ThermoElasticStressSummary(
             max_thermal_strain=strain,
             von_mises_proxy_mpa=vm_mpa,
             youngs_modulus_gpa=self.youngs_modulus_gpa,
         ).to_dict()
+        out_s["source"] = "analytical_1d_estimate"
+        return out_s
 
     def run_coupled_step(
         self,
@@ -802,7 +832,12 @@ class ElectroThermalCoupler:
         v_new, scale, min_r = ale_cbf_morph_vertices(
             v0, tets, raw_disp, rigid_mask=None, min_det_ratio=min_det_ratio
         )
-        eps_shift = np.asarray(eps_r_ref, dtype=np.complex128) * (1.0 + self.tau_eps * dT_tet)
+        eps_ref_a = np.asarray(eps_r_ref, dtype=np.complex128)
+        scale_eps = 1.0 + self.tau_eps * dT_tet
+        if eps_ref_a.ndim == 2:
+            eps_shift = eps_ref_a * scale_eps[:, np.newaxis]
+        else:
+            eps_shift = eps_ref_a * scale_eps
         stress = self._eval_stress(
             v0, v_new, dT_node, tets=tets, fixed_nodes=dirichlet_nodes, surface_tris=conv_tris
         )
@@ -841,6 +876,7 @@ class ElectroThermalCoupler:
         relaxation: float = 0.85,
         field_power_scale: float | None = None,
         port_beta_rad_per_m: float | None = None,
+        affine_pod_ports: bool = False,
     ) -> EMThermalFixedPointResult:
         """Run bidirectional EM -> Thermal (Robin/Dirichlet) -> ALE-CBF + tau_eps -> EM loop.
 
@@ -884,6 +920,7 @@ class ElectroThermalCoupler:
                 sibc_sigma_s_per_m=sibc_sigma_s_per_m,
                 field_power_scale=field_power_scale,
                 port_beta_rad_per_m=port_beta_rad_per_m,
+                affine_pod_ports=affine_pod_ports,
             )
             T_node_new, T_tet_new = solve_steady_state_thermal(
                 v0,
@@ -930,7 +967,9 @@ class ElectroThermalCoupler:
         delta_f0 = float(f0_cur - f0_cold)
         cold_predist = -delta_f0
         cold_target = float(f0_cold + cold_predist)
-        cold_scale = float(f0_cold / max(f0_cold + delta_f0, 1.0))
+        # P0-30: To build cold cavity at f0_cold - delta_f0 so hot lands on f0_cold:
+        #   scale_cold = f0_cold / (f0_cold - delta_f0) (< 1 shrinks geometry when delta_f0 < 0).
+        cold_scale = float(f0_cold / max(f0_cold - delta_f0, 1.0))
         stress = self._eval_stress(
             v0,
             v_cur,

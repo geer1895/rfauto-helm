@@ -1177,7 +1177,7 @@ class RWGFEBIACAOperator:
         return np.asarray(self._dense_k_py @ xv, dtype=np.complex128)
 
     def matvec_cfie(self, x: np.ndarray, *, alpha: float = 0.5) -> np.ndarray:
-        """Compute CFIE action `alpha * eta0 * L x + (1-alpha) * eta0 * (0.5 G_x + K) x`."""
+        """Compute exterior CFIE `alpha*eta0*L*x + (1-alpha)*eta0*(0.5*G_x - K)*x`."""
         a = float(alpha)
         if not (0.0 < a <= 1.0):
             raise ValueError(f"CFIE combination alpha must be in (0, 1], got {alpha}")
@@ -1186,7 +1186,7 @@ class RWGFEBIACAOperator:
             return ETA0_OHM * lx
         _, g_cross = self.gram_matrices()
         kx = self.matvec_K(x)
-        return ETA0_OHM * (a * lx + (1.0 - a) * (0.5 * (g_cross @ x) + kx))
+        return ETA0_OHM * (a * lx + (1.0 - a) * (0.5 * (g_cross @ x) - kx))
 
     def to_dense_L(self) -> np.ndarray:
         if self.n_edges == 0:
@@ -1372,6 +1372,7 @@ class FEBIBoundaryCoupler:
             self.active_rwg_edges.size == self.topo.n_edges
             and bool(np.array_equal(self.active_rwg_edges, np.arange(self.topo.n_edges)))
         )
+        self._dense_lu_threshold: int = 2500
         self.last_aca_stats: dict[str, Any] = {}
 
     def build_local_sparse_precond_csr(self, freq_hz: float) -> sparse.csr_matrix:
@@ -1484,9 +1485,9 @@ class FEBIBoundaryCoupler:
         qm_full = 0.5 * (g_cross @ m_full) - op.matvec_K(m_full)
         qm_act = qm_full if self._all_edges_active else qm_full[self.active_rwg_edges]
 
-        # Solve L_act @ w = qm_act (cached LAPACK LU for n_act <= 2500, else H-matrix GMRES)
+        # Solve L_act @ w = qm_act (cached LAPACK LU for n_act <= threshold, else H-matrix GMRES)
         n_act = int(self.active_rwg_edges.size)
-        if n_act <= 2500:
+        if n_act <= self._dense_lu_threshold:
             lu_pair = self._l_lu_cache.get(key)
             if lu_pair is None:
                 l_dense = op.to_dense_L()
@@ -1503,8 +1504,29 @@ class FEBIBoundaryCoupler:
         else:
             from scipy.sparse.linalg import gmres
 
-            w_act_res, _ = gmres(op.as_linear_operator_L(), qm_full, rtol=1e-10, atol=0.0)
-            w_act = w_act_res if self._all_edges_active else w_act_res[self.active_rwg_edges]
+            if self._all_edges_active:
+                l_linop = op.as_linear_operator_L()
+            else:
+                def _mv_act(v_act: np.ndarray) -> np.ndarray:
+                    v_f = np.zeros(op.n_edges, dtype=np.complex128)
+                    v_f[self.active_rwg_edges] = v_act
+                    return op.matvec_L(v_f)[self.active_rwg_edges]
+
+                l_linop = LinearOperator(
+                    shape=(n_act, n_act),
+                    matvec=_mv_act,
+                    rmatvec=_mv_act,
+                    dtype=np.complex128,
+                )
+            w_act_res, gmres_info = gmres(
+                l_linop, qm_act, rtol=1e-10, atol=0.0, maxiter=max(200, n_act)
+            )
+            if gmres_info != 0:
+                raise RuntimeError(
+                    f"FE-BI H-matrix GMRES failed to converge on L_act "
+                    f"(info={gmres_info}, n_act={n_act})"
+                )
+            w_act = np.asarray(w_act_res, dtype=np.complex128)
 
         if self._all_edges_active:
             w_full = w_act
@@ -1570,9 +1592,19 @@ class FEBIBoundaryCoupler:
         y11 = self.get_y11(freq_hz)
         n1 = int(self.b_p1_dofs.size)
         n2 = int(self.b_ho_dofs.size)
-        if n2 > 0 and self._R12_dense is not None and self._S22_dense is not None:
-            y12 = y11 @ self._R12_dense
-            y22 = (self._R12_dense.T @ y12) + (1j * k0) * self._S22_dense
+        if n2 > 0:
+            if self._R12_dense is not None and self._S22_dense is not None:
+                r12_use = self._R12_dense
+                s22_use = self._S22_dense
+            else:
+                # P0-32: Never silently drop p=2 high-order boundary DOFs into a reflecting PMC!
+                assert self._M11_lu is not None
+                m12_d = self._M12.real.toarray()
+                r12_use = np.ascontiguousarray(self._M11_lu.solve(m12_d), dtype=np.float64)
+                s22_raw = self._M22.real.toarray() - (m12_d.T @ r12_use)
+                s22_use = np.ascontiguousarray(0.5 * (s22_raw + s22_raw.T), dtype=np.float64)
+            y12 = y11 @ r12_use
+            y22 = (r12_use.T @ y12) + (1j * k0) * s22_use
             Y_blk = np.empty((n1 + n2, n1 + n2), dtype=np.complex128)
             Y_blk[:n1, :n1] = y11
             Y_blk[:n1, n1:] = y12

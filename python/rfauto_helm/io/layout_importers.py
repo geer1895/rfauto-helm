@@ -482,7 +482,11 @@ def write_gdsii_rectangles(
         _gds_record(0x00, 0x02, struct.pack(">H", 600)),  # HEADER
         _gds_record(0x01, 0x02, struct.pack(">12H", *([2026, 1, 1, 0, 0, 0] * 2))),  # BGNLIB
         _gds_record(0x02, 0x06, _gds_str("RFAUTO_LIB")),  # LIBNAME
-        _gds_record(0x03, 0x05, struct.pack(">2d", 1.0 / dbu_per_unit, dbu_m)),  # UNITS
+        _gds_record(
+            0x03,
+            0x05,
+            _encode_gds_real8(1.0 / dbu_per_unit) + _encode_gds_real8(dbu_m),
+        ),  # UNITS (standard IBM excess-64 Real8)
         _gds_record(0x05, 0x02, struct.pack(">12H", *([2026, 1, 1, 0, 0, 0] * 2))),  # BGNSTR
         _gds_record(0x06, 0x06, _gds_str(cell_name)),  # STRNAME
     ]
@@ -520,7 +524,11 @@ def write_gdsii_polygons(
         _gds_record(0x00, 0x02, struct.pack(">H", 600)),
         _gds_record(0x01, 0x02, struct.pack(">12H", *([2026, 1, 1, 0, 0, 0] * 2))),
         _gds_record(0x02, 0x06, _gds_str("RFAUTO_LIB")),
-        _gds_record(0x03, 0x05, struct.pack(">2d", 1.0 / dbu_per_unit, dbu_m)),
+        _gds_record(
+            0x03,
+            0x05,
+            _encode_gds_real8(1.0 / dbu_per_unit) + _encode_gds_real8(dbu_m),
+        ),
         _gds_record(0x05, 0x02, struct.pack(">12H", *([2026, 1, 1, 0, 0, 0] * 2))),
         _gds_record(0x06, 0x06, _gds_str(cell_name)),
     ]
@@ -731,12 +739,13 @@ def import_gdsii_to_layout_ir(
 
         if rec_type == 0x03 and data_type == 0x05 and len(payload) == 16:
             try:
+                # P0-36: GDSII UNITS is standard IBM excess-64 Real8; try IBM FIRST, IEEE fallback!
                 cand_ibm = _parse_gds_real8(payload[8:16])
                 cand_ieee = struct.unpack(">d", payload[8:16])[0]
-                if 1e-13 <= cand_ieee <= 1e-3:
-                    dbu_m = cand_ieee
-                elif 1e-13 <= cand_ibm <= 1e-3:
+                if 1e-13 <= cand_ibm <= 1e-3:
                     dbu_m = cand_ibm
+                elif 1e-13 <= cand_ieee <= 1e-3:
+                    dbu_m = cand_ieee
             except struct.error:
                 pass
         elif rec_type == 0x05:  # BGNSTR
@@ -1650,7 +1659,8 @@ def import_kicad_pcb_to_layout_ir(
             fx = float(fp_at[1]) * 1e-3 if (fp_at and len(fp_at) >= 3) else 0.0
             fz = float(fp_at[2]) * 1e-3 if (fp_at and len(fp_at) >= 3) else 0.0
             frot = float(fp_at[3]) if (fp_at and len(fp_at) >= 4) else 0.0
-            fp_tf = _make_affine(fx, fz, angle_deg=frot)
+            # P0-37: KiCad uses Y-down coordinates with CCW screen angles -> negate for (x, z)
+            fp_tf = _make_affine(fx, fz, angle_deg=-frot)
 
             for pad in _sexpr_find_all(item, "pad"):
                 if len(pad) < 4:
@@ -1673,7 +1683,7 @@ def import_kicad_pcb_to_layout_ir(
                 ly_tokens = [str(tok) for tok in p_ly[1:]] if p_ly is not None else []
                 matched_layers = _match_kicad_layers(ly_tokens, layer_y_map)
                 local_ring = _pad_shape_polygon_local(pad_shape, sx, sy)
-                pad_tf = _make_affine(gx, gz, angle_deg=prot)
+                pad_tf = _make_affine(gx, gz, angle_deg=-prot)
                 glob_ring = _apply_affine_pts(pad_tf, local_ring)
 
                 for lm in matched_layers:

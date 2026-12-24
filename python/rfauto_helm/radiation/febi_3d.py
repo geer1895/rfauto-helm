@@ -32,6 +32,11 @@ def assemble_febi_radiation_operator(
 
     diff = centers[:, None, :] - centers[None, :, :]
     dist = np.linalg.norm(diff, axis=2)
+    # Guard coincident off-diagonal triangle centroids against divide-by-zero NaN/Inf
+    if dist.shape[0] > 1:
+        off_mask = ~np.eye(dist.shape[0], dtype=bool)
+        if bool(np.any(dist[off_mask] <= 1e-18)):
+            raise ValueError("Coincident triangle centroids detected in FE-BI surface mesh")
 
     # Off-diagonal free-space Green's function exp(-j k0 R) / (4 pi R)
     k = float(k0)
@@ -40,11 +45,14 @@ def assemble_febi_radiation_operator(
 
     # Diagonal self-term: analytic integral over equivalent-area disk of radius a_i = sqrt(A_i/pi):
     #   int_disk exp(-j k R)/(4 pi R) dS = (1 - exp(-j k a)) / (2 j k)
-    a_eq = np.sqrt(np.maximum(areas, 1e-30) / np.pi)
-    if abs(k) > 1e-12:
-        g_self = (1.0 - np.exp(-1j * k * a_eq)) / (2j * k * np.maximum(areas, 1e-30))
-    else:
-        g_self = (0.5 * a_eq / np.maximum(areas, 1e-30)).astype(np.complex128)
+    # Check elementwise |k * a_eq| (not |k|) to avoid small-argument cancellation on tiny triangles!
+    safe_areas = np.maximum(areas, 1e-30)
+    a_eq = np.sqrt(safe_areas / np.pi)
+    ka = np.abs(k * a_eq)
+    g_taylor = (0.5 * a_eq / safe_areas) * (1.0 - 0.5j * (k * a_eq) - ((k * a_eq) ** 2) / 6.0)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        g_exact = (1.0 - np.exp(-1j * k * a_eq)) / (2j * k * safe_areas)
+    g_self = np.where(ka > 1e-6, g_exact, g_taylor).astype(np.complex128)
     np.fill_diagonal(g_mat, g_self)
 
     scale = 1j * k * ETA0_OHM

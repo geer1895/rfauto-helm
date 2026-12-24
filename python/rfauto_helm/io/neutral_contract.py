@@ -64,15 +64,28 @@ def write_touchstone(
                     pairs.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
             lines.append(f"{f_val:.16e} " + " ".join(pairs))
         else:
-            row_vals: list[str] = []
+            # Touchstone v1.1: wrap N >= 5 matrix rows at max 4 complex pairs per line
             for r_i in range(n_ports):
+                row_pairs: list[str] = []
                 for c_i in range(n_ports):
                     v = s_mat[r_i, c_i]
                     if fmt_u == "RI":
-                        row_vals.append(f"{v.real:.16e} {v.imag:.16e}")
+                        row_pairs.append(f"{v.real:.16e} {v.imag:.16e}")
                     else:
-                        row_vals.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
-            lines.append(f"{f_val:.16e} " + " ".join(row_vals))
+                        row_pairs.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
+                if n_ports <= 4:
+                    if r_i == 0:
+                        row_buf = [f"{f_val:.16e}"]
+                    row_buf.extend(row_pairs)
+                    if r_i == n_ports - 1:
+                        lines.append(" ".join(row_buf))
+                else:
+                    for start in range(0, n_ports, 4):
+                        chunk = " ".join(row_pairs[start : start + 4])
+                        if r_i == 0 and start == 0:
+                            lines.append(f"{f_val:.16e} {chunk}")
+                        else:
+                            lines.append(f"  {chunk}")
 
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
@@ -89,7 +102,10 @@ def read_touchstone(path: str | Path) -> SParamData:
     unit_scale = 1e9
     fmt_u = "RI"
     r_ref = 50.0
+    param_type = "S"
     tokens: list[float] = []
+    stride = 1 + 2 * n_ports * n_ports
+    prev_freq: float | None = None
 
     for raw in p.read_text(encoding="utf-8").splitlines():
         line = raw.split("!", 1)[0].strip()
@@ -100,14 +116,34 @@ def read_touchstone(path: str | Path) -> SParamData:
             for idx, tok in enumerate(parts):
                 if tok in _FREQ_SCALE:
                     unit_scale = _FREQ_SCALE[tok]
+                elif tok in ("S", "Y", "Z", "G", "H"):
+                    param_type = tok
                 elif tok in ("RI", "MA", "DB"):
                     fmt_u = tok
                 elif tok == "R" and idx + 1 < len(parts):
                     r_ref = float(parts[idx + 1])
+            if param_type != "S":
+                raise ValueError(
+                    f"Unsupported Touchstone parameter type {param_type!r} in {p.name}; "
+                    "only S-parameters ('S') are supported"
+                )
             continue
-        tokens.extend(float(x) for x in line.split())
+        line_vals = [float(x) for x in line.split()]
+        if not line_vals:
+            continue
+        # Touchstone v1.1 noise block follows 2-port S-parameters with a non-increasing frequency
+        if (
+            n_ports == 2
+            and len(tokens) > 0
+            and len(tokens) % stride == 0
+            and prev_freq is not None
+            and line_vals[0] <= prev_freq
+        ):
+            break
+        if len(tokens) % stride == 0:
+            prev_freq = line_vals[0]
+        tokens.extend(line_vals)
 
-    stride = 1 + 2 * n_ports * n_ports
     if len(tokens) == 0 or len(tokens) % stride != 0:
         raise ValueError(f"Touchstone data token count {len(tokens)} not divisible by {stride}")
     n_freq = len(tokens) // stride
