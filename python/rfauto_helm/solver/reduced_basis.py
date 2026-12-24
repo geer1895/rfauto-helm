@@ -306,8 +306,8 @@ class SemiAffineReducedBasis:
     def _array_fingerprint(arr: np.ndarray) -> bytes:
         import hashlib
 
-        buf = np.ascontiguousarray(arr, dtype=np.complex128).view(np.uint8)
-        return hashlib.blake2b(buf, digest_size=16).digest()
+        raw = np.ascontiguousarray(arr, dtype=np.complex128).tobytes()
+        return hashlib.blake2b(raw, digest_size=16).digest()
 
     def _pair_non_sym_bases(
         self,
