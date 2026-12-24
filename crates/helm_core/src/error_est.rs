@@ -244,9 +244,14 @@ pub fn compute_hcurl_error_indicators_rs_ex(
                 if pec_faces.contains(&key) {
                     continue;
                 }
-                let p0 = v[a];
-                let p1 = v[b];
-                let p2 = v[c];
+                // P0-11: Sort local face vertex indices by global vertex ID so both adjacent tets
+                // map 3-pt Dunavant face quadrature points to the IDENTICAL physical points!
+                let mut f_loc = [a, b, c];
+                f_loc.sort_unstable_by_key(|&loc| n[loc]);
+                let [sa, sb, sc] = f_loc;
+                let p0 = v[sa];
+                let p1 = v[sb];
+                let p2 = v[sc];
                 let e01 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
                 let e02 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
                 let nvec = cross3(e01, e02);
@@ -265,13 +270,13 @@ pub fn compute_hcurl_error_indicators_rs_ex(
                     let mut bary = [0.0f64; 4];
                     if high_order_quad {
                         let (qb, _) = face_q[q];
-                        bary[a] = qb[0];
-                        bary[b] = qb[1];
-                        bary[c] = qb[2];
+                        bary[sa] = qb[0];
+                        bary[sb] = qb[1];
+                        bary[sc] = qb[2];
                     } else {
-                        bary[a] = 1.0 / 3.0;
-                        bary[b] = 1.0 / 3.0;
-                        bary[c] = 1.0 / 3.0;
+                        bary[sa] = 1.0 / 3.0;
+                        bary[sb] = 1.0 / 3.0;
+                        bary[sc] = 1.0 / 3.0;
                     }
                     let (ev, cev) = eval_field_p2(v, n, elem_signs[e], &cr, &ci, bary);
                     for ax in 0..3 {
@@ -503,9 +508,16 @@ pub fn compute_hcurl_error_indicators_p2<'py>(
     }
 
     let verts: Vec<[f64; 3]> = (0..n_v).map(|i| [v_a[[i, 0]], v_a[[i, 1]], v_a[[i, 2]]]).collect();
-    let tets_v: Vec<[i64; 4]> = (0..n_t)
-        .map(|i| [t_a[[i, 0]], t_a[[i, 1]], t_a[[i, 2]], t_a[[i, 3]]])
-        .collect();
+    let mut tets_v: Vec<[i64; 4]> = Vec::with_capacity(n_t);
+    for i in 0..n_t {
+        let row = [t_a[[i, 0]], t_a[[i, 1]], t_a[[i, 2]], t_a[[i, 3]]];
+        if row.iter().any(|&v| v < 0 || (v as usize) >= n_v) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains out-of-range vertex index",
+            ));
+        }
+        tets_v.push(row);
+    }
     let dofs_v: Vec<[i64; 20]> = (0..n_t)
         .map(|i| {
             let mut row = [0i64; 20];

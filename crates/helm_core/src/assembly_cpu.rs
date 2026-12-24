@@ -356,31 +356,49 @@ pub fn assemble_nedelec_tet_csr<'py>(
         ));
     }
 
-    let verts: Vec<[f64; 3]> = (0..vv.nrows())
+    let n_verts = vv.nrows();
+    let verts: Vec<[f64; 3]> = (0..n_verts)
         .map(|i| [vv[[i, 0]], vv[[i, 1]], vv[[i, 2]]])
         .collect();
-    let tet_vec: Vec<[usize; 4]> = (0..n_elems)
-        .map(|e| {
-            [
-                tv[[e, 0]] as usize,
-                tv[[e, 1]] as usize,
-                tv[[e, 2]] as usize,
-                tv[[e, 3]] as usize,
-            ]
-        })
-        .collect();
-    let dof_vec: Vec<[usize; 6]> = (0..n_elems)
-        .map(|e| {
-            [
-                dv[[e, 0]] as usize,
-                dv[[e, 1]] as usize,
-                dv[[e, 2]] as usize,
-                dv[[e, 3]] as usize,
-                dv[[e, 4]] as usize,
-                dv[[e, 5]] as usize,
-            ]
-        })
-        .collect();
+    let mut tet_vec: Vec<[usize; 4]> = Vec::with_capacity(n_elems);
+    for e in 0..n_elems {
+        let raw = [tv[[e, 0]], tv[[e, 1]], tv[[e, 2]], tv[[e, 3]]];
+        if raw.iter().any(|&v| v < 0 || (v as usize) >= n_verts) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains negative or out-of-range vertex index",
+            ));
+        }
+        tet_vec.push([
+            raw[0] as usize,
+            raw[1] as usize,
+            raw[2] as usize,
+            raw[3] as usize,
+        ]);
+    }
+    let mut dof_vec: Vec<[usize; 6]> = Vec::with_capacity(n_elems);
+    for e in 0..n_elems {
+        let raw = [
+            dv[[e, 0]],
+            dv[[e, 1]],
+            dv[[e, 2]],
+            dv[[e, 3]],
+            dv[[e, 4]],
+            dv[[e, 5]],
+        ];
+        if raw.iter().any(|&d| d < 0 || (d as usize) >= n_dofs) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "elem_dofs contains negative or out-of-range DOF index",
+            ));
+        }
+        dof_vec.push([
+            raw[0] as usize,
+            raw[1] as usize,
+            raw[2] as usize,
+            raw[3] as usize,
+            raw[4] as usize,
+            raw[5] as usize,
+        ]);
+    }
     let sgn_vec: Vec<[f64; 6]> = (0..n_elems)
         .map(|e| [sv[[e, 0]], sv[[e, 1]], sv[[e, 2]], sv[[e, 3]], sv[[e, 4]], sv[[e, 5]]])
         .collect();

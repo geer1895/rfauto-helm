@@ -82,9 +82,30 @@ impl RooflineFsm {
         hysteresis_trips: usize,
         passthrough_window: usize,
     ) -> PyResult<Self> {
-        if t_fact <= 0.0 || t_iter <= 0.0 || t_verify < 0.0 {
+        if !t_fact.is_finite()
+            || !t_iter.is_finite()
+            || !t_verify.is_finite()
+            || t_fact <= 0.0
+            || t_iter <= 0.0
+            || t_verify < 0.0
+        {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "Timing parameters must be strictly positive (t_verify >= 0)",
+                "Timing parameters must be finite and strictly positive (t_verify >= 0)",
+            ));
+        }
+        if !gamma.is_finite() || gamma <= 0.0 || gamma > 1.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "gamma must lie in (0, 1], got {gamma}"
+            )));
+        }
+        if !stall_rho.is_finite() || stall_rho <= 0.0 || stall_rho > 1.0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "stall_rho must lie in (0, 1], got {stall_rho}"
+            )));
+        }
+        if stall_patience == 0 || hysteresis_trips == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "stall_patience and hysteresis_trips must be >= 1",
             ));
         }
         Ok(Self {
@@ -142,6 +163,15 @@ impl RooflineFsm {
         target_tol: f64,
         step_elapsed_s: f64,
     ) -> &'static str {
+        // Blind-spot guard: fail closed immediately on non-finite residual/tol/timing!
+        if !residual_norm.is_finite() || !target_tol.is_finite() || !step_elapsed_s.is_finite() {
+            self.consecutive_fuses += 1;
+            if self.consecutive_fuses >= self.hysteresis_trips {
+                self.passthrough_remaining = self.passthrough_window;
+                self.consecutive_fuses = 0;
+            }
+            return FsmAction::ReanchorNow.as_str();
+        }
         self.elapsed_iter_time += step_elapsed_s.max(0.0);
 
         if residual_norm <= target_tol {

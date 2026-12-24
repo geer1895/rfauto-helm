@@ -289,7 +289,8 @@ def _build_port_2d_assembly(
     for eid, gpair in enumerate(edge_global_pairs):
         is_bnd = edge_tri_count[gpair] == 1
         in_set = pec_edge_set_global is not None and gpair in pec_edge_set_global
-        if in_set or (is_bnd and outer_rim_bc == "pec" and pec_edge_set_global is None):
+        # P0-17: Keep outer_rim_bc="pec" active even when interior pec_edge_set_global is passed!
+        if in_set or (is_bnd and outer_rim_bc == "pec"):
             pec_vec[eid] = True
             pec_vec[n_pe + eid] = True
             la, lb = edge_local_pairs[eid]
@@ -682,14 +683,14 @@ def _solve_port_at_freq(
                 if et_ratio < 1e-3:
                     continue
                 # Preserve orthogonal degenerate modes (e.g. TE10/TE01 in square waveguide, P4)!
-                # Reject only near-collinear duplicate eigenvectors via mass-weighted overlap.
+                # P0-17: Strictly non-conjugate bilinear mass-weighted overlap (Iron Rule 1!)
                 m_et_cand = B_tt @ et_cand
-                cand_m_norm = float(np.sqrt(max(abs(np.sum(np.conj(et_cand) * m_et_cand)), 1e-30)))
+                cand_m_norm = float(np.sqrt(max(abs(bilin_dot(et_cand, m_et_cand)), 1e-30)))
                 is_dup = False
                 for _, et_prev, _ in collected:
-                    ov = abs(np.sum(np.conj(et_prev) * m_et_cand))
+                    ov = abs(bilin_dot(et_prev, m_et_cand))
                     prev_m_norm = float(
-                        np.sqrt(max(abs(np.sum(np.conj(et_prev) * (B_tt @ et_prev))), 1e-30))
+                        np.sqrt(max(abs(bilin_dot(et_prev, B_tt @ et_prev)), 1e-30))
                     )
                     if ov / max(cand_m_norm * prev_m_norm, 1e-30) > 0.97:
                         is_dup = True
@@ -1384,7 +1385,8 @@ def _build_port_2d_p3_assembly(
     for eid, gpair in enumerate(edge_global_pairs):
         is_bnd = edge_tri_count[gpair] == 1
         in_set = pec_edge_set_global is not None and gpair in pec_edge_set_global
-        if in_set or (is_bnd and outer_rim_bc == "pec" and pec_edge_set_global is None):
+        # P0-17: Keep outer_rim_bc="pec" active even when interior pec_edge_set_global is passed!
+        if in_set or (is_bnd and outer_rim_bc == "pec"):
             pec_vec[eid] = True
             pec_vec[n_pe + eid] = True
             pec_vec[2 * n_pe + eid] = True
@@ -1585,12 +1587,21 @@ def solve_waveport_2d_p3_fem(
             for ti in range(asm.local_tris.shape[0]):
                 et_c, _ = m3._eval_on_tri(ti, bary_c)
                 proj_sum += complex(et_c[0] @ adir)
-            if abs(proj_sum) > 1e-18 and (
-                (abs(proj_sum.real) >= abs(proj_sum.imag) and proj_sum.real < 0.0)
-                or (abs(proj_sum.real) < abs(proj_sum.imag) and proj_sum.imag < 0.0)
-            ):
-                m3.e_t_full = -m3.e_t_full
-                m3.e_z_full = -m3.e_z_full
+            if abs(proj_sum) > 1e-18:
+                if (abs(proj_sum.real) >= abs(proj_sum.imag) and proj_sum.real < 0.0) or (
+                    abs(proj_sum.real) < abs(proj_sum.imag) and proj_sum.imag < 0.0
+                ):
+                    m3.e_t_full = -m3.e_t_full
+                    m3.e_z_full = -m3.e_z_full
+            elif m3.e_t_full.size > 0:
+                # P0-17: Zero-mean polarity fallback (e.g. radial TEM coax / odd modes)
+                idx_pk = int(np.argmax(np.abs(m3.e_t_full)))
+                pk_val = complex(m3.e_t_full[idx_pk])
+                if (abs(pk_val.real) >= abs(pk_val.imag) and pk_val.real < 0.0) or (
+                    abs(pk_val.real) < abs(pk_val.imag) and pk_val.imag < 0.0
+                ):
+                    m3.e_t_full = -m3.e_t_full
+                    m3.e_z_full = -m3.e_z_full
         out.append((m3, l2g))
     return out
 

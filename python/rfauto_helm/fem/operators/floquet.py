@@ -38,9 +38,9 @@ class FloquetPeriodicOperator:
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix, sparse.csr_matrix]:
         """Return `(P_diag, P_fwd, P_bwd)` so `A_fl(f) = P_diag + phase*P_fwd + conj(phase)*P_bwd`.
 
-        Uses `phase` on `(m, s)` and `conj(phase)` on `(s, m)` so at oblique incidence
-        (`theta != 0`), `A_fl^T != A_fl`, automatically triggering Iron Rule 1 transposed
-        adjoint solves.
+        P0-18: Enforces `E_slave = phase * E_master = exp(-j k_t . a) E_master`:
+        row `m` gives `E_m - conj(phase) E_s = 0` and row `s` gives `E_s - phase E_m = 0`.
+        At oblique incidence (`theta != 0`), `A_fl^T != A_fl`, triggering Iron Rule 1 adjoints.
         """
         m = np.asarray(self.master_dofs, dtype=np.int64).ravel()
         s = np.asarray(self.slave_dofs, dtype=np.int64).ravel()
@@ -50,8 +50,8 @@ class FloquetPeriodicOperator:
             (np.concatenate([ones, ones]), (np.concatenate([m, s]), np.concatenate([m, s]))),
             shape=(self.n_dof, self.n_dof),
         )
-        P_fwd = sparse.csr_matrix((-ones, (m, s)), shape=(self.n_dof, self.n_dof))
-        P_bwd = sparse.csr_matrix((-ones, (s, m)), shape=(self.n_dof, self.n_dof))
+        P_fwd = sparse.csr_matrix((-ones, (s, m)), shape=(self.n_dof, self.n_dof))
+        P_bwd = sparse.csr_matrix((-ones, (m, s)), shape=(self.n_dof, self.n_dof))
         return P_diag, P_fwd, P_bwd
 
     def build_matrix(

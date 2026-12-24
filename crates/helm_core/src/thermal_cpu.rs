@@ -29,6 +29,9 @@ fn tet_grads_and_vol(v: [[f64; 3]; 4]) -> ([[f64; 3]; 4], f64) {
     let e20 = [v[2][0] - v[0][0], v[2][1] - v[0][1], v[2][2] - v[0][2]];
     let e30 = [v[3][0] - v[0][0], v[3][1] - v[0][1], v[3][2] - v[0][2]];
     let signed_6v = det3(e10, e20, e30);
+    if !signed_6v.is_finite() || signed_6v.abs() <= 1.0e-36 {
+        return ([[0.0; 3]; 4], 0.0);
+    }
     let vol = signed_6v.abs() / 6.0;
     let inv_6v = 1.0 / signed_6v;
 
@@ -70,16 +73,21 @@ pub fn assemble_thermal_tet_p1_csr<'py>(
     let verts: Vec<[f64; 3]> = (0..n_verts)
         .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
         .collect();
-    let tet_nodes: Vec<[usize; 4]> = (0..n_tets)
-        .map(|e| {
-            [
-                t_arr[[e, 0]] as usize,
-                t_arr[[e, 1]] as usize,
-                t_arr[[e, 2]] as usize,
-                t_arr[[e, 3]] as usize,
-            ]
-        })
-        .collect();
+    let mut tet_nodes: Vec<[usize; 4]> = Vec::with_capacity(n_tets);
+    for e in 0..n_tets {
+        let raw = [t_arr[[e, 0]], t_arr[[e, 1]], t_arr[[e, 2]], t_arr[[e, 3]]];
+        if raw.iter().any(|&v| v < 0 || (v as usize) >= n_verts) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains negative or out-of-range vertex index",
+            ));
+        }
+        tet_nodes.push([
+            raw[0] as usize,
+            raw[1] as usize,
+            raw[2] as usize,
+            raw[3] as usize,
+        ]);
+    }
 
     // Deterministic parallel element contributions
     let elem_data: Vec<([f64; 16], f64)> = (0..n_tets)
@@ -183,15 +191,16 @@ pub fn assemble_thermal_robin_bc_p1_rs<'py>(
     let verts: Vec<[f64; 3]> = (0..n_verts)
         .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
         .collect();
-    let tris: Vec<[usize; 3]> = (0..n_tris)
-        .map(|i| {
-            [
-                c_arr[[i, 0]] as usize,
-                c_arr[[i, 1]] as usize,
-                c_arr[[i, 2]] as usize,
-            ]
-        })
-        .collect();
+    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(n_tris);
+    for i in 0..n_tris {
+        let raw = [c_arr[[i, 0]], c_arr[[i, 1]], c_arr[[i, 2]]];
+        if raw.iter().any(|&v| v < 0 || (v as usize) >= n_verts) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "conv_tris contains negative or out-of-range vertex index",
+            ));
+        }
+        tris.push([raw[0] as usize, raw[1] as usize, raw[2] as usize]);
+    }
     let h_vec = h_slice.to_vec();
 
     let (indptr, indices, data, rhs, total_area) = py.allow_threads(|| {

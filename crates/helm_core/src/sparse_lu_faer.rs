@@ -97,15 +97,39 @@ impl FaerSparseSymbolicPool {
     ) -> PyResult<Self> {
         let cp_i = col_ptr.as_slice()?;
         let ri_i = row_idx.as_slice()?;
-        if cp_i.len() != ncols + 1 {
+        if cp_i.len() != ncols + 1 || cp_i.first().copied().unwrap_or(-1) != 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "Expected col_ptr length {}, got {}",
+                "Expected col_ptr length {} starting at 0, got len={}",
                 ncols + 1,
                 cp_i.len()
             )));
         }
-        let cp: Vec<usize> = cp_i.iter().map(|&v| v as usize).collect();
-        let ri: Vec<usize> = ri_i.iter().map(|&v| v as usize).collect();
+        let mut cp = Vec::with_capacity(cp_i.len());
+        for w in 0..ncols {
+            if cp_i[w] < 0 || cp_i[w + 1] < cp_i[w] {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "CSC col_ptr must be non-negative and non-decreasing",
+                ));
+            }
+            cp.push(cp_i[w] as usize);
+        }
+        if cp_i[ncols] < 0 || (cp_i[ncols] as usize) != ri_i.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "CSC col_ptr[ncols]={} does not match row_idx.len()={}",
+                cp_i[ncols],
+                ri_i.len()
+            )));
+        }
+        cp.push(cp_i[ncols] as usize);
+        let mut ri = Vec::with_capacity(ri_i.len());
+        for &r in ri_i {
+            if r < 0 || (r as usize) >= nrows {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "CSC row index {r} out of range 0..{nrows}"
+                )));
+            }
+            ri.push(r as usize);
+        }
         let is_c32 = match precision {
             "complex64" => true,
             "complex128" => false,

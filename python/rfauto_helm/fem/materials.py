@@ -140,9 +140,9 @@ class CausalHurayConductor:
             n_s = float(self.huray_n_spheres)
             a_tile = float(self.huray_tile_area_m2)
             area_ratio = (n_s * 4.0 * np.pi * a * a) / max(a_tile, 1e-30)
-            # Causal complex Huray factor (Bracken / Hall / Huray rational form)
-            # For high frequency (delta << a), Re(K_H) -> 1 + 1.5 * area_ratio; for DC, K_H -> 1.
-            denom = 1.0 + complex(1.0, 1.0) * (delta / max(2.0 * a, 1e-30))
+            # P0-13: Causal complex Huray factor under e^{+jwt} requires (1 - j) in denominator
+            # so Im(K_H) > 0 (inductive roughness shift, Kramers-Kronig causal).
+            denom = 1.0 + complex(1.0, -1.0) * (delta / max(2.0 * a, 1e-30))
             k_huray = 1.0 + 1.5 * area_ratio / denom
             z_s = z_s * k_huray
 
@@ -168,7 +168,8 @@ class GradientRoughnessConductor:
     and integrates the exact 1D passive Maxwell / transmission-line impedance Riccati cascade
     across `[-5.5 * rq_m, +5.5 * rq_m]` followed by exact lossless vacuum de-embedding back to
     the mean metal plane `x = 0`. Guarantees:
-    - Strict passivity & causality: `Re(Z_s) >= R_{s,smooth} > 0`, `Im(Z_s) > 0`;
+    - Strict passivity & truncation-box invariance: `Re(Z_s) >= R_{s,smooth} > 0`, free of the
+      spurious `+j * omega * mu0 * half_l` vacuum-slab reactance;
     - Exact smooth Leontovich limit as `rq_m -> 0` (`< 1e-6` relative error);
     - Smooth differentiability with respect to `(sigma_s_per_m, rq_m)` for SIBC adjoints.
     """
@@ -215,7 +216,7 @@ class GradientRoughnessConductor:
         if rq <= 1e-15:
             z_s = z_smooth
         else:
-            half_l = 3.5 * rq
+            half_l = 5.5 * rq
             n_lay = max(int(self.n_layers), 16)
             dx = (2.0 * half_l) / float(n_lay)
             inv_s2_rq = 1.0 / (math.sqrt(2.0) * rq)
@@ -237,7 +238,12 @@ class GradientRoughnessConductor:
                 arg = gam_k * dx
                 th = complex(1.0, 0.0) if arg.real > 25.0 else cmath.tanh(arg)
                 z_cur = eta_k * (z_cur + eta_k * th) / (eta_k + z_cur * th)
-            z_s = z_cur
+            # P0-14: Exact lossless vacuum de-embedding from x = +half_l back to mean plane x = 0
+            # (eliminates spurious +j*omega*mu0*(3.5*rq) air-slab reactance!).
+            eta0 = math.sqrt(MU0_H_PER_M / EPS0_F_PER_M)
+            gam0 = complex(0.0, omega * math.sqrt(MU0_H_PER_M * EPS0_F_PER_M))
+            th0 = cmath.tanh(gam0 * half_l)
+            z_s = eta0 * (z_cur - eta0 * th0) / (eta0 - z_cur * th0)
 
         if self.thickness_m is not None and self.thickness_m > 0.0:
             delta = self.skin_depth_m(f)

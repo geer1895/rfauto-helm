@@ -46,6 +46,8 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
             raise ValueError(f"contract_mask.bands[{idx}] must be a mapping")
         f_min = float(band["f_min_hz"])
         f_max = float(band["f_max_hz"])
+        if not (math.isfinite(f_min) and math.isfinite(f_max)):
+            raise ValueError(f"contract_mask.bands[{idx}] f_min_hz/f_max_hz must be finite")
         if f_max < f_min:
             raise ValueError(f"contract_mask.bands[{idx}] has f_max_hz < f_min_hz")
         port_out = int(band.get("port_out", 1))
@@ -55,9 +57,12 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
         op = str(band.get("op", "<="))
         if op not in ("<=", ">=", "<", ">"):
             raise ValueError(f"contract_mask.bands[{idx}] unsupported op {op!r}")
+        limit_db = float(band["limit_db"])
+        if not math.isfinite(limit_db):
+            raise ValueError(f"contract_mask.bands[{idx}] limit_db must be finite")
         weight = float(band.get("weight", 1.0))
-        if weight < 0.0:
-            raise ValueError(f"contract_mask.bands[{idx}] weight must be non-negative")
+        if not math.isfinite(weight) or weight < 0.0:
+            raise ValueError(f"contract_mask.bands[{idx}] weight must be finite and non-negative")
         validated_bands.append(
             {
                 "id": str(band.get("id", f"band_{idx}")),
@@ -67,7 +72,7 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
                 "port_out": port_out,
                 "port_in": port_in,
                 "op": op,
-                "limit_db": float(band["limit_db"]),
+                "limit_db": limit_db,
                 "weight": weight,
             }
         )
@@ -76,8 +81,8 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
     fsi_win: float | None = None
     if fsi_win_raw is not None:
         fsi_win = float(fsi_win_raw)
-        if fsi_win < 0.0:
-            raise ValueError("contract_mask.fsi_window_hz must be non-negative or null")
+        if not math.isfinite(fsi_win) or fsi_win < 0.0:
+            raise ValueError("contract_mask.fsi_window_hz must be finite non-negative or null")
 
     refine_raw = raw.get("refine_windows_hz", [])
     if refine_raw is None:
@@ -200,8 +205,12 @@ def evaluate_fsi_early_kill(
         if idx_ext.size == 0:
             continue
 
-        f_ext = freqs[idx_ext]
-        s_db = 20.0 * np.log10(np.maximum(np.abs(s_arr[idx_ext, p_out, p_in]), 1e-30))
+        f_ext_raw = freqs[idx_ext]
+        order_ext = np.argsort(f_ext_raw, kind="mergesort")
+        f_ext = f_ext_raw[order_ext]
+        s_db = 20.0 * np.log10(
+            np.maximum(np.abs(s_arr[idx_ext[order_ext], p_out, p_in]), 1e-30)
+        )
         limit_db = float(band["limit_db"])
         op = str(band.get("op", "<="))
 
@@ -322,8 +331,12 @@ def apply_solver_hints(
     """
     hints = load_solver_hints(hints_or_path)
     freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
-    f_lo = float(freqs[0])
-    f_hi = float(freqs[-1])
+    if freqs.size == 0:
+        raise ValueError("apply_solver_hints requires non-empty freqs_hz")
+    if not bool(np.all(np.isfinite(freqs))):
+        raise ValueError("apply_solver_hints requires finite freqs_hz")
+    f_lo = float(np.min(freqs))
+    f_hi = float(np.max(freqs))
 
     seed_indices: list[int] = []
     for f_raw in hints["seed_anchors_hz"]:

@@ -100,18 +100,34 @@ def solve_rectangular_waveport_2d(
     evals = evals[order]
     evecs = evecs[:, order]
 
-    # Skip the constant null mode (k_c^2 ~ 0)
+    # Skip the constant null mode (lam ~ 0)
     non_null = [i for i in range(evals.size) if abs(evals[i]) > 1e-6][:n_modes]
-    kc_sq = evals[non_null]
+    lam_vals = evals[non_null]
     modes_raw = evecs[:, non_null].astype(np.complex128)
     modes = _normalize_modes_bilinear(modes_raw, M_t)
 
-    kc = np.sqrt(kc_sq + 0j)
+    # P0-17: K_t u = lam M_t u with M_t = diag(eps_r) => lam = k_c^2 / eps_r,
+    # so gamma = sqrt(eps_r * (lam - k0^2)) and k_c = sqrt(eps_r * lam).
+    eps_modal = np.array(
+        [
+            bilin_dot(modes[:, j], M_t @ modes[:, j])
+            / max(abs(bilin_dot(modes[:, j], modes[:, j])), 1e-30)
+            for j in range(modes.shape[1])
+        ],
+        dtype=np.complex128,
+    )
+    # Use exact complex denominator for lossless/lossy consistency
+    for j in range(modes.shape[1]):
+        u_j = modes[:, j]
+        uu = bilin_dot(u_j, u_j)
+        if abs(uu) > 1e-30:
+            eps_modal[j] = bilin_dot(u_j, M_t @ u_j) / uu
+    kc = np.sqrt(eps_modal * lam_vals + 0j)
     k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
-    gamma = np.sqrt(kc_sq - (k0**2) + 0j)
+    gamma = np.sqrt(eps_modal * (lam_vals - (k0**2)) + 0j)
     flip = (gamma.real < -1e-15) | ((np.abs(gamma.real) <= 1e-15) & (gamma.imag < 0.0))
     gamma = np.where(flip, -gamma, gamma)
-    fc_hz = np.real(kc) * C0_M_PER_S / (2.0 * np.pi)
+    fc_hz = np.real(np.sqrt(lam_vals + 0j)) * C0_M_PER_S / (2.0 * np.pi)
     return WaveportModes2D(
         freq_hz=float(freq_hz),
         kc=np.real(kc).astype(np.float64),
@@ -139,12 +155,18 @@ class WaveportReducedBasis:
         evals = evals[order][:n_modes]
         modes = self._Q @ evecs_r[:, order[:n_modes]]
         modes = _normalize_modes_bilinear(modes, self._M_t)
-        kc = np.sqrt(evals + 0j)
+        eps_modal = np.ones(modes.shape[1], dtype=np.complex128)
+        for j in range(modes.shape[1]):
+            u_j = modes[:, j]
+            uu = bilin_dot(u_j, u_j)
+            if abs(uu) > 1e-30:
+                eps_modal[j] = bilin_dot(u_j, self._M_t @ u_j) / uu
+        kc = np.sqrt(eps_modal * evals + 0j)
         k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
-        gamma = np.sqrt(evals - (k0**2) + 0j)
+        gamma = np.sqrt(eps_modal * (evals - (k0**2)) + 0j)
         flip = (gamma.real < -1e-15) | ((np.abs(gamma.real) <= 1e-15) & (gamma.imag < 0.0))
         gamma = np.where(flip, -gamma, gamma)
-        fc_hz = np.real(kc) * C0_M_PER_S / (2.0 * np.pi)
+        fc_hz = np.real(np.sqrt(evals + 0j)) * C0_M_PER_S / (2.0 * np.pi)
         return WaveportModes2D(
             freq_hz=float(freq_hz),
             kc=np.real(kc).astype(np.float64),

@@ -78,7 +78,8 @@ class LumpedPortOperator:
 
     def build_matrix_and_rhs(self) -> tuple[sparse.csr_matrix, np.ndarray]:
         dofs = np.asarray(self.port_dofs, dtype=np.int64).ravel()
-        scale = float(self.gap_width_m / max(self.gap_length_m, 1e-12))
+        # P0-19: Sheet admittance Y_s = (L / W) / Z_0 so Z_port = (L / W) / Y_s == Z_0!
+        scale = float(self.gap_length_m / max(self.gap_width_m, 1e-12))
         y_val = complex(scale / self.z0_ohm)
         mat = sparse.csr_matrix(
             (np.full(dofs.size, y_val, dtype=np.complex128), (dofs, dofs)),

@@ -8,7 +8,6 @@ import numpy as np
 from scipy import sparse
 
 from rfauto_helm.fem.operators.dispersive import DjordjevicSarkarModel
-from rfauto_helm.fem.operators.ports_ext import LumpedPortOperator
 
 
 def single_ended_to_mixed_mode(s4: np.ndarray) -> np.ndarray:
@@ -62,10 +61,13 @@ class DifferentialViaSystem:
         for fi, f_hz in enumerate(freqs_hz):
             A = self.assemble(float(f_hz)).tocsc()
             X = spla.spsolve(A, self.B)
-            Y = bilin_batch_dot(self.B, X)  # 4x4 normalized admittance-like reaction
-            # Exact passive scattering transform S = (I - Y)(I + Y)^{-1}
+            # Blind-spot P0: A is a nodal admittance matrix (A V = I), so B^T A^{-1} B is
+            # the 4x4 port IMPEDANCE matrix Z_port (NOT admittance Y!). Exact passive transform:
+            #   S = (Z_norm - I)(Z_norm + I)^{-1}, where Z_norm = Z_port / Z_0.
+            Z_port = bilin_batch_dot(self.B, X)
+            z_norm = Z_port / max(float(self.z0_ohm), 1e-30)
             I4 = np.eye(4, dtype=np.complex128)
-            S_se[fi] = np.linalg.solve(I4 + Y, I4 - Y)
+            S_se[fi] = np.linalg.solve(z_norm + I4, z_norm - I4)
         return S_se, single_ended_to_mixed_mode(S_se)
 
 
@@ -96,14 +98,17 @@ def build_differential_via_4port(n_seg: int = 8) -> DifferentialViaSystem:
     K = sparse.csr_matrix((vals, (rows, cols)), shape=(n_dof, n_dof), dtype=np.complex128)
     K.sum_duplicates()
     M_sub = sparse.eye(n_dof, format="csr", dtype=np.complex128)
-    G_ports = sparse.eye(n_dof, format="csr", dtype=np.complex128)
-
     port_nodes = (0, n_rail, n_rail - 1, 2 * n_rail - 1)
+    # Blind-spot P0: Apply port shunt capacitance/admittance strictly to port DOFs (NOT interior!)
+    G_ports = sparse.csr_matrix(
+        (np.ones(len(port_nodes), dtype=np.complex128), (port_nodes, port_nodes)),
+        shape=(n_dof, n_dof),
+        dtype=np.complex128,
+    )
+
     B = np.zeros((n_dof, 4), dtype=np.complex128)
     for p, node in enumerate(port_nodes):
-        lp = LumpedPortOperator(n_dof, np.array([node]), z0_ohm=50.0)
-        _, rhs = lp.build_matrix_and_rhs()
-        B[:, p] = rhs * 2.5
+        B[node, p] = 1.0
 
     substrate = DjordjevicSarkarModel(eps_r_ref=3.9, tan_d_ref=0.015, f_ref_hz=10.0e9)
     return DifferentialViaSystem(K=K, M_sub=M_sub, G_ports=G_ports, B=B, substrate=substrate)

@@ -153,6 +153,8 @@ def assess_mesh_fidelity_p2(
     dorfler_theta: float = 0.5,
     refine_factor: float = 0.55,
     min_h: float | None = None,
+    pec_tris: np.ndarray | None = None,
+    high_order_quad: bool = False,
 ) -> MeshFidelityReport:
     """Compute Rust-accelerated `H(curl)` error indicators, wavelength warnings & target sizes."""
     from rfauto_helm import _helm_core
@@ -162,6 +164,11 @@ def assess_mesh_fidelity_p2(
     eps_c = np.ascontiguousarray(eps_diag, dtype=np.complex128)
     imu_c = np.ascontiguousarray(inv_mu_diag, dtype=np.complex128)
     sol_c = np.ascontiguousarray(sol_full, dtype=np.complex128).ravel()
+    pec_arr = (
+        np.ascontiguousarray(pec_tris, dtype=np.int64)
+        if pec_tris is not None and np.asarray(pec_tris).size > 0
+        else None
+    )
     out = _helm_core.compute_hcurl_error_indicators_p2(
         np.ascontiguousarray(vertices, dtype=np.float64),
         np.ascontiguousarray(tets, dtype=np.int64),
@@ -174,6 +181,8 @@ def assess_mesh_fidelity_p2(
         np.ascontiguousarray(sol_c.real, dtype=np.float64),
         np.ascontiguousarray(sol_c.imag, dtype=np.float64),
         float(k0),
+        pec_arr,
+        bool(high_order_quad),
     )
     eta = np.asarray(out["eta_tet"], dtype=np.float64)
     h_max = np.asarray(out["h_max"], dtype=np.float64)

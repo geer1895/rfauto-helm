@@ -100,9 +100,12 @@ def _serialize_payload_to_disk(
         return False
 
     entry_dir.mkdir(parents=True, exist_ok=True)
+    npz_path = entry_dir / f"{stem}.npz"
     if arrays:
         save_fn: Any = np.savez_compressed
-        save_fn(entry_dir / f"{stem}.npz", **arrays)
+        save_fn(npz_path, **arrays)
+    elif npz_path.exists():
+        npz_path.unlink(missing_ok=True)
     (entry_dir / f"{stem}.json").write_text(
         json.dumps(meta, allow_nan=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -245,6 +248,8 @@ class RadixOperatorTree:
 
     def longest_prefix_match(self, path: Sequence[str]) -> tuple[tuple[str, ...], Any] | None:
         """Return the deepest cached ancestor matching `path` (RadixAttention prefix reuse)."""
+        if isinstance(path, (str, bytes)):
+            raise TypeError("longest_prefix_match expects a sequence of key segments, not str")
         with self._lock:
             for length in range(len(path), 0, -1):
                 sub_key = tuple(path[:length])

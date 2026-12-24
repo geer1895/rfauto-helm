@@ -590,20 +590,41 @@ def mesh_coax_ogrid(
         bool(spec.include_center_post),
         float(spec.r_core_frac),
     )
+    verts = np.asarray(raw["vertices"], dtype=np.float64)
+    tets = np.asarray(raw["tets"], dtype=np.int64)
+    tet_tags = np.asarray(raw["tet_tags"], dtype=np.int64)
+    tris = np.asarray(raw["tris"], dtype=np.int64)
+    tri_tags = np.asarray(raw["tri_tags"], dtype=np.int64)
+
+    # Remove interior center-post metal tets (tag 2) so no spurious air cavity is meshed inside
+    # the solid center conductor; tag 13 (inner_conductor) remains owned by dielectric tets (tag 1).
+    if spec.include_center_post:
+        keep_tet_mask = tet_tags != 2
+        tets = np.ascontiguousarray(tets[keep_tet_mask], dtype=np.int64)
+        tet_tags = np.ascontiguousarray(tet_tags[keep_tet_mask], dtype=np.int64)
+        keep_tri_mask = (tri_tags != 14) & (tri_tags != 15)
+        tris = np.ascontiguousarray(tris[keep_tri_mask], dtype=np.int64)
+        tri_tags = np.ascontiguousarray(tri_tags[keep_tri_mask], dtype=np.int64)
+        used_verts = np.unique(tets.ravel())
+        if used_verts.size < verts.shape[0]:
+            remap = np.full(verts.shape[0], -1, dtype=np.int64)
+            remap[used_verts] = np.arange(used_verts.size, dtype=np.int64)
+            verts = np.ascontiguousarray(verts[used_verts], dtype=np.float64)
+            tets = np.ascontiguousarray(remap[tets], dtype=np.int64)
+            tris = np.ascontiguousarray(remap[tris], dtype=np.int64)
+
     mesh: dict[str, Any] = {
-        "vertices": np.asarray(raw["vertices"], dtype=np.float64),
-        "tets": np.asarray(raw["tets"], dtype=np.int64),
-        "tet_tags": np.asarray(raw["tet_tags"], dtype=np.int64),
-        "tris": np.asarray(raw["tris"], dtype=np.int64),
-        "tri_tags": np.asarray(raw["tri_tags"], dtype=np.int64),
-        "volume_names": {1: "coax_dielectric", 2: "center_post"},
+        "vertices": verts,
+        "tets": tets,
+        "tet_tags": tet_tags,
+        "tris": tris,
+        "tri_tags": tri_tags,
+        "volume_names": {1: "coax_dielectric"},
         "surface_names": {
             10: "outer_shield",
             11: "port1",
             12: "port2",
             13: "inner_conductor",
-            14: "post_cap_bot",
-            15: "post_cap_top",
         },
         "geometry_spec": spec.to_dict(),
     }
@@ -617,7 +638,6 @@ def mesh_coax_ogrid(
     )
     mats = {
         1: MaterialSpec(eps_r=float(spec.eps_r), tan_delta=float(spec.tan_delta)),
-        2: MaterialSpec(eps_r=1.0, tan_delta=0.0),
     }
     bcs: dict[int, BoundarySpec] = {
         10: cond_bc,
@@ -625,9 +645,6 @@ def mesh_coax_ogrid(
         11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(1.0, 0.0, 0.0)),
         12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(1.0, 0.0, 0.0)),
     }
-    if spec.include_center_post:
-        bcs[14] = BoundarySpec(kind="pec")
-        bcs[15] = BoundarySpec(kind="pec")
     return mesh, mats, bcs
 
 

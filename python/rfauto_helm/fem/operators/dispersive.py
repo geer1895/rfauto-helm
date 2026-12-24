@@ -29,13 +29,33 @@ class DjordjevicSarkarModel:
     sigma_dc: float = 0.0
 
     def _params(self) -> tuple[float, float, float, float]:
+        if (
+            not np.isfinite(self.f_a_hz)
+            or not np.isfinite(self.f_b_hz)
+            or not np.isfinite(self.f_ref_hz)
+            or self.f_a_hz <= 0.0
+            or self.f_b_hz <= self.f_a_hz
+            or self.f_ref_hz <= 0.0
+        ):
+            raise ValueError(
+                f"DjordjevicSarkarModel requires 0 < f_a_hz < f_b_hz and f_ref_hz > 0; "
+                f"got f_a={self.f_a_hz}, f_b={self.f_b_hz}, f_ref={self.f_ref_hz}"
+            )
         w_a = 2.0 * np.pi * self.f_a_hz
         w_b = 2.0 * np.pi * self.f_b_hz
         w_r = 2.0 * np.pi * self.f_ref_hz
         log_ba = float(np.log(w_b / w_a))
+        if abs(log_ba) <= 1.0e-15:
+            raise ValueError("DjordjevicSarkarModel requires f_b_hz strictly larger than f_a_hz")
         # Match Im(eps(w_r)) = -eps_r_ref * tan_d_ref
         l_r = np.log((w_b + 1j * w_r) / (w_a + 1j * w_r))
         im_lr = float(np.imag(l_r))
+        if abs(im_lr) <= 1.0e-15:
+            if self.tan_d_ref == 0.0:
+                return float(self.eps_r_ref), 0.0, w_a, w_b
+            raise ValueError(
+                "DjordjevicSarkarModel degenerate Im(ln((w_b+jw_r)/(w_a+jw_r))) near zero"
+            )
         delta_eps = float((-self.eps_r_ref * self.tan_d_ref * log_ba) / im_lr)
         eps_inf = float(self.eps_r_ref - (delta_eps / log_ba) * float(np.real(l_r)))
         return eps_inf, delta_eps / log_ba, w_a, w_b

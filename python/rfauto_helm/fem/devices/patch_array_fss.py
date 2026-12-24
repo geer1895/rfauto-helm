@@ -57,18 +57,39 @@ def build_patch_array_fss(
 ) -> PatchArrayFSSSystem:
     """Build a 2D periodic FSS/patch unit cell with central resonant dielectric loading."""
     n = nx * ny
-    h = period_m / float(nx)
-    main = np.full(nx, 2.0 / (h * h), dtype=np.complex128)
-    off = np.full(nx - 1, -1.0 / (h * h), dtype=np.complex128)
-    L1 = sparse.diags([off, main, off], offsets=[-1, 0, 1], shape=(nx, nx), format="csr")
-    I1 = sparse.eye(nx, format="csr", dtype=np.complex128)
-    K_int = (sparse.kron(I1, L1, format="csr") + sparse.kron(L1, I1, format="csr")).tocsr()
+    hx = period_m / float(nx)
+    hy = period_m / float(ny)
+    # P0-27: Separate Lx (nx x nx) and Ly (ny x ny) so K_int has shape (nx*ny, nx*ny) for nx != ny!
+    Lx = sparse.diags(
+        [
+            np.full(nx - 1, -1.0 / (hx * hx), dtype=np.complex128),
+            np.full(nx, 2.0 / (hx * hx), dtype=np.complex128),
+            np.full(nx - 1, -1.0 / (hx * hx), dtype=np.complex128),
+        ],
+        offsets=[-1, 0, 1],
+        shape=(nx, nx),
+        format="csr",
+    )
+    Ly = sparse.diags(
+        [
+            np.full(ny - 1, -1.0 / (hy * hy), dtype=np.complex128),
+            np.full(ny, 2.0 / (hy * hy), dtype=np.complex128),
+            np.full(ny - 1, -1.0 / (hy * hy), dtype=np.complex128),
+        ],
+        offsets=[-1, 0, 1],
+        shape=(ny, ny),
+        format="csr",
+    )
+    Ix = sparse.eye(nx, format="csr", dtype=np.complex128)
+    Iy = sparse.eye(ny, format="csr", dtype=np.complex128)
+    K_int = (sparse.kron(Iy, Lx, format="csr") + sparse.kron(Ly, Ix, format="csr")).tocsr()
     # Slight radiation damping so resonance peaks remain strictly bounded
     K_int = K_int + (1j * 500.0) * sparse.eye(n, format="csr", dtype=np.complex128)
 
-    eps = np.ones((nx, ny), dtype=np.complex128)
-    c0, c1 = nx // 4, 3 * nx // 4
-    eps[c0:c1, c0:c1] = 3.5 - 1j * 0.01
+    eps = np.ones((ny, nx), dtype=np.complex128)
+    cx0, cx1 = nx // 4, max(nx // 4 + 1, 3 * nx // 4)
+    cy0, cy1 = ny // 4, max(ny // 4 + 1, 3 * ny // 4)
+    eps[cy0:cy1, cx0:cx1] = 3.5 - 1j * 0.01
     M = sparse.diags([eps.ravel()], offsets=[0], format="csr")
 
     master = np.array([iy * nx for iy in range(ny)], dtype=np.int64)
@@ -78,10 +99,10 @@ def build_patch_array_fss(
         master_dofs=master,
         slave_dofs=slave,
         period_vec_m=(period_m, 0.0),
-        coupling_weight=1.0 / (h * h),
+        coupling_weight=1.0 / (hx * hx),
     )
     B = np.zeros((n, 1), dtype=np.complex128)
-    B[c0:c1, 0] = 1.0
+    B[cx0:cx1, 0] = 1.0
     return PatchArrayFSSSystem(
         nx=nx, ny=ny, period_m=period_m, K_int=K_int, M=M, floquet=floquet, B=B
     )

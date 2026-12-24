@@ -176,6 +176,9 @@ class CertifiedOptimizationGuard:
         x_cur = np.asarray(x0, dtype=np.float64).copy()
         s_ref = self._exact(x_cur)
         loss_cur = float(self._loss(s_ref))
+        x_exact_best = x_cur.copy()
+        loss_exact_best = loss_cur
+        x_cur_is_exact = True
         tr_radius = 1.0
         n_audits = 1
         hist_drift: list[float] = []
@@ -192,24 +195,38 @@ class CertifiedOptimizationGuard:
                 drift_db = float(20.0 * np.log10(max(err_abs, 1e-15)))
                 hist_drift.append(drift_db)
                 loss_ex = float(self._loss(s_ex))
+                if loss_ex <= loss_exact_best:
+                    x_exact_best = x_cand.copy()
+                    loss_exact_best = loss_ex
                 if drift_db > self._max_drift_db:
-                    # Shrink trust region & fallback strictly to exact full-wave acceptance
+                    # Shrink trust region & revert strictly to exact-verified iterate
                     tr_radius = max(0.1, 0.5 * tr_radius)
-                    if loss_ex < loss_cur:
-                        x_cur = x_cand
-                        loss_cur = loss_ex
+                    x_cur = x_exact_best.copy()
+                    loss_cur = loss_exact_best
+                    x_cur_is_exact = True
                 elif loss_ex <= loss_cur:
-                    x_cur = x_cand
+                    x_cur = x_cand.copy()
                     loss_cur = loss_ex
+                    x_cur_is_exact = True
                     tr_radius = min(2.0, 1.1 * tr_radius)
             elif loss_surr <= loss_cur:
-                x_cur = x_cand
+                x_cur = x_cand.copy()
                 loss_cur = loss_surr
+                x_cur_is_exact = False
+
+        # Guarantee returned solution & loss are exact-verified (never unaudited surrogate)
+        if not x_cur_is_exact:
+            s_cur_ex = self._exact(x_cur)
+            n_audits += 1
+            loss_cur_ex = float(self._loss(s_cur_ex))
+            if loss_cur_ex <= loss_exact_best:
+                x_exact_best = x_cur.copy()
+                loss_exact_best = loss_cur_ex
 
         worst_db = max(hist_drift) if hist_drift else -300.0
         return CertifiedGuardResult(
-            x_opt=x_cur,
-            loss_final=loss_cur,
+            x_opt=x_exact_best,
+            loss_final=loss_exact_best,
             n_rounds=int(n_rounds),
             n_exact_audits=n_audits,
             max_drift_db=worst_db,

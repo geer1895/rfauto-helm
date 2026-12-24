@@ -569,9 +569,18 @@ pub fn compute_tree_cotree_gauge_core(
     let n_components = comp_roots.len();
 
     let has_explicit_pec_edges = !pec_edges.is_empty();
+    // P0-12: When pec_vertices are passed without explicit pec_edges, induce PEC edges
+    // consistently so uf_pec, is_pec_e, tree, and cotree agree identically!
+    if !has_explicit_pec_edges {
+        for (eid, &[u, v]) in edges.iter().enumerate() {
+            if is_pec_v[u] && is_pec_v[v] {
+                is_pec_e[eid] = true;
+            }
+        }
+    }
     let mut uf_pec = UnionFind::new(n_vertices);
     for (eid, &[u, v]) in edges.iter().enumerate() {
-        if is_pec_e[eid] || (!has_explicit_pec_edges && is_pec_v[u] && is_pec_v[v]) {
+        if is_pec_e[eid] {
             uf_pec.union(u, v);
         }
     }

@@ -65,6 +65,24 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
     let bpsq = b_perp_sq.as_slice()?;
     let bnrm = b_norms.as_slice()?;
 
+    // Blind-spot P0: Validate ALL input array shapes before flat indexing!
+    if ci_v.shape() != [m_freqs, n_q]
+        || aqr.shape() != [n_q, r_dim, r_dim]
+        || aqi.shape() != [n_q, r_dim, r_dim]
+        || rfr.shape() != [n_q, s_fwd, r_dim]
+        || rfi.shape() != [n_q, s_fwd, r_dim]
+        || wtbr.shape() != [r_dim, n_exc]
+        || wtbi.shape() != [r_dim, n_exc]
+        || bhr.shape() != [s_fwd, n_exc]
+        || bhi.shape() != [s_fwd, n_exc]
+        || bpsq.len() != n_exc
+        || bnrm.len() != n_exc
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Input shape mismatch in batch_roussopoulos_r2_qr_complex128",
+        ));
+    }
+
     let cr_flat: Vec<f64> = cr_v.iter().copied().collect();
     let ci_flat: Vec<f64> = ci_v.iter().copied().collect();
     let aqr_flat: Vec<f64> = aqr.iter().copied().collect();
@@ -99,17 +117,40 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
             let ch_i = c_hat_im.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing c_hat_im"))?;
             let cp = c_perp_sq.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing c_perp_sq"))?;
             let cn = c_norms.ok_or_else(|| pyo3::exceptions::PyValueError::new_err("missing c_norms"))?;
+            let vr_a = v_r.as_array();
+            let vi_a = v_i.as_array();
+            let rar_a = ra_r.as_array();
+            let rai_a = ra_i.as_array();
+            let chr_a = ch_r.as_array();
+            let chi_a = ch_i.as_array();
+            let cp_s = cp.as_slice()?;
+            let cn_s = cn.as_slice()?;
+            let n_o = vr_a.ncols();
+            let s_a = rar_a.shape()[1];
+            if vr_a.shape() != [r_dim, n_o]
+                || vi_a.shape() != [r_dim, n_o]
+                || rar_a.shape() != [n_q, s_a, r_dim]
+                || rai_a.shape() != [n_q, s_a, r_dim]
+                || chr_a.shape() != [s_a, n_o]
+                || chi_a.shape() != [s_a, n_o]
+                || cp_s.len() != n_o
+                || cn_s.len() != n_o
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "Adjoint input shape mismatch in batch_roussopoulos_r2_qr_complex128",
+                ));
+            }
             (
-                v_r.as_array().ncols(),
-                ra_r.as_array().shape()[1],
-                v_r.as_array().iter().copied().collect::<Vec<_>>(),
-                v_i.as_array().iter().copied().collect::<Vec<_>>(),
-                ra_r.as_array().iter().copied().collect::<Vec<_>>(),
-                ra_i.as_array().iter().copied().collect::<Vec<_>>(),
-                ch_r.as_array().iter().copied().collect::<Vec<_>>(),
-                ch_i.as_array().iter().copied().collect::<Vec<_>>(),
-                cp.as_slice()?.to_vec(),
-                cn.as_slice()?.to_vec(),
+                n_o,
+                s_a,
+                vr_a.iter().copied().collect::<Vec<_>>(),
+                vi_a.iter().copied().collect::<Vec<_>>(),
+                rar_a.iter().copied().collect::<Vec<_>>(),
+                rai_a.iter().copied().collect::<Vec<_>>(),
+                chr_a.iter().copied().collect::<Vec<_>>(),
+                chi_a.iter().copied().collect::<Vec<_>>(),
+                cp_s.to_vec(),
+                cn_s.to_vec(),
             )
         };
 
@@ -197,9 +238,19 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                     }
 
                     // Cancellation-free forward residual norm in orthonormal QR coordinates
+                    // Blind-spot P0: Fail-closed on NaN/Inf (NEVER let NaN.max(0.0) become 0.0!)
                     let mut r_fwd_norms = vec![0.0f64; n_exc];
                     let mut rel_fwd = 0.0f64;
                     for p in 0..n_exc {
+                        if !bpsq[p].is_finite() || !bnrm[p].is_finite() {
+                            return (
+                                vec![0.0; s_stride],
+                                vec![0.0; s_stride],
+                                f64::INFINITY,
+                                f64::INFINITY,
+                                false,
+                            );
+                        }
                         let mut sum_sq = bpsq[p].max(0.0);
                         for s in 0..s_fwd {
                             let b_idx = s * n_exc + p;
@@ -226,8 +277,17 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                             sum_sq += dr * dr + di * di;
                         }
                         let rn = sum_sq.sqrt();
-                        r_fwd_norms[p] = rn;
                         let rel = rn / bnrm[p].max(1e-30);
+                        if !rn.is_finite() || !rel.is_finite() {
+                            return (
+                                vec![0.0; s_stride],
+                                vec![0.0; s_stride],
+                                f64::INFINITY,
+                                f64::INFINITY,
+                                false,
+                            );
+                        }
+                        r_fwd_norms[p] = rn;
                         if rel > rel_fwd {
                             rel_fwd = rel;
                         }
@@ -292,6 +352,17 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                         }
                     }
 
+                    // Guard reduced ||A_r^{-1}||_2 estimator: fail closed if degenerate while residual > 0
+                    if !inv_norm_est.is_finite() || (inv_norm_est <= 0.0 && rel_fwd > 0.0) {
+                        return (
+                            vec![0.0; s_stride],
+                            vec![0.0; s_stride],
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            false,
+                        );
+                    }
+
                     let mut sr_out = vec![0.0f64; s_stride];
                     let mut si_out = vec![0.0f64; s_stride];
                     let mut var_abs = 0.0f64;
@@ -322,6 +393,15 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 // Non-vanishing Petrov-Galerkin dual-residual bound:
                                 // |e_S(j,p)| <= ||r_adj_j||_2 * ||r_fwd_p||_2 * ||A_r^{-1}||_2
                                 let dual_b = r_fwd_norms[j] * r_fwd_norms[p] * inv_norm_est;
+                                if !vm.is_finite() || !dual_b.is_finite() {
+                                    return (
+                                        vec![0.0; s_stride],
+                                        vec![0.0; s_stride],
+                                        f64::INFINITY,
+                                        f64::INFINITY,
+                                        false,
+                                    );
+                                }
                                 let eff_v = vm.max(dual_b);
                                 if eff_v > var_abs {
                                     var_abs = eff_v;
@@ -354,6 +434,15 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                         let mut r_adj_norms = vec![0.0f64; n_obs];
                         let mut rel_adj = 0.0f64;
                         for j in 0..n_obs {
+                            if !cpsq_f[j].is_finite() || !cnrm_f[j].is_finite() {
+                                return (
+                                    vec![0.0; s_stride],
+                                    vec![0.0; s_stride],
+                                    f64::INFINITY,
+                                    f64::INFINITY,
+                                    false,
+                                );
+                            }
                             let mut sum_sq = cpsq_f[j].max(0.0);
                             for s in 0..s_adj {
                                 let c_idx = s * n_obs + j;
@@ -380,8 +469,17 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 sum_sq += dr * dr + di * di;
                             }
                             let rn = sum_sq.sqrt();
-                            r_adj_norms[j] = rn;
                             let rel = rn / cnrm_f[j].max(1e-30);
+                            if !rn.is_finite() || !rel.is_finite() {
+                                return (
+                                    vec![0.0; s_stride],
+                                    vec![0.0; s_stride],
+                                    f64::INFINITY,
+                                    f64::INFINITY,
+                                    false,
+                                );
+                            }
+                            r_adj_norms[j] = rn;
                             if rel > rel_adj {
                                 rel_adj = rel;
                             }
@@ -409,6 +507,15 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 si_out[idx] = sd_im + vc_im;
                                 let vm = (vc_re * vc_re + vc_im * vc_im).sqrt();
                                 let dual_b = r_adj_norms[j] * r_fwd_norms[p] * inv_norm_est;
+                                if !vm.is_finite() || !dual_b.is_finite() {
+                                    return (
+                                        vec![0.0; s_stride],
+                                        vec![0.0; s_stride],
+                                        f64::INFINITY,
+                                        f64::INFINITY,
+                                        false,
+                                    );
+                                }
                                 let eff_v = vm.max(dual_b);
                                 if eff_v > var_abs {
                                     var_abs = eff_v;

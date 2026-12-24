@@ -362,16 +362,43 @@ pub fn refine_tet_mesh_nvb_rs<'py>(
     let trt_a = tri_tags.as_array();
     let m_a = marked_tets.as_array();
 
-    let verts: Vec<[f64; 3]> = (0..v_a.nrows())
+    let n_v = v_a.nrows();
+    if v_a.ncols() != 3
+        || t_a.ncols() != 4
+        || tr_a.ncols() != 3
+        || tt_a.len() != t_a.nrows()
+        || trt_a.len() != tr_a.nrows()
+        || m_a.len() != t_a.nrows()
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Shape mismatch in refine_tet_mesh_nvb_rs",
+        ));
+    }
+
+    let verts: Vec<[f64; 3]> = (0..n_v)
         .map(|i| [v_a[(i, 0)], v_a[(i, 1)], v_a[(i, 2)]])
         .collect();
-    let tets_v: Vec<[i64; 4]> = (0..t_a.nrows())
-        .map(|i| [t_a[(i, 0)], t_a[(i, 1)], t_a[(i, 2)], t_a[(i, 3)]])
-        .collect();
+    let mut tets_v: Vec<[i64; 4]> = Vec::with_capacity(t_a.nrows());
+    for i in 0..t_a.nrows() {
+        let row = [t_a[(i, 0)], t_a[(i, 1)], t_a[(i, 2)], t_a[(i, 3)]];
+        if row.iter().any(|&v| v < 0 || (v as usize) >= n_v) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains negative or out-of-range vertex index",
+            ));
+        }
+        tets_v.push(row);
+    }
     let ttags_v: Vec<i64> = tt_a.iter().copied().collect();
-    let tris_v: Vec<[i64; 3]> = (0..tr_a.nrows())
-        .map(|i| [tr_a[(i, 0)], tr_a[(i, 1)], tr_a[(i, 2)]])
-        .collect();
+    let mut tris_v: Vec<[i64; 3]> = Vec::with_capacity(tr_a.nrows());
+    for i in 0..tr_a.nrows() {
+        let row = [tr_a[(i, 0)], tr_a[(i, 1)], tr_a[(i, 2)]];
+        if row.iter().any(|&v| v < 0 || (v as usize) >= n_v) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tris contains negative or out-of-range vertex index",
+            ));
+        }
+        tris_v.push(row);
+    }
     let trtags_v: Vec<i64> = trt_a.iter().copied().collect();
     let marked_v: Vec<bool> = m_a.iter().copied().collect();
 

@@ -76,6 +76,15 @@ def build_hybrid_p1_p2_subsystem(
     Ma_h = _slice_csr_fast(sys_p2.M_abc, keep_aug) if sys_p2.M_abc is not None else None
     Ms_h = _slice_csr_fast(sys_p2.M_sibc, keep_aug) if sys_p2.M_sibc is not None else None
     P_h = tuple(_slice_csr_fast(pg, keep_aug) for pg in sys_p2.P_groups)
+    # P0-16: Propagate dispersive, CFS-PML, SIBC, Affine-POD, and port metadata cleanly!
+    sibc_h = tuple((cond, _slice_csr_fast(mat_s, keep_aug)) for cond, mat_s in sys_p2.sibc_groups)
+    disp_h = tuple((dmod, _slice_csr_fast(mat_d, keep_aug)) for dmod, mat_d in sys_p2.disp_groups)
+    pml_h = tuple(
+        (fn_q, _slice_csr_fast(mat_p, keep_aug)) for fn_q, mat_p in sys_p2.pml_eim_components
+    )
+    apod_h = tuple(
+        (fn_p, _slice_csr_fast(mat_a, keep_aug)) for fn_p, mat_a in sys_p2.affine_pod_components
+    )
     B_h = np.ascontiguousarray(sys_p2.B[keep_aug, :], dtype=np.complex128)
 
     hyb_sys = General3DPortSystem(
@@ -102,11 +111,21 @@ def build_hybrid_p1_p2_subsystem(
         elem_signs=sys_p2.elem_signs,
         eps_diag=sys_p2.eps_diag,
         inv_mu_diag=sys_p2.inv_mu_diag,
+        eps_diag_static=sys_p2.eps_diag_static,
+        inv_mu_diag_static=sys_p2.inv_mu_diag_static,
         sibc_sigma=sys_p2.sibc_sigma,
         n_field_free_dofs=int(keep_field_free.size),
         port_dispersion=list(sys_p2.port_dispersion),
         port_group_indices=list(sys_p2.port_group_indices),
         P_groups=P_h,
+        port_is_lumped=tuple(sys_p2.port_is_lumped),
+        port_deembed_m=tuple(sys_p2.port_deembed_m),
+        port_renorm_enabled=tuple(sys_p2.port_renorm_enabled),
+        sibc_groups=sibc_h,
+        disp_groups=disp_h,
+        pml_eim_components=pml_h,
+        affine_pod_ports=bool(sys_p2.affine_pod_ports),
+        affine_pod_components=apod_h,
     )
     return HybridSubsystem(
         keep_aug_dofs=keep_aug,

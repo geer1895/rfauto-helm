@@ -58,7 +58,12 @@ class FDFD2p5DSystem:
             lam = lam2
         else:
             lam = lam1 if lam1.imag < 0.0 else lam2
-        return complex(self.hz / ((1.0 / lam) - lam))
+        denom = (1.0 / lam) - lam
+        if abs(denom) <= 1.0e-14:
+            raise ValueError(
+                f"Discrete waveguide mode is at exact cutoff/Bragg degeneracy at f={freq_hz:.6e} Hz"
+            )
+        return complex(self.hz / denom)
 
     def s_error_scale(self, freq_hz: float) -> float:
         """Scale factor converting raw reaction error to physical S-parameter error."""
@@ -92,6 +97,13 @@ def _assemble_2p5d_system(
     pml_strength: float = 8.0,
     symmetric_z: bool = False,
 ) -> FDFD2p5DSystem:
+    if nz <= 2 or nx <= 0:
+        raise ValueError(f"Expected nz > 2 and nx > 0, got nz={nz}, nx={nx}")
+    if pml_cells <= 0 or 2 * pml_cells >= nz:
+        raise ValueError(
+            "Expected 0 < pml_cells < nz // 2 so interior cavity exists, "
+            f"got pml_cells={pml_cells}, nz={nz}"
+        )
     hz = z_len_m / float(nz + 1)
     hx = a_m / float(nx + 1)
     n_tot = nz * nx
@@ -208,19 +220,21 @@ def build_high_q_iris_cavity_2p5d(
     nz: int = 160,
     nx: int = 16,
     a_m: float = 0.02286,
-    pml_cells: int = 40,
+    pml_cells: int | None = None,
     iris_eps: float = 14.0,
     loss_tan: float = 1e-4,
     pml_strength: float = 5.0,
 ) -> FDFD2p5DSystem:
     """Build a symmetric dual-iris high-Q X-band resonant cavity 2.5D PML FDFD system."""
+    eff_pml = int(pml_cells) if pml_cells is not None else min(40, max(4, nz // 4))
     eps_grid = np.full((nz, nx), 1.0 - 1j * loss_tan, dtype=np.complex128)
-    iz1 = pml_cells + 3
-    iz2 = nz - pml_cells - 4
+    iz1 = eff_pml + 3
+    iz2 = nz - eff_pml - 4
 
     # Place two EXACTLY mirror-symmetric high-contrast dielectric irises with narrow windows
     iris_w = 2
-    iris_z1 = nz // 2 - 12
+    iris_off = 12 if (nz // 2 - 12 > iz1) else max(2, (nz - 2 * eff_pml) // 4)
+    iris_z1 = nz // 2 - iris_off
     iris_z2 = nz - iris_z1 - iris_w
     window_half = max(1, nx // 6)
     cx = nx // 2
@@ -238,7 +252,7 @@ def build_high_q_iris_cavity_2p5d(
         nx,
         a_m,
         z_len_m,
-        pml_cells,
+        eff_pml,
         iz1,
         iz2,
         eps_grid,
@@ -310,7 +324,12 @@ class ParametricFDFD2p5DSystem:
             lam = lam2
         else:
             lam = lam1 if lam1.imag < 0.0 else lam2
-        return complex(self.hz / ((1.0 / lam) - lam))
+        denom = (1.0 / lam) - lam
+        if abs(denom) <= 1.0e-14:
+            raise ValueError(
+                f"Discrete waveguide mode is at exact cutoff/Bragg degeneracy at f={freq_hz:.6e} Hz"
+            )
+        return complex(self.hz / denom)
 
     def s_error_scale(self, freq_hz: float) -> float:
         return abs(self._lattice_e_inc(freq_hz))

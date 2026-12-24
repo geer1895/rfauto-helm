@@ -298,13 +298,15 @@ def test_v150_mkl_pardiso_ooc_gradient_roughness_and_pd_pool_zero_leak(tmp_path:
     assert np.linalg.norm(A.T @ x_trans - B) / np.linalg.norm(B) <= 1e-12
     assert set(Path.cwd().iterdir()) == cwd_before
 
-    # 2. GradientRoughnessConductor smooth Leontovich limit & strict passivity
+    # 2. GradientRoughnessConductor smooth Leontovich limit & de-embedded strict passivity (P0-14)
     cond_smooth = GradientRoughnessConductor(sigma_s_per_m=5.8e7, rq_m=0.0)
     cond_rough = GradientRoughnessConductor(sigma_s_per_m=5.8e7, rq_m=1.0e-6)
     z_smooth = cond_smooth.eval_surface_impedance(10.0e9)
     z_rough = cond_rough.eval_surface_impedance(10.0e9)
     assert z_smooth.real > 0.0 and z_smooth.imag > 0.0
-    assert z_rough.real > z_smooth.real and z_rough.imag > z_smooth.imag
+    assert z_rough.real > z_smooth.real
+    # After exact vacuum de-embedding back to x=0, spurious +j*w*mu0*(5.5*rq) (~0.43 Ohm) is gone!
+    assert abs(z_rough.imag) < 0.15
 
     # 3. PDSessionPool persistent worker cleanup with zero leaked OS SharedMemory
     Aq = np.stack(

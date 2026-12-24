@@ -443,6 +443,8 @@ class General3DPortSystem:
     elem_signs: np.ndarray
     eps_diag: np.ndarray
     inv_mu_diag: np.ndarray
+    eps_diag_static: np.ndarray | None = None
+    inv_mu_diag_static: np.ndarray | None = None
     sibc_sigma: float = 5.8e7
     n_field_free_dofs: int = 0
     port_dispersion: list[PortDispersionSpec] = field(default_factory=list)
@@ -486,14 +488,26 @@ class General3DPortSystem:
             return self._sym_inv_cache
         from rfauto_helm.fem.symmetry_p2 import detect_valid_p2_mirror_involutions
 
-        b_field = self.B[: self.n_field_free_dofs, :] if self.n_ports > 0 else None
+        n_aux = max(0, int(self.n_free_dofs) - int(self.n_field_free_dofs))
+        if n_aux > 0 and self.n_ports > 0:
+            if len(self.port_is_lumped) == self.n_ports:
+                wp_cols = [i for i, is_lp in enumerate(self.port_is_lumped) if not is_lp]
+            else:
+                wp_cols = list(range(min(n_aux, self.n_ports)))
+            b_field = (
+                self.B[: self.n_field_free_dofs, wp_cols]
+                if len(wp_cols) == n_aux
+                else self.B[: self.n_field_free_dofs, :n_aux]
+            )
+        else:
+            b_field = None
         invs = detect_valid_p2_mirror_involutions(
             self.vertices,
             self.tets,
             self.free_dofs,
             self.semi_affine_components,
             B_field=b_field,
-            n_ports=self.n_ports,
+            n_ports=n_aux,
             tol=tol,
             axes=axes,
         )
@@ -799,8 +813,9 @@ def _compute_upml_stretch_diag(
     freq_hz: float | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute diagonal complex `(eps_diag, inv_mu_diag)` including legacy or CFS-PML."""
-    if spec.dispersive_model is not None and freq_hz is not None:
-        eps_c = complex(spec.dispersive_model.eval_eps_r(freq_hz))
+    dmod = spec.active_dispersion_model()
+    if dmod is not None and freq_hz is not None:
+        eps_c = complex(dmod.eval_eps_r(freq_hz))
     else:
         eps_c = complex(float(spec.eps_r), -float(spec.eps_r) * float(spec.tan_delta))
     mu_c = complex(float(spec.mu_r), 0.0)
@@ -1156,16 +1171,21 @@ def build_general_3d_fem_from_tagged_mesh(
         ttag = int(tet_tags[e])
         spec = materials_by_tag.get(ttag, def_mat)
         dmod_e = spec.active_dispersion_model()
-        if dmod_e is not None:
-            disp_tags[ttag] = dmod_e
-            # Exclude dispersive mass from baseline static M (added per group with eps_r(f))
-            eps_diag[e] = 0.0
-            imu_diag[e] = 1.0 / complex(float(spec.mu_r), 0.0)
-        elif spec.upml_layers and spec.upml_mode == "cfs_eim":
+        if spec.upml_layers and spec.upml_mode == "cfs_eim":
+            # CFS-EIM PML handles both frequency-dependent stretch s(f) and dispersion
             cfs_pml_tets.append(e)
-            ed, imd = _compute_upml_stretch_diag(centroids[e], spec, freq_hz=None)
             eps_diag[e] = 0.0
             imu_diag[e] = 0.0
+        elif dmod_e is not None:
+            disp_tags[ttag] = dmod_e
+            # Exclude dispersive mass from baseline static M (added per group with eps_r(f) * lam).
+            # Preserve static legacy UPML inverse-mu stretch when upml_layers is also set.
+            eps_diag[e] = 0.0
+            if spec.upml_layers:
+                _, imd = _compute_upml_stretch_diag(centroids[e], spec, freq_hz=None)
+                imu_diag[e] = imd
+            else:
+                imu_diag[e] = 1.0 / complex(float(spec.mu_r), 0.0)
         else:
             ed, imd = _compute_upml_stretch_diag(centroids[e], spec, freq_hz=mode_freq_hz)
             eps_diag[e] = ed
@@ -1213,12 +1233,31 @@ def build_general_3d_fem_from_tagged_mesh(
         )
 
     K, M = _assemble_vol_km(eps_diag, imu_diag)
+    eps_diag_static = eps_diag.copy()
+    imu_diag_static = imu_diag.copy()
 
     # Assemble causal dispersive dielectric groups (B2 fix: Djordjevic-Sarkar / Debye in 3D!)
     disp_mats_full: list[tuple[Any, sparse.csr_matrix]] = []
     for dtag, dmodel in sorted(disp_tags.items()):
-        mask_d = (tet_tags == dtag).astype(np.float64)
-        e_d = np.repeat(mask_d[:, np.newaxis], 3, axis=1).astype(np.complex128)
+        spec_d = materials_by_tag.get(dtag, def_mat)
+        e_d = np.zeros((n_tets, 3), dtype=np.complex128)
+        d_indices = np.flatnonzero(tet_tags == dtag)
+        if spec_d.upml_layers and spec_d.upml_mode != "cfs_eim":
+            unit_pml_spec = MaterialSpec(
+                eps_r=1.0,
+                tan_delta=0.0,
+                mu_r=1.0,
+                upml_layers=spec_d.upml_layers,
+                upml_alpha=spec_d.upml_alpha,
+                upml_mode="legacy",
+            )
+            for e_id in d_indices:
+                lam_e, _ = _compute_upml_stretch_diag(
+                    centroids[int(e_id)], unit_pml_spec, freq_hz=None
+                )
+                e_d[int(e_id)] = lam_e
+        else:
+            e_d[d_indices] = 1.0 + 0.0j
         z_d = np.zeros_like(e_d)
         _, M_d = _assemble_vol_km(e_d, z_d)
         disp_mats_full.append((dmodel, M_d))
@@ -1270,9 +1309,13 @@ def build_general_3d_fem_from_tagged_mesh(
             ed_p, imd_p = _compute_upml_stretch_diag(centroids[e_id], spec_p, freq_hz=mode_freq_hz)
             eps_diag[e_id] = ed_p
             imu_diag[e_id] = imd_p
-    for dtag, dmodel in disp_tags.items():
-        ed_ref = complex(dmodel.eval_eps_r(mode_freq_hz))
-        eps_diag[tet_tags == dtag] = ed_ref
+    for dtag, _dmodel in disp_tags.items():
+        spec_d = materials_by_tag.get(dtag, def_mat)
+        for e_id in np.flatnonzero(tet_tags == dtag):
+            ed_ref, _ = _compute_upml_stretch_diag(
+                centroids[int(e_id)], spec_d, freq_hz=mode_freq_hz
+            )
+            eps_diag[int(e_id)] = ed_ref
 
     # Map every boundary triangle triple -> owning tet index (Rust accelerated when available)
     tri_to_tet: dict[tuple[int, int, int], int] = {}
@@ -1347,10 +1390,21 @@ def build_general_3d_fem_from_tagged_mesh(
     sibc_sigma = 5.8e7
 
     port_entries: list[
-        tuple[int, int, np.ndarray, complex, complex, float, PortDispersionSpec, bool, float, bool]
+        tuple[
+            int,
+            int,
+            np.ndarray,
+            complex,
+            complex,
+            float,
+            PortDispersionSpec,
+            bool,
+            float,
+            bool,
+            tuple[list[float], np.ndarray] | None,
+        ]
     ] = []
     disp_cache: dict[tuple[Any, ...], tuple[float, list[PortDispersionSpec]]] = {}
-    pod_samples_by_port: list[tuple[list[float], np.ndarray]] = []
     for tag, bspec in sorted(boundaries_by_tag.items()):
         t_sel = tris[tri_tags == tag]
         if t_sel.shape[0] == 0:
@@ -1383,7 +1437,7 @@ def build_general_3d_fem_from_tagged_mesh(
                 tri_inv_mu_diag=tri_imu_d,
                 pec_vertex_mask_global=port_cond_vert_mask,
                 pec_edge_set_global=port_cond_edge_set,
-                outer_rim_bc="abc" if has_abc_bc else "pec",
+                outer_rim_bc="abc" if has_abc_bc else "pmc",
             )
             fp_key = (port_cross_section_fingerprint(asm_p), n_m)
             cached = disp_cache.get(fp_key)
@@ -1398,8 +1452,34 @@ def build_general_3d_fem_from_tagged_mesh(
             )
             if cached is not None:
                 disp_specs = cached[1]
-                s_freqs_p: list[float] = [float(mode_freq_hz)]
-                s_modes_p: list[list[tuple[PortMode2DFEM, np.ndarray]]] = [modes]
+                if (
+                    enable_affine_pod_ports
+                    and disp_specs
+                    and disp_specs[0].kind != "waveguide"
+                    and len(disp_specs[0].sample_freqs_hz) >= 3
+                ):
+                    s_freqs_p = list(disp_specs[0].sample_freqs_hz)
+                    sig_hint_p = float(np.real(modes[0][0].eps_eff))
+                    s_modes_p = []
+                    for sf_hz in s_freqs_p:
+                        if abs(sf_hz - float(mode_freq_hz)) <= 1e-3 * max(
+                            s_freqs_p[-1] - s_freqs_p[0], 1.0
+                        ):
+                            ms_f = modes
+                        else:
+                            ms_f, _ = _solve_port_at_freq(
+                                asm_p,
+                                sf_hz,
+                                n_modes=n_m,
+                                align_dir=bspec.port_axis_dir,
+                                use_fast_sparse=use_fast_sparse_port,
+                                sigma_eps_hint=sig_hint_p,
+                            )
+                            ms_f = track_modes_by_mac(asm_p, modes, ms_f)
+                        s_modes_p.append(ms_f)
+                else:
+                    s_freqs_p = [float(mode_freq_hz)]
+                    s_modes_p = [modes]
             elif enable_affine_pod_ports:
                 disp_specs, s_freqs_p, s_modes_p = _fit_port_dispersion_and_modes(
                     asm_p,
@@ -1453,9 +1533,12 @@ def build_general_3d_fem_from_tagged_mesh(
                         )
                         assert bp_f is not None
                         b_cols.append(bp_f)
-                    pod_samples_by_port.append((s_freqs_p, np.column_stack(b_cols)))
+                    pod_sample_p: tuple[list[float], np.ndarray] = (
+                        s_freqs_p,
+                        np.column_stack(b_cols),
+                    )
                 else:
-                    pod_samples_by_port.append(([float(mode_freq_hz)], bp[:, np.newaxis]))
+                    pod_sample_p = ([float(mode_freq_hz)], bp[:, np.newaxis])
                 port_entries.append(
                     (
                         pidx,
@@ -1468,6 +1551,7 @@ def build_general_3d_fem_from_tagged_mesh(
                         False,
                         float(bspec.deembed_length_m),
                         renorm_p,
+                        pod_sample_p,
                     )
                 )
         elif bspec.kind == "abc":
@@ -1608,10 +1692,14 @@ def build_general_3d_fem_from_tagged_mesh(
                     True,
                     float(bspec.deembed_length_m),
                     False,
+                    None,
                 )
             )
 
     port_entries.sort(key=lambda item: (item[0], item[1]))
+    pod_samples_by_port: list[tuple[list[float], np.ndarray]] = [
+        e[10] for e in port_entries if e[10] is not None
+    ]
     n_ports = len(port_entries)
     free_dofs = np.flatnonzero(~on_pec)
     n_field_free = int(free_dofs.size)
@@ -1837,6 +1925,8 @@ def build_general_3d_fem_from_tagged_mesh(
         elem_signs=elem_signs,
         eps_diag=eps_diag,
         inv_mu_diag=imu_diag,
+        eps_diag_static=eps_diag_static,
+        inv_mu_diag_static=imu_diag_static,
         sibc_sigma=sibc_sigma,
         n_field_free_dofs=n_field_free,
         port_dispersion=disp_list,
@@ -1914,6 +2004,14 @@ def build_sisl_line_3d_fem(
         )
     zs = np.linspace(0.0, length_m, nz + 1)
     verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
+
+    # Exclude interior tets inside solid finite-thickness copper strip (no spurious air cavity!)
+    if t_cu > 0.0 and y_cu_t < h_cav_m:
+        xc_all = verts[tets, 0].mean(axis=1)
+        yc_all = verts[tets, 1].mean(axis=1)
+        in_cu = (xc_all > x_l) & (xc_all < x_r) & (yc_all > y_sub_t) & (yc_all < y_cu_t)
+        if bool(np.any(in_cu)):
+            tets = np.ascontiguousarray(tets[~in_cu], dtype=np.int64)
 
     # Tag tets: 1 = air, 2 = dielectric substrate
     yc = verts[tets, 1].mean(axis=1)
@@ -2226,6 +2324,14 @@ def build_microstrip_3d_fem(
         )
     zs = np.linspace(0.0, length_m, nz + 1)
     verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
+
+    # Exclude interior tets inside solid finite-thickness copper strip (no spurious air cavity!)
+    if t_cu > 0.0 and y_cu_t < y_top:
+        xc_all = verts[tets, 0].mean(axis=1)
+        yc_all = verts[tets, 1].mean(axis=1)
+        in_cu = (xc_all > x_l) & (xc_all < x_r) & (yc_all > sub_h_m) & (yc_all < y_cu_t)
+        if bool(np.any(in_cu)):
+            tets = np.ascontiguousarray(tets[~in_cu], dtype=np.int64)
 
     yc = verts[tets, 1].mean(axis=1)
     tet_tags = np.where(yc < sub_h_m, 2, 1).astype(np.int64)

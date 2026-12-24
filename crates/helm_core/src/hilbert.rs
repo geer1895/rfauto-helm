@@ -70,12 +70,21 @@ pub fn hilbert_order_points_rs(coords: &[[f64; 3]]) -> Vec<usize> {
     let mut max_c = [f64::NEG_INFINITY; 3];
     for p in coords {
         for d in 0..3 {
+            if !p[d].is_finite() {
+                continue;
+            }
             if p[d] < min_c[d] {
                 min_c[d] = p[d];
             }
             if p[d] > max_c[d] {
                 max_c[d] = p[d];
             }
+        }
+    }
+    for d in 0..3 {
+        if !min_c[d].is_finite() || !max_c[d].is_finite() {
+            min_c[d] = 0.0;
+            max_c[d] = 1.0;
         }
     }
 
@@ -90,9 +99,16 @@ pub fn hilbert_order_points_rs(coords: &[[f64; 3]]) -> Vec<usize> {
         .par_iter()
         .enumerate()
         .map(|(idx, p)| {
-            let qx = (((p[0] - min_c[0]) / extent[0]).clamp(0.0, 1.0) * max_coord).round() as u32;
-            let qy = (((p[1] - min_c[1]) / extent[1]).clamp(0.0, 1.0) * max_coord).round() as u32;
-            let qz = (((p[2] - min_c[2]) / extent[2]).clamp(0.0, 1.0) * max_coord).round() as u32;
+            let norm_q = |val: f64, lo: f64, ext: f64| -> u32 {
+                if !val.is_finite() {
+                    return 0;
+                }
+                let t = ((val - lo) / ext).clamp(0.0, 1.0);
+                (t * max_coord).round() as u32
+            };
+            let qx = norm_q(p[0], min_c[0], extent[0]);
+            let qy = norm_q(p[1], min_c[1], extent[1]);
+            let qz = norm_q(p[2], min_c[2], extent[2]);
             (hilbert_key_3d(qx, qy, qz), idx)
         })
         .collect();
@@ -114,6 +130,11 @@ pub fn hilbert_order_points<'py>(
             view.nrows(),
             view.ncols()
         )));
+    }
+    if view.iter().any(|x| !x.is_finite()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "coords must contain only finite floating-point values",
+        ));
     }
     let pts: Vec<[f64; 3]> = (0..view.nrows())
         .map(|i| [view[[i, 0]], view[[i, 1]], view[[i, 2]]])

@@ -530,17 +530,113 @@ class PrismBoardModel:
             blk_idx += 1
         return c_out
 
+    def _copper_port_connectivity(self) -> tuple[bool, list[tuple[CopperPlaneSpec, float]]]:
+        """Inspect actual 2D copper-plane triangle connectivity between Port 0 and Port 1."""
+        if self.n_ports != 2 or not self.copper_planes:
+            return False, []
+        n_tris = int(self.tris.shape[0])
+        n_layers = len(self.layers)
+        if n_tris == 0 or n_layers == 0:
+            return False, []
+
+        # Map each port's free-DOF mode vector onto 2D triangles via owning prism DOFs
+        port_tri_weights = np.zeros((2, n_tris), dtype=np.float64)
+        for p_idx in range(2):
+            v_full = np.zeros(self.n_total_dofs, dtype=np.float64)
+            v_full[self.free_dofs] = np.abs(self.port_vecs[p_idx])
+            for ell in range(n_layers):
+                base_p = ell * n_tris
+                for ti in range(n_tris):
+                    dofs = self.prism_dofs_full[base_p + ti]
+                    if dofs:
+                        w_max = float(np.max(v_full[dofs]))
+                        if w_max > port_tri_weights[p_idx, ti]:
+                            port_tri_weights[p_idx, ti] = w_max
+
+        # Precompute 2D triangle areas for effective trace width w_eff = Area / L
+        p0 = self.verts_2d_m[self.tris[:, 0]]
+        p1 = self.verts_2d_m[self.tris[:, 1]]
+        p2 = self.verts_2d_m[self.tris[:, 2]]
+        tri_areas = 0.5 * np.abs(
+            (p1[:, 0] - p0[:, 0]) * (p2[:, 1] - p0[:, 1])
+            - (p2[:, 0] - p0[:, 0]) * (p1[:, 1] - p0[:, 1])
+        )
+
+        # Build edge-sharing adjacency among 2D triangles once
+        edge_owners: dict[tuple[int, int], list[int]] = {}
+        for ti in range(n_tris):
+            a, b, c = int(self.tris[ti, 0]), int(self.tris[ti, 1]), int(self.tris[ti, 2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                edge_owners.setdefault(key, []).append(ti)
+
+        connected_planes: list[tuple[CopperPlaneSpec, float]] = []
+        for cp in self.copper_planes:
+            cu_mask = np.asarray(cp.tri_mask, dtype=bool)
+            if cu_mask.shape[0] != n_tris or not bool(np.any(cu_mask)):
+                continue
+            cu_ids = np.flatnonzero(cu_mask)
+            w0_cu = port_tri_weights[0, cu_ids]
+            w1_cu = port_tri_weights[1, cu_ids]
+            max_w0 = float(np.max(w0_cu)) if w0_cu.size > 0 else 0.0
+            max_w1 = float(np.max(w1_cu)) if w1_cu.size > 0 else 0.0
+            if max_w0 <= 1.0e-14 or max_w1 <= 1.0e-14:
+                continue
+
+            # Select strongly excited copper triangles at each port (excluding weak gap fringing)
+            seeds_0 = {
+                int(cu_ids[i]) for i in range(cu_ids.size) if float(w0_cu[i]) >= 0.45 * max_w0
+            }
+            targets_1 = {
+                int(cu_ids[i]) for i in range(cu_ids.size) if float(w1_cu[i]) >= 0.45 * max_w1
+            }
+
+            # BFS over edge-adjacent copper triangles on this plane
+            visited: set[int] = set(seeds_0)
+            queue: list[int] = list(seeds_0)
+            reached = bool(visited & targets_1)
+            while queue:
+                cur = queue.pop()
+                a, b, c = int(self.tris[cur, 0]), int(self.tris[cur, 1]), int(self.tris[cur, 2])
+                for u, v in ((a, b), (b, c), (c, a)):
+                    key = (u, v) if u < v else (v, u)
+                    for nb in edge_owners.get(key, ()):
+                        if nb not in visited and bool(cu_mask[nb]):
+                            visited.add(nb)
+                            queue.append(nb)
+                            if nb in targets_1:
+                                reached = True
+            if reached:
+                conn_area = float(np.sum(tri_areas[list(visited)]))
+                w_eff = max(conn_area / max(self.length_m, 1.0e-9), 1.0e-6)
+                connected_planes.append((cp, w_eff))
+        return len(connected_planes) > 0, connected_planes
+
     def dc_s_matrix(self) -> np.ndarray:
-        """Exact `0 Hz` DC limit scattering matrix (zero RF anchor solve overhead)."""
+        """Exact `0 Hz` DC limit scattering matrix based on actual conductor topology."""
         if self.n_ports == 2 and self.copper_planes:
-            cp0 = self.copper_planes[0]
-            r_sheet = 1.0 / (cp0.sigma_s_per_m * cp0.thickness_m)
-            r_dc = r_sheet * (self.length_m / max(0.5e-3, self.length_m * 0.1))
+            is_conn, conn_planes = self._copper_port_connectivity()
+            if not is_conn:
+                # Disconnected copper traces (e.g., coupled-line filter): DC open S = +I
+                return np.eye(2, dtype=np.complex128)
+            g_dc_total = 0.0
+            for cp, w_eff in conn_planes:
+                r_sheet = 1.0 / (
+                    max(float(cp.sigma_s_per_m), 1.0) * max(float(cp.thickness_m), 1.0e-9)
+                )
+                r_dc_plane = r_sheet * (self.length_m / max(w_eff, 1.0e-6))
+                g_dc_total += 1.0 / max(r_dc_plane, 1.0e-18)
+            r_dc = 1.0 / max(g_dc_total, 1.0e-18)
             denom = 2.0 * self.z0_ohms + r_dc
             s11 = r_dc / denom
             s21 = (2.0 * self.z0_ohms) / denom
             return np.array([[s11, s21], [s21, s11]], dtype=np.complex128)
         if self.n_ports == 2:
+            # Enclosed hollow waveguide is below cutoff at DC -> S = -I (PEC short).
+            # Open-sidewall TEM parallel-plate/stripline conducts DC -> ideal through.
+            pec_set = set(self.pec_walls)
+            if {"x_min", "x_max", "z_bot", "z_top"}.issubset(pec_set):
+                return -np.eye(2, dtype=np.complex128)
             return np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
         return np.eye(self.n_ports, dtype=np.complex128)
 
@@ -1237,6 +1333,7 @@ class PrismBoardModel:
                 cur_model.verts_2d_m,
                 cur_model.tris,
                 raw_dp * vel,
+                param_delta=raw_dp,
                 trace_width_m=cur_tw,
                 trace_width_rate=eff_tw_rate,
                 coupling_gap_m=cur_gap,
@@ -1482,6 +1579,7 @@ def project_2p5d_drc_and_ale_cbf(
     tris: np.ndarray,
     disp_2d_m: np.ndarray,
     *,
+    param_delta: float | None = None,
     trace_width_m: float | None = None,
     coupling_gap_m: float | None = None,
     trace_width_rate: float = 0.0,
@@ -1509,21 +1607,47 @@ def project_2p5d_drc_and_ale_cbf(
     # 1. DRC linear step scaling for trace width, coupling gap, and bounding box confinement
     beta_drc = 1.0
     max_disp = float(np.max(np.linalg.norm(d_raw, axis=1))) if d_raw.size > 0 else 0.0
-    if max_disp > 0.0:
+    if max_disp > 0.0 or (param_delta is not None and param_delta != 0.0):
+        x_lo, x_hi = float(np.min(v_ref[:, 0])), float(np.max(v_ref[:, 0]))
+        y_lo, y_hi = float(np.min(v_ref[:, 1])), float(np.max(v_ref[:, 1]))
+        if param_delta is not None:
+            signed_disp = float(param_delta)
+        else:
+            # Preserve signed geometric expansion (+) vs contraction (-) from displacement field!
+            v_mid = np.array([0.5 * (x_lo + x_hi), 0.5 * (y_lo + y_hi)], dtype=np.float64)
+            span_xy = max(x_hi - x_lo, y_hi - y_lo, 1.0e-12)
+            outward = float(np.sum((v_ref - v_mid) * d_raw))
+            if abs(outward) > 1.0e-18 * span_xy * max_disp:
+                sign_d = 1.0 if outward > 0.0 else -1.0
+                dx_min = float(np.min(d_raw[:, 0]))
+                dx_max = float(np.max(d_raw[:, 0]))
+                dy_min = float(np.min(d_raw[:, 1]))
+                dy_max = float(np.max(d_raw[:, 1]))
+                # Symmetric two-sided edge motion spans (dx_max - dx_min) = 2 * single-side shift
+                opp_x = (dx_min < -1.0e-12 * max_disp) and (dx_max > 1.0e-12 * max_disp)
+                opp_y = (dy_min < -1.0e-12 * max_disp) and (dy_max > 1.0e-12 * max_disp)
+                mag_d = max(
+                    max_disp,
+                    (dx_max - dx_min) if opp_x else 0.0,
+                    (dy_max - dy_min) if opp_y else 0.0,
+                )
+                signed_disp = sign_d * mag_d
+            else:
+                idx_dom = int(np.argmax(np.abs(d_raw)))
+                sign_d = 1.0 if float(d_raw.ravel()[idx_dom]) >= 0.0 else -1.0
+                signed_disp = sign_d * max_disp
+
         if trace_width_m is not None and trace_width_rate != 0.0:
-            # Estimate effective scalar parameter delta from disp_2d norm if needed
-            d_tw = trace_width_rate * max_disp
+            d_tw = float(trace_width_rate) * signed_disp
             if trace_width_m + d_tw < min_trace_width_m:
                 avail = max(0.0, float(trace_width_m) - float(min_trace_width_m))
                 beta_drc = min(beta_drc, avail / max(abs(d_tw), 1.0e-30))
         if coupling_gap_m is not None and coupling_gap_rate != 0.0:
-            d_gap = coupling_gap_rate * max_disp
+            d_gap = float(coupling_gap_rate) * signed_disp
             if coupling_gap_m + d_gap < min_space_m:
                 avail = max(0.0, float(coupling_gap_m) - float(min_space_m))
                 beta_drc = min(beta_drc, avail / max(abs(d_gap), 1.0e-30))
 
-        x_lo, x_hi = float(np.min(v_ref[:, 0])), float(np.max(v_ref[:, 0]))
-        y_lo, y_hi = float(np.min(v_ref[:, 1])), float(np.max(v_ref[:, 1]))
         wall_margin = 0.25 * min(float(min_space_m), 0.1 * min(x_hi - x_lo, y_hi - y_lo))
         for vi in range(v_ref.shape[0]):
             dx, dy = float(d_raw[vi, 0]), float(d_raw[vi, 1])

@@ -653,9 +653,9 @@ class LowFreqEPhiSystem:
         # Strictly non-conjugate bilinear port reaction matrix `R_port = B^T X` (ZERO .vdot!)
         R_port = bilin_batch_dot(B, X)
         k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
-        # For lumped-port normalized excitation b_p with port admittance Y_p = j k0 M_p:
-        # S_ij = delta_ij - 2 j k0 (b_i^T x_j)
-        S_mat = np.eye(n_cols, dtype=np.complex128) - (2.0j * k0) * R_port
+        # P0-12: Exact passive scattering relation S_ij = 2 j k0 (b_i^T x_j) - delta_ij
+        # (PEC short X = 0 => S11 = -1; matched load => S11 = 0).
+        S_mat = (2.0j * k0) * R_port - np.eye(n_cols, dtype=np.complex128)
         out_res: dict[str, Any] = {
             "freq_hz": float(freq_hz),
             "solution": X,
@@ -1041,7 +1041,15 @@ def build_low_freq_ephi_from_tagged_mesh(
                         b_p[eids] += (area / 3.0) * b_scale * proj
                     else:
                         m3 += wq * (ws @ ws.T)
-                        b_p[eids] += (area / 3.0) * b_scale * np.sum(ws, axis=1)
+                        # P0-12: Unit tangent fallback (never unnormalized [1, 1, 1]!)
+                        ref_ax = (
+                            np.array([1.0, 0.0, 0.0])
+                            if abs(float(n_hat[0])) < 0.9
+                            else np.array([0.0, 1.0, 0.0])
+                        )
+                        t_fb = ref_ax - float(np.dot(ref_ax, n_hat)) * n_hat
+                        t_fb = t_fb / max(float(np.linalg.norm(t_fb)), 1e-30)
+                        b_p[eids] += (area / 3.0) * b_scale * (ws @ t_fb)
                 for a_i in range(3):
                     for b_i in range(3):
                         if m3[a_i, b_i] != 0.0:

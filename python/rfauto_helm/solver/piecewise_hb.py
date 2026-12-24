@@ -292,6 +292,14 @@ def embed_2port_em_for_1port_diode(
     y_eq[:, 0, 0] = y_n[:, 1, 1] + y_l - y_n[:, 1, 0] * t_inv * y_n[:, 0, 1]
     i_eq[:, 0] = -y_n[:, 1, 0] * t_inv * i_s
 
+    # When the 2-port EM matching network is DC-blocking (e.g., coupled-line filter with Y(0) == 0),
+    # bias the device port at k=0 through a physical RF choke / DC bias tee (open at k >= 1).
+    dc_blocked = bool(abs(y_n[0, 1, 0]) < 1.0e-12 and abs(y_n[0, 0, 1]) < 1.0e-12)
+    if dc_blocked:
+        g_bias_dc = 1.0 / float(r_dc_source)
+        y_eq[0, 0, 0] = y_n[0, 1, 1] + y_l[0] + g_bias_dc
+        i_eq[0, 0] = float(v_bias_dc) * g_bias_dc
+
     d_y_eq: dict[str, np.ndarray] = {}
     d_i_eq: dict[str, np.ndarray] = {}
     d_h_load: dict[str, np.ndarray] = {}
@@ -310,6 +318,9 @@ def embed_2port_em_for_1port_diode(
                 -dy_arr[:, 1, 0] * t_inv * i_s
                 + y_n[:, 1, 0] * (t_inv * dy_arr[:, 0, 0] * t_inv) * i_s
             )
+            if dc_blocked:
+                dy_eq_p[0, 0, 0] = dy_arr[0, 1, 1]
+                di_eq_p[0, 0] = 0.0
             d_y_eq[str(pname)] = dy_eq_p
             d_i_eq[str(pname)] = di_eq_p
             d_h_load[str(pname)] = np.zeros(k_freqs, dtype=np.complex128)
@@ -386,13 +397,31 @@ def embed_2port_em_networks_for_hemt(
     h_load = -yout[:, 1, 0] * t_out
     g_load = np.real(y_l).astype(np.float64)
 
-    # Exact DC power drawn from V_dd supply:
-    #   V_L(0) = (G_dc*V_dd - Y_out_10(0)*V_d(0)) / (Y_out_11(0) + G_dc)
-    #   P_DC   = V_dd * G_dc * (V_dd - V_L(0)) = p_dc_const + p_dc_v_coeff * V_d(0)
-    a0_out = float(np.real(a_out[0]))
-    y10_0 = float(np.real(yout[0, 1, 0]))
-    p_dc_const = float(v_dd_dc * g_dc * v_dd_dc * (1.0 - g_dc / a0_out))
-    p_dc_v_coeff = float(v_dd_dc * g_dc * (y10_0 / a0_out))
+    # Physical RF choke / DC bias tee fallback at k=0 when an EM matching network is DC-blocking
+    # (e.g., coupled-line filter with Y(0) == 0), while keeping k >= 1 RF coupling untouched.
+    in_dc_blocked = bool(abs(yin[0, 1, 0]) < 1.0e-12 and abs(yin[0, 0, 1]) < 1.0e-12)
+    out_dc_blocked = bool(abs(yout[0, 1, 0]) < 1.0e-12 and abs(yout[0, 0, 1]) < 1.0e-12)
+    if in_dc_blocked:
+        g_gate = 1.0 / float(r_gate_bias)
+        y_eq[0, 0, 0] = yin[0, 1, 1] + g_gate
+        i_eq[0, 0] = float(v_gg_dc) * g_gate
+
+    if out_dc_blocked:
+        y_eq[0, 1, 1] = yout[0, 0, 0] + g_dc
+        i_eq[0, 1] = float(v_dd_dc) * g_dc
+        h_load[0] = 0.0 + 0.0j
+        p_dc_const = float(v_dd_dc * v_dd_dc * g_dc)
+        p_dc_v_coeff = float(-v_dd_dc * g_dc)
+        a0_out = float(g_dc)
+        y10_0 = 0.0
+    else:
+        # Exact DC power drawn from V_dd supply through DC-connected output EM network:
+        #   V_L(0) = (G_dc*V_dd - Y_out_10(0)*V_d(0)) / (Y_out_11(0) + G_dc)
+        #   P_DC   = V_dd * G_dc * (V_dd - V_L(0)) = p_dc_const + p_dc_v_coeff * V_d(0)
+        a0_out = float(np.real(a_out[0]))
+        y10_0 = float(np.real(yout[0, 1, 0]))
+        p_dc_const = float(v_dd_dc * g_dc * v_dd_dc * (1.0 - g_dc / a0_out))
+        p_dc_v_coeff = float(v_dd_dc * g_dc * (y10_0 / a0_out))
 
     all_pnames: set[str] = set()
     if dy_in_dp:
@@ -425,6 +454,9 @@ def embed_2port_em_networks_for_hemt(
                 -dyi[:, 1, 0] * t_in * i_s
                 + yin[:, 1, 0] * (t_in * dyi[:, 0, 0] * t_in) * i_s
             )
+            if in_dc_blocked:
+                dy_eq_p[0, 0, 0] = dyi[0, 1, 1]
+                di_eq_p[0, 0] = 0.0
 
         if dy_out_dp and pname in dy_out_dp:
             dyo = np.asarray(dy_out_dp[pname], dtype=np.complex128)
@@ -439,12 +471,19 @@ def embed_2port_em_networks_for_hemt(
                 + yout[:, 0, 1] * (t_out * dyo[:, 1, 1] * t_out) * i_l
             )
             dh_l_p = -dyo[:, 1, 0] * t_out + yout[:, 1, 0] * (t_out * dyo[:, 1, 1] * t_out)
-            da0 = float(np.real(dyo[0, 1, 1]))
-            dy10_0 = float(np.real(dyo[0, 1, 0]))
-            d_const_p = float(v_dd_dc * g_dc * v_dd_dc * (g_dc * da0 / (a0_out * a0_out)))
-            d_coeff_p = float(
-                v_dd_dc * g_dc * (dy10_0 * a0_out - y10_0 * da0) / (a0_out * a0_out)
-            )
+            if out_dc_blocked:
+                dy_eq_p[0, 1, 1] = dyo[0, 0, 0]
+                di_eq_p[0, 1] = 0.0
+                dh_l_p[0] = 0.0 + 0.0j
+                d_const_p = 0.0
+                d_coeff_p = 0.0
+            else:
+                da0 = float(np.real(dyo[0, 1, 1]))
+                dy10_0 = float(np.real(dyo[0, 1, 0]))
+                d_const_p = float(v_dd_dc * g_dc * v_dd_dc * (g_dc * da0 / (a0_out * a0_out)))
+                d_coeff_p = float(
+                    v_dd_dc * g_dc * (dy10_0 * a0_out - y10_0 * da0) / (a0_out * a0_out)
+                )
 
         d_y_eq[pname] = dy_eq_p
         d_i_eq[pname] = di_eq_p

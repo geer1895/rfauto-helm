@@ -561,16 +561,26 @@ class ParametricMorphSession:
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
         from rfauto_helm import _helm_core
 
+        eps_base = (
+            self.sys.eps_diag_static
+            if self.sys.eps_diag_static is not None
+            else self.sys.eps_diag
+        )
+        imu_base = (
+            self.sys.inv_mu_diag_static
+            if self.sys.inv_mu_diag_static is not None
+            else self.sys.inv_mu_diag
+        )
         out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
             np.ascontiguousarray(vertices, dtype=np.float64),
             np.ascontiguousarray(self.sys.tets, dtype=np.int64),
             np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
             np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
             int(self.sys.n_total_dofs),
-            np.ascontiguousarray(self.sys.eps_diag.real, dtype=np.float64),
-            np.ascontiguousarray(self.sys.eps_diag.imag, dtype=np.float64),
-            np.ascontiguousarray(self.sys.inv_mu_diag.real, dtype=np.float64),
-            np.ascontiguousarray(self.sys.inv_mu_diag.imag, dtype=np.float64),
+            np.ascontiguousarray(eps_base.real, dtype=np.float64),
+            np.ascontiguousarray(eps_base.imag, dtype=np.float64),
+            np.ascontiguousarray(imu_base.real, dtype=np.float64),
+            np.ascontiguousarray(imu_base.imag, dtype=np.float64),
         )
         n_tot = int(self.sys.n_total_dofs)
         K = sparse.csr_matrix(
@@ -591,6 +601,16 @@ class ParametricMorphSession:
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
         from rfauto_helm import _helm_core
 
+        eps_base = (
+            self.sys.eps_diag_static
+            if self.sys.eps_diag_static is not None
+            else self.sys.eps_diag
+        )
+        imu_base = (
+            self.sys.inv_mu_diag_static
+            if self.sys.inv_mu_diag_static is not None
+            else self.sys.inv_mu_diag
+        )
         out = _helm_core.assemble_nedelec_p2_shape_deriv_csr(
             np.ascontiguousarray(vertices, dtype=np.float64),
             np.ascontiguousarray(d_vertices, dtype=np.float64),
@@ -598,10 +618,10 @@ class ParametricMorphSession:
             np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
             np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
             int(self.sys.n_total_dofs),
-            np.ascontiguousarray(self.sys.eps_diag.real, dtype=np.float64),
-            np.ascontiguousarray(self.sys.eps_diag.imag, dtype=np.float64),
-            np.ascontiguousarray(self.sys.inv_mu_diag.real, dtype=np.float64),
-            np.ascontiguousarray(self.sys.inv_mu_diag.imag, dtype=np.float64),
+            np.ascontiguousarray(eps_base.real, dtype=np.float64),
+            np.ascontiguousarray(eps_base.imag, dtype=np.float64),
+            np.ascontiguousarray(imu_base.real, dtype=np.float64),
+            np.ascontiguousarray(imu_base.imag, dtype=np.float64),
         )
         n_tot = int(self.sys.n_total_dofs)
         dK = sparse.csr_matrix(
@@ -679,6 +699,7 @@ class ParametricMorphSession:
                 )
                 self._accounting.n_symbolic_analyses += 1
                 self._mkl_slots_used = 0
+                self._iter_precond_slots.clear()
             slot = self._mkl_pool.factorize_values(a_vals)
             self._mkl_slots_used += 1
         else:
@@ -686,6 +707,7 @@ class ParametricMorphSession:
             if self._faer_slots_used >= self._max_slots:
                 self._faer_pool.clear_slots()
                 self._faer_slots_used = 0
+                self._iter_precond_slots.clear()
             slot = self._faer_pool.factorize_values(a_vals)
             self._faer_slots_used += 1
 

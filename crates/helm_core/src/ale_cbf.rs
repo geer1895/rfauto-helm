@@ -44,6 +44,26 @@ pub fn ale_cbf_morph_and_check<'py>(
             "tets must have shape (n_t, 4)",
         ));
     }
+    if !min_det_ratio.is_finite() || min_det_ratio <= 0.0 || min_det_ratio > 1.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "min_det_ratio must lie in (0, 1], got {min_det_ratio}"
+        )));
+    }
+    if v0.iter().any(|x| !x.is_finite()) || dp.iter().any(|x| !x.is_finite()) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "vertices_ref and disp must contain only finite coordinates",
+        ));
+    }
+    for e in 0..n_t {
+        for j in 0..4 {
+            let vid = t[[e, j]];
+            if vid < 0 || (vid as usize) >= n_v {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "tets[{e}, {j}]={vid} out of bounds for n_v={n_v}"
+                )));
+            }
+        }
+    }
 
     let det0: Vec<f64> = (0..n_t)
         .into_par_iter()

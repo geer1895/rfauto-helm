@@ -406,10 +406,15 @@ def _assemble_port_operators(
     ii_f = ii.ravel()
     jj_f = jj.ravel()
 
+    z_span = (
+        float(np.max(vertices[:, 2]) - np.min(vertices[:, 2])) if vertices.shape[0] > 0 else 0.0
+    )
+    eff_tol = min(float(tol), 1.0e-4 * z_span) if z_span > 0.0 else float(tol)
+
     for e in range(tets.shape[0]):
         nodes = tets[e]
         vs = vertices[nodes]
-        on_z = np.flatnonzero(np.abs(vs[:, 2] - z_val) <= tol)
+        on_z = np.flatnonzero(np.abs(vs[:, 2] - z_val) <= eff_tol)
         if on_z.size != 3:
             continue
         f_tri = on_z  # 3 local vertex indices on plane z = z_val

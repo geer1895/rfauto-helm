@@ -69,10 +69,12 @@ def extract_complex_eigenmodes_qu(
     else:
         evals, evecs = spla.eigs(K.tocsc(), k=k_req, M=M.tocsc(), sigma=k0_sq)
     omega = np.sqrt(evals + 0j) * C0_M_PER_S
-    # Ensure positive real frequency branch
+    # Ensure positive real frequency branch while preserving signed Im(omega):
+    # passive damped modes satisfy Im(omega) > 0 (Q_u > 0) under e^{+jwt};
+    # unstable/active modes satisfy Im(omega) < 0 (Q_u < 0), never masked by abs().
     omega = np.where(omega.real < 0.0, -omega, omega)
     f_res = omega.real / (2.0 * np.pi)
-    q_u = np.where(np.abs(omega.imag) > 1e-30, omega.real / (2.0 * np.abs(omega.imag)), np.inf)
+    q_u = np.where(np.abs(omega.imag) > 1e-30, omega.real / (2.0 * omega.imag), np.inf)
     idx = np.argsort(np.abs(f_res - f_target_hz))
     return f_res[idx], q_u[idx], evecs[:, idx]
 
@@ -87,7 +89,11 @@ def compute_power_loss_density(
     """Volumetric time-average power loss density `p_loss = 0.5*(sigma + w eps0 eps'') |E|^2`."""
     eps0 = 8.8541878128e-12
     w = 2.0 * np.pi * float(freq_hz)
-    e2 = np.abs(np.asarray(e_field, dtype=np.complex128)) ** 2
+    e_arr = np.asarray(e_field, dtype=np.complex128)
+    if e_arr.ndim >= 2 and e_arr.shape[-1] == 3:
+        e2 = np.sum(np.abs(e_arr) ** 2, axis=-1)
+    else:
+        e2 = np.abs(e_arr) ** 2
     eff_sigma = np.asarray(sigma_s_per_m, dtype=np.float64) + w * eps0 * np.asarray(
         eps_imag_neg, dtype=np.float64
     )

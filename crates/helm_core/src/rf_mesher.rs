@@ -1453,6 +1453,23 @@ pub fn audit_tet_mesh_quality_rs<'py>(
         Some(arr) => Some(arr.as_slice()?.to_vec()),
         None => None,
     };
+    let n_v_chk = verts.len();
+    for nd in &tets_v {
+        if nd.iter().any(|&v| v < 0 || (v as usize) >= n_v_chk) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains negative or out-of-range vertex index",
+            ));
+        }
+    }
+    if let Some(ref trs) = tris_opt {
+        for tr in trs {
+            if tr.iter().any(|&v| v < 0 || (v as usize) >= n_v_chk) {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "tris contains negative or out-of-range vertex index",
+                ));
+            }
+        }
+    }
 
     let (
         n_inv,

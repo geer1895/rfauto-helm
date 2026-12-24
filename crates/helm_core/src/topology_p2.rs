@@ -57,6 +57,11 @@ pub fn extract_tet_p2_dofs_rs<'py>(
             tets_v[[e, 2]],
             tets_v[[e, 3]],
         ];
+        if nd.iter().any(|&v| v < 0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains negative vertex index",
+            ));
+        }
         let base = e * 20;
         for (loc, &(a, b)) in LOCAL_EDGES.iter().enumerate() {
             let u = nd[a];
@@ -158,6 +163,11 @@ pub fn lookup_tri_owners_rs<'py>(
             tets_v[[e, 2]],
             tets_v[[e, 3]],
         ];
+        if nd.iter().any(|&v| v < 0) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tets contains negative vertex index",
+            ));
+        }
         for &(a, b, c) in &LOCAL_FACES {
             map.insert(sort3(nd[a], nd[b], nd[c]), e as i64);
         }
@@ -191,12 +201,42 @@ pub fn slice_csr_submatrix_rs<'py>(
     let vi = val_im.as_slice()?;
     let keep = keep_dofs.as_slice()?;
 
+    if ip.len() != n_total + 1 || ip.first().copied().unwrap_or(-1) != 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "indptr must have length n_total + 1 starting at 0",
+        ));
+    }
+    for r in 0..n_total {
+        if ip[r] < 0 || ip[r + 1] < ip[r] {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "indptr must be non-negative and non-decreasing",
+            ));
+        }
+    }
+    if (ip[n_total] as usize) != ix.len() || vr.len() != ix.len() || vi.len() != ix.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "CSR indptr/indices/values length mismatch",
+        ));
+    }
+    for &c in ix {
+        if c < 0 || (c as usize) >= n_total {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "CSR indices contains negative or out-of-range column index",
+            ));
+        }
+    }
+
     let mut g2l = vec![-1i64; n_total];
     for (loc, &g) in keep.iter().enumerate() {
         if g < 0 || (g as usize) >= n_total {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "keep_dofs contains out-of-range index",
             ));
+        }
+        if g2l[g as usize] >= 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "keep_dofs contains duplicate index {g}"
+            )));
         }
         g2l[g as usize] = loc as i64;
     }

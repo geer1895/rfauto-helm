@@ -95,7 +95,7 @@ fn build_vert_1d_grams(hz: f64, p_z: usize) -> Vert1DGrams {
 /// 2D triangle Gram matrices split by Cartesian component `(x, y)` for exact diagonal
 /// anisotropic / stretched-coordinate PML assembly while keeping `||A - A^T||_inf == 0.0`.
 struct Tri2DGrams {
-    area: f64,
+    signed_det: f64,
     ww_x: [[f64; 8]; 8],
     ww_y: [[f64; 8]; 8],
     cc_z: [[f64; 8]; 8],
@@ -139,7 +139,7 @@ fn build_tri_2d_grams(
     let cross2 = |a: [f64; 2], b: [f64; 2]| -> f64 { a[0] * b[1] - a[1] * b[0] };
 
     let mut out = Tri2DGrams {
-        area: 0.5 * area_2,
+        signed_det: det,
         ww_x: [[0.0; 8]; 8],
         ww_y: [[0.0; 8]; 8],
         cc_z: [[0.0; 8]; 8],
@@ -1210,11 +1210,15 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
             // 2. Collect all polygon rings + copper-edge geometric grading rings (q = 1.8)
             let span = (x_max - x_min).min(y_max - y_min);
             let base_grade = (span * 0.03).max(8.0 * eps_snap_m);
+            let mut poly_raw_ranges: Vec<Option<(usize, usize)>> =
+                Vec::with_capacity(polygons.len());
             for poly in &polygons {
                 if poly.len() < 3 {
+                    poly_raw_ranges.push(None);
                     continue;
                 }
                 let start = raw_pts.len();
+                poly_raw_ranges.push(Some((start, poly.len())));
                 for &p in poly {
                     raw_pts.push([p[0].clamp(x_min, x_max), p[1].clamp(y_min, y_max)]);
                 }
@@ -1355,6 +1359,17 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 }
             }
 
+            // Build snapped polygons from canonicalized vertices before moving `canon_pts`
+            let snapped_polys: Vec<Vec<[f64; 2]>> = poly_raw_ranges
+                .iter()
+                .map(|rng_opt| match *rng_opt {
+                    Some((start, len)) => (0..len)
+                        .map(|k| canon_pts[remap[start + k]])
+                        .collect(),
+                    None => Vec::new(),
+                })
+                .collect();
+
             // 6. Optional Voronoi Medial Axis / Local Feature Size Step-0 sizing (`ABS-012`)
             //    followed by clean-room `spade 2.15` 2D CDT + Ruppert quality refinement.
             let eff_max_area = if max_area_m2 > 0.0 {
@@ -1400,9 +1415,9 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 false,
             )?;
 
-            // 7. Classify triangles against each input polygon (using snapped polygons!)
-            let mut poly_masks: Vec<Vec<bool>> = Vec::with_capacity(polygons.len());
-            for poly in &polygons {
+            // 7. Classify triangles against SNAPPED polygons (P0-20: prevents shifted edge misclassification!)
+            let mut poly_masks: Vec<Vec<bool>> = Vec::with_capacity(snapped_polys.len());
+            for poly in &snapped_polys {
                 let mut mask = vec![false; tris_cdt.len()];
                 for (ti, t) in tris_cdt.iter().enumerate() {
                     let p0 = pts_cdt[t[0] as usize];
@@ -1492,12 +1507,29 @@ pub fn assemble_prism_2p5d_rs<'py>(
             "verts_2d must have shape (Nv, 2) and tris (Nt, 3)",
         ));
     }
-    let verts_vec: Vec<[f64; 2]> = (0..va.nrows()).map(|i| [va[[i, 0]], va[[i, 1]]]).collect();
-    let tris_vec: Vec<[i64; 3]> = (0..ta.nrows())
-        .map(|i| [ta[[i, 0]], ta[[i, 1]], ta[[i, 2]]])
-        .collect();
+    let n_v = va.nrows();
+    let verts_vec: Vec<[f64; 2]> = (0..n_v).map(|i| [va[[i, 0]], va[[i, 1]]]).collect();
+    let mut tris_vec: Vec<[i64; 3]> = Vec::with_capacity(ta.nrows());
+    for i in 0..ta.nrows() {
+        let t = [ta[[i, 0]], ta[[i, 1]], ta[[i, 2]]];
+        if t.iter().any(|&v| v < 0 || (v as usize) >= n_v) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tris contains negative or out-of-range vertex index",
+            ));
+        }
+        tris_vec.push(t);
+    }
     let z_vec: Vec<f64> = z_planes.as_slice()?.to_vec();
-    let pz_vec: Vec<usize> = layer_pz.as_slice()?.iter().map(|&v| v as usize).collect();
+    let pz_slice = layer_pz.as_slice()?;
+    let mut pz_vec: Vec<usize> = Vec::with_capacity(pz_slice.len());
+    for &v in pz_slice {
+        if v < 1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "layer_pz entries must be >= 1",
+            ));
+        }
+        pz_vec.push(v as usize);
+    }
 
     let mut cu_masks: Vec<(usize, Vec<bool>)> = Vec::new();
     if let (Some(pks), Some(ms)) = (copper_plane_indices, copper_tri_masks) {
@@ -1722,25 +1754,41 @@ pub fn assemble_prism_buffer_ring_delta_rs<'py>(
         }
     }
 
-    let v_ref: Vec<[f64; 2]> = (0..vr.nrows())
+    let n_v_ref = vr.nrows();
+    let v_ref: Vec<[f64; 2]> = (0..n_v_ref)
         .map(|i| [vr[[i, 0]] / L0_METERS, vr[[i, 1]] / L0_METERS])
         .collect();
     let v_new: Vec<[f64; 2]> = (0..vn.nrows())
         .map(|i| [vn[[i, 0]] / L0_METERS, vn[[i, 1]] / L0_METERS])
         .collect();
-    let tris_vec: Vec<[i64; 3]> = (0..n_t)
-        .map(|i| [ta[[i, 0]], ta[[i, 1]], ta[[i, 2]]])
-        .collect();
+    let mut tris_vec: Vec<[i64; 3]> = Vec::with_capacity(n_t);
+    for i in 0..n_t {
+        let t = [ta[[i, 0]], ta[[i, 1]], ta[[i, 2]]];
+        if t.iter().any(|&v| v < 0 || (v as usize) >= n_v_ref) {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tris contains negative or out-of-range vertex index",
+            ));
+        }
+        tris_vec.push(t);
+    }
     let z_hat: Vec<f64> = zp.iter().map(|&z| z / L0_METERS).collect();
-    let act_u: Vec<usize> = act.iter().map(|&v| v as usize).collect();
+    let mut act_u: Vec<usize> = Vec::with_capacity(act.len());
+    for &v in act {
+        if v < 0 || (v as usize) >= n_t {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "active_tris contains negative or out-of-range triangle index",
+            ));
+        }
+        act_u.push(v as usize);
+    }
 
     let (local_dofs, tri_i, tri_j, d_re, d_im, min_det_r, max_det_r) = py
         .allow_threads(|| -> Result<BufferRingDeltaRaw, String> {
             let (_e, _te, tri_signs) = extract_2d_edges(&tris_vec);
 
-            // Check Jacobian determinant ratio on every active triangle
+            // Check SIGNED Jacobian determinant ratio on every active triangle (P0-20!)
             let mut min_r = f64::INFINITY;
-            let mut max_r = 0.0_f64;
+            let mut max_r = f64::NEG_INFINITY;
             let mut ref_grams = Vec::with_capacity(act_u.len());
             let mut new_grams = Vec::with_capacity(act_u.len());
             for &ti in &act_u {
@@ -1757,7 +1805,12 @@ pub fn assemble_prism_buffer_ring_delta_rs<'py>(
                     v_new[t[2] as usize],
                     tri_signs[ti],
                 )?;
-                let ratio = gn.area / gr.area;
+                let ratio = gn.signed_det / gr.signed_det;
+                if !ratio.is_finite() || ratio <= 0.0 {
+                    return Err(format!(
+                        "Inverted 2D triangle {ti} in buffer-ring morph (signed det ratio={ratio:.4e} <= 0)"
+                    ));
+                }
                 min_r = min_r.min(ratio);
                 max_r = max_r.max(ratio);
                 ref_grams.push(gr);
