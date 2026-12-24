@@ -454,18 +454,6 @@ fn mod_inv(a: i64) -> i64 {
     t.rem_euclid(COHOM_PRIME)
 }
 
-#[inline]
-fn gcd_i64(mut a: i64, mut b: i64) -> i64 {
-    a = a.abs();
-    b = b.abs();
-    while b != 0 {
-        let r = a % b;
-        a = b;
-        b = r;
-    }
-    a
-}
-
 struct UnionFind {
     parent: Vec<usize>,
     rank: Vec<u8>,
@@ -664,10 +652,12 @@ pub fn compute_tree_cotree_gauge_core(
     //    For sorted face (a < b < c), boundary is +(a,b) + (b,c) - (a,c).
     //    Respect edge orientation as stored in `edges`!
     let mut rows: Vec<HashMap<usize, i64>> = Vec::with_capacity(n_faces);
+    let mut orig_d1_rows: Vec<Vec<(usize, i64)>> = Vec::with_capacity(n_faces);
     let mut col_to_rows: Vec<HashSet<usize>> = vec![HashSet::new(); n_cotree];
 
     for &[a, b, c] in &unique_faces {
         let mut row: HashMap<usize, i64> = HashMap::with_capacity(3);
+        let mut row_int: HashMap<usize, i64> = HashMap::with_capacity(3);
         for &(u, v, sign) in &[(a, b, 1_i64), (b, c, 1_i64), (a, c, -1_i64)] {
             if let Some(&eid) = edge_lookup.get(&(u, v)) {
                 if let Some(cid) = edge_to_cotree[eid] {
@@ -683,6 +673,11 @@ pub fn compute_tree_cotree_gauge_core(
                     if *entry == 0 {
                         row.remove(&cid);
                     }
+                    let ie = row_int.entry(cid).or_insert(0);
+                    *ie += orient;
+                    if *ie == 0 {
+                        row_int.remove(&cid);
+                    }
                 }
             }
         }
@@ -692,6 +687,7 @@ pub fn compute_tree_cotree_gauge_core(
                 col_to_rows[cid].insert(rid);
             }
             rows.push(row);
+            orig_d1_rows.push(row_int.into_iter().collect());
         }
     }
 
@@ -814,6 +810,56 @@ pub fn compute_tree_cotree_gauge_core(
     let mut cohomology_cocycle_vals: Vec<Vec<f64>> = Vec::with_capacity(free_cols.len());
     let half_p = COHOM_PRIME / 2;
 
+    let verify_exact_d1_zero = |h_vec: &[i128]| -> bool {
+        for r_int in &orig_d1_rows {
+            let mut acc: i128 = 0;
+            for &(cid, sgn) in r_int {
+                acc += (sgn as i128) * h_vec[cid];
+            }
+            if acc != 0 {
+                return false;
+            }
+        }
+        true
+    };
+
+    let rational_reconstruct = |a_mod: i64| -> Option<(i128, i128)> {
+        let bound: i128 = 22_360; // bound^2 < COHOM_PRIME / 2
+        let mut r0: i128 = COHOM_PRIME as i128;
+        let mut r1: i128 = a_mod.rem_euclid(COHOM_PRIME) as i128;
+        let mut t0: i128 = 0;
+        let mut t1: i128 = 1;
+        while r1 > bound {
+            let q = r0 / r1;
+            let nr = r0 - q * r1;
+            let nt = t0 - q * t1;
+            r0 = r1;
+            r1 = nr;
+            t0 = t1;
+            t1 = nt;
+        }
+        if t1 < 0 {
+            r1 = -r1;
+            t1 = -t1;
+        }
+        if t1 > 0 && t1 <= bound {
+            Some((r1, t1))
+        } else {
+            None
+        }
+    };
+
+    let gcd_i128 = |mut a: i128, mut b: i128| -> i128 {
+        a = a.abs();
+        b = b.abs();
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a
+    };
+
     for &fcol in &free_cols {
         let mut x_mod = vec![0_i64; n_cotree];
         x_mod[fcol] = 1;
@@ -828,9 +874,10 @@ pub fn compute_tree_cotree_gauge_core(
             x_mod[*piv_col] = if sum == 0 { 0 } else { COHOM_PRIME - sum };
         }
 
-        // Lift F_p residues to centered signed integers & normalize by GCD
-        let mut entries: Vec<(i64, i64)> = Vec::new();
-        let mut g = 0_i64;
+        // First attempt centered integer lift from F_p, strictly guarded against non-unimodular
+        // rational residues (~5e8) AND verified against exact integer `d_1 * h == 0`!
+        let mut h_int = vec![0_i128; n_cotree];
+        let mut max_abs: i128 = 0;
         for (cid, &v_mod) in x_mod.iter().enumerate() {
             if v_mod != 0 {
                 let v_signed = if v_mod > half_p {
@@ -838,8 +885,50 @@ pub fn compute_tree_cotree_gauge_core(
                 } else {
                     v_mod
                 };
-                g = gcd_i64(g, v_signed);
-                entries.push((cotree_edge_indices[cid], v_signed));
+                h_int[cid] = v_signed as i128;
+                max_abs = max_abs.max(h_int[cid].abs());
+            }
+        }
+
+        let lift_ok = max_abs <= 1_000_000 && verify_exact_d1_zero(&h_int);
+        if !lift_ok {
+            // Non-unimodular fallback: exact F_p rational reconstruction + LCM denominator clearing
+            let mut fracs: Vec<(usize, i128, i128)> = Vec::new();
+            let mut lcm_den: i128 = 1;
+            for (cid, &v_mod) in x_mod.iter().enumerate() {
+                if v_mod != 0 {
+                    let (num, den) = rational_reconstruct(v_mod).ok_or_else(|| {
+                        format!(
+                            "Cohomology integer lift failed rational reconstruction at col {cid}"
+                        )
+                    })?;
+                    let g = gcd_i128(lcm_den, den);
+                    lcm_den = (lcm_den / g.max(1)).checked_mul(den).ok_or_else(|| {
+                        "Cohomology denominator LCM overflow during integer lift".to_string()
+                    })?;
+                    fracs.push((cid, num, den));
+                }
+            }
+            h_int.fill(0);
+            for (cid, num, den) in fracs {
+                h_int[cid] = num
+                    .checked_mul(lcm_den / den)
+                    .ok_or_else(|| "Cohomology numerator overflow during integer lift".to_string())?;
+            }
+            if !verify_exact_d1_zero(&h_int) {
+                return Err(
+                    "Cohomology integer lift failed exact d_1 * h == 0 verification over Z".into(),
+                );
+            }
+        }
+
+        // Normalize lifted exact integer 1-cocycle by GCD
+        let mut entries: Vec<(i64, i128)> = Vec::new();
+        let mut g: i128 = 0;
+        for (cid, &v) in h_int.iter().enumerate() {
+            if v != 0 {
+                g = gcd_i128(g, v);
+                entries.push((cotree_edge_indices[cid], v));
             }
         }
         entries.sort_unstable_by_key(|&(eid, _)| eid);
@@ -896,9 +985,21 @@ pub fn compute_tree_cotree_gauge_rs<'py>(
             "edges must have shape (n_edges, 2)",
         ));
     }
-    let edges_v: Vec<[usize; 2]> = (0..e_a.nrows())
-        .map(|i| [e_a[[i, 0]] as usize, e_a[[i, 1]] as usize])
-        .collect();
+    let to_nonneg_usize = |val: i64, label: &str| -> PyResult<usize> {
+        if val < 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{label} contains negative index {val}"
+            )));
+        }
+        Ok(val as usize)
+    };
+    let mut edges_v: Vec<[usize; 2]> = Vec::with_capacity(e_a.nrows());
+    for i in 0..e_a.nrows() {
+        edges_v.push([
+            to_nonneg_usize(e_a[[i, 0]], "edges")?,
+            to_nonneg_usize(e_a[[i, 1]], "edges")?,
+        ]);
+    }
 
     let tets_v: Vec<[usize; 4]> = match tets {
         Some(t_ro) => {
@@ -908,16 +1009,16 @@ pub fn compute_tree_cotree_gauge_rs<'py>(
                     "tets must have shape (n_tets, 4)",
                 ));
             }
-            (0..t_a.nrows())
-                .map(|i| {
-                    [
-                        t_a[[i, 0]] as usize,
-                        t_a[[i, 1]] as usize,
-                        t_a[[i, 2]] as usize,
-                        t_a[[i, 3]] as usize,
-                    ]
-                })
-                .collect()
+            let mut v = Vec::with_capacity(t_a.nrows());
+            for i in 0..t_a.nrows() {
+                v.push([
+                    to_nonneg_usize(t_a[[i, 0]], "tets")?,
+                    to_nonneg_usize(t_a[[i, 1]], "tets")?,
+                    to_nonneg_usize(t_a[[i, 2]], "tets")?,
+                    to_nonneg_usize(t_a[[i, 3]], "tets")?,
+                ]);
+            }
+            v
         }
         None => Vec::new(),
     };
@@ -930,21 +1031,39 @@ pub fn compute_tree_cotree_gauge_rs<'py>(
                     "faces must have shape (n_faces, 3)",
                 ));
             }
-            Some(
-                (0..f_a.nrows())
-                    .map(|i| [f_a[[i, 0]] as usize, f_a[[i, 1]] as usize, f_a[[i, 2]] as usize])
-                    .collect(),
-            )
+            let mut v = Vec::with_capacity(f_a.nrows());
+            for i in 0..f_a.nrows() {
+                v.push([
+                    to_nonneg_usize(f_a[[i, 0]], "faces")?,
+                    to_nonneg_usize(f_a[[i, 1]], "faces")?,
+                    to_nonneg_usize(f_a[[i, 2]], "faces")?,
+                ]);
+            }
+            Some(v)
         }
         None => None,
     };
 
     let pv_v: Vec<usize> = match pec_vertices {
-        Some(p_ro) => p_ro.as_slice()?.iter().map(|&v| v as usize).collect(),
+        Some(p_ro) => {
+            let s = p_ro.as_slice()?;
+            let mut v = Vec::with_capacity(s.len());
+            for &x in s {
+                v.push(to_nonneg_usize(x, "pec_vertices")?);
+            }
+            v
+        }
         None => Vec::new(),
     };
     let pe_v: Vec<usize> = match pec_edges {
-        Some(p_ro) => p_ro.as_slice()?.iter().map(|&e| e as usize).collect(),
+        Some(p_ro) => {
+            let s = p_ro.as_slice()?;
+            let mut v = Vec::with_capacity(s.len());
+            for &x in s {
+                v.push(to_nonneg_usize(x, "pec_edges")?);
+            }
+            v
+        }
         None => Vec::new(),
     };
 

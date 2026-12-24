@@ -258,7 +258,6 @@ def helm_solve_board(
         "saved_factorizations": int(sw.saved_factorizations),
         "poynting_audit": poy_dict,
         "dc_topology": sw.dc_topology,
-        "electrostatic_prior": res.get("electrostatic_prior"),
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "fsi_early_kill": res.get("fsi_early_kill"),
         "touchstone_path": ts_written,
@@ -319,7 +318,10 @@ def helm_solve_hb(
     if out_rfpack is not None:
         s_nom = res["s_em_nominal"]
         if s_nom is None:
-            s_nom = np.zeros((res["freqs_hz"].size, 2, 2), dtype=np.complex128)
+            raise ValueError(
+                "Cannot export .rfpack.zip: nominal EM S-parameter matrix (`s_em_nominal`) "
+                "is unavailable for this HB specification"
+            )
         n_p = int(s_nom.shape[1])
         sparam = SParamData(
             freqs_hz=np.asarray(res["freqs_hz"], dtype=np.float64),

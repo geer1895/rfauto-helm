@@ -39,8 +39,6 @@ from rfauto_helm.signoff.poynting_audit import (
 )
 from rfauto_helm.solver.affine_rational_krylov import (
     AffineRationalKrylovResult,
-    ElectrostaticPriorResult,
-    compute_electrostatic_laplace_prior,
     run_affine_rational_krylov_sweep,
 )
 
@@ -532,41 +530,19 @@ class PrismBoardModel:
             blk_idx += 1
         return c_out
 
-    def compute_electrostatic_prior(
-        self,
-        f_max_hz: float,
-        *,
-        top_k: int = 12,
-        singularity_alpha: float = 0.65,
-    ) -> ElectrostaticPriorResult:
-        """Compute scalar Laplace `|grad phi|^2` singularity prior + `lambda_g/10` (`ABS-013`)."""
-        n_t = int(self.tris.shape[0])
-        n_layers = len(self.layers)
-        tri_free_dofs: list[list[int]] = []
-        for ti in range(n_t):
-            dset: set[int] = set()
-            for ell in range(n_layers):
-                for gd in self.prism_dofs_full[ell * n_t + ti]:
-                    fd = int(self.full_to_free[gd])
-                    if fd >= 0:
-                        dset.add(fd)
-            tri_free_dofs.append(sorted(dset))
-
-        max_er = max((float(ly.eps_r) for ly in self.layers), default=1.0)
-        f_eval = max(float(f_max_hz), 1.0e6)
-        b_ref = self.port_rhs_at(f_eval)
-        return compute_electrostatic_laplace_prior(
-            self.g_grad_free_csr,
-            self.m_total_free_csr,
-            b_ref,
-            self.verts_2d_m,
-            self.tris,
-            tri_free_dofs,
-            f_max_hz=f_eval,
-            max_eps_r=max_er,
-            singularity_alpha=singularity_alpha,
-            top_k=top_k,
-        )
+    def dc_s_matrix(self) -> np.ndarray:
+        """Exact `0 Hz` DC limit scattering matrix (zero RF anchor solve overhead)."""
+        if self.n_ports == 2 and self.copper_planes:
+            cp0 = self.copper_planes[0]
+            r_sheet = 1.0 / (cp0.sigma_s_per_m * cp0.thickness_m)
+            r_dc = r_sheet * (self.length_m / max(0.5e-3, self.length_m * 0.1))
+            denom = 2.0 * self.z0_ohms + r_dc
+            s11 = r_dc / denom
+            s21 = (2.0 * self.z0_ohms) / denom
+            return np.array([[s11, s21], [s21, s11]], dtype=np.complex128)
+        if self.n_ports == 2:
+            return np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+        return np.eye(self.n_ports, dtype=np.complex128)
 
     def postprocess_s(self, freq_hz: float, x_sol: np.ndarray) -> np.ndarray:
         """Extract exact scattering matrix `S_{qp} = sqrt(alpha_q) * (v_q^T x_p) - delta_{qp}`."""
@@ -703,20 +679,6 @@ class PrismBoardModel:
             )
             return x, dx
 
-        def _dc_s_exact() -> np.ndarray:
-            # Lossless/low-loss 2-port TEM through-line DC limit (S21 = 1 - tiny R_dc/(2 Z0))
-            if self.n_ports == 2 and self.copper_planes:
-                cp0 = self.copper_planes[0]
-                r_sheet = 1.0 / (cp0.sigma_s_per_m * cp0.thickness_m)
-                r_dc = r_sheet * (self.length_m / max(0.5e-3, self.length_m * 0.1))
-                denom = 2.0 * self.z0_ohms + r_dc
-                s11 = r_dc / denom
-                s21 = (2.0 * self.z0_ohms) / denom
-                return np.array([[s11, s21], [s21, s11]], dtype=np.complex128)
-            if self.n_ports == 2:
-                return np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
-            return np.eye(self.n_ports, dtype=np.complex128)
-
         # Extract unique 2D mesh edges for ABS-001b Tree-Cotree DC topology diagnostics
         edge_set_2d: set[tuple[int, int]] = set()
         for tri in self.tris:
@@ -740,7 +702,7 @@ class PrismBoardModel:
             solve_anchor_fn=_solve_anchor,
             dc_g_grad_csr=self.g_grad_free_csr,
             dc_m_sigma_csr=self.m_total_free_csr,
-            dc_s_exact_fn=_dc_s_exact,
+            dc_s_exact_fn=self.dc_s_matrix,
             max_anchors=max_anchors,
             min_anchors=min_anchors,
             tol_poynting=tol_poynting,
@@ -764,6 +726,7 @@ class PrismBoardModel:
         *,
         active_tris: np.ndarray | None = None,
         fd_step: float = 1.0e-7,
+        alpha_rad_s: float = 0.0,
     ) -> dict[str, Any]:
         """Zero-extra-solve exact complex-symmetric gradient `dS / dp` on buffer prism rings.
 
@@ -771,6 +734,7 @@ class PrismBoardModel:
         extracts `dA_local / dp` via Rust `assemble_prism_buffer_ring_delta_rs`, and evaluates
         `dS/dp = (j/2) * X_local^T (dA_local/dp) X_local` via Rust
         `compute_reciprocal_port_s_gradient_rs` with strictly unconjugated transpose `^T`.
+        Supports consistent complex-frequency damping `s = j*omega + alpha_rad_s` (`ABS-008`).
         """
         vel = np.asarray(vertex_velocity_m_per_p, dtype=np.float64)
         if vel.shape != self.verts_2d_m.shape:
@@ -787,12 +751,30 @@ class PrismBoardModel:
             active_tris = np.asarray(active_tris, dtype=np.int64)
 
         omega = 2.0 * math.pi * float(freq_hz)
-        k0_hat = omega * L0_METERS / C0_M_PER_S
-        k0_sq = k0_hat * k0_hat
-        eps_re = np.array([_eval_layer_eps_and_deriv(ly, freq_hz)[0].real for ly in self.layers])
-        eps_im = np.array([_eval_layer_eps_and_deriv(ly, freq_hz)[0].imag for ly in self.layers])
+        alpha = max(0.0, float(alpha_rad_s))
+        if alpha > 0.0:
+            omega_c = complex(omega, -alpha)
+            k0_hat_c = omega_c * L0_METERS / C0_M_PER_S
+            k0_sq_c = k0_hat_c * k0_hat_c
+            # Fold complex k0_sq_c into eps_eff and pass k0_sq = 1.0 for exact A(s) consistency
+            k0_sq = 1.0
+            eps_c_arr = np.array(
+                [k0_sq_c * _eval_layer_eps_and_deriv(ly, freq_hz)[0] for ly in self.layers],
+                dtype=np.complex128,
+            )
+            eps_re = np.ascontiguousarray(eps_c_arr.real, dtype=np.float64)
+            eps_im = np.ascontiguousarray(eps_c_arr.imag, dtype=np.float64)
+        else:
+            k0_hat = omega * L0_METERS / C0_M_PER_S
+            k0_sq = k0_hat * k0_hat
+            eps_re = np.array(
+                [_eval_layer_eps_and_deriv(ly, freq_hz)[0].real for ly in self.layers]
+            )
+            eps_im = np.array(
+                [_eval_layer_eps_and_deriv(ly, freq_hz)[0].imag for ly in self.layers]
+            )
 
-        # Evaluate GSTC copper plane weights at freq_hz so deformed copper triangles are exact
+        # Evaluate GSTC copper plane weights at freq_hz (and complex shift -j*alpha if damped)
         f_arr = np.array([float(freq_hz)], dtype=np.float64)
         cu_idx: list[int] | None = None
         cu_masks: list[list[bool]] | None = None
@@ -819,12 +801,28 @@ class PrismBoardModel:
                 )
                 cu_idx.append(int(cp.plane_index))
                 cu_masks.append(cp.tri_mask.astype(bool).tolist())
-                we_re.append(float(g["w_even_re"][0]))
-                we_im.append(float(g["w_even_im"][0]))
-                wo_re.append(float(g["w_odd_re"][0]))
-                wo_im.append(float(g["w_odd_im"][0]))
-                wc_re.append(float(g["w_cross_re"][0]))
-                wc_im.append(float(g["w_cross_im"][0]))
+                we_c = complex(float(g["w_even_re"][0]), float(g["w_even_im"][0]))
+                wo_c = complex(float(g["w_odd_re"][0]), float(g["w_odd_im"][0]))
+                wc_c = complex(float(g["w_cross_re"][0]), float(g["w_cross_im"][0]))
+                if alpha > 0.0:
+                    dwe_c = complex(
+                        float(g["dw_even_domega_re"][0]), float(g["dw_even_domega_im"][0])
+                    )
+                    dwo_c = complex(
+                        float(g["dw_odd_domega_re"][0]), float(g["dw_odd_domega_im"][0])
+                    )
+                    dwc_c = complex(
+                        float(g["dw_cross_domega_re"][0]), float(g["dw_cross_domega_im"][0])
+                    )
+                    we_c += (-1j * alpha) * dwe_c
+                    wo_c += (-1j * alpha) * dwo_c
+                    wc_c += (-1j * alpha) * dwc_c
+                we_re.append(float(we_c.real))
+                we_im.append(float(we_c.imag))
+                wo_re.append(float(wo_c.real))
+                wo_im.append(float(wo_c.imag))
+                wc_re.append(float(wc_c.real))
+                wc_im.append(float(wc_c.imag))
 
         # Centered local matrix derivative dA_local / dp = (Delta(+h) - Delta(-h)) / (2 h)
         # Note: strictly zero remeshing and zero linear solves!
@@ -1121,6 +1119,8 @@ class PrismBoardModel:
         min_space_m: float = 1.0e-4,
         trace_width_m: float | None = None,
         coupling_gap_m: float | None = None,
+        trace_width_rate: float | None = None,
+        coupling_gap_rate: float | None = None,
         min_det_ratio: float = 0.25,
         max_anchors: int = 6,
     ) -> dict[str, Any]:
@@ -1145,6 +1145,16 @@ class PrismBoardModel:
         cur_p = 0.0
         cur_tw = trace_width_m
         cur_gap = coupling_gap_m
+        eff_tw_rate = (
+            float(trace_width_rate)
+            if trace_width_rate is not None
+            else (1.0 if (trace_width_m is not None and coupling_gap_m is None) else 0.0)
+        )
+        eff_gap_rate = (
+            float(coupling_gap_rate)
+            if coupling_gap_rate is not None
+            else (1.0 if coupling_gap_m is not None else 0.0)
+        )
         prev_v_real: np.ndarray | None = None
         stage_history: list[dict[str, Any]] = []
         drc_all_legal = True
@@ -1208,7 +1218,9 @@ class PrismBoardModel:
                 x_mid = direct_mid["x"]
                 s_mid = direct_mid["s"]
 
-            g_info = cur_model.compute_buffer_ring_gradient(f_grad, x_mid, vel)
+            g_info = cur_model.compute_buffer_ring_gradient(
+                f_grad, x_mid, vel, alpha_rad_s=alpha_val
+            )
             ds11_dp = complex(g_info["dS_dp"][0, 0])
             # d(|S11|^2) / dp = 2 Re(conj(S11) * dS11/dp)
             grad_j = 2.0 * float(np.real(np.conj(s_mid[0, 0]) * ds11_dp))
@@ -1226,8 +1238,9 @@ class PrismBoardModel:
                 cur_model.tris,
                 raw_dp * vel,
                 trace_width_m=cur_tw,
+                trace_width_rate=eff_tw_rate,
                 coupling_gap_m=cur_gap,
-                coupling_gap_rate=1.0 if coupling_gap_m is not None else 0.0,
+                coupling_gap_rate=eff_gap_rate,
                 min_trace_width_m=min_trace_width_m,
                 min_space_m=min_space_m,
                 min_det_ratio=min_det_ratio,
@@ -1250,8 +1263,10 @@ class PrismBoardModel:
                 cur_model = cand_model
                 prev_v_real = sw_cand.v_real
                 cur_p += eff_dp
-                if cur_gap is not None:
-                    cur_gap += eff_dp
+                if cur_tw is not None and eff_tw_rate != 0.0:
+                    cur_tw += eff_tw_rate * eff_dp
+                if cur_gap is not None and eff_gap_rate != 0.0:
+                    cur_gap += eff_gap_rate * eff_dp
                 obj_after = obj_cand
             else:
                 obj_after = obj_stage
@@ -1580,9 +1595,10 @@ def evaluate_and_optimize_etch_corners(
 ) -> dict[str, Any]:
     """3-Corner (`-Delta, 0, +Delta`) Etch Minimax & independent 3-mesh check (`ABS-009`).
 
-    1. Evaluates smooth LogSumExp Minimax over `-delta_um`, `0`, `+delta_um` etch corners
-       with buffer-ring gradients, prefix reuse (`ABS-005`), and 2.5D DRC (`ABS-006`);
-    2. Performs mandatory final verification on **3 independently rebuilt fresh meshes**;
+    1. Evaluates smooth LogSumExp Minimax across 3 independently rebuilt fresh meshes
+       (`-delta_um`, `0`, `+delta_um`) using buffer-ring nominal gradients (coupled lines) or
+       corner slope (single traces) subject to explicit min-width/min-space DRC lower bounds;
+    2. Performs mandatory final Poynting balance verification on all 3 independent fresh meshes;
     3. Optionally writes `nominal.s2p`, `corner_minus.s2p`, `corner_plus.s2p`, and
        `corner_manifest.json` (`schema_version="1.0"`, verifiable by `rfauto-contract 1.0.0`).
     """
@@ -2487,8 +2503,6 @@ def run_board_case(
         )
 
     f_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
-    f_max_pos = float(np.max(f_arr[f_arr > 0.0])) if bool(np.any(f_arr > 0.0)) else 10.0e9
-    es_prior = model.compute_electrostatic_prior(f_max_pos)
 
     def _default_interior_velocity(mod: PrismBoardModel) -> np.ndarray:
         v_gen = np.zeros_like(mod.verts_2d_m)
@@ -2588,7 +2602,6 @@ def run_board_case(
         "model": model,
         "sweep": sweep,
         "poynting_audit": sweep.poynting_audit,
-        "electrostatic_prior": es_prior.to_summary_dict(),
         "adjoint": adjoint_out,
         "sensitivity_map": sens_map_out,
         "homotopy_optimization": (
@@ -2609,7 +2622,6 @@ def run_board_case(
 
 __all__ = [
     "CopperPlaneSpec",
-    "ElectrostaticPriorResult",
     "PoyntingAuditCertificate",
     "PrismBoardModel",
     "PrismLayerSpec",

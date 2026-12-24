@@ -36,34 +36,6 @@ C0_M_PER_S: float = 299_792_458.0
 
 
 @dataclass(slots=True)
-class ElectrostaticPriorResult:
-    """Electro-quasistatic scalar Laplace prior (`ABS-013`) sizing & hotspot indicators."""
-
-    tri_energy_density: np.ndarray
-    tri_target_h_m: np.ndarray
-    hotspot_tri_indices: np.ndarray
-    lambda_g_m: float
-    h_lambda_10_m: float
-    concentration_ratio: float
-    solve_time_ms: float
-
-    def to_summary_dict(self) -> dict[str, Any]:
-        return {
-            "lambda_g_m": float(self.lambda_g_m),
-            "h_lambda_10_m": float(self.h_lambda_10_m),
-            "concentration_ratio": float(self.concentration_ratio),
-            "min_target_h_m": (
-                float(np.min(self.tri_target_h_m)) if self.tri_target_h_m.size > 0 else 0.0
-            ),
-            "max_target_h_m": (
-                float(np.max(self.tri_target_h_m)) if self.tri_target_h_m.size > 0 else 0.0
-            ),
-            "hotspot_tri_indices": [int(i) for i in self.hotspot_tri_indices.tolist()],
-            "solve_time_ms": float(self.solve_time_ms),
-        }
-
-
-@dataclass(slots=True)
 class AffineRationalKrylovResult:
     """Result returned by `run_affine_rational_krylov_sweep`."""
 
@@ -159,87 +131,6 @@ def solve_dc_conduction_anchor(
     return np.asarray(e_dc, dtype=np.float64)
 
 
-def compute_electrostatic_laplace_prior(
-    g_grad_csr: sparse.csr_matrix,
-    m_sigma_csr: sparse.csr_matrix,
-    port_rhs_cols: np.ndarray,
-    verts_2d_m: np.ndarray,
-    tris: np.ndarray,
-    tri_free_dofs: Sequence[Sequence[int]],
-    *,
-    f_max_hz: float,
-    max_eps_r: float = 1.0,
-    singularity_alpha: float = 0.65,
-    top_k: int = 12,
-    ground_scalar_node: int = 0,
-) -> ElectrostaticPriorResult:
-    """Electro-quasistatic scalar Laplace prior guidance (`ABS-013`).
-
-    Reuses the sub-millisecond scalar SPD Laplace solve `G^T M_sigma G Phi = I` to extract
-    per-triangle `|grad phi|^2` singularity weights and combines them with the guided
-    wavelength criterion `lambda_g / 10` into a Step-0 target sizing map & hotspot ranking.
-    """
-    t0 = time.perf_counter()
-    e_dc = solve_dc_conduction_anchor(
-        g_grad_csr,
-        m_sigma_csr,
-        port_rhs_cols,
-        ground_scalar_node=ground_scalar_node,
-    )
-    dof_energy = np.sum(e_dc * e_dc, axis=1)  # (n_vec,)
-
-    verts = np.asarray(verts_2d_m, dtype=np.float64)
-    tris_arr = np.asarray(tris, dtype=np.int64)
-    n_tris = int(tris_arr.shape[0])
-    tri_areas = np.empty(n_tris, dtype=np.float64)
-    tri_h = np.empty(n_tris, dtype=np.float64)
-    tri_energy = np.zeros(n_tris, dtype=np.float64)
-
-    for ti in range(n_tris):
-        p0, p1, p2 = verts[tris_arr[ti, 0]], verts[tris_arr[ti, 1]], verts[tris_arr[ti, 2]]
-        area = 0.5 * abs(
-            (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])
-        )
-        tri_areas[ti] = max(area, 1.0e-24)
-        e01 = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
-        e12 = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-        e20 = math.hypot(p0[0] - p2[0], p0[1] - p2[1])
-        tri_h[ti] = max(e01, e12, e20, 1.0e-9)
-        dofs_t = tri_free_dofs[ti] if ti < len(tri_free_dofs) else ()
-        if len(dofs_t) > 0:
-            idx = np.asarray(dofs_t, dtype=np.int64)
-            tri_energy[ti] = float(np.sum(dof_energy[idx])) / tri_areas[ti]
-
-    pos_e = tri_energy[tri_energy > 0.0]
-    med_e = float(np.median(pos_e)) if pos_e.size > 0 else 1.0
-    max_e = float(np.max(tri_energy)) if tri_energy.size > 0 else 0.0
-    conc_ratio = max_e / max(med_e, 1.0e-30) if max_e > 0.0 else 1.0
-
-    f_eff = max(float(f_max_hz), 1.0)
-    er_eff = max(float(max_eps_r), 1.0)
-    lambda_g = C0_M_PER_S / (f_eff * math.sqrt(er_eff))
-    h_lam_10 = lambda_g / 10.0
-
-    w_norm = tri_energy / max(med_e, 1.0e-30)
-    scale_fac = 1.0 + max(float(singularity_alpha), 0.0) * np.sqrt(np.maximum(w_norm, 0.0))
-    h_floor = max(0.1 * float(np.min(tri_h)) if tri_h.size > 0 else 1.0e-6, 1.0e-6)
-    tri_target_h = np.maximum(np.minimum(h_lam_10, tri_h / scale_fac), h_floor)
-
-    k_sel = min(max(int(top_k), 1), n_tris)
-    hotspots = np.argsort(-tri_energy)[:k_sel].astype(np.int64)
-    elapsed_ms = (time.perf_counter() - t0) * 1.0e3
-
-    return ElectrostaticPriorResult(
-        tri_energy_density=tri_energy,
-        tri_target_h_m=tri_target_h,
-        hotspot_tri_indices=hotspots,
-        lambda_g_m=lambda_g,
-        h_lambda_10_m=h_lam_10,
-        concentration_ratio=conc_ratio,
-        solve_time_ms=elapsed_ms,
-    )
-
-
 class AffineGramResidualCertifier:
     """Exact affine `r x r` Gram full-order residual certifier (`ABS-010`).
 
@@ -267,13 +158,15 @@ class AffineGramResidualCertifier:
         self.r_dim = int(v_real.shape[1])
         self.w_blocks = [np.asarray(b @ v_real, dtype=np.float64) for b in blocks_csr]
 
-        # Exact Q x Q array of r x r real Gram blocks M_{p,q} = W_p^T W_q
-        self.gram_blocks = np.empty(
+        # Exact Q x Q array of r x r real Gram blocks M_{p,q} = W_p^T W_q (skip zero blocks!)
+        self.gram_blocks = np.zeros(
             (self.n_blocks, self.n_blocks, self.r_dim, self.r_dim), dtype=np.float64
         )
-        for p in range(self.n_blocks):
+        nz_blocks = [q for q, wb in enumerate(self.w_blocks) if float(np.linalg.norm(wb)) > 0.0]
+        self._nz_blocks = nz_blocks
+        for idx_p, p in enumerate(nz_blocks):
             wp_t = self.w_blocks[p].T
-            for q in range(p, self.n_blocks):
+            for q in nz_blocks[idx_p:]:
                 m_pq = wp_t @ self.w_blocks[q]
                 self.gram_blocks[p, q] = m_pq
                 if p != q:
@@ -345,12 +238,19 @@ class AffineGramResidualCertifier:
     ) -> float:
         """Fast `O(Q^2 r^2)` evaluation directly from precomputed `r x r` Gram blocks `M_{p,q}`."""
         # ||A(f) V x_hat||_F^2 = Re(sum_{p,q} conj(c_p) c_q trace(x_hat^H M_{p,q} x_hat))
+        # Contract with optimize=True via compact (r, r) Hermitian outer product H = x_hat x_hat^H!
         c_arr = np.asarray(c_vec, dtype=np.complex128)
         xh = np.asarray(x_hat, dtype=np.complex128)
-        xh_m_xh = np.einsum("ai,pqab,bi->pq", xh.conj(), self.gram_blocks, xh)
-        ax_sq = float(
-            np.real(np.sum(np.conj(c_arr)[:, np.newaxis] * xh_m_xh * c_arr[np.newaxis, :]))
-        )
+        nz = self._nz_blocks
+        if nz:
+            c_nz = c_arr[nz]
+            # First contract Q-axis: M_eff = sum_{p,q in nz} (conj(c_p) c_q) M_{p,q} via BLAS
+            g_sub = self.gram_blocks[np.ix_(nz, nz)]  # (Qn, Qn, r, r)
+            w_pq = np.conj(c_nz)[:, np.newaxis] * c_nz[np.newaxis, :]  # (Qn, Qn)
+            m_eff = np.tensordot(w_pq, g_sub, axes=([0, 1], [0, 1]))  # (r, r)
+            ax_sq = float(np.real(np.sum(xh.conj() * (m_eff @ xh))))
+        else:
+            ax_sq = 0.0
 
         if (
             self.has_port_basis
@@ -855,15 +755,89 @@ def run_affine_rational_krylov_sweep(
 
     used_rf_idx: set[int] = set()
 
-    # 1. Fixed-topology prefix V_real reuse (`ABS-005`): evaluate BEFORE any anchor factorization!
+    # 1. Fixed-topology prefix V_real reuse (`ABS-005`) with fast O(5)-freq pre-flight probe:
+    #    Probe up to 5 evenly-spaced RF freqs BEFORE investing in a full r x r Gram build so a
+    #    stale prefix (e.g. shifted high-Dk resonance) is discarded immediately without a 2x+
+    #    Gram/subspace-bloat slowdown!
     prefix_active = False
     if prefix_v_real is not None:
         pv = np.asarray(prefix_v_real, dtype=np.float64)
         if pv.ndim == 2 and pv.shape[0] == n_dof and pv.shape[1] >= 1:
-            snapshots.append(pv)
-            prefix_active = True
+            v_probe = _orthonormalize_real_basis([pv])
+            r_pr = int(v_probe.shape[1])
+            if r_pr >= 1:
+                hat_pr = [
+                    np.asarray(v_probe.T @ (b @ v_probe), dtype=np.float64)
+                    if b.nnz > 0
+                    else np.zeros((r_pr, r_pr), dtype=np.float64)
+                    for b in blocks_csr
+                ]
+                v_port_pr = (
+                    np.asarray(v_probe.T @ port_mode_vecs, dtype=np.float64)
+                    if (port_mode_vecs is not None and amps_rf_cache is not None)
+                    else None
+                )
+                n_probes = min(5, int(rf_indices.size))
+                probe_j_list = np.unique(
+                    np.linspace(0, rf_indices.size - 1, n_probes, dtype=np.int64)
+                )
+                n_probe_hits = 0
+                for j_pr_raw in probe_j_list:
+                    j_pr = int(j_pr_raw)
+                    idx_pr = int(rf_indices[j_pr])
+                    f_pr = float(freqs[idx_pr])
+                    c_pr = c_rf_cache[j_pr]
+                    a_h = np.zeros((r_pr, r_pr), dtype=np.complex128)
+                    for q in range(n_blocks):
+                        cq = complex(c_pr[q])
+                        if cq != 0.0:
+                            a_h += cq * hat_pr[q]
+                    if v_port_pr is not None and amps_rf_cache is not None:
+                        b_h = v_port_pr * amps_rf_cache[j_pr][np.newaxis, :]
+                    else:
+                        b_h = v_probe.T @ np.asarray(port_rhs_fn(f_pr), dtype=np.complex128)
+                    try:
+                        xh_pr = np.linalg.solve(a_h, b_h)
+                    except np.linalg.LinAlgError:
+                        continue
+                    x_full_pr = v_probe @ xh_pr
+                    b_full_pr = np.asarray(port_rhs_fn(f_pr), dtype=np.complex128)
+                    ax_pr = np.zeros_like(b_full_pr)
+                    for q in range(n_blocks):
+                        cq = complex(c_pr[q])
+                        if cq != 0.0 and blocks_csr[q].nnz > 0:
+                            ax_pr += cq * (blocks_csr[q] @ x_full_pr)
+                    res_pr = float(
+                        np.linalg.norm(b_full_pr - ax_pr)
+                        / max(float(np.linalg.norm(b_full_pr)), 1.0e-30)
+                    )
+                    s_pr = postprocess_s_fn(f_pr, x_full_pr)
+                    sv_pr = float(np.linalg.svd(s_pr, compute_uv=False)[0])
+                    if res_pr <= tol_residual and sv_pr <= 1.0 + tol_passivity:
+                        n_probe_hits += 1
+                probe_hit_frac = float(n_probe_hits) / float(max(probe_j_list.size, 1))
+                if probe_hit_frac >= 0.25:
+                    snapshots.append(v_probe)
+                    prefix_active = True
 
     if prefix_active:
+        # Genuinely solve 0 Hz DC anchor & populate dc_topology_info if 0 Hz is in the grid
+        if np.any(freqs == 0.0) and dc_g_grad_csr is not None and dc_m_sigma_csr is not None:
+            b_ref = np.asarray(port_rhs_fn(f_rf_first), dtype=np.complex128)
+            topo_buf_p: dict[str, Any] | None = {} if dc_topology_mesh is not None else None
+            e_dc = solve_dc_conduction_anchor(
+                dc_g_grad_csr,
+                dc_m_sigma_csr,
+                b_ref,
+                topology_mesh=dc_topology_mesh,
+                topology_out=topo_buf_p,
+            )
+            if topo_buf_p:
+                dc_topology_info = topo_buf_p
+            snapshots.append(e_dc)
+            anchor_freqs.append(0.0)
+            anchor_reasons.append("dc_poisson_anchor")
+            has_dc_anchor = True
         v_real = _orthonormalize_real_basis(snapshots)
         s_mats, x_hats, hat_blocks, rel_res_rf, online_ms = _project_sweep_and_certify(v_real)
         sv_rf = np.array(
@@ -872,8 +846,6 @@ def run_affine_rational_krylov_sweep(
         )
         passed_mask = (rel_res_rf <= tol_residual) & (sv_rf <= 1.0 + tol_passivity)
         prefix_hit_rate = float(np.mean(passed_mask)) if passed_mask.size > 0 else 0.0
-        if np.any(freqs == 0.0) and dc_g_grad_csr is not None and dc_m_sigma_csr is not None:
-            has_dc_anchor = True
     else:
         # 1b. Optional 0 Hz DC conduction Poisson anchor (0th-order: immune to log branch point)
         if np.any(freqs == 0.0) and dc_g_grad_csr is not None and dc_m_sigma_csr is not None:
@@ -1011,8 +983,6 @@ def run_affine_rational_krylov_sweep(
 __all__ = [
     "AffineGramResidualCertifier",
     "AffineRationalKrylovResult",
-    "ElectrostaticPriorResult",
-    "compute_electrostatic_laplace_prior",
     "run_affine_rational_krylov_sweep",
     "select_next_anchor_loewner_passivity",
     "solve_dc_conduction_anchor",

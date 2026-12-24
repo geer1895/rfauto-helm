@@ -376,6 +376,27 @@ class LowFreqEPhiSystem:
     tree_cotree_info: dict[str, Any] | None = None
     tree_cotree_grad_csr: sparse.csr_matrix | None = None
     cotree_local_indices: np.ndarray | None = None
+    _tc_mesh_spec: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = (
+        None
+    )
+
+    def ensure_tree_cotree(self) -> dict[str, Any]:
+        """Lazily build Tree-Cotree spanning forest & cohomology basis on first demand."""
+        if (
+            self.tree_cotree_info is None
+            or self.tree_cotree_grad_csr is None
+            or self.cotree_local_indices is None
+        ):
+            if self._tc_mesh_spec is None:
+                raise ValueError("System was built without Tree-Cotree topology metadata")
+            n_v, edges, tets, free_e, on_pec_v, on_pec_e = self._tc_mesh_spec
+            tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
+                n_v, edges, tets, free_e, on_pec_v, on_pec_e
+            )
+            self.tree_cotree_info = tc_info
+            self.tree_cotree_grad_csr = tc_grad
+            self.cotree_local_indices = tc_cotree
+        return self.tree_cotree_info
 
     @property
     def n_total_dofs(self) -> int:
@@ -457,8 +478,8 @@ class LowFreqEPhiSystem:
 
     def _build_tree_cotree_basis_matrix(self) -> sparse.csc_matrix:
         """Build exact bijective Tree-Cotree transformation `U = [P_C, G_basis]` on free DOFs."""
-        if self.cotree_local_indices is None or self.tree_cotree_grad_csr is None:
-            raise ValueError("System was built without Tree-Cotree topology metadata")
+        self.ensure_tree_cotree()
+        assert self.cotree_local_indices is not None and self.tree_cotree_grad_csr is not None
         n_fe = self.n_free_edges
         n_c = int(self.cotree_local_indices.size)
         p_c = sparse.csc_matrix(
@@ -467,8 +488,22 @@ class LowFreqEPhiSystem:
         )
         return sparse.hstack([p_c, self.tree_cotree_grad_csr.tocsc()], format="csc")
 
+    def _build_tree_cotree_saddle_aug(self) -> sparse.csc_matrix:
+        """Build unscaled bijective saddle-point transform `U_aug = blkdiag([P_C, G], I_phi)`.
+
+        In the augmented `E-phi` saddle-point matrix, `alpha * C` already stabilizes the gradient
+        block at `O(1)` (so `s_g = 1/k0` is applied ONLY to the pure `E`-only curl-curl block
+        `A_ee`, never distorting `j k0 M_port` inside the saddle-point solve).
+        """
+        u_e = self._build_tree_cotree_basis_matrix()
+        n_fn = self.n_free_nodes
+        if n_fn > 0:
+            return sparse.block_diag([u_e, sparse.eye(n_fn, format="csc")], format="csc")
+        return u_e
+
     def diagnose_tree_cotree_conditioning(self, freq_hz: float) -> dict[str, Any]:
-        """Compare ungauged curl-curl vs Tree-Cotree gauged conditioning at `freq_hz`."""
+        """Compare ungauged vs Tree-Cotree conditioning on BOTH E-only curl-curl & E-phi saddle."""
+        self.ensure_tree_cotree()
         if (
             self.K_f is None
             or self.M_f is None
@@ -484,7 +519,7 @@ class LowFreqEPhiSystem:
         n_c = int(self.cotree_local_indices.size)
         n_g = int(u_mat.shape[1] - n_c)
 
-        # Frequency-balanced diagonal scaling D = diag(I_C, s_g * I_G) with s_g = 1/max(k0, 1e-12)
+        # Pure E-only curl-curl block: D = diag(I_C, s_g * I_G) with s_g = 1/max(k0, 1e-12)
         s_g = 1.0 / max(abs(k0), 1.0e-12)
         d_vec = np.ones(u_mat.shape[1], dtype=np.float64)
         if n_g > 0:
@@ -492,21 +527,32 @@ class LowFreqEPhiSystem:
         u_scaled = u_mat @ sparse.diags(d_vec, format="csc")
         a_tc = (u_scaled.T @ a_ee @ u_scaled).tocsc()
 
+        # Full augmented E-phi saddle-point system actually solved by `solve_at_freq`
+        a_sad = self.assemble(freq_hz).tocsc()
+        u_aug = self._build_tree_cotree_saddle_aug()
+        a_sad_tc = (u_aug.T @ a_sad @ u_aug).tocsc()
+
         # Pure cotree curl-curl block K_CC (nullspace reduced from |T| + beta_1 to beta_1!)
         k_cc = self.K_f[self.cotree_local_indices, :][:, self.cotree_local_indices].tocsc()
 
         # Exact dense SVD condition numbers for moderate diagnostic systems (<= 1200 DOFs)
-        if a_ee.shape[0] <= 1200:
+        if a_sad.shape[0] <= 1200:
             sv_un = np.linalg.svd(a_ee.toarray(), compute_uv=False)
             cond_un = float(sv_un[0] / max(float(sv_un[-1]), 1.0e-30))
             sv_tc = np.linalg.svd(a_tc.toarray(), compute_uv=False)
             cond_tc = float(sv_tc[0] / max(float(sv_tc[-1]), 1.0e-30))
+            sv_sad = np.linalg.svd(a_sad.toarray(), compute_uv=False)
+            cond_sad = float(sv_sad[0] / max(float(sv_sad[-1]), 1.0e-30))
+            sv_sad_tc = np.linalg.svd(a_sad_tc.toarray(), compute_uv=False)
+            cond_sad_tc = float(sv_sad_tc[0] / max(float(sv_sad_tc[-1]), 1.0e-30))
             sv_kcc = np.linalg.svd(k_cc.toarray().real, compute_uv=False)
             cond_kcc = float(sv_kcc[0] / max(float(sv_kcc[-1]), 1.0e-30))
             kcc_null_dim = int(np.sum(sv_kcc <= 1.0e-10 * max(float(sv_kcc[0]), 1.0)))
         else:
             cond_un = float("nan")
             cond_tc = float("nan")
+            cond_sad = float("nan")
+            cond_sad_tc = float("nan")
             cond_kcc = float("nan")
             kcc_null_dim = int(self.tree_cotree_info["beta_1"])
 
@@ -523,6 +569,13 @@ class LowFreqEPhiSystem:
                 if np.isfinite(cond_un) and np.isfinite(cond_tc)
                 else 1.0
             ),
+            "cond_saddle_direct": cond_sad,
+            "cond_saddle_tree_cotree": cond_sad_tc,
+            "saddle_cond_reduction_factor": (
+                cond_sad / max(cond_sad_tc, 1.0e-30)
+                if np.isfinite(cond_sad) and np.isfinite(cond_sad_tc)
+                else 1.0
+            ),
             "cond_cotree_k_cc": cond_kcc,
             "k_cc_nullspace_dim": kcc_null_dim,
         }
@@ -534,8 +587,13 @@ class LowFreqEPhiSystem:
         method: str = "auto",
         tol: float = 1e-10,
         maxiter: int = 200,
+        compute_diagnostics: bool = False,
     ) -> dict[str, Any]:
-        """Solve multi-port `E-phi` system at `freq_hz` (`direct`, `schur_gmres`, `tree_cotree`)."""
+        """Solve multi-port `E-phi` system at `freq_hz` (`direct`, `schur_gmres`, `tree_cotree`).
+
+        Dense SVD conditioning diagnostics in `method="tree_cotree"` are strictly opt-in via
+        `compute_diagnostics=True` (default `False` so production solves run zero dense SVDs).
+        """
         A = self.assemble(freq_hz)
         B = np.asarray(self.rhs_aug, dtype=np.complex128)
         if B.ndim == 1:
@@ -550,13 +608,7 @@ class LowFreqEPhiSystem:
                 X = X[:, np.newaxis]
             iters = 0
         elif eff_method == "tree_cotree":
-            u_e = self._build_tree_cotree_basis_matrix()
-            n_fn = self.n_free_nodes
-            u_aug = (
-                sparse.block_diag([u_e, sparse.eye(n_fn, format="csc")], format="csc")
-                if n_fn > 0
-                else u_e
-            )
+            u_aug = self._build_tree_cotree_saddle_aug()
             a_tc = (u_aug.T @ A @ u_aug).tocsc()
             b_tc = u_aug.T @ B
             y_tc = spla.spsolve(a_tc, b_tc)
@@ -564,7 +616,8 @@ class LowFreqEPhiSystem:
                 y_tc = y_tc[:, np.newaxis]
             X = np.asarray(u_aug @ y_tc, dtype=np.complex128)
             iters = 0
-            tc_diag = self.diagnose_tree_cotree_conditioning(freq_hz)
+            if compute_diagnostics:
+                tc_diag = self.diagnose_tree_cotree_conditioning(freq_hz)
         elif eff_method == "schur_gmres":
             M_pre = self.build_block_schur_preconditioner(freq_hz)
             X = np.empty_like(B)
@@ -678,9 +731,6 @@ def build_low_freq_ephi_box(
 
     rhs = np.zeros((n_fe + n_fn, 1), dtype=np.complex128)
     rhs[:n_fe, 0] = p1_f.astype(np.complex128)
-    tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
-        int(verts.shape[0]), edges, tets, free_e, on_pec_node, on_pec_edge
-    )
     return LowFreqEPhiSystem(
         n_free_edges=n_fe,
         n_free_nodes=n_fn,
@@ -693,9 +743,7 @@ def build_low_freq_ephi_box(
         M_f=M_f,
         C_f=C_f,
         M_port_f=M_port_f,
-        tree_cotree_info=tc_info,
-        tree_cotree_grad_csr=tc_grad,
-        cotree_local_indices=tc_cotree,
+        _tc_mesh_spec=(int(verts.shape[0]), edges, tets, free_e, on_pec_node, on_pec_edge),
     )
 
 
@@ -811,9 +859,6 @@ def build_low_freq_ephi_p2_box(
 
     rhs = np.zeros((n_fe + n_fn, 1), dtype=np.complex128)
     rhs[:n_fe, 0] = p1_f.astype(np.complex128)
-    tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
-        int(verts.shape[0]), edges, tets, free_e, on_pec_node, on_pec_edge
-    )
     return LowFreqEPhiSystem(
         n_free_edges=n_fe,
         n_free_nodes=n_fn,
@@ -826,9 +871,7 @@ def build_low_freq_ephi_p2_box(
         M_f=M_f,
         C_f=C_f,
         M_port_f=M_port_f,
-        tree_cotree_info=tc_info,
-        tree_cotree_grad_csr=tc_grad,
-        cotree_local_indices=tc_cotree,
+        _tc_mesh_spec=(int(verts.shape[0]), edges, tets, free_e, on_pec_node, on_pec_edge),
     )
 
 
@@ -1123,15 +1166,6 @@ def build_low_freq_ephi_from_tagged_mesh(
         rhs_aug[:n_fe, pi] = bp_full[free_e]
         z_refs[pi] = zr
 
-    tc_info, tc_grad, tc_cotree = _build_tree_cotree_data(
-        n_verts,
-        edges,
-        tets,
-        free_e,
-        on_pec_sca[:n_verts],
-        on_pec_dof[:n_edges],
-    )
-
     return LowFreqEPhiSystem(
         n_free_edges=n_fe,
         n_free_nodes=n_fn,
@@ -1146,9 +1180,14 @@ def build_low_freq_ephi_from_tagged_mesh(
         M_f=M_f,
         C_f=C_f,
         M_port_f=M_port_f,
-        tree_cotree_info=tc_info,
-        tree_cotree_grad_csr=tc_grad,
-        cotree_local_indices=tc_cotree,
+        _tc_mesh_spec=(
+            n_verts,
+            edges,
+            tets,
+            free_e,
+            on_pec_sca[:n_verts],
+            on_pec_dof[:n_edges],
+        ),
     )
 
 

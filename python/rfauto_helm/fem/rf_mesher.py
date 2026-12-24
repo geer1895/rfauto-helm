@@ -119,11 +119,12 @@ def compute_voronoi_lfs_sizing(
     h_max: float | None = None,
     lfs_scale: float = 1.0,
 ) -> dict[str, Any]:
-    """Compute dual-Voronoi medial axis & per-vertex Local Feature Size (LFS) sizing (`ABS-012`).
+    """Compute `O(N^2)` half-gap + incident-circumradius sizing for a 2D PSLG (`ABS-012`).
 
-    Uses pure-Rust `spade 2.15` CDT dual circumcenters combined with exact distances to
-    non-incident constrained PSLG segments so narrow slits/gaps/corners receive dense
-    target edge sizes while far-field boundaries remain coarse.
+    Combines half-distances to non-incident constrained PSLG segments (`0.5 * d_seg`, `O(N*M)`)
+    with circumradii of incident interior `spade 2.15` CDT triangles (NOT Amenta-Bern medial
+    axis / pole distance) so narrow slits/gaps/corners receive dense target edge sizes while
+    far-field boundaries remain coarse.
     """
     from rfauto_helm import _helm_core
 

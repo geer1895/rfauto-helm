@@ -98,7 +98,9 @@ type BoxMeshRaw = (Vec<[f64; 3]>, Vec<[i64; 4]>);
 type ExtrudedMeshRaw = (Vec<[f64; 3]>, Vec<[i64; 4]>, Vec<i64>);
 type Cdt2dRaw = (Vec<[f64; 2]>, Vec<[i64; 3]>, bool, f64, f64);
 
-/// Dual-Voronoi medial axis & Local Feature Size (LFS) sizing output for a 2D PSLG.
+/// `O(N^2)` half-gap + incident-circumradius sizing output for a 2D PSLG (`ABS-012`).
+/// Note: combines non-incident segment half-distances with interior CDT triangle circumcenters
+/// (NOT an Amenta-Bern medial axis / pole distance computation).
 pub struct VoronoiLfsOutput {
     pub lfs_per_vertex: Vec<f64>,
     pub h_target_per_vertex: Vec<f64>,
@@ -124,13 +126,14 @@ fn point_to_segment_dist_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     (p[0] - qx).hypot(p[1] - qy)
 }
 
-/// Compute per-vertex Local Feature Size (`lfs`) and dual Voronoi medial-axis samples
-/// directly from a `spade 2.15` Constrained Delaunay Triangulation of a 2D PSLG (`ABS-012`).
+/// Compute per-vertex `O(N^2)` half-gap + incident-circumradius sizing (`lfs`) directly from a
+/// `spade 2.15` Constrained Delaunay Triangulation of a 2D PSLG (`ABS-012`).
 ///
-/// Combines dual Voronoi circumcenters of non-degenerate interior CDT triangles with exact
-/// distances to non-incident constrained segments (`0.5 * d_seg`), producing a smooth Step-0
-/// target edge size `h_target(v) = clamp(lfs_scale * lfs(v), h_min, h_max)` that concentrates
-/// triangles near narrow slits/gaps/corners while keeping far-field regions coarse.
+/// Combines half-distances to nearest non-incident constrained segments (`0.5 * d_seg`, `O(N*M)`)
+/// with circumradii of incident non-degenerate interior CDT triangles (NOT Amenta-Bern medial
+/// axis / pole distance), producing a smooth Step-0 target edge size
+/// `h_target(v) = clamp(lfs_scale * lfs(v), h_min, h_max)` that concentrates triangles near
+/// narrow slits/gaps/corners while keeping far-field regions coarse.
 pub fn compute_voronoi_lfs_sizing_core(
     points: &[[f64; 2]],
     segments: &[[i64; 2]],
@@ -404,7 +407,7 @@ pub fn subdivide_pslg_by_voronoi_lfs(
     (out_pts, out_segs)
 }
 
-/// Compute dual-Voronoi medial axis & per-vertex Local Feature Size (LFS) sizing for a 2D PSLG.
+/// Compute `O(N^2)` half-gap + incident-circumradius sizing for a 2D PSLG (`ABS-012`).
 #[pyfunction]
 #[pyo3(signature = (points, segments, h_min = None, h_max = None, lfs_scale = 1.0))]
 pub fn compute_voronoi_lfs_sizing_rs<'py>(

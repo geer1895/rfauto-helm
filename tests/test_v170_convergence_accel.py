@@ -1,26 +1,26 @@
 """v1.7.0 Pure-Math & Geometry Convergence Acceleration Verification Suite.
 
-Covers all 8 Wave-1 deliverables (`#421`):
-1. `ABS-012`: Dual-Voronoi medial axis / Local Feature Size (LFS) Step-0 sizing (Rust `spade`);
-2. `ABS-013`: Electro-quasistatic scalar Laplace `|grad phi|^2` prior + `lambda_g / 10` sizing;
-3. `ABS-014`: `p=1 -> p=2` Cascadic Nested Refinement + Reciprocal DWR (zero extra LU on `A^T=A`,
+Covers the surviving Wave-1 deliverables (`ABS-013` pruned in v1.8.1 red-team pass):
+1. `ABS-012`: `O(N^2)` half-gap + incident-circumradius Step-0 sizing (Rust `spade`);
+2. `ABS-014`: `p=1 -> p=2` Cascadic Nested Refinement + Reciprocal DWR (zero extra LU on `A^T=A`,
    strict `bilin_dot`, Rust NVB refinement, CLI `solve-geom --cascadic-dwr`);
-4. `ABS-010` + `ABS-005`: Cancellation-free affine `r x r` Gram exact full-order residual
-   (`< 1e-11` vs direct SpMM), Loewner/passivity-breach anchor selection, and fixed-topology
-   `prefix_v_real` Krylov reuse across design steps;
-5. `ABS-004`: Zero-extra-solve reciprocal adjoint region sensitivity attribution ranking
+3. `ABS-010` + `ABS-005`: Cancellation-free affine `r x r` Gram exact full-order residual
+   (`< 1e-11` vs direct SpMM), Loewner/passivity-breach anchor selection, fixed-topology
+   `prefix_v_real` Krylov reuse, and fast pre-flight probe preventing stale-prefix slowdowns;
+4. `ABS-004`: Zero-extra-solve reciprocal adjoint region sensitivity attribution ranking
    (exact sum consistency `< 1e-11`, 5-pt central FD `< 1e-6`, CLI + MCP wiring);
-6. `ABS-008`: High-Q complex-frequency artificial damping homotopy strictly annealing to `alpha=0`
-   with mandatory real-frequency Poynting signoff (`< 1e-4`);
-7. `ABS-006` + `ABS-009`: 2.5D DRC + Rust ALE-CBF projection guard (`det_ratio >= 0.25`) and
+5. `ABS-008`: High-Q complex-frequency artificial damping homotopy strictly annealing to `alpha=0`
+   with consistent damped adjoint and mandatory real-frequency Poynting signoff (`< 1e-4`);
+6. `ABS-006` + `ABS-009`: 2.5D DRC + Rust ALE-CBF projection guard (`det_ratio >= 0.25`) and
    `±15 um` 3-corner etch Minimax verified on 3 fresh meshes (`corner_manifest.json`);
-8. `solver_hints.json` anchor seeding + Iron-Law-9 wide-window FSI early-kill on `solve-board`
+7. `solver_hints.json` anchor seeding + Iron-Law-9 wide-window FSI early-kill on `solve-board`
    and `run_unified_frequency_sweep("prism_krylov", ...)`.
 """
 
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 
 import numpy as np
@@ -143,19 +143,11 @@ def test_abs012_voronoi_lfs_narrow_slit_and_cli(
     assert mg_out["voronoi_lfs"] is not None
     assert mg_out["voronoi_lfs"]["min_lfs"] > 0.0
 
-
-@pytest.mark.rust_ext
-def test_abs013_electrostatic_laplace_prior() -> None:
-    model, _ = build_prism_coupled_filter()
-    prior = model.compute_electrostatic_prior(20.0e9, top_k=8)
-    assert prior.tri_energy_density.shape == (model.tris.shape[0],)
-    assert prior.tri_target_h_m.shape == (model.tris.shape[0],)
-    assert prior.hotspot_tri_indices.size == 8
-    assert prior.concentration_ratio >= 1.0
-    assert float(np.max(prior.tri_target_h_m)) <= prior.h_lambda_10_m + 1.0e-12
-    assert prior.solve_time_ms < 500.0
-    summary = prior.to_summary_dict()
-    assert summary["min_target_h_m"] <= summary["max_target_h_m"]
+    # Non-layout archetype with --use-voronoi-lfs must NOT emit dummy 4-corner bbox theater!
+    rc_box = cli_main(["mesh-gen", "--archetype", "coax_ogrid", "--use-voronoi-lfs", "--json"])
+    assert rc_box == 0
+    box_out = json.loads(capsys.readouterr().out)
+    assert box_out["voronoi_lfs"] is None
 
 
 @pytest.mark.rust_ext
@@ -312,20 +304,49 @@ def test_abs010_gram_exact_residual_loewner_and_abs005_prefix_reuse() -> None:
     assert sw_st2.saved_factorizations > 0
 
     #    (b) Multi-step geometric morph trajectory p0 -> p1 (+10 um) -> p2 (+5 um line search):
-    #        after enriching V_real with [p0, p1], p2 lies in the accumulated prefix subspace!
+    #        step p1 cleanly discards stale p0 prefix via pre-flight probe; then p2 reuses the
+    #        explicit two-step archive [V(p0), V(p1)] for high hit rate and saved factorizations!
     model_p1 = model.build_deformed_copy(model.verts_2d_m + 10.0e-6 * vel, name_suffix="_p1")
     sw_p1 = model_p1.sweep_affine_krylov(
         freqs, max_anchors=8, min_anchors=4, prefix_v_real=sw1.v_real
     )
+    assert sw_p1.poynting_audit.passed is True
+    assert sw_p1.prefix_hit_rate == 0.0  # stale p0 prefix rejected by pre-flight probe!
+    archive_v = np.hstack([sw1.v_real, sw_p1.v_real])
     model_p2 = model.build_deformed_copy(model.verts_2d_m + 5.0e-6 * vel, name_suffix="_p2")
     sw_p2 = model_p2.sweep_affine_krylov(
-        freqs, max_anchors=8, min_anchors=4, prefix_v_real=sw_p1.v_real
+        freqs, max_anchors=8, min_anchors=4, prefix_v_real=archive_v
     )
     assert sw_p2.poynting_audit.passed is True
     assert sw_p2.gram_residual_max <= 1.0e-4
-    assert sw_p2.prefix_hit_rate >= 0.8
+    assert sw_p2.has_dc_anchor is True
+    assert sw_p2.dc_topology is not None
+    assert sw_p2.prefix_hit_rate >= 0.65
     assert sw_p2.n_factorizations < sw1.n_factorizations
     assert sw_p2.saved_factorizations >= 2
+
+    #    (c) High-Dk shifted silicon coupled filter (eps_r 11.9 -> 12.05, 41 freqs):
+    #        stale prefix MUST be discarded by fast pre-flight probe without a 2x slowdown!
+    freqs_si = np.linspace(0.0, 20.0e9, 41, dtype=np.float64)
+    si0, _ = build_prism_coupled_filter(eps_r=11.9)
+    si1, _ = build_prism_coupled_filter(eps_r=12.05)
+    sw_si0 = si0.sweep_affine_krylov(freqs_si, max_anchors=8, min_anchors=4)
+    t_c0 = time.perf_counter()
+    sw_si_cold = si1.sweep_affine_krylov(freqs_si, max_anchors=8, min_anchors=4)
+    t_si_cold = (time.perf_counter() - t_c0) * 1.0e3
+    t_w0 = time.perf_counter()
+    sw_si_warm = si1.sweep_affine_krylov(
+        freqs_si, max_anchors=8, min_anchors=4, prefix_v_real=sw_si0.v_real
+    )
+    t_si_warm = (time.perf_counter() - t_w0) * 1.0e3
+    assert sw_si_cold.poynting_audit.passed is True
+    assert sw_si_warm.poynting_audit.passed is True
+    assert sw_si_warm.has_dc_anchor is True
+    assert sw_si_warm.dc_topology is not None
+    assert sw_si_warm.prefix_hit_rate == 0.0
+    assert t_si_warm < 1.5 * max(t_si_cold, 1.0), (
+        f"Stale prefix caused slowdown: warm={t_si_warm:.1f}ms vs cold={t_si_cold:.1f}ms"
+    )
 
     # Verify accuracy of prefix-reused sweep against fresh direct Ruiz solve at mid frequency
     f_chk = float(freqs[freqs.size // 2])
@@ -448,6 +469,8 @@ def test_abs008_homotopy_damping_and_abs006_drc_guard(
     assert hom["drc_all_legal"] is True
     assert hom["min_det_ratio"] >= 0.25 - 1.0e-9
     assert len(hom["stages"]) == 3
+    assert any(bool(s["accepted"]) for s in hom["stages"])
+    assert hom["final_objective_s11_l2"] < hom["initial_objective_s11_l2"]
 
     # CLI --optimize --homotopy-alpha wiring
     rc = cli_main(
@@ -490,7 +513,8 @@ def test_abs009_etch_corners_minimax_and_manifest(
     )
     assert res["independent_meshes_verified"] == 3
     assert res["all_corners_poynting_passed"] is True
-    assert res["final_worst_corner_s11"] <= res["baseline_worst_corner_s11"] + 1.0e-12
+    assert any(bool(h.get("accepted")) for h in res["history"][1:])
+    assert res["final_worst_corner_s11"] < res["baseline_worst_corner_s11"]
     assert (etch_dir / "corner_manifest.json").is_file()
     assert (etch_dir / "nominal.s2p").is_file()
     assert (etch_dir / "corner_minus.s2p").is_file()
@@ -613,7 +637,7 @@ def test_solver_hints_and_wide_window_fsi_on_solve_board_and_unified_sweep(
     assert out["ok"] is True
     assert out["fsi_early_kill"]["should_prune"] is False
     assert out["fsi_early_kill"]["shift_invariant"] is True
-    assert out["electrostatic_prior"] is not None
+    assert "electrostatic_prior" not in out
 
     # Unified sweep dispatch with solver_hints + failing contract_mask
     mod = build_prism_stripline_50ohm()

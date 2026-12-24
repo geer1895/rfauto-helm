@@ -969,22 +969,6 @@ def _cmd_mesh_gen(args: argparse.Namespace) -> int:
     voronoi_lfs_meta: dict[str, Any] | None = None
     if isinstance(mesh.get("cdt_stats"), dict) and "voronoi_lfs" in mesh["cdt_stats"]:
         voronoi_lfs_meta = dict(mesh["cdt_stats"]["voronoi_lfs"])
-    elif bool(getattr(args, "use_voronoi_lfs", False)):
-        # Compute 2D footprint Voronoi LFS summary on outer bbox + feature projection
-        from rfauto_helm.fem.rf_mesher import compute_voronoi_lfs_sizing
-
-        v3 = np.asarray(mesh["vertices"], dtype=np.float64)
-        x0, x1 = float(np.min(v3[:, 0])), float(np.max(v3[:, 0]))
-        z0, z1 = float(np.min(v3[:, 2])), float(np.max(v3[:, 2]))
-        pts_2d = np.array([[x0, z0], [x1, z0], [x1, z1], [x0, z1]], dtype=np.float64)
-        segs_2d = np.array([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=np.int64)
-        lfs_r = compute_voronoi_lfs_sizing(pts_2d, segs_2d)
-        voronoi_lfs_meta = {
-            "min_lfs": float(lfs_r["min_lfs"]),
-            "max_lfs": float(lfs_r["max_lfs"]),
-            "median_lfs": float(lfs_r["median_lfs"]),
-            "n_voronoi_medial_pts": int(lfs_r["n_voronoi_medial_pts"]),
-        }
 
     out_msh_str: str | None = None
     if args.out:
@@ -1600,7 +1584,6 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "rfpack": rfpack_str,
         "poynting_audit": poy_dict,
         "dc_topology": sw.dc_topology,
-        "electrostatic_prior": res.get("electrostatic_prior"),
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "spice_rom": res["spice_rom"],
         "adjoint": adj_summary,

@@ -134,6 +134,12 @@ def test_v181_simply_connected_box_beta1_zero() -> None:
     assert np.array_equal(tc["gauge_kept_edges"], tc["cotree_edge_indices"])
     assert tc["cohomology_cut_edges"] == []
 
+    # Negative-index guard in Rust PyO3 wrapper
+    bad_edges = edges.copy()
+    bad_edges[0, 0] = -1
+    with pytest.raises(ValueError, match="negative index"):
+        _helm_core.compute_tree_cotree_gauge_rs(int(verts.shape[0]), bad_edges, tets)
+
 
 @pytest.mark.rust_ext
 def test_v181_coax_ogrid_and_two_hole_multi_connected_beta1() -> None:
@@ -218,13 +224,20 @@ def test_v181_coax_ogrid_and_two_hole_multi_connected_beta1() -> None:
 
 @pytest.mark.rust_ext
 def test_v181_low_freq_ephi_1khz_tree_cotree_gauging_and_conditioning() -> None:
-    # 1. Simply-connected 3D waveguide box at 1 kHz: Tree-Cotree eliminates static nullspace
+    # 1. Simply-connected 3D waveguide box at 1 kHz: Tree-Cotree is lazy on `direct` and
+    #    gates dense SVDs strictly behind `compute_diagnostics=True`!
     sys_box = build_low_freq_ephi_box(nx=2, ny=2, nz=3, eps_r=4.0, use_rust=True)
+    assert sys_box.tree_cotree_info is None  # lazy: zero overhead before tree_cotree requested
+
+    res_dir = sys_box.solve_at_freq(1.0e3, method="direct")
+    assert sys_box.tree_cotree_info is None  # direct solve MUST NOT trigger Tree-Cotree/Union-Find
+
+    res_tc_fast = sys_box.solve_at_freq(1.0e3, method="tree_cotree")
+    assert "tree_cotree_diagnostics" not in res_tc_fast  # zero dense SVDs by default!
     assert sys_box.tree_cotree_info is not None
     assert sys_box.tree_cotree_info["beta_1"] == 0
 
-    res_dir = sys_box.solve_at_freq(1.0e3, method="direct")
-    res_tc = sys_box.solve_at_freq(1.0e3, method="tree_cotree")
+    res_tc = sys_box.solve_at_freq(1.0e3, method="tree_cotree", compute_diagnostics=True)
     assert res_tc["rel_residual"] <= 1.0e-10
     sol_diff = float(
         np.linalg.norm(res_tc["solution"] - res_dir["solution"])
@@ -237,8 +250,9 @@ def test_v181_low_freq_ephi_1khz_tree_cotree_gauging_and_conditioning() -> None:
     assert diag["beta_1"] == 0
     assert diag["k_cc_nullspace_dim"] == 0
     assert diag["n_tree_edges"] > 0 and diag["n_cotree_edges"] > 0
-    # At 1 kHz, Tree-Cotree frequency-scaled curl-curl beats ungauged by > 10^4x!
-    assert diag["cond_reduction_factor"] > 1.0e4, f"Expected >1e4x cond drop, got {diag}"
+    # Pure E-only curl-curl conditioning vs separate augmented E-phi saddle-point conditioning
+    assert diag["cond_reduction_factor"] > 1.0e4, f"Expected >1e4x curl-curl cond drop, got {diag}"
+    assert np.isfinite(diag["cond_saddle_direct"]) and np.isfinite(diag["cond_saddle_tree_cotree"])
 
     # 2. Multi-connected coaxial O-grid tagged_mesh at 1 kHz: preserves TEM mode (beta_1 == 1)
     spec = CoaxOGridSpec(
@@ -254,12 +268,14 @@ def test_v181_low_freq_ephi_1khz_tree_cotree_gauging_and_conditioning() -> None:
     sys_coax = build_low_freq_ephi_from_tagged_mesh(
         coax_mesh, mats, bcs, order=1, use_rust=True
     )
+    assert sys_coax.tree_cotree_info is None
+
+    c_dir = sys_coax.solve_at_freq(1.0e3, method="direct")
+    assert sys_coax.tree_cotree_info is None
+    c_tc = sys_coax.solve_at_freq(1.0e3, method="tree_cotree", compute_diagnostics=True)
     assert sys_coax.tree_cotree_info is not None
     assert sys_coax.tree_cotree_info["beta_1"] == 1
     assert sys_coax.tree_cotree_info["n_pec_components"] == 2
-
-    c_dir = sys_coax.solve_at_freq(1.0e3, method="direct")
-    c_tc = sys_coax.solve_at_freq(1.0e3, method="tree_cotree")
     assert c_tc["rel_residual"] <= 1.0e-12
     # At 1 kHz on coax (cond(A_saddle) ~ 2.1e9), FP64 roundoff bound is ~4.5e-7;
     # measured direct vs tree_cotree solution diff is ~1.8e-8 and S-matrix diff is ~3e-22!
@@ -272,6 +288,8 @@ def test_v181_low_freq_ephi_1khz_tree_cotree_gauging_and_conditioning() -> None:
     assert c_tc["tree_cotree_diagnostics"]["beta_1"] == 1
     assert c_tc["tree_cotree_diagnostics"]["k_cc_nullspace_dim"] == 1
     assert c_tc["tree_cotree_diagnostics"]["cond_reduction_factor"] > 1.0e5
+    assert np.isfinite(c_tc["tree_cotree_diagnostics"]["cond_saddle_direct"])
+    assert np.isfinite(c_tc["tree_cotree_diagnostics"]["cond_saddle_tree_cotree"])
 
     # Verify the Rust cohomology 1-cocycle lies in the exact FEM stiffness nullspace K_f @ h == 0
     tc_coax = sys_coax.tree_cotree_info

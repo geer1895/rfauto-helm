@@ -872,15 +872,9 @@ def _eval_prism_y_and_dy(
         raise ValueError("freqs_hz must begin with 0.0 Hz DC anchor")
 
     # Use direct Ruiz solves at the small discrete harmonic set for full machine precision (<1e-12)
-    # and exact buffer-ring adjoint consistency (while DC k=0 uses exact PrismBoardModel DC anchor).
-    sw_dc = model.sweep_affine_krylov(
-        np.array([0.0, float(f_arr[1])], dtype=np.float64),
-        max_anchors=max(2, min(max_anchors, 4)),
-        min_anchors=2,
-        precision="c64_direct",
-    )
+    # and exact buffer-ring adjoint consistency (while DC k=0 uses direct model.dc_s_matrix()).
     s_mats = np.zeros((k_freqs, model.n_ports, model.n_ports), dtype=np.complex128)
-    s_mats[0] = sw_dc.s_matrices[0]
+    s_mats[0] = model.dc_s_matrix()
 
     ds_mats = (
         np.zeros((k_freqs, model.n_ports, model.n_ports), dtype=np.complex128)

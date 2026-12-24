@@ -1360,7 +1360,7 @@ pub fn solve_hb_adjoint_rs<'py>(
     let j_v: Vec<f64> = ja.iter().copied().collect();
     let b_v: Vec<f64> = ba.iter().copied().collect();
 
-    let lam_v = py.allow_threads(|| {
+    let lam_v = py.allow_threads(|| -> Result<Vec<f64>, String> {
         // Strictly real transpose J_HB^T
         let jt = Mat::<f64>::from_fn(n, n, |i, j| j_v[j * n + i]);
         let mut rhs = Mat::<f64>::from_fn(n, nrhs, |i, c| b_v[i * nrhs + c]);
@@ -1369,11 +1369,17 @@ pub fn solve_hb_adjoint_rs<'py>(
         let mut out = vec![0.0_f64; n * nrhs];
         for i in 0..n {
             for c in 0..nrhs {
-                out[i * nrhs + c] = rhs[(i, c)];
+                let v = rhs[(i, c)];
+                if !v.is_finite() {
+                    return Err(format!(
+                        "solve_hb_adjoint_rs produced non-finite adjoint multiplier at ({i}, {c}) (singular Jacobian)"
+                    ));
+                }
+                out[i * nrhs + c] = v;
             }
         }
-        out
-    });
+        Ok(out)
+    }).map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     PyArray1::from_vec(py, lam_v).reshape([n, nrhs])
 }

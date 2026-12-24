@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from rfauto_helm import _helm_core
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.fem.prism_board_solver import build_prism_coupled_filter
 from rfauto_helm.io.rfpack import load_rfpack
@@ -561,3 +562,32 @@ def test_v180_custom_spec_cli_mcp_plugin_and_rfpack_hb_receipt(
     assert "piecewise_harmonic_balance" in rec.recommended_specialized
     mod = load_plugin("piecewise_harmonic_balance")
     assert "piecewise_hb" in mod
+
+    # 4. Guard tests: singular Jacobian finiteness guard & missing s_em_nominal rfpack rejection
+    with pytest.raises(ValueError, match="non-finite"):
+        _helm_core.solve_hb_adjoint_rs(
+            np.zeros((3, 3), dtype=np.float64),
+            np.ones((3, 1), dtype=np.float64),
+        )
+    y_only_spec = tmp_path / "y_only_hb.json"
+    y_only_spec.write_text(
+        json.dumps(
+            {
+                "case": "y_only_custom",
+                "device_kind": "shockley_diode",
+                "f0_hz": 3.5e9,
+                "n_harmonics": 3,
+                "y_em_re": [[[0.02]], [[0.02]], [[0.02]], [[0.02]]],
+                "y_em_im": [[[0.0]], [[0.0]], [[0.0]], [[0.0]]],
+                "i_src_re": [[0.0], [0.02], [0.0], [0.0]],
+                "i_src_im": [[0.0], [0.0], [0.0], [0.0]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="s_em_nominal"):
+        helm_solve_hb(
+            spec_path=str(y_only_spec),
+            n_harmonics=3,
+            out_rfpack=str(tmp_path / "should_fail.rfpack.zip"),
+        )
