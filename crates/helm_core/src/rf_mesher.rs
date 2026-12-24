@@ -98,6 +98,359 @@ type BoxMeshRaw = (Vec<[f64; 3]>, Vec<[i64; 4]>);
 type ExtrudedMeshRaw = (Vec<[f64; 3]>, Vec<[i64; 4]>, Vec<i64>);
 type Cdt2dRaw = (Vec<[f64; 2]>, Vec<[i64; 3]>, bool, f64, f64);
 
+/// Dual-Voronoi medial axis & Local Feature Size (LFS) sizing output for a 2D PSLG.
+pub struct VoronoiLfsOutput {
+    pub lfs_per_vertex: Vec<f64>,
+    pub h_target_per_vertex: Vec<f64>,
+    pub voronoi_medial_points: Vec<[f64; 2]>,
+    pub min_lfs: f64,
+    pub max_lfs: f64,
+    pub median_lfs: f64,
+    pub min_h_target: f64,
+    pub max_h_target: f64,
+}
+
+#[inline]
+fn point_to_segment_dist_2d(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-30 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let qx = a[0] + t * dx;
+    let qy = a[1] + t * dy;
+    (p[0] - qx).hypot(p[1] - qy)
+}
+
+/// Compute per-vertex Local Feature Size (`lfs`) and dual Voronoi medial-axis samples
+/// directly from a `spade 2.15` Constrained Delaunay Triangulation of a 2D PSLG (`ABS-012`).
+///
+/// Combines dual Voronoi circumcenters of non-degenerate interior CDT triangles with exact
+/// distances to non-incident constrained segments (`0.5 * d_seg`), producing a smooth Step-0
+/// target edge size `h_target(v) = clamp(lfs_scale * lfs(v), h_min, h_max)` that concentrates
+/// triangles near narrow slits/gaps/corners while keeping far-field regions coarse.
+pub fn compute_voronoi_lfs_sizing_core(
+    points: &[[f64; 2]],
+    segments: &[[i64; 2]],
+    h_min: Option<f64>,
+    h_max: Option<f64>,
+    lfs_scale: f64,
+) -> Result<VoronoiLfsOutput, String> {
+    let n_pts = points.len();
+    if n_pts < 3 {
+        return Err("Voronoi LFS requires at least 3 input 2D points".into());
+    }
+    if segments.is_empty() {
+        return Err("Voronoi LFS requires at least 1 constraint segment".into());
+    }
+    let mut u_min = f64::INFINITY;
+    let mut u_max = f64::NEG_INFINITY;
+    let mut v_min = f64::INFINITY;
+    let mut v_max = f64::NEG_INFINITY;
+    for &[u, v] in points {
+        if !u.is_finite() || !v.is_finite() {
+            return Err("Voronoi LFS input contains non-finite coordinates".into());
+        }
+        u_min = u_min.min(u);
+        u_max = u_max.max(u);
+        v_min = v_min.min(v);
+        v_max = v_max.max(v);
+    }
+    let span = (u_max - u_min).max(v_max - v_min).max(1e-12);
+    let inv_scale = 1.0 / span;
+
+    // Build initial unrefined spade CDT in normalized [0, 1]^2 coordinates
+    let mut cdt: ConstrainedDelaunayTriangulation<Point2<f64>> =
+        ConstrainedDelaunayTriangulation::new();
+    let mut pt_map: HashMap<(i64, i64), FixedVertexHandle> = HashMap::with_capacity(n_pts);
+    let mut pt_handles: Vec<FixedVertexHandle> = Vec::with_capacity(n_pts);
+    let q_scale = 1e10_f64;
+    for &[u, v] in points {
+        let nu = (u - u_min) * inv_scale;
+        let nv = (v - v_min) * inv_scale;
+        let key = ((nu * q_scale).round() as i64, (nv * q_scale).round() as i64);
+        let h = if let Some(&existing) = pt_map.get(&key) {
+            existing
+        } else {
+            let inserted = cdt
+                .insert(Point2::new(nu, nv))
+                .map_err(|e| format!("spade CDT vertex insertion failed: {e:?}"))?;
+            pt_map.insert(key, inserted);
+            inserted
+        };
+        pt_handles.push(h);
+    }
+
+    let mut seen_segs: HashSet<(usize, usize)> = HashSet::with_capacity(segments.len());
+    let mut phys_segs: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(segments.len());
+    for &[a, b] in segments {
+        if a < 0 || b < 0 || (a as usize) >= n_pts || (b as usize) >= n_pts {
+            return Err(format!("PSLG segment index [{a}, {b}] out of range 0..{n_pts}"));
+        }
+        let ha = pt_handles[a as usize];
+        let hb = pt_handles[b as usize];
+        if ha == hb {
+            continue;
+        }
+        let (k0, k1) = if ha.index() < hb.index() {
+            (ha.index(), hb.index())
+        } else {
+            (hb.index(), ha.index())
+        };
+        if seen_segs.insert((k0, k1)) {
+            let _ = cdt.add_constraint_and_split(ha, hb, |p| p);
+            phys_segs.push((points[a as usize], points[b as usize]));
+        }
+    }
+
+    // Extract dual Voronoi medial vertices (interior circumcenters of non-degenerate CDT faces)
+    let mut voronoi_medial_points: Vec<[f64; 2]> = Vec::new();
+    let mut medial_face_verts: Vec<([f64; 2], [usize; 3])> = Vec::new();
+    for face in cdt.inner_faces() {
+        let vs = face.vertices();
+        let p0 = vs[0].position();
+        let p1 = vs[1].position();
+        let p2 = vs[2].position();
+        let area2 = ((p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x)).abs();
+        if area2 <= 1e-16 {
+            continue;
+        }
+        let cc = face.circumcenter();
+        if !cc.x.is_finite() || !cc.y.is_finite() {
+            continue;
+        }
+        // Keep interior Voronoi circumcenters inside the slightly padded domain box
+        if cc.x >= -0.02 && cc.x <= 1.02 && cc.y >= -0.02 && cc.y <= 1.02 {
+            let phys_cc = [u_min + cc.x * span, v_min + cc.y * span];
+            voronoi_medial_points.push(phys_cc);
+            medial_face_verts.push((
+                phys_cc,
+                [
+                    vs[0].fix().index(),
+                    vs[1].fix().index(),
+                    vs[2].fix().index(),
+                ],
+            ));
+        }
+    }
+
+    let eps_coinc = 1e-11 * span;
+    let mut lfs_per_vertex = vec![0.5 * span; n_pts];
+    for i in 0..n_pts {
+        let p = points[i];
+        let mut best_lfs = 0.5 * span;
+        // 1. Half-distance to nearest non-incident constrained segment (exact slit/gap medial distance)
+        for &(pa, pb) in &phys_segs {
+            let da = (p[0] - pa[0]).hypot(p[1] - pa[1]);
+            let db = (p[0] - pb[0]).hypot(p[1] - pb[1]);
+            if da <= eps_coinc || db <= eps_coinc {
+                // Incident segment: track its length as an upper scale cap for small features
+                let seg_len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                if seg_len > eps_coinc {
+                    best_lfs = best_lfs.min(seg_len);
+                }
+                continue;
+            }
+            let d_seg = point_to_segment_dist_2d(p, pa, pb);
+            if d_seg > eps_coinc {
+                best_lfs = best_lfs.min(0.5 * d_seg);
+            }
+        }
+        // 2. Dual Voronoi circumcenter medial-axis distance (captures curved/via/diagonal features)
+        let hi = pt_handles[i].index();
+        for &(cc, fv) in &medial_face_verts {
+            if fv[0] == hi || fv[1] == hi || fv[2] == hi {
+                let d_cc = (p[0] - cc[0]).hypot(p[1] - cc[1]);
+                if d_cc > eps_coinc {
+                    best_lfs = best_lfs.min(d_cc);
+                }
+            }
+        }
+        lfs_per_vertex[i] = best_lfs.max(1e-9 * span);
+    }
+
+    let eff_h_min = h_min
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(0.005 * span);
+    let eff_h_max = h_max
+        .filter(|v| v.is_finite() && *v > eff_h_min)
+        .unwrap_or(0.22 * span);
+    let scale_fac = if lfs_scale.is_finite() && lfs_scale > 0.0 {
+        lfs_scale
+    } else {
+        1.0
+    };
+
+    let h_target_per_vertex: Vec<f64> = lfs_per_vertex
+        .iter()
+        .map(|&l| (scale_fac * l).clamp(eff_h_min, eff_h_max))
+        .collect();
+
+    let mut sorted_lfs = lfs_per_vertex.clone();
+    sorted_lfs.sort_by(|a, b| a.total_cmp(b));
+    let min_lfs = sorted_lfs[0];
+    let max_lfs = sorted_lfs[sorted_lfs.len() - 1];
+    let median_lfs = sorted_lfs[sorted_lfs.len() / 2];
+    let min_h_target = h_target_per_vertex
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    let max_h_target = h_target_per_vertex
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    Ok(VoronoiLfsOutput {
+        lfs_per_vertex,
+        h_target_per_vertex,
+        voronoi_medial_points,
+        min_lfs,
+        max_lfs,
+        median_lfs,
+        min_h_target,
+        max_h_target,
+    })
+}
+
+/// Subdivide PSLG constraint segments smoothly according to per-vertex Voronoi LFS target sizes
+/// with geometric grading (`grade_ratio <= 1.8`) before Ruppert CDT refinement.
+pub fn subdivide_pslg_by_voronoi_lfs(
+    points: &[[f64; 2]],
+    segments: &[[i64; 2]],
+    lfs_out: &VoronoiLfsOutput,
+    grade_ratio: f64,
+    max_subdivs_per_seg: usize,
+) -> (Vec<[f64; 2]>, Vec<[i64; 2]>) {
+    let mut out_pts: Vec<[f64; 2]> = points.to_vec();
+    let mut out_segs: Vec<[i64; 2]> = Vec::with_capacity(segments.len() * 4);
+    let q = grade_ratio.clamp(1.15, 2.0);
+    let cap = max_subdivs_per_seg.clamp(2, 64);
+
+    for &[a, b] in segments {
+        let ia = a as usize;
+        let ib = b as usize;
+        if ia >= points.len() || ib >= points.len() || ia == ib {
+            continue;
+        }
+        let pa = points[ia];
+        let pb = points[ib];
+        let seg_len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+        if seg_len <= 1e-15 {
+            continue;
+        }
+        let ha = lfs_out.h_target_per_vertex[ia].max(seg_len / (cap as f64));
+        let hb = lfs_out.h_target_per_vertex[ib].max(seg_len / (cap as f64));
+        let h_max = lfs_out.max_h_target.max(ha.max(hb));
+
+        if seg_len <= 1.35 * ha.min(hb) {
+            out_segs.push([a, b]);
+            continue;
+        }
+
+        // March geometrically from both endpoints toward the segment midpoint
+        let mut t_left: Vec<f64> = Vec::new();
+        let mut s_l = 0.0_f64;
+        let mut step_l = ha;
+        while s_l + step_l < 0.5 * seg_len && t_left.len() < cap / 2 {
+            s_l += step_l;
+            t_left.push(s_l / seg_len);
+            step_l = (step_l * q).min(h_max);
+        }
+
+        let mut t_right: Vec<f64> = Vec::new();
+        let mut s_r = 0.0_f64;
+        let mut step_r = hb;
+        while s_r + step_r < 0.5 * seg_len && t_right.len() < cap / 2 {
+            s_r += step_r;
+            t_right.push(1.0 - s_r / seg_len);
+            step_r = (step_r * q).min(h_max);
+        }
+        t_right.reverse();
+
+        let mut ts: Vec<f64> = Vec::with_capacity(t_left.len() + t_right.len() + 1);
+        ts.extend(t_left);
+        if let (Some(&tl), Some(&tr)) = (ts.last(), t_right.first()) {
+            let mid_gap = (tr - tl) * seg_len;
+            if mid_gap > 1.6 * h_max {
+                let n_mid = ((mid_gap / h_max).ceil() as usize).min(cap / 2);
+                for k in 1..n_mid {
+                    ts.push(tl + (tr - tl) * (k as f64) / (n_mid as f64));
+                }
+            } else if mid_gap < 0.35 * ha.min(hb) {
+                // Merge two close meeting points near midpoint into one clean point
+                let avg = 0.5 * (tl + tr);
+                *ts.last_mut().unwrap() = avg;
+                t_right.remove(0);
+            }
+        } else if ts.is_empty() && t_right.is_empty() {
+            ts.push(0.5);
+        }
+        ts.extend(t_right);
+
+        let mut prev_id = a;
+        for t in ts {
+            if t <= 1e-6 || t >= 1.0 - 1e-6 {
+                continue;
+            }
+            let new_id = out_pts.len() as i64;
+            out_pts.push([pa[0] + t * (pb[0] - pa[0]), pa[1] + t * (pb[1] - pa[1])]);
+            out_segs.push([prev_id, new_id]);
+            prev_id = new_id;
+        }
+        out_segs.push([prev_id, b]);
+    }
+    (out_pts, out_segs)
+}
+
+/// Compute dual-Voronoi medial axis & per-vertex Local Feature Size (LFS) sizing for a 2D PSLG.
+#[pyfunction]
+#[pyo3(signature = (points, segments, h_min = None, h_max = None, lfs_scale = 1.0))]
+pub fn compute_voronoi_lfs_sizing_rs<'py>(
+    py: Python<'py>,
+    points: PyReadonlyArray2<'py, f64>,
+    segments: PyReadonlyArray2<'py, i64>,
+    h_min: Option<f64>,
+    h_max: Option<f64>,
+    lfs_scale: f64,
+) -> PyResult<Bound<'py, PyDict>> {
+    let p_a = points.as_array();
+    let s_a = segments.as_array();
+    if p_a.ncols() != 2 || s_a.ncols() != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "points must be (N, 2) and segments must be (M, 2)",
+        ));
+    }
+    let pts_v: Vec<[f64; 2]> = (0..p_a.nrows()).map(|i| [p_a[[i, 0]], p_a[[i, 1]]]).collect();
+    let segs_v: Vec<[i64; 2]> = (0..s_a.nrows()).map(|i| [s_a[[i, 0]], s_a[[i, 1]]]).collect();
+
+    let res = py
+        .allow_threads(|| compute_voronoi_lfs_sizing_core(&pts_v, &segs_v, h_min, h_max, lfs_scale))
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let n_m = res.voronoi_medial_points.len();
+    let m_flat: Vec<f64> = res.voronoi_medial_points.into_iter().flatten().collect();
+
+    let out = PyDict::new(py);
+    out.set_item("lfs_per_vertex", PyArray1::from_vec(py, res.lfs_per_vertex))?;
+    out.set_item(
+        "h_target_per_vertex",
+        PyArray1::from_vec(py, res.h_target_per_vertex),
+    )?;
+    out.set_item(
+        "voronoi_medial_points",
+        PyArray1::from_vec(py, m_flat).reshape([n_m, 2])?,
+    )?;
+    out.set_item("n_voronoi_medial_pts", n_m)?;
+    out.set_item("min_lfs", res.min_lfs)?;
+    out.set_item("max_lfs", res.max_lfs)?;
+    out.set_item("median_lfs", res.median_lfs)?;
+    out.set_item("min_h_target", res.min_h_target)?;
+    out.set_item("max_h_target", res.max_h_target)?;
+    Ok(out)
+}
+
 /// Pure-Rust 2D Constrained Delaunay Triangulation + Ruppert quality refinement (`spade`).
 ///
 /// Uses Shewchuk adaptive exact predicates (`robust`) via `spade` (MIT OR Apache-2.0) on
@@ -298,7 +651,7 @@ pub fn triangulate_pslg_2d_core(
 /// rather than excluded by even-odd parity.
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
-#[pyo3(signature = (points, segments, min_angle_deg = 22.0, max_area = None, min_area = None, max_additional_vertices = 8000, exclude_outer_faces = false))]
+#[pyo3(signature = (points, segments, min_angle_deg = 22.0, max_area = None, min_area = None, max_additional_vertices = 8000, exclude_outer_faces = false, use_voronoi_lfs = false, lfs_scale = 1.0))]
 pub fn triangulate_pslg_2d_rs<'py>(
     py: Python<'py>,
     points: PyReadonlyArray2<'py, f64>,
@@ -308,6 +661,8 @@ pub fn triangulate_pslg_2d_rs<'py>(
     min_area: Option<f64>,
     max_additional_vertices: usize,
     exclude_outer_faces: bool,
+    use_voronoi_lfs: bool,
+    lfs_scale: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     let p_a = points.as_array();
     let s_a = segments.as_array();
@@ -319,31 +674,65 @@ pub fn triangulate_pslg_2d_rs<'py>(
     let pts_v: Vec<[f64; 2]> = (0..p_a.nrows()).map(|i| [p_a[[i, 0]], p_a[[i, 1]]]).collect();
     let segs_v: Vec<[i64; 2]> = (0..s_a.nrows()).map(|i| [s_a[[i, 0]], s_a[[i, 1]]]).collect();
 
-    let (uv_verts, tris, complete, min_ang, max_ar) = py
-        .allow_threads(|| {
-            triangulate_pslg_2d_core(
-                &pts_v,
-                &segs_v,
+    struct PslgTriOut {
+        uv_verts: Vec<[f64; 2]>,
+        tris: Vec<[i64; 3]>,
+        complete: bool,
+        min_ang: f64,
+        max_ar: f64,
+        lfs_summary: Option<(f64, f64, f64, usize)>,
+    }
+
+    let pslg_out = py
+        .allow_threads(|| -> Result<PslgTriOut, String> {
+            let (eff_pts, eff_segs, lfs_info) = if use_voronoi_lfs {
+                let h_max_hint = max_area.filter(|a| a.is_finite() && *a > 0.0).map(|a| (2.0 * a).sqrt());
+                let lfs = compute_voronoi_lfs_sizing_core(&pts_v, &segs_v, None, h_max_hint, lfs_scale)?;
+                let info = (lfs.min_lfs, lfs.max_lfs, lfs.median_lfs, lfs.voronoi_medial_points.len());
+                let (sp, ss) = subdivide_pslg_by_voronoi_lfs(&pts_v, &segs_v, &lfs, 1.7, 32);
+                (sp, ss, Some(info))
+            } else {
+                (pts_v, segs_v, None)
+            };
+            let (uv_verts, tris, complete, min_ang, max_ar) = triangulate_pslg_2d_core(
+                &eff_pts,
+                &eff_segs,
                 min_angle_deg,
                 max_area,
                 min_area,
                 max_additional_vertices,
                 exclude_outer_faces,
-            )
+            )?;
+            Ok(PslgTriOut {
+                uv_verts,
+                tris,
+                complete,
+                min_ang,
+                max_ar,
+                lfs_summary: lfs_info,
+            })
         })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
-    let n_v = uv_verts.len();
-    let n_t = tris.len();
-    let uv_flat: Vec<f64> = uv_verts.into_iter().flatten().collect();
-    let t_flat: Vec<i64> = tris.into_iter().flatten().collect();
+    let n_v = pslg_out.uv_verts.len();
+    let n_t = pslg_out.tris.len();
+    let uv_flat: Vec<f64> = pslg_out.uv_verts.into_iter().flatten().collect();
+    let t_flat: Vec<i64> = pslg_out.tris.into_iter().flatten().collect();
 
     let out = PyDict::new(py);
     out.set_item("uv_verts", PyArray1::from_vec(py, uv_flat).reshape([n_v, 2])?)?;
     out.set_item("tris", PyArray1::from_vec(py, t_flat).reshape([n_t, 3])?)?;
-    out.set_item("refinement_complete", complete)?;
-    out.set_item("min_tri_angle_deg", min_ang)?;
-    out.set_item("max_tri_area", max_ar)?;
+    out.set_item("refinement_complete", pslg_out.complete)?;
+    out.set_item("min_tri_angle_deg", pslg_out.min_ang)?;
+    out.set_item("max_tri_area", pslg_out.max_ar)?;
+    if let Some((mn, mx, med, nm)) = pslg_out.lfs_summary {
+        let ld = PyDict::new(py);
+        ld.set_item("min_lfs", mn)?;
+        ld.set_item("max_lfs", mx)?;
+        ld.set_item("median_lfs", med)?;
+        ld.set_item("n_voronoi_medial_pts", nm)?;
+        out.set_item("voronoi_lfs", ld)?;
+    }
     Ok(out)
 }
 
@@ -1574,6 +1963,84 @@ mod tests {
         assert!(
             fcnt.values().all(|&c| c <= 2),
             "Non-manifold face in spade+Dompierre!"
+        );
+    }
+
+    #[test]
+    fn test_voronoi_lfs_narrow_slit_grading() {
+        // 10mm x 10mm box containing two parallel traces separated by a narrow 0.10mm gap
+        let pts = vec![
+            [0.0, 0.0],
+            [0.010, 0.0],
+            [0.010, 0.010],
+            [0.0, 0.010],
+            // Left trace: x in [3.95mm, 4.95mm], y in [2.0mm, 8.0mm]
+            [0.00395, 0.002],
+            [0.00495, 0.002],
+            [0.00495, 0.008],
+            [0.00395, 0.008],
+            // Right trace: x in [5.05mm, 6.05mm], y in [2.0mm, 8.0mm] (gap = 0.10mm!)
+            [0.00505, 0.002],
+            [0.00605, 0.002],
+            [0.00605, 0.008],
+            [0.00505, 0.008],
+        ];
+        let segs = vec![
+            [0, 1],
+            [1, 2],
+            [2, 3],
+            [3, 0],
+            [4, 5],
+            [5, 6],
+            [6, 7],
+            [7, 4],
+            [8, 9],
+            [9, 10],
+            [10, 11],
+            [11, 8],
+        ];
+        let lfs = compute_voronoi_lfs_sizing_core(&pts, &segs, Some(4.0e-5), Some(2.5e-3), 1.0)
+            .unwrap();
+        assert!(!lfs.voronoi_medial_points.is_empty());
+        // Slit vertices (5, 6, 8, 11) must detect 0.05mm half-gap LFS
+        let slit_lfs = lfs.lfs_per_vertex[5].max(lfs.lfs_per_vertex[8]);
+        let outer_lfs = lfs.lfs_per_vertex[0];
+        assert!(
+            slit_lfs <= 0.00012,
+            "Expected narrow slit LFS <= 0.12mm, got {slit_lfs}"
+        );
+        assert!(
+            outer_lfs > 8.0 * slit_lfs,
+            "Expected far-field outer LFS >> slit LFS: outer={outer_lfs}, slit={slit_lfs}"
+        );
+        // Subdivide & triangulate: triangles near slit must be much smaller than far-field!
+        let (sub_pts, sub_segs) = subdivide_pslg_by_voronoi_lfs(&pts, &segs, &lfs, 1.75, 24);
+        let (uv, tris, _ok, min_ang, _max_a) =
+            triangulate_pslg_2d_core(&sub_pts, &sub_segs, 22.0, Some(3.0e-6), None, 6000, false)
+                .unwrap();
+        assert!(min_ang >= 18.0, "Sliver triangle detected: min_ang={min_ang}");
+        let mut slit_areas = Vec::new();
+        let mut far_areas = Vec::new();
+        for &[a, b, c] in &tris {
+            let p0 = uv[a as usize];
+            let p1 = uv[b as usize];
+            let p2 = uv[c as usize];
+            let area =
+                0.5 * ((p1[0] - p0[0]) * (p2[1] - p0[1]) - (p1[1] - p0[1]) * (p2[0] - p0[0])).abs();
+            let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+            let cy = (p0[1] + p1[1] + p2[1]) / 3.0;
+            if (cx - 0.005).abs() < 0.0002 && (0.002..=0.008).contains(&cy) {
+                slit_areas.push(area);
+            } else if cx < 0.0015 || cx > 0.0085 {
+                far_areas.push(area);
+            }
+        }
+        assert!(!slit_areas.is_empty() && !far_areas.is_empty());
+        let mean_slit = slit_areas.iter().sum::<f64>() / (slit_areas.len() as f64);
+        let mean_far = far_areas.iter().sum::<f64>() / (far_areas.len() as f64);
+        assert!(
+            mean_far > 5.0 * mean_slit,
+            "Voronoi LFS must grade far-field >> slit area: far={mean_far}, slit={mean_slit}"
         );
     }
 }

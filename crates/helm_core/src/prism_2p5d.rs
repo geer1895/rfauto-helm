@@ -7,7 +7,9 @@
 //! Strictly real spatial blocks + upper-triangular CSC (`i <= j`) guarantee `||A - A^T||_inf == 0.0`.
 
 use crate::csc_ruiz::L0_METERS;
-use crate::rf_mesher::triangulate_pslg_2d_core;
+use crate::rf_mesher::{
+    compute_voronoi_lfs_sizing_core, subdivide_pslg_by_voronoi_lfs, triangulate_pslg_2d_core,
+};
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
@@ -333,7 +335,6 @@ fn assemble_single_prism_directional(
 }
 
 type Edges2DTable = (Vec<[usize; 2]>, Vec<[usize; 3]>, Vec<[f64; 3]>);
-type SnapTriResult = (Vec<[f64; 2]>, Vec<[i64; 3]>, Vec<Vec<bool>>, f64, f64, usize);
 type BufferRingDeltaRaw = (
     Vec<usize>,
     Vec<usize>,
@@ -1156,6 +1157,8 @@ fn point_to_segment_dist_proj(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> (f64, f6
     n_grade_rings = 2,
     min_angle_deg = 25.0,
     max_area_m2 = 0.0,
+    use_voronoi_lfs = false,
+    lfs_scale = 1.0,
 ))]
 pub fn snap_round_and_triangulate_2d_rs<'py>(
     py: Python<'py>,
@@ -1169,6 +1172,8 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
     n_grade_rings: usize,
     min_angle_deg: f64,
     max_area_m2: f64,
+    use_voronoi_lfs: bool,
+    lfs_scale: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
     if x_max <= x_min || y_max <= y_min || eps_snap_m <= 0.0 {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1176,8 +1181,18 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
         ));
     }
 
-    let (pts_out, tris_out, poly_masks, min_ang, max_ang, n_snapped_merges) = py
-        .allow_threads(|| -> Result<SnapTriResult, String> {
+    struct SnapTriOut {
+        pts: Vec<[f64; 2]>,
+        tris: Vec<[i64; 3]>,
+        poly_masks: Vec<Vec<bool>>,
+        min_ang: f64,
+        max_ang: f64,
+        n_snapped_merges: usize,
+        voronoi_lfs: Option<(f64, f64, f64, usize)>,
+    }
+
+    let snap_out = py
+        .allow_threads(|| -> Result<SnapTriOut, String> {
             let mut raw_pts: Vec<[f64; 2]> = Vec::new();
             let mut raw_segs: Vec<(usize, usize)> = Vec::new();
 
@@ -1340,15 +1355,44 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 }
             }
 
-            // 6. Run clean-room `spade 2.15` 2D CDT + Ruppert quality refinement
+            // 6. Optional Voronoi Medial Axis / Local Feature Size Step-0 sizing (`ABS-012`)
+            //    followed by clean-room `spade 2.15` 2D CDT + Ruppert quality refinement.
             let eff_max_area = if max_area_m2 > 0.0 {
                 max_area_m2
             } else {
                 0.04 * (x_max - x_min) * (y_max - y_min)
             };
+            let (cdt_in_pts, cdt_in_segs, lfs_meta) = if use_voronoi_lfs {
+                let h_max_hint = (2.0 * eff_max_area).sqrt();
+                let h_min_hint = (8.0 * eps_snap_m).max(0.005 * span);
+                let lfs = compute_voronoi_lfs_sizing_core(
+                    &canon_pts,
+                    &clean_segs,
+                    Some(h_min_hint),
+                    Some(h_max_hint),
+                    lfs_scale,
+                )?;
+                let meta = (
+                    lfs.min_lfs,
+                    lfs.max_lfs,
+                    lfs.median_lfs,
+                    lfs.voronoi_medial_points.len(),
+                );
+                let (sp, ss) = subdivide_pslg_by_voronoi_lfs(
+                    &canon_pts,
+                    &clean_segs,
+                    &lfs,
+                    grade_ratio.max(1.2),
+                    28,
+                );
+                (sp, ss, Some(meta))
+            } else {
+                (canon_pts, clean_segs, None)
+            };
+
             let (pts_cdt, tris_cdt, _ok, min_ang, max_ang) = triangulate_pslg_2d_core(
-                &canon_pts,
-                &clean_segs,
+                &cdt_in_pts,
+                &cdt_in_segs,
                 min_angle_deg.max(22.0),
                 Some(eff_max_area),
                 None,
@@ -1371,33 +1415,34 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 poly_masks.push(mask);
             }
 
-            Ok((
-                pts_cdt,
-                tris_cdt,
+            Ok(SnapTriOut {
+                pts: pts_cdt,
+                tris: tris_cdt,
                 poly_masks,
                 min_ang,
                 max_ang,
-                merges_x + merges_y + merges_2d,
-            ))
+                n_snapped_merges: merges_x + merges_y + merges_2d,
+                voronoi_lfs: lfs_meta,
+            })
         })
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
-    let nv = pts_out.len();
-    let nt = tris_out.len();
+    let nv = snap_out.pts.len();
+    let nt = snap_out.tris.len();
     let mut v_flat = Vec::with_capacity(nv * 2);
-    for p in &pts_out {
+    for p in &snap_out.pts {
         v_flat.push(p[0]);
         v_flat.push(p[1]);
     }
     let mut t_flat = Vec::with_capacity(nt * 3);
-    for t in &tris_out {
+    for t in &snap_out.tris {
         t_flat.push(t[0]);
         t_flat.push(t[1]);
         t_flat.push(t[2]);
     }
 
     let masks_list = PyList::empty(py);
-    for m in poly_masks {
+    for m in snap_out.poly_masks {
         masks_list.append(PyArray1::from_vec(py, m))?;
     }
 
@@ -1405,9 +1450,17 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
     out.set_item("vertices", PyArray1::from_vec(py, v_flat).reshape([nv, 2])?)?;
     out.set_item("tris", PyArray1::from_vec(py, t_flat).reshape([nt, 3])?)?;
     out.set_item("polygon_masks", masks_list)?;
-    out.set_item("min_angle_deg", min_ang)?;
-    out.set_item("max_angle_deg", max_ang)?;
-    out.set_item("n_snapped_merges", n_snapped_merges)?;
+    out.set_item("min_angle_deg", snap_out.min_ang)?;
+    out.set_item("max_angle_deg", snap_out.max_ang)?;
+    out.set_item("n_snapped_merges", snap_out.n_snapped_merges)?;
+    if let Some((mn, mx, med, nm)) = snap_out.voronoi_lfs {
+        let ld = PyDict::new(py);
+        ld.set_item("min_lfs_m", mn)?;
+        ld.set_item("max_lfs_m", mx)?;
+        ld.set_item("median_lfs_m", med)?;
+        ld.set_item("n_voronoi_medial_pts", nm)?;
+        out.set_item("voronoi_lfs", ld)?;
+    }
     Ok(out)
 }
 

@@ -2077,8 +2077,12 @@ class _PrismKrylovSweepPlugin:
         max_anchors = int(kwargs.get("max_anchors", 8))
         min_anchors = int(kwargs.get("min_anchors", 5))
         precision = str(kwargs.get("precision", "c64_direct"))
+        prefix_v_real = kwargs.get("prefix_v_real")
+        solver_hints = kwargs.get("solver_hints")
+        contract_mask = kwargs.get("contract_mask")
 
         t0 = time.perf_counter()
+        fsi_out: dict[str, Any] | None = None
         if isinstance(target, PrismBoardModel):
             model = target
             sw = model.sweep_affine_krylov(
@@ -2086,16 +2090,31 @@ class _PrismKrylovSweepPlugin:
                 max_anchors=max_anchors,
                 min_anchors=min_anchors,
                 precision=precision,
+                prefix_v_real=prefix_v_real,
+                solver_hints=solver_hints,
             )
+            if contract_mask is not None:
+                from rfauto_helm.solver.contract_mask import (
+                    evaluate_fsi_early_kill,
+                    load_contract_mask,
+                )
+
+                fsi_out = evaluate_fsi_early_kill(
+                    sw.freqs_hz, sw.s_matrices, load_contract_mask(contract_mask)
+                )
         elif isinstance(target, str):
             res = run_board_case(
                 target,
                 freqs,
                 max_anchors=max_anchors,
                 spec_overrides=kwargs.get("spec_overrides"),
+                prefix_v_real=prefix_v_real,
+                solver_hints=solver_hints,
+                contract_mask=contract_mask,
             )
             model = res["model"]
             sw = res["sweep"]
+            fsi_out = res.get("fsi_early_kill")
         else:
             raise TypeError(
                 "prism_krylov target must be a PrismBoardModel instance or canonical case name"
@@ -2109,7 +2128,9 @@ class _PrismKrylovSweepPlugin:
             n_freqs=int(freqs.size),
             n_anchors=int(sw.n_factorizations),
             n_variational_skips=max(0, int(freqs.size) - int(sw.n_factorizations)),
-            max_rel_residual=float(sw.poynting_audit.max_power_balance_residual),
+            max_rel_residual=float(
+                max(sw.gram_residual_max, sw.poynting_audit.max_power_balance_residual)
+            ),
             backend_name="rust_faer_ruiz_prism_krylov",
             is_complex_symmetric=True,
         )
@@ -2128,6 +2149,11 @@ class _PrismKrylovSweepPlugin:
                 "subspace_dim": int(sw.subspace_dim),
                 "anchor_freqs_hz": [float(f) for f in sw.anchor_freqs_hz],
                 "online_sweep_ms": float(sw.online_sweep_ms),
+                "gram_residual_max": float(sw.gram_residual_max),
+                "prefix_hit_rate": float(sw.prefix_hit_rate),
+                "saved_factorizations": int(sw.saved_factorizations),
+                "loewner_anchor_picks": int(sw.loewner_anchor_picks),
+                "fsi_early_kill": fsi_out,
             },
             progress_cb=progress_cb,
         )

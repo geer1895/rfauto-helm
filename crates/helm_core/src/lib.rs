@@ -128,7 +128,8 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Conforming 3D Red-Green/NVB tetrahedral mesh refinement (AMR)
     m.add_function(wrap_pyfunction!(amr_nvb::refine_tet_mesh_nvb_rs, m)?)?;
 
-    // Autonomous clean-room RF mesher (spade 2D CDT + Dompierre + O-Grid) & quality audit
+    // Autonomous clean-room RF mesher (spade 2D CDT + Voronoi LFS + Dompierre + O-Grid) & quality audit
+    m.add_function(wrap_pyfunction!(rf_mesher::compute_voronoi_lfs_sizing_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::triangulate_pslg_2d_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::generate_graded_box_tet_mesh_rs, m)?)?;
     m.add_function(wrap_pyfunction!(rf_mesher::extrude_tri_mesh_dompierre_rs, m)?)?;

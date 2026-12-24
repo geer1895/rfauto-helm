@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 1.6.0" src="https://img.shields.io/badge/Version-1.6.0-EA580C?style=flat-square" />
+  <img alt="Version: 1.7.0" src="https://img.shields.io/badge/Version-1.7.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -53,7 +53,7 @@
 
 - **半仿射锚点复用**：仅对约 5–15% 的关键锚点频点执行均衡稀疏分解，零额外分解成本提取 Hermite 1/2 阶导数快照构建降阶基。
 - **高 Q 诚实门控**：严格区分非共轭双线性内积（`bilin_dot`，$A^T = A$）与厄米 Krylov 范数，通过 Roussopoulos 双绝对门控同时防除零与漏谐振。
-- **可移植纯 Rust 核心（28 个 `.rs` 模块、59 项 PyO3 导出，零 OpenMP）**：包含 Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、11 点 Keast 曲面 `p=2` 四面体、自主 `spade` + Dompierre 射频网格器、板级 2.5D 共形三棱柱 FEM + 双面 GSTC 薄铜 + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur 热盒、全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、双通道 Robin ORAS-DDM + GenEO、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `ROCm` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → 纯 Rust `faer` → `SciPy`）。
+- **可移植纯 Rust 核心（28 个 `.rs` 模块、60 项 PyO3 导出，零 OpenMP）**：包含 Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、11 点 Keast 曲面 `p=2` 四面体、自主 `spade` + Voronoi LFS + Dompierre 射频网格器、板级 2.5D 共形三棱柱 FEM + 双面 GSTC 薄铜 + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur 热盒、全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、双通道 Robin ORAS-DDM + GenEO、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `ROCm` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → 纯 Rust `faer` → `SciPy`）。
 - **延伸阅读**：查看图文版 [核心架构与技术细节概览](docs/TECHNICAL_OVERVIEW_zh.md)（完整推导见 [MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md) 与 [FIDELITY.md](docs/FIDELITY.md)）。
 
 ---
@@ -102,7 +102,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v1.6.0 — 共 26 项）
+## 通用默认开启 vs 专属按需插件架构（v1.7.0 — 共 26 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`20` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)`、惰性加载器 `load_plugin(name)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -135,7 +135,8 @@
 | 专属 | `prism_2p5d_board_solver` | 关闭 | 板级 2.5D 共形三棱柱 FEM（`2 µm` Snap-Rounding、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 Woodbury/Schur 热盒） |
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
 
-## v1.6.0 核心能力
+## v1.7.0 核心能力
+- **纯数学与几何收敛加速（`v1.7.0` Wave 1）**：纯 Rust 对偶 Voronoi 中轴 / 局部特征尺寸（LFS）Step-0 加密（`compute_voronoi_lfs_sizing_rs`，`0.283 ms`，狭缝/远场 `44.3×` 对比度，面积比 `117.95× → 143.80×` 且最小角 `22.12°`）、静准电标量拉普拉斯 `|grad phi|^2` 先验（`3.92 ms`，奇异性集中比 `8,711.5×`，结合 `lambda_g/10`）、`p=1→p=2` 级联嵌套细化 + 互易 DWR（$A^T=A$ 零额外 LU、`extra_adjoint_lu_count = 0`、严格 `bilin_dot` + Rust NVB，相对均匀细网 `p=2` 提速 **`2.47×`** 且 DOF 降 **`-73.4%`**）、精确仿射 `r×r` Gram/QR 全阶残差认证（`200f` 耗时 `15.90 ms` vs SpMM `328.95 ms` 提速 **`20.69×`**，误差 `2.87e-12 < 1e-11`）+ Loewner/无源违约选锚 + 固定拓扑 `prefix_v_real` 前缀复用（带状线提速 **`2.54×`** `0/4` 分解、形变轨迹提速 **`1.15×`** `1/7` 分解）、零额外求解互易伴随区域敏感度归因排序（`12` 区域 `89.06 ms`、求和一致性 `5.60e-14`、5 点 FD `3.64e-8`）、高 Q 复频人工阻尼同伦退火（严格退火至 `alpha = 0` 并强制实频 Poynting 终审 `1.23e-12`，`|S11|^2: 0.7308 → 0.2417`）、2.5D 连续几何 DRC + Rust ALE-CBF 雅可比护栏（`det_ratio >= 0.25`）、`±15 µm` 3 角点刻蚀极小极大与 3 份独立重建网格终验（输出 `rfauto-contract` 兼容 `corner_manifest.json`），以及 `solver_hints.json` 锚点热启与宽窗 FSI 早杀全量接入 CLI/MCP/`sweep_engine.py`。
 - **板级 2.5D 三棱柱 FEM、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 Schur 热盒（`prism_2p5d.rs`、`gstc_thin_copper.rs`、`csc_ruiz.rs`、`schur_hotbox.rs`、`prism_board_solver.py`，`T01`–`T10`）**：跨层 2D Snap-Rounding（`2 µm` 容差自动吸附 `0.8 µm` 错位，最小角 `22.74° >= 22°`，`q = 1.8` 铜边几何加密）共形挤出 `(p_xy=2, p_z=1)`/`(p_xy=2, p_z=2)` 三棱柱与精确裂隙流形离散 de Rham（`2.19e-16`）；`1e-3 Hz..100 GHz` 零抵消奇偶解耦双面 GSTC 与非对称因果 Huray 粗糙度（`1.99e-14`）；严格上三角复对称 CSC（`||A - A^T||_inf == 0.0`）+ 对称 Ruiz 均衡 + `c32`/`c64` GMRES-IR（`cond = 1.06e22` 仅 `1` 步达 `3.13e-25`）；解析相位误差 `0.157%`（带状线）/ `0.255%`（WR-90，均 `< 0.3%`）；零额外求解缓冲层精确复对称梯度（`3.65e-8` vs 5 点中心差分）；Woodbury（`1.43e-14`）与 `mkl_pardiso_iparm35`/`faer_sparse_schur` 热盒（`<= 3.71e-14`）；`0 Hz..20 GHz` Djordjevic-Sarkar（`f_a = 1 kHz`）DC 锚点实正交 Krylov（仅 `6` 次分解、`201` 频点在线 `31.8 ms`、未锚中点误差 `2.98e-14`）；在线复坡印廷能量守恒自检（`7.17e-15`，`poynting_audit.json`，可捕获薄 PML 泄漏 `0.185`）；以及显式可选半尺寸哈密顿认证无源一阶 `G-C` SPICE `.subckt` 导出（拟合 `1.01%`、`0` 违约、`max_sv = 0.9963`，非线性二极管瞬态稳定，绝不修改 `.sNp`）。全量接入 `rfauto-helm solve-board`、MCP `helm_solve_board` 与 `sweep_engine.py`（`prism_krylov`）。
 - **Kirby-Logg 参考张量 `p=2` 收缩与 9 标量非互易纯 Rust 组装核（`assembly_p2.rs`、`curved_p2.rs`、`surface_asm.rs`）**：L1 常驻参考张量（`T_mass` `6×210`、`T_curl` `6×105`，并完整支持 9 标量非对称复 $3\times 3$ 张量，误差 `<= 5.43e-16`）、栈数组零堆分配与运行期 AVX-512/AVX2+FMA/NEON 分发，在 `1,728` 四面体 / `12,304` DOFs 上相对 Python 36 点 Duffy 黄金参考提速 **59.2×**（`18.29 ms` MT vs `1082.19 ms`，`<= 1e-13`）；配套解析 6 标量 3D `p=2` 形状导数、11 点 Keast 曲面等参四面体（提速 `21.3×`，圆柱腔 `TM010` 误差骤降 `155.0×`），以及 3D 表面质量矩阵、2D 波端口模态右端项（**57.2×**）、7 点 Dunavant 惠更斯电流提取（**168.2×**）与 4 点 Keast EPR（**3,103.5×**）纯 Rust 卸载。
 - **自主净室射频网格器（`rf_mesher.rs`）与纯标准库 GDSII/OASIS/KiCad CLI 直通（`io/layout_importers.py`）**：零 GPL 纯 Rust 网格融合 `spade = "2.15"`（`MIT OR Apache-2.0`）2D CDT + Ruppert 与 Dompierre 三棱柱拆 3 四面体挤出，原生支持镜面对称波导/膜片腔、`17–35 µm` 薄铜多层微带/SISL + 45° 斜切 `TracePoly` + `CircularAntipad` + 16 边形圆柱 `ViaCyl`、CFD 蝶形 O-Grid 同轴（`max|S11|=-65.56 dB`、`min|S21|=1.000000`）与 10 GHz 3D 矩形微带贴片天线（`min|S11|=-28.14 dB`、`f0` 与 Balanis 偏差 `4–5%` 且网格加密单调收敛、`D0=7.16–7.90 dBi @ 0°` + 4×4 波束扫描）。层次化 GDSII、SEMI P39 OASIS 子集与 KiCad `.kicad_pcb` 已直通 `rfauto-helm mesh-gen --layout-file` 与 `solve-geom --layout-file`。任意复杂 3D STEP/IGES 机械 CAD 仍通过外部 Gmsh v4.1 `.msh`（`rfauto-helm solve-mesh`）接入。
@@ -147,7 +148,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.6.0/rfauto_helm-1.6.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v1.7.0/rfauto_helm-1.7.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -190,4 +191,4 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 
 ## 更新日志
 
-更新日志：本次更新了板级 2.5D 共形三棱柱 FEM（`prism_2p5d.rs`，跨层 `2 µm` Snap-Rounding + `spade 2.15` CDT 最小角 `>= 22°` + 精确裂隙流形离散 de Rham `2.19e-16`）、`1e-3 Hz..100 GHz` 零抵消双面 GSTC 薄铜与非对称因果 Huray 粗糙度（`gstc_thin_copper.rs`）、严格上三角复对称 CSC + 对称 Ruiz 均衡 + `c32`/`c64` GMRES-IR（`csc_ruiz.rs`）、Woodbury 与 `mkl_pardiso_iparm35`/`faer_sparse_schur` 局部热盒及零额外求解缓冲层精确复对称梯度（`schur_hotbox.rs`）、`0 Hz` 直流锚点实正交仿射有理 Krylov 扫频（`affine_rational_krylov.py`）、在线复坡印廷有功守恒与薄 PML 泄漏自检（`poynting_audit.py` -> `poynting_audit.json`）、显式可选半尺寸哈密顿认证无源一阶 `G-C` SPICE `.subckt` 宏模型导出（`passive_spice_rom.py`，绝不改动 `.sNp`）以及 CLI `rfauto-helm solve-board`、MCP `helm_solve_board` 与全套 `T01`–`T10` 验收单测 `tests/test_v160_jit_core_t01_t10.py`；优化了 MKL `mkl_bridge.rs` 原生 `iparm[35]` Schur 导出与自动纯 Rust `faer` 回退，以及全仓模块零孤岛接线（`28` 个 `.rs`、59 项 PyO3 导出零冗余、`97` 个 `.py` 全部可达，并将 `strumpack_rocm`/`cudss` 诚实保持为纯接口声明）；以及对于版本号同步（Python `1.6.0` == Cargo `1.6.0`）、插件表（6 通用 + 20 专属 = 26 项）、6 路 `sweep_engine.py`（新增 `prism_krylov`）、`.rfpack.zip` 15 项真实载荷（新增 `poynting_audit.json`，保持 `manifest.schema_version = "1.0"` 与 `AccuracyCertificate 3.0`）以及全套中英文文档、`AGENTS.md`、`llms.txt` 与逐字节双镜像 `SKILL.md` 实现了更改（保持 `assets/*.svg`、零 PyPI 与 `.github/workflows/ci.yml` 不变）。目前版本 v1.6.0。
+更新日志：本次更新了纯 Rust 对偶 Voronoi 中轴 / 局部特征尺寸（LFS）Step-0 网格尺寸场（`compute_voronoi_lfs_sizing_rs`，`0.283 ms`，狭缝/远场 `44.3×` 对比度）、静准电标量拉普拉斯 `|grad phi|^2` 先验与 `lambda_g/10` 引导（`3.92 ms`）、`p=1→p=2` 级联嵌套细化 + 互易 DWR（$A^T=A$ 零额外 LU + Rust NVB，相对均匀细网提速 `2.47×` 且 DOF 降 `-73.4%`）、精确 `r×r` Gram/QR 全阶残差认证（`20.69×` vs SpMM，`2.87e-12 < 1e-11`）与 Loewner/无源违约选锚、固定拓扑 `prefix_v_real` Krylov 前缀复用（带状线 `2.54×` / 形变轨迹 `1.15×`）、零额外求解互易伴随区域敏感度归因排序（求和误差 `5.60e-14`、5 点 FD `3.64e-8`）、高 Q 复频人工阻尼同伦退火（严格退回 `alpha = 0` + 实频 Poynting 终审）、2.5D DRC + Rust ALE-CBF 雅可比护栏（`det_ratio >= 0.25`）、`±15 µm` 3 角点刻蚀极小极大与 3 份独立重建网格终验（输出 `corner_manifest.json`）以及 `tests/test_v170_convergence_accel.py`（`8/8 PASS`）；优化了 `AffineGramResidualCertifier` 向量化 BLAS DGEMM 批量评估与宽基 `r×r` Gram 自动分流、以及 `solve-board` / `solve-geom` / `mesh-gen` / MCP `helm_solve_board` / `sweep_engine.py` 对 `solver_hints.json` 与宽窗 FSI 早杀的完整接线；以及对于版本号同步（Python `1.7.0` == Cargo `1.7.0`）、Rust 导出零冗余（`60` 项 PyO3 导出全覆盖）、`docs/FIDELITY.md` 实测消融双账本、`plugins_registry.py`、`AGENTS.md`、`llms.txt`、`CHANGELOG.md`、中英文技术概览与逐字节双镜像 `SKILL.md` 实现了更改（保持 `assets/*.svg`、零 PyPI、零 `.vdot`、`AccuracyCertificate 3.0` 与 `.rfpack.zip 1.0` 不变）。目前版本 v1.7.0。

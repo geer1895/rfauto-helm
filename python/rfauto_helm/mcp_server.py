@@ -159,6 +159,10 @@ def helm_solve_board(
     n_freqs: int = 51,
     *,
     compute_adjoint: bool = False,
+    compute_sensitivity_map: bool = False,
+    use_voronoi_lfs: bool = False,
+    solver_hints: str | None = None,
+    contract_mask: str | None = None,
     out_touchstone: str | None = None,
     out_poynting: str | None = None,
     out_spice: str | None = None,
@@ -179,7 +183,11 @@ def helm_solve_board(
         str(case),
         freqs,
         compute_adjoint=bool(compute_adjoint),
+        compute_sensitivity_map=bool(compute_sensitivity_map),
         export_spice_subckt_path=out_spice,
+        use_voronoi_lfs=bool(use_voronoi_lfs),
+        solver_hints=solver_hints,
+        contract_mask=contract_mask,
     )
     model = res["model"]
     sw = res["sweep"]
@@ -245,12 +253,27 @@ def helm_solve_board(
         "has_dc_anchor": bool(sw.has_dc_anchor),
         "subspace_dim": int(sw.subspace_dim),
         "online_sweep_ms": float(sw.online_sweep_ms),
+        "gram_residual_max": float(sw.gram_residual_max),
+        "prefix_hit_rate": float(sw.prefix_hit_rate),
+        "saved_factorizations": int(sw.saved_factorizations),
         "poynting_audit": poy_dict,
+        "electrostatic_prior": res.get("electrostatic_prior"),
+        "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
+        "fsi_early_kill": res.get("fsi_early_kill"),
         "touchstone_path": ts_written,
         "poynting_path": poy_written,
         "rfpack_path": rfp_written,
         "spice_rom": res["spice_rom"],
     }
+    if res.get("sensitivity_map") is not None:
+        sm = res["sensitivity_map"]
+        out["sensitivity_map"] = {
+            "method": sm["method"],
+            "freq_hz": float(sm["freq_hz"]),
+            "n_extra_solves": int(sm["n_extra_solves"]),
+            "sum_consistency_err": float(sm["sum_consistency_err"]),
+            "top_regions": sm["ranked_regions"][:3],
+        }
     if res["adjoint"] is not None:
         out["adjoint"] = {
             "freq_hz": float(res["adjoint"]["freq_hz"]),

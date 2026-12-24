@@ -956,7 +956,9 @@ def _cmd_mesh_gen(args: argparse.Namespace) -> int:
         else:
             assert isinstance(target, LayoutDesignIR)
             mesh = extrude_layout_ir_to_3d_tagged_mesh(
-                target, copper_thickness_um=float(args.copper_thickness_um)
+                target,
+                copper_thickness_um=float(args.copper_thickness_um),
+                use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
             )
     except Exception as exc:  # noqa: BLE001
         print(f"Error generating RF mesh: {exc}", file=sys.stderr)
@@ -964,6 +966,25 @@ def _cmd_mesh_gen(args: argparse.Namespace) -> int:
 
     qa = audit_tet_mesh_quality(mesh, f_max_hz=f_max, max_eps_r=max_er)
     geom_spec = mesh.get("geometry_spec", {})
+    voronoi_lfs_meta: dict[str, Any] | None = None
+    if isinstance(mesh.get("cdt_stats"), dict) and "voronoi_lfs" in mesh["cdt_stats"]:
+        voronoi_lfs_meta = dict(mesh["cdt_stats"]["voronoi_lfs"])
+    elif bool(getattr(args, "use_voronoi_lfs", False)):
+        # Compute 2D footprint Voronoi LFS summary on outer bbox + feature projection
+        from rfauto_helm.fem.rf_mesher import compute_voronoi_lfs_sizing
+
+        v3 = np.asarray(mesh["vertices"], dtype=np.float64)
+        x0, x1 = float(np.min(v3[:, 0])), float(np.max(v3[:, 0]))
+        z0, z1 = float(np.min(v3[:, 2])), float(np.max(v3[:, 2]))
+        pts_2d = np.array([[x0, z0], [x1, z0], [x1, z1], [x0, z1]], dtype=np.float64)
+        segs_2d = np.array([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=np.int64)
+        lfs_r = compute_voronoi_lfs_sizing(pts_2d, segs_2d)
+        voronoi_lfs_meta = {
+            "min_lfs": float(lfs_r["min_lfs"]),
+            "max_lfs": float(lfs_r["max_lfs"]),
+            "median_lfs": float(lfs_r["median_lfs"]),
+            "n_voronoi_medial_pts": int(lfs_r["n_voronoi_medial_pts"]),
+        }
 
     out_msh_str: str | None = None
     if args.out:
@@ -988,6 +1009,7 @@ def _cmd_mesh_gen(args: argparse.Namespace) -> int:
         "out_msh": out_msh_str,
         "mesh_quality": qa,
         "geometry_spec": geom_spec,
+        "voronoi_lfs": voronoi_lfs_meta,
     }
     if args.json:
         print(json.dumps(payload, allow_nan=False, indent=2))
@@ -1027,43 +1049,103 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
         return 2
 
     mode_freq = 0.5 * (f_start + f_stop)
+    freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
+    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
+    use_cascadic_dwr = bool(getattr(args, "cascadic_dwr", False))
+    use_voronoi_lfs = bool(getattr(args, "use_voronoi_lfs", False))
+    cascadic_summary: dict[str, Any] | None = None
+
     try:
-        if arch == "layout_ir":
-            assert isinstance(target, LayoutDesignIR)
-            sys_em, mesh = build_layout_3d_system(
-                target,
-                copper_thickness_um=float(args.copper_thickness_um),
-                mode_freq_hz=mode_freq,
-                port_freq_range_hz=(f_start, f_stop),
+        if use_cascadic_dwr:
+            from rfauto_helm.fem.error_estimator import run_cascadic_p1_to_p2_dwr
+            from rfauto_helm.fem.mesh_solver_3d import BoundarySpec, MaterialSpec
+            from rfauto_helm.fem.rf_mesher import (
+                mesh_coax_ogrid,
+                mesh_multilayer_microstrip,
+                mesh_rect_patch_antenna,
+                mesh_rect_waveguide_iris,
             )
+            from rfauto_helm.io.layout_ir import extrude_layout_ir_to_3d_tagged_mesh
+
+            if arch == "rect_waveguide_iris":
+                mesh_c, mats_c, bcs_c = mesh_rect_waveguide_iris(target)
+            elif arch == "multilayer_microstrip":
+                mesh_c, mats_c, bcs_c = mesh_multilayer_microstrip(target)
+            elif arch == "coax_ogrid":
+                mesh_c, mats_c, bcs_c = mesh_coax_ogrid(target)
+            elif arch == "patch_antenna":
+                mesh_c, mats_c, bcs_c = mesh_rect_patch_antenna(target)
+            else:
+                assert isinstance(target, LayoutDesignIR)
+                mesh_c = extrude_layout_ir_to_3d_tagged_mesh(
+                    target,
+                    copper_thickness_um=float(args.copper_thickness_um),
+                    use_voronoi_lfs=use_voronoi_lfs,
+                )
+                mats_c = {
+                    int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))
+                    for ly in target.layers
+                }
+                bcs_c = {
+                    10: BoundarySpec(kind="pec"),
+                    11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
+                    12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+                    13: BoundarySpec(kind="pec"),
+                }
+                if bool(np.any(np.asarray(mesh_c["tri_tags"], dtype=np.int64) == 15)):
+                    bcs_c[15] = BoundarySpec(kind="pec")
+            dwr_res = run_cascadic_p1_to_p2_dwr(
+                mesh_c,
+                mats_c,
+                bcs_c,
+                freqs,
+                name=arch,
+                screen_freq_hz=mode_freq,
+                config=cfg,
+                source=f"rfauto-helm:{__version__}:solve-geom:cascadic_dwr:{arch}",
+            )
+            sys_em = dwr_res.sys_p2
+            mesh = dwr_res.mesh_refined
+            rec = dwr_res.receipt
+            acc = dwr_res.accounting
+            cascadic_summary = dwr_res.to_summary_dict()
         else:
-            sys_em, mesh = build_rf_system_from_spec(
-                target, mode_freq_hz=mode_freq, port_freq_range_hz=(f_start, f_stop)
+            if arch == "layout_ir":
+                assert isinstance(target, LayoutDesignIR)
+                sys_em, mesh = build_layout_3d_system(
+                    target,
+                    copper_thickness_um=float(args.copper_thickness_um),
+                    mode_freq_hz=mode_freq,
+                    port_freq_range_hz=(f_start, f_stop),
+                    use_voronoi_lfs=use_voronoi_lfs,
+                )
+            else:
+                sys_em, mesh = build_rf_system_from_spec(
+                    target, mode_freq_hz=mode_freq, port_freq_range_hz=(f_start, f_stop)
+                )
+            rec, acc = run_frequency_sweep(
+                freqs,
+                sys_em.assemble,
+                sys_em.B,
+                config=cfg,
+                semi_affine_components=sys_em.semi_affine_components,
+                coeff_fn=sys_em.coeff_fn,
+                s_postprocess_fn=sys_em.s_postprocess,
+                s_error_scale_fn=sys_em.s_error_scale,
+                source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
             )
     except Exception as exc:  # noqa: BLE001
-        print(f"Error building 3D FEM system for {arch}: {exc}", file=sys.stderr)
+        print(f"Error building/solving 3D FEM system for {arch}: {exc}", file=sys.stderr)
         return 2
 
     qa = audit_tet_mesh_quality(mesh, f_max_hz=f_stop, max_eps_r=max_er)
     geom_spec = dict(mesh.get("geometry_spec", {}))
-    freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
-    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
-
-    rec, acc = run_frequency_sweep(
-        freqs,
-        sys_em.assemble,
-        sys_em.B,
-        config=cfg,
-        semi_affine_components=sys_em.semi_affine_components,
-        coeff_fn=sys_em.coeff_fn,
-        s_postprocess_fn=sys_em.s_postprocess,
-        s_error_scale_fn=sys_em.s_error_scale,
-        source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
-    )
 
     new_conv = dict(rec.convergence)
     new_artifacts = dict(rec.artifacts)
     new_conv["mesh_quality"] = qa
+    if cascadic_summary is not None:
+        new_conv["cascadic_dwr"] = cascadic_summary
 
     # Optional exact non-conjugate bilinear 3D p=2 harmonic ALE geometric adjoint
     adj_summary: dict[str, Any] | None = None
@@ -1301,6 +1383,8 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
     }
     if adj_summary is not None:
         payload["adjoint"] = adj_summary
+    if cascadic_summary is not None:
+        payload["cascadic_dwr"] = cascadic_summary
     if ff_payload is not None:
         payload["farfield"] = {
             "freq_hz": ff_payload["freq_hz"],
@@ -1353,14 +1437,32 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         spec_overrides = dict(raw_spec)
 
     freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
+    opt_alpha: float | None = None
+    if bool(getattr(args, "optimize", False)):
+        raw_alpha = getattr(args, "homotopy_alpha", None)
+        opt_alpha = float(raw_alpha) if raw_alpha is not None else 1.5e9
+    elif getattr(args, "homotopy_alpha", None) is not None:
+        opt_alpha = float(args.homotopy_alpha)
+
+    etch_um_arg = getattr(args, "etch_corners_um", None)
+    etch_um = float(etch_um_arg) if etch_um_arg is not None else None
+    sens_map_path = getattr(args, "sensitivity_map", None)
+
     try:
         res = run_board_case(
             case_name,
             freqs,
             compute_adjoint=bool(args.adjoint),
+            compute_sensitivity_map=bool(sens_map_path is not None),
             export_spice_subckt_path=args.spice_out,
             max_anchors=int(args.max_anchors),
             spec_overrides=spec_overrides,
+            use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
+            solver_hints=getattr(args, "solver_hints", None),
+            contract_mask=getattr(args, "contract_mask", None),
+            optimize_homotopy_alpha=opt_alpha,
+            etch_corners_um=etch_um,
+            etch_out_dir=getattr(args, "etch_out_dir", None),
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Error running solve-board case {case_name!r}: {exc}", file=sys.stderr)
@@ -1370,6 +1472,16 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     sw = res["sweep"]
     poy = res["poynting_audit"]
     poy_dict = poy.to_dict()
+
+    sens_out_str: str | None = None
+    if sens_map_path is not None and res.get("sensitivity_map") is not None:
+        sp_path = Path(sens_map_path)
+        sp_path.parent.mkdir(parents=True, exist_ok=True)
+        sp_path.write_text(
+            json.dumps(res["sensitivity_map"], allow_nan=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        sens_out_str = str(sp_path)
 
     sparam = SParamData(
         freqs_hz=sw.freqs_hz,
@@ -1477,13 +1589,24 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "has_dc_anchor": bool(sw.has_dc_anchor),
         "subspace_dim": int(sw.subspace_dim),
         "online_sweep_ms": float(sw.online_sweep_ms),
+        "gram_residual_max": float(sw.gram_residual_max),
+        "prefix_hit_rate": float(sw.prefix_hit_rate),
+        "saved_factorizations": int(sw.saved_factorizations),
+        "loewner_anchor_picks": int(sw.loewner_anchor_picks),
         "out": out_ts_str,
         "poynting_out": poy_out_str,
         "gradients_out": grad_out_str,
+        "sensitivity_map_out": sens_out_str,
         "rfpack": rfpack_str,
         "poynting_audit": poy_dict,
+        "electrostatic_prior": res.get("electrostatic_prior"),
+        "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "spice_rom": res["spice_rom"],
         "adjoint": adj_summary,
+        "sensitivity_map": res.get("sensitivity_map"),
+        "homotopy_optimization": res.get("homotopy_optimization"),
+        "etch_corners": res.get("etch_corners"),
+        "fsi_early_kill": res.get("fsi_early_kill"),
     }
     if args.json:
         print(json.dumps(payload, allow_nan=False, indent=2))
@@ -1641,6 +1764,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mg.add_argument("--spec-out", type=str, default=None)
     p_mg.add_argument("--f-max", type=float, default=None)
     p_mg.add_argument("--copper-thickness-um", type=float, default=17.0)
+    p_mg.add_argument(
+        "--use-voronoi-lfs",
+        action="store_true",
+        help="Enable dual-Voronoi medial axis / Local Feature Size Step-0 sizing",
+    )
     p_mg.add_argument("--json", action="store_true")
 
     p_sg = sub.add_parser(
@@ -1668,6 +1796,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--f-stop", type=float, default=None)
     p_sg.add_argument("--n-freqs", type=int, default=21)
     p_sg.add_argument("--copper-thickness-um", type=float, default=17.0)
+    p_sg.add_argument("--use-voronoi-lfs", action="store_true")
+    p_sg.add_argument(
+        "--cascadic-dwr",
+        action="store_true",
+        help="Run p=1 coarse screening -> Reciprocal DWR -> Rust NVB -> p=2 signoff",
+    )
     p_sg.add_argument("--out", type=str, default=None)
     p_sg.add_argument("--report", type=str, default=None)
     p_sg.add_argument("--manifest", type=str, default=None)
@@ -1691,6 +1825,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--f-stop", type=float, default=20.0e9)
     p_sb.add_argument("--n-freqs", type=int, default=51)
     p_sb.add_argument("--max-anchors", type=int, default=8)
+    p_sb.add_argument("--use-voronoi-lfs", action="store_true")
     p_sb.add_argument("--out", type=str, default=None, help="Optional output Touchstone .s2p")
     p_sb.add_argument("--poynting-out", type=str, default=None, help="Optional poynting_audit.json")
     p_sb.add_argument(
@@ -1701,6 +1836,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sb.add_argument("--adjoint", action="store_true")
     p_sb.add_argument("--gradients-out", type=str, default=None)
+    p_sb.add_argument(
+        "--sensitivity-map",
+        type=str,
+        default=None,
+        help="Optional output JSON for zero-extra-solve reciprocal adjoint sensitivity ranking",
+    )
+    p_sb.add_argument(
+        "--optimize",
+        action="store_true",
+        help="Run DRC-guarded reduced-model optimization with complex-frequency homotopy annealing",
+    )
+    p_sb.add_argument(
+        "--homotopy-alpha",
+        type=float,
+        default=None,
+        help="Initial complex-frequency artificial damping alpha (rad/s); anneals to 0.0",
+    )
+    p_sb.add_argument(
+        "--etch-corners-um",
+        type=float,
+        default=None,
+        help="Evaluate & optimize 3-corner (-Delta, 0, +Delta) etch Minimax (um)",
+    )
+    p_sb.add_argument(
+        "--etch-out-dir",
+        type=str,
+        default=None,
+        help="Optional output directory for 3-corner .s2p & corner_manifest.json",
+    )
+    p_sb.add_argument("--solver-hints", type=str, default=None)
+    p_sb.add_argument("--contract-mask", type=str, default=None)
     p_sb.add_argument("--rfpack", type=str, default=None)
     p_sb.add_argument("--json", action="store_true")
 

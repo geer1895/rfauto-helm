@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -38,6 +39,8 @@ from rfauto_helm.signoff.poynting_audit import (
 )
 from rfauto_helm.solver.affine_rational_krylov import (
     AffineRationalKrylovResult,
+    ElectrostaticPriorResult,
+    compute_electrostatic_laplace_prior,
     run_affine_rational_krylov_sweep,
 )
 
@@ -316,6 +319,8 @@ class PrismBoardModel:
             self.port_blocks.append(bp)
 
         self.n_ports = len(self.port_vecs)
+        self.pec_walls = tuple(pec_walls)
+        self.extra_pec_dofs = tuple(int(d) for d in extra_pec_dofs)
         self.port_alpha_fn = port_alpha_fn
         self.port_dalpha_domega_fn = port_dalpha_domega_fn
 
@@ -464,14 +469,104 @@ class PrismBoardModel:
                 da_mat = da_mat + dcq * blk
         return a_mat.tocsr(), da_mat.tocsr()
 
+    def port_amp_at(self, freq_hz: float) -> np.ndarray:
+        """Return complex port excitation amplitudes `2j * sqrt(alpha_p)` of shape `(n_ports,)`."""
+        alphas = self.port_alpha_fn(freq_hz)
+        amps = np.empty(self.n_ports, dtype=np.complex128)
+        for p_idx in range(self.n_ports):
+            amps[p_idx] = 2.0j * math.sqrt(max(float(np.real(alphas[p_idx])), 1.0e-30))
+        return amps
+
+    @property
+    def port_mode_mat(self) -> np.ndarray:
+        """Column-stacked free-DOF real port mode matrix `(n_free, n_ports)`."""
+        if not self.port_vecs:
+            return np.zeros((self.n_free, 0), dtype=np.float64)
+        return np.column_stack(self.port_vecs).astype(np.float64, copy=False)
+
     def port_rhs_at(self, freq_hz: float) -> np.ndarray:
         """Assemble port excitation matrix `B(f) = 2 j * [sqrt(alpha_p) * v_p]` (`n_free x P`)."""
-        alphas = self.port_alpha_fn(freq_hz)
-        b = np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
-        for p_idx in range(self.n_ports):
-            amp = 2.0j * math.sqrt(max(float(np.real(alphas[p_idx])), 1.0e-30))
-            b[:, p_idx] = amp * self.port_vecs[p_idx]
-        return b
+        amps = self.port_amp_at(freq_hz)
+        if self.n_ports == 0:
+            return np.zeros((self.n_free, 0), dtype=np.complex128)
+        return self.port_mode_mat * amps[np.newaxis, :]
+
+    def eval_affine_coeffs_complex_s(
+        self, freq_hz: float, alpha_rad_s: float = 0.0
+    ) -> np.ndarray:
+        """Evaluate affine coefficients at complex frequency `s = j*omega + alpha` (`ABS-008`).
+
+        Strictly used ONLY on the compact reduced affine model `A_hat(s)` during early homotopy
+        optimization iterations; `alpha_rad_s == 0.0` reproduces exact real-axis physics.
+        """
+        c_real, dc_dw = self.eval_affine_coeffs(freq_hz)
+        alpha = float(alpha_rad_s)
+        if alpha == 0.0:
+            return c_real
+        # Shift omega -> omega - j * alpha (so s = j*omega_eff = j*omega + alpha, damping > 0)
+        omega = 2.0 * math.pi * float(freq_hz)
+        omega_c = complex(omega, -alpha)
+        k0_hat_c = omega_c * L0_METERS / C0_M_PER_S
+        k0_sq_c = k0_hat_c * k0_hat_c
+
+        c_out = c_real.copy()
+        blk_idx = 0
+        for ly in self.layers:
+            eps_c, _ = _eval_layer_eps_and_deriv(ly, freq_hz)
+            if ly.pml_sigma_x > 0.0 or ly.pml_sigma_z > 0.0:
+                c_out[blk_idx : blk_idx + 6] = c_real[blk_idx : blk_idx + 6] + (
+                    -1j * alpha
+                ) * dc_dw[blk_idx : blk_idx + 6]
+                blk_idx += 6
+            else:
+                c_out[blk_idx] = 1.0 + 0.0j
+                c_out[blk_idx + 1] = -k0_sq_c * eps_c
+                blk_idx += 2
+        for _cp in self.copper_planes:
+            c_out[blk_idx : blk_idx + 3] = c_real[blk_idx : blk_idx + 3] + (
+                -1j * alpha
+            ) * dc_dw[blk_idx : blk_idx + 3]
+            blk_idx += 3
+        for _p_idx in range(self.n_ports):
+            c_out[blk_idx] = c_real[blk_idx] + (-1j * alpha) * dc_dw[blk_idx]
+            blk_idx += 1
+        return c_out
+
+    def compute_electrostatic_prior(
+        self,
+        f_max_hz: float,
+        *,
+        top_k: int = 12,
+        singularity_alpha: float = 0.65,
+    ) -> ElectrostaticPriorResult:
+        """Compute scalar Laplace `|grad phi|^2` singularity prior + `lambda_g/10` (`ABS-013`)."""
+        n_t = int(self.tris.shape[0])
+        n_layers = len(self.layers)
+        tri_free_dofs: list[list[int]] = []
+        for ti in range(n_t):
+            dset: set[int] = set()
+            for ell in range(n_layers):
+                for gd in self.prism_dofs_full[ell * n_t + ti]:
+                    fd = int(self.full_to_free[gd])
+                    if fd >= 0:
+                        dset.add(fd)
+            tri_free_dofs.append(sorted(dset))
+
+        max_er = max((float(ly.eps_r) for ly in self.layers), default=1.0)
+        f_eval = max(float(f_max_hz), 1.0e6)
+        b_ref = self.port_rhs_at(f_eval)
+        return compute_electrostatic_laplace_prior(
+            self.g_grad_free_csr,
+            self.m_total_free_csr,
+            b_ref,
+            self.verts_2d_m,
+            self.tris,
+            tri_free_dofs,
+            f_max_hz=f_eval,
+            max_eps_r=max_er,
+            singularity_alpha=singularity_alpha,
+            top_k=top_k,
+        )
 
     def postprocess_s(self, freq_hz: float, x_sol: np.ndarray) -> np.ndarray:
         """Extract exact scattering matrix `S_{qp} = sqrt(alpha_q) * (v_q^T x_p) - delta_{qp}`."""
@@ -548,8 +643,27 @@ class PrismBoardModel:
         min_anchors: int = 5,
         precision: str = "c64_direct",
         tol_poynting: float = 1.0e-4,
+        tol_residual: float = 1.0e-4,
+        prefix_v_real: np.ndarray | None = None,
+        seed_anchor_freqs_hz: Sequence[float] | None = None,
+        solver_hints: str | Path | Mapping[str, Any] | None = None,
+        use_loewner_passivity_selection: bool = True,
     ) -> AffineRationalKrylovResult:
-        """Run DC-anchored real-orthogonal affine rational Krylov sweep + Poynting audit."""
+        """Run DC-anchored real-orthogonal affine rational Krylov sweep + Gram/Poynting audit."""
+        eff_seed_freqs: list[float] = (
+            [float(f) for f in seed_anchor_freqs_hz] if seed_anchor_freqs_hz else []
+        )
+        eff_tol_res = float(tol_residual)
+        if solver_hints is not None:
+            from rfauto_helm.solver.contract_mask import load_solver_hints
+
+            hints = load_solver_hints(solver_hints)
+            for fh in hints.get("seed_anchors_hz", []):
+                if float(fh) not in eff_seed_freqs:
+                    eff_seed_freqs.append(float(fh))
+            if hints.get("suggested_tol_rel") is not None:
+                eff_tol_res = min(eff_tol_res, max(float(hints["suggested_tol_rel"]), 1.0e-10))
+
         def _solve_anchor(f_hz: float) -> tuple[np.ndarray, np.ndarray]:
             a_mat, da_mat = self.assemble_at(f_hz)
             b_mat = self.port_rhs_at(f_hz)
@@ -617,9 +731,15 @@ class PrismBoardModel:
             max_anchors=max_anchors,
             min_anchors=min_anchors,
             tol_poynting=tol_poynting,
+            tol_residual=eff_tol_res,
             pml_wall_leakage_fn=(
                 self.pml_wall_leakage if self.pml_outer_free_dofs.size > 0 else None
             ),
+            port_mode_vecs=self.port_mode_mat if self.n_ports > 0 else None,
+            port_amp_fn=self.port_amp_at if self.n_ports > 0 else None,
+            prefix_v_real=prefix_v_real,
+            seed_anchor_freqs_hz=eff_seed_freqs if eff_seed_freqs else None,
+            use_loewner_passivity_selection=use_loewner_passivity_selection,
         )
 
     def compute_buffer_ring_gradient(
@@ -789,6 +909,376 @@ class PrismBoardModel:
             "max_det_ratio": float(max(d_plus["max_det_ratio"], d_minus["max_det_ratio"])),
         }
 
+    def compute_sensitivity_attribution(
+        self,
+        freq_hz: float,
+        x_sol: np.ndarray,
+        vertex_velocity_m_per_p: np.ndarray,
+        *,
+        region_tri_groups: Mapping[str, np.ndarray] | None = None,
+        fd_step: float = 1.0e-7,
+        top_k: int = 8,
+    ) -> dict[str, Any]:
+        """Zero-extra-solve reciprocal adjoint region sensitivity attribution ranking (`ABS-004`).
+
+        Partitions active deformed triangles into disjoint physical regions `{R_k}` and evaluates
+        each region's exact complex-symmetric gradient contribution
+            `dS_R / dp = (j / 2) * X^T (dA_R / dp) X`
+        with strictly unconjugated transpose `^T` and ZERO extra linear solves. By linearity of
+        element assembly, `sum_R (dS_R / dp) == dS_total / dp` to machine precision!
+        Also ranks per-layer dielectric permittivity sensitivities `dS / d(eps_r_ell)` and
+        copper GSTC sheet sensitivities with zero extra solves.
+        """
+        vel = np.asarray(vertex_velocity_m_per_p, dtype=np.float64)
+        if vel.shape != self.verts_2d_m.shape:
+            raise ValueError("vertex_velocity_m_per_p shape must match verts_2d_m")
+
+        moved_v = set(int(i) for i in np.flatnonzero(np.linalg.norm(vel, axis=1) > 0.0))
+        active_tris = np.asarray(
+            [
+                ti
+                for ti in range(self.tris.shape[0])
+                if any(int(v) in moved_v for v in self.tris[ti])
+            ],
+            dtype=np.int64,
+        )
+        if active_tris.size == 0:
+            raise ValueError("No active triangles touched by non-zero vertex_velocity_m_per_p")
+
+        total_res = self.compute_buffer_ring_gradient(
+            freq_hz, x_sol, vel, active_tris=active_tris, fd_step=fd_step
+        )
+        ds_total = np.asarray(total_res["dS_dp"], dtype=np.complex128)
+
+        # Build strictly disjoint region partition covering 100% of active_tris
+        groups: dict[str, np.ndarray] = {}
+        if region_tri_groups is not None:
+            for rname, rtris in region_tri_groups.items():
+                arr = np.unique(np.asarray(rtris, dtype=np.int64))
+                if arr.size > 0:
+                    groups[str(rname)] = arr
+        else:
+            cu_union = np.zeros(self.tris.shape[0], dtype=bool)
+            for cp in self.copper_planes:
+                cu_union |= np.asarray(cp.tri_mask, dtype=bool)
+            x_mid = 0.5 * (
+                float(np.min(self.verts_2d_m[:, 0])) + float(np.max(self.verts_2d_m[:, 0]))
+            )
+            y_lo = float(np.min(self.verts_2d_m[:, 1]))
+            y_hi = float(np.max(self.verts_2d_m[:, 1]))
+            y_t1 = y_lo + (y_hi - y_lo) / 3.0
+            y_t2 = y_lo + 2.0 * (y_hi - y_lo) / 3.0
+
+            buckets: dict[str, list[int]] = {}
+            for ti_raw in active_tris.tolist():
+                ti = int(ti_raw)
+                pts_t = self.verts_2d_m[self.tris[ti]]
+                cx = float(np.mean(pts_t[:, 0]))
+                cy = float(np.mean(pts_t[:, 1]))
+                side = "left" if cx <= x_mid else "right"
+                zone = (
+                    "port1_side"
+                    if cy < y_t1
+                    else ("center_section" if cy <= y_t2 else "port2_side")
+                )
+                mat_lbl = "copper_gstc" if bool(cu_union[ti]) else "dielectric_buffer"
+                key = f"{mat_lbl}_{side}_{zone}"
+                buckets.setdefault(key, []).append(ti)
+            for k_name, tids in sorted(buckets.items()):
+                groups[k_name] = np.asarray(tids, dtype=np.int64)
+
+        ds_sum = np.zeros_like(ds_total)
+        region_rows: list[dict[str, Any]] = []
+        tot_norm = max(float(np.linalg.norm(ds_total)), 1.0e-30)
+        for rname, rtris in groups.items():
+            r_out = self.compute_buffer_ring_gradient(
+                freq_hz, x_sol, vel, active_tris=rtris, fd_step=fd_step
+            )
+            ds_r = np.asarray(r_out["dS_dp"], dtype=np.complex128)
+            ds_sum += ds_r
+            r_norm = float(np.linalg.norm(ds_r))
+            region_rows.append(
+                {
+                    "region": rname,
+                    "n_tris": int(rtris.size),
+                    "frobenius_norm": r_norm,
+                    "relative_share": float(r_norm / tot_norm),
+                    "dS11_dp_re": float(ds_r[0, 0].real),
+                    "dS11_dp_im": float(ds_r[0, 0].imag),
+                    "dS21_dp_re": float(ds_r[1, 0].real) if self.n_ports >= 2 else 0.0,
+                    "dS21_dp_im": float(ds_r[1, 0].imag) if self.n_ports >= 2 else 0.0,
+                }
+            )
+        region_rows.sort(key=lambda r: r["frobenius_norm"], reverse=True)
+        sum_err = float(np.linalg.norm(ds_sum - ds_total) / tot_norm)
+
+        # Per-layer dielectric & GSTC attributions (zero extra solves, unconjugated X^T M X!)
+        omega = 2.0 * math.pi * float(freq_hz)
+        k0_hat_sq = (omega * L0_METERS / C0_M_PER_S) ** 2
+        x_c = np.asarray(x_sol, dtype=np.complex128)
+        layer_rows: list[dict[str, Any]] = []
+        for ell, ly in enumerate(self.layers):
+            m_ell = (self.mx_layers[ell] + self.my_layers[ell] + self.mz_layers[ell]).tocsr()
+            # dA / d(eps_r_ell) = -k0_hat^2 * M_ell => dS / d(eps_r) = +(j/2) * X^T (-k0^2 M_ell) X
+            ds_deps = 0.5j * (-k0_hat_sq) * (x_c.T @ (m_ell @ x_c))
+            layer_rows.append(
+                {
+                    "layer_index": int(ell),
+                    "z_range_m": [float(ly.z_bot_m), float(ly.z_top_m)],
+                    "eps_r": float(ly.eps_r),
+                    "frobenius_norm": float(np.linalg.norm(ds_deps)),
+                    "dS11_deps_re": float(ds_deps[0, 0].real),
+                    "dS11_deps_im": float(ds_deps[0, 0].imag),
+                }
+            )
+        for c_idx, cp in enumerate(self.copper_planes):
+            g_blk = (self.gstc_be[c_idx] + self.gstc_bo[c_idx]).tocsr()
+            ds_dg = 0.5j * (x_c.T @ (g_blk @ x_c))
+            layer_rows.append(
+                {
+                    "layer_index": int(cp.plane_index),
+                    "kind": "copper_gstc_plane",
+                    "thickness_m": float(cp.thickness_m),
+                    "frobenius_norm": float(np.linalg.norm(ds_dg)),
+                    "dS11_dw_re": float(ds_dg[0, 0].real),
+                    "dS11_dw_im": float(ds_dg[0, 0].imag),
+                }
+            )
+        layer_rows.sort(key=lambda r: r["frobenius_norm"], reverse=True)
+
+        return {
+            "method": "reciprocal adjoint region sensitivity attribution ranking",
+            "freq_hz": float(freq_hz),
+            "n_extra_solves": 0,
+            "n_active_tris": int(active_tris.size),
+            "dS_dp_total_re": ds_total.real.tolist(),
+            "dS_dp_total_im": ds_total.imag.tolist(),
+            "dS_dp_total_norm": float(np.linalg.norm(ds_total)),
+            "sum_consistency_err": sum_err,
+            "ranked_regions": region_rows[: max(1, int(top_k))],
+            "all_regions_count": len(region_rows),
+            "layer_attributions": layer_rows,
+        }
+
+    def build_deformed_copy(
+        self,
+        new_verts_2d_m: np.ndarray,
+        *,
+        name_suffix: str = "_deformed",
+    ) -> PrismBoardModel:
+        """Build a fresh `PrismBoardModel` with updated 2D vertices and identical topology/ports."""
+        v_new = np.ascontiguousarray(new_verts_2d_m, dtype=np.float64)
+        if v_new.shape != self.verts_2d_m.shape:
+            raise ValueError("new_verts_2d_m shape must match self.verts_2d_m")
+        # Re-expand free port vectors to full DOF space (rigid ports invariant under morph)
+        full_port_vecs: list[np.ndarray] = []
+        for vf in self.port_vecs:
+            v_full = np.zeros(self.n_total_dofs, dtype=np.float64)
+            v_full[self.free_dofs] = vf
+            full_port_vecs.append(v_full)
+        pml_outer_full = [int(self.free_dofs[int(d)]) for d in self.pml_outer_free_dofs]
+        return PrismBoardModel(
+            name=f"{self.name}{name_suffix}",
+            verts_2d_m=v_new,
+            tris=self.tris.copy(),
+            layers=self.layers,
+            copper_planes=self.copper_planes,
+            pec_walls=self.pec_walls,
+            port_mode_vectors=full_port_vecs,
+            port_alpha_fn=self.port_alpha_fn,
+            port_dalpha_domega_fn=self.port_dalpha_domega_fn,
+            extra_pec_dofs=self.extra_pec_dofs,
+            pml_outer_wall_dofs=pml_outer_full,
+            z0_ohms=self.z0_ohms,
+            reference_eps_eff=self.reference_eps_eff,
+            length_m=self.length_m,
+            snap_meta=self.snap_meta,
+        )
+
+    def optimize_with_homotopy_damping(
+        self,
+        freqs_hz: np.ndarray,
+        vertex_velocity_m_per_p: np.ndarray,
+        *,
+        homotopy_alpha_schedule: Sequence[float] = (1.5e9, 0.5e9, 0.0),
+        step_size: float = 1.5e-4,
+        max_param_delta_m: float = 1.5e-4,
+        min_trace_width_m: float = 1.0e-4,
+        min_space_m: float = 1.0e-4,
+        trace_width_m: float | None = None,
+        coupling_gap_m: float | None = None,
+        min_det_ratio: float = 0.25,
+        max_anchors: int = 6,
+    ) -> dict[str, Any]:
+        """High-Q complex-frequency artificial damping homotopy optimizer (`ABS-008` + `ABS-006`).
+
+        Operates strictly on the compact reduced affine operator `A_hat(s)` (`s = j*omega + alpha`)
+        during damped early stages (`alpha > 0`), annealing strictly back to `alpha = 0.0`,
+        guarded at every step by 2.5D DRC + Rust `ale_cbf_morph_and_check`, and terminating with
+        a mandatory real-frequency full-wave sweep + online Complex Poynting balance audit!
+        """
+        freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
+        rf_freqs = freqs[freqs > 0.0]
+        if rf_freqs.size < 2:
+            raise ValueError("Require at least 2 positive RF frequencies for homotopy optimization")
+
+        sched = [max(0.0, float(a)) for a in homotopy_alpha_schedule]
+        if not sched or sched[-1] != 0.0:
+            sched.append(0.0)
+
+        vel = np.asarray(vertex_velocity_m_per_p, dtype=np.float64)
+        cur_model = self
+        cur_p = 0.0
+        cur_tw = trace_width_m
+        cur_gap = coupling_gap_m
+        prev_v_real: np.ndarray | None = None
+        stage_history: list[dict[str, Any]] = []
+        drc_all_legal = True
+        min_det_seen = 1.0
+
+        def _eval_reduced_damped_s(
+            mod: PrismBoardModel, v_real: np.ndarray, alpha_s: float
+        ) -> np.ndarray:
+            hat_blocks = [
+                np.asarray(v_real.T @ (b @ v_real), dtype=np.float64) for b in mod.affine_blocks
+            ]
+            v_port = v_real.T @ mod.port_mode_mat
+            r_dim = v_real.shape[1]
+            s_arr = np.empty((rf_freqs.size, mod.n_ports, mod.n_ports), dtype=np.complex128)
+            for k, f_hz in enumerate(rf_freqs):
+                c_vec = mod.eval_affine_coeffs_complex_s(float(f_hz), alpha_s)
+                a_hat = np.zeros((r_dim, r_dim), dtype=np.complex128)
+                for q in range(len(hat_blocks)):
+                    cq = complex(c_vec[q])
+                    if cq != 0.0:
+                        a_hat += cq * hat_blocks[q]
+                b_hat = v_port * mod.port_amp_at(float(f_hz))[np.newaxis, :]
+                xh = np.linalg.solve(a_hat, b_hat)
+                s_arr[k] = mod.postprocess_s(float(f_hz), v_real @ xh)
+            return s_arr
+
+        # Initial baseline sweep on real axis (alpha = 0)
+        sw0 = cur_model.sweep_affine_krylov(freqs, max_anchors=max_anchors)
+        prev_v_real = sw0.v_real
+        init_obj = float(np.mean(np.abs(sw0.s_matrices[freqs > 0.0, 0, 0]) ** 2))
+        mid_rf_idx = int(rf_freqs.size // 2)
+        f_grad = float(rf_freqs[mid_rf_idx])
+
+        for stage_i, alpha_val in enumerate(sched):
+            s_stage = _eval_reduced_damped_s(cur_model, prev_v_real, alpha_val)
+            obj_stage = float(np.mean(np.abs(s_stage[:, 0, 0]) ** 2))
+
+            # Evaluate smooth gradient dJ/dp on damped reduced model (alpha > 0) or exact real-axis
+            if alpha_val > 0.0:
+                # Reconstruct field at mid frequency on damped reduced model for smooth gradient
+                hat_blocks = [
+                    np.asarray(prev_v_real.T @ (b @ prev_v_real), dtype=np.float64)
+                    for b in cur_model.affine_blocks
+                ]
+                c_vec = cur_model.eval_affine_coeffs_complex_s(f_grad, alpha_val)
+                a_hat = sum(
+                    (
+                        complex(c_vec[q]) * hat_blocks[q]
+                        for q in range(len(hat_blocks))
+                        if c_vec[q] != 0.0
+                    ),
+                    np.zeros((prev_v_real.shape[1], prev_v_real.shape[1]), dtype=np.complex128),
+                )
+                b_hat = (prev_v_real.T @ cur_model.port_mode_mat) * cur_model.port_amp_at(f_grad)[
+                    np.newaxis, :
+                ]
+                x_mid = prev_v_real @ np.linalg.solve(a_hat, b_hat)
+                s_mid = cur_model.postprocess_s(f_grad, x_mid)
+            else:
+                direct_mid = cur_model.solve_direct_ruiz(f_grad, precision="c64_direct")
+                x_mid = direct_mid["x"]
+                s_mid = direct_mid["s"]
+
+            g_info = cur_model.compute_buffer_ring_gradient(f_grad, x_mid, vel)
+            ds11_dp = complex(g_info["dS_dp"][0, 0])
+            # d(|S11|^2) / dp = 2 Re(conj(S11) * dS11/dp)
+            grad_j = 2.0 * float(np.real(np.conj(s_mid[0, 0]) * ds11_dp))
+
+            raw_dp = 0.0
+            if abs(grad_j) > 1.0e-18:
+                raw_dp = -float(step_size) * math.copysign(1.0, grad_j) * min(
+                    1.0, abs(grad_j) * 1.0e-2
+                )
+                raw_dp = max(-max_param_delta_m, min(max_param_delta_m, raw_dp))
+
+            # Project step through 2.5D DRC + Rust ALE-CBF Jacobian guard (`ABS-006`)
+            proj = project_2p5d_drc_and_ale_cbf(
+                cur_model.verts_2d_m,
+                cur_model.tris,
+                raw_dp * vel,
+                trace_width_m=cur_tw,
+                coupling_gap_m=cur_gap,
+                coupling_gap_rate=1.0 if coupling_gap_m is not None else 0.0,
+                min_trace_width_m=min_trace_width_m,
+                min_space_m=min_space_m,
+                min_det_ratio=min_det_ratio,
+            )
+            eff_dp = raw_dp * float(proj["step_scale_total"])
+            drc_all_legal = drc_all_legal and bool(proj["drc_legal"])
+            min_det_seen = min(min_det_seen, float(proj["min_det_ratio"]))
+
+            # Accept step only if real-axis (or damped-stage) objective does not degrade
+            cand_model = cur_model.build_deformed_copy(
+                proj["verts_2d_new"], name_suffix=f"_hom_s{stage_i}"
+            )
+            sw_cand = cand_model.sweep_affine_krylov(
+                freqs, max_anchors=max_anchors, prefix_v_real=prev_v_real
+            )
+            s_cand_stage = _eval_reduced_damped_s(cand_model, sw_cand.v_real, alpha_val)
+            obj_cand = float(np.mean(np.abs(s_cand_stage[:, 0, 0]) ** 2))
+            accepted = obj_cand <= obj_stage + 1.0e-12
+            if accepted and abs(eff_dp) > 0.0:
+                cur_model = cand_model
+                prev_v_real = sw_cand.v_real
+                cur_p += eff_dp
+                if cur_gap is not None:
+                    cur_gap += eff_dp
+                obj_after = obj_cand
+            else:
+                obj_after = obj_stage
+                eff_dp = 0.0
+
+            stage_history.append(
+                {
+                    "stage": int(stage_i),
+                    "alpha_rad_s": float(alpha_val),
+                    "objective_before": obj_stage,
+                    "objective_after": obj_after,
+                    "grad_j": grad_j,
+                    "delta_p_m": eff_dp,
+                    "accepted": bool(accepted),
+                    "drc_legal": bool(proj["drc_legal"]),
+                    "min_det_ratio": float(proj["min_det_ratio"]),
+                    "prefix_hit_rate": float(sw_cand.prefix_hit_rate),
+                    "saved_factorizations": int(sw_cand.saved_factorizations),
+                }
+            )
+
+        # Mandatory final full-wave real-frequency signoff at alpha == 0.0 + Poynting check!
+        final_sweep = cur_model.sweep_affine_krylov(
+            freqs, max_anchors=max_anchors, prefix_v_real=prev_v_real
+        )
+        final_obj = float(np.mean(np.abs(final_sweep.s_matrices[freqs > 0.0, 0, 0]) ** 2))
+        return {
+            "final_model": cur_model,
+            "final_sweep": final_sweep,
+            "homotopy_schedule_rad_s": sched,
+            "final_alpha_rad_s": float(sched[-1]),
+            "initial_objective_s11_l2": init_obj,
+            "final_objective_s11_l2": final_obj,
+            "total_delta_p_m": float(cur_p),
+            "drc_all_legal": bool(drc_all_legal),
+            "min_det_ratio": float(min_det_seen),
+            "final_real_freq_poynting_passed": bool(final_sweep.poynting_audit.passed),
+            "final_poynting_residual": float(final_sweep.poynting_audit.max_power_balance_residual),
+            "stages": stage_history,
+        }
+
     def solve_incremental_woodbury(
         self,
         freq_hz: float,
@@ -956,6 +1446,361 @@ class PrismBoardModel:
 def list_sparse_direct_backends() -> dict[str, Any]:
     """Return honest capability metadata for all `SparseDirectBackend` targets."""
     return dict(_helm_core.list_sparse_direct_backends_rs())
+
+
+def project_2p5d_drc_and_ale_cbf(
+    verts_2d_m: np.ndarray,
+    tris: np.ndarray,
+    disp_2d_m: np.ndarray,
+    *,
+    trace_width_m: float | None = None,
+    coupling_gap_m: float | None = None,
+    trace_width_rate: float = 0.0,
+    coupling_gap_rate: float = 0.0,
+    min_trace_width_m: float = 1.0e-4,
+    min_space_m: float = 1.0e-4,
+    min_det_ratio: float = 0.25,
+    max_bisect: int = 24,
+) -> dict[str, Any]:
+    """2.5D Continuous-Geometry DRC projection + Rust ALE-CBF Jacobian guard (`ABS-006`).
+
+    Enforces:
+    1. Physical fabrication DRC limits (`trace_width >= min_trace_width_m`,
+       `coupling_gap >= min_space_m`, and zero boundary-wall crossovers);
+    2. Element-wise Jacobian barrier `det(J_K) / det(J_{K,0}) >= min_det_ratio` (`0.25`)
+       using pure-Rust `_helm_core.extrude_tri_mesh_dompierre_rs` +
+       `_helm_core.ale_cbf_morph_and_check` (guaranteed zero inverted prisms!).
+    """
+    v_ref = np.ascontiguousarray(verts_2d_m, dtype=np.float64)
+    t_arr = np.ascontiguousarray(tris, dtype=np.int64)
+    d_raw = np.ascontiguousarray(disp_2d_m, dtype=np.float64)
+    if v_ref.shape != d_raw.shape or v_ref.ndim != 2 or v_ref.shape[1] != 2:
+        raise ValueError("verts_2d_m and disp_2d_m must both have shape (Nv, 2)")
+
+    # 1. DRC linear step scaling for trace width, coupling gap, and bounding box confinement
+    beta_drc = 1.0
+    max_disp = float(np.max(np.linalg.norm(d_raw, axis=1))) if d_raw.size > 0 else 0.0
+    if max_disp > 0.0:
+        if trace_width_m is not None and trace_width_rate != 0.0:
+            # Estimate effective scalar parameter delta from disp_2d norm if needed
+            d_tw = trace_width_rate * max_disp
+            if trace_width_m + d_tw < min_trace_width_m:
+                avail = max(0.0, float(trace_width_m) - float(min_trace_width_m))
+                beta_drc = min(beta_drc, avail / max(abs(d_tw), 1.0e-30))
+        if coupling_gap_m is not None and coupling_gap_rate != 0.0:
+            d_gap = coupling_gap_rate * max_disp
+            if coupling_gap_m + d_gap < min_space_m:
+                avail = max(0.0, float(coupling_gap_m) - float(min_space_m))
+                beta_drc = min(beta_drc, avail / max(abs(d_gap), 1.0e-30))
+
+        x_lo, x_hi = float(np.min(v_ref[:, 0])), float(np.max(v_ref[:, 0]))
+        y_lo, y_hi = float(np.min(v_ref[:, 1])), float(np.max(v_ref[:, 1]))
+        wall_margin = 0.25 * min(float(min_space_m), 0.1 * min(x_hi - x_lo, y_hi - y_lo))
+        for vi in range(v_ref.shape[0]):
+            dx, dy = float(d_raw[vi, 0]), float(d_raw[vi, 1])
+            if dx == 0.0 and dy == 0.0:
+                continue
+            vx, vy = float(v_ref[vi, 0]), float(v_ref[vi, 1])
+            if vx + beta_drc * dx < x_lo + wall_margin and dx < 0.0:
+                beta_drc = min(beta_drc, max(0.0, (vx - (x_lo + wall_margin)) / (-dx)))
+            if vx + beta_drc * dx > x_hi - wall_margin and dx > 0.0:
+                beta_drc = min(beta_drc, max(0.0, ((x_hi - wall_margin) - vx) / dx))
+            if vy + beta_drc * dy < y_lo + wall_margin and dy < 0.0:
+                beta_drc = min(beta_drc, max(0.0, (vy - (y_lo + wall_margin)) / (-dy)))
+            if vy + beta_drc * dy > y_hi - wall_margin and dy > 0.0:
+                beta_drc = min(beta_drc, max(0.0, ((y_hi - wall_margin) - vy) / dy))
+
+    beta_drc = float(max(0.0, min(1.0, beta_drc)))
+    d_drc = beta_drc * d_raw
+
+    # 2. Lift 2D triangulation into a conforming 1-layer 3D tet mesh & call Rust ALE-CBF!
+    span = max(
+        float(np.max(v_ref[:, 0]) - np.min(v_ref[:, 0])),
+        float(np.max(v_ref[:, 1]) - np.min(v_ref[:, 1])),
+        1.0e-3,
+    )
+    levels = np.array([0.0, 0.1 * span], dtype=np.float64)
+    ext = _helm_core.extrude_tri_mesh_dompierre_rs(v_ref, t_arr, levels, None, 2)
+    verts_3d = np.ascontiguousarray(ext["vertices"], dtype=np.float64)
+    tets_3d = np.ascontiguousarray(ext["tets"], dtype=np.int64)
+    n_v2 = int(v_ref.shape[0])
+    disp_3d = np.zeros_like(verts_3d)
+    disp_3d[:n_v2, :2] = d_drc
+    disp_3d[n_v2 : 2 * n_v2, :2] = d_drc
+
+    v_morphed_raw, beta_cbf_raw, min_dr_raw = _helm_core.ale_cbf_morph_and_check(
+        verts_3d,
+        tets_3d,
+        disp_3d,
+        float(min_det_ratio),
+        int(max_bisect),
+    )
+    v_morphed_3d = np.asarray(v_morphed_raw, dtype=np.float64)
+    v_new_2d = np.ascontiguousarray(v_morphed_3d[:n_v2, :2], dtype=np.float64)
+    beta_cbf = float(beta_cbf_raw)
+    min_dr = float(min_dr_raw)
+    n_inv = 0 if min_dr > 0.0 else 1
+
+    return {
+        "verts_2d_new": v_new_2d,
+        "step_scale_drc": beta_drc,
+        "step_scale_cbf": beta_cbf,
+        "step_scale_total": float(beta_drc * beta_cbf),
+        "min_det_ratio": min_dr,
+        "n_inverted": n_inv,
+        "drc_legal": bool(n_inv == 0 and min_dr >= float(min_det_ratio) - 1.0e-9),
+    }
+
+
+def evaluate_and_optimize_etch_corners(
+    case: str,
+    freqs_hz: np.ndarray,
+    *,
+    delta_um: float = 15.0,
+    out_dir: str | Path | None = None,
+    optimize_steps: int = 2,
+    min_trace_width_m: float = 1.0e-4,
+    min_space_m: float = 1.0e-4,
+    spec_overrides: Mapping[str, Any] | None = None,
+    max_anchors: int = 6,
+) -> dict[str, Any]:
+    """3-Corner (`-Delta, 0, +Delta`) Etch Minimax & independent 3-mesh check (`ABS-009`).
+
+    1. Evaluates smooth LogSumExp Minimax over `-delta_um`, `0`, `+delta_um` etch corners
+       with buffer-ring gradients, prefix reuse (`ABS-005`), and 2.5D DRC (`ABS-006`);
+    2. Performs mandatory final verification on **3 independently rebuilt fresh meshes**;
+    3. Optionally writes `nominal.s2p`, `corner_minus.s2p`, `corner_plus.s2p`, and
+       `corner_manifest.json` (`schema_version="1.0"`, verifiable by `rfauto-contract 1.0.0`).
+    """
+    import json
+
+    from rfauto_helm.io.neutral_contract import write_touchstone
+    from rfauto_helm.spi import SParamData
+
+    freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    rf_mask = freqs > 0.0
+    if int(np.sum(rf_mask)) < 2:
+        raise ValueError("Require at least 2 positive RF frequencies for etch corner evaluation")
+    delta_m = abs(float(delta_um)) * 1.0e-6
+    ov = dict(spec_overrides) if spec_overrides is not None else {}
+
+    is_coupled = case in ("coupled_filter", "prism_coupled_filter")
+    base_tw = float(ov.get("trace_width_m", 0.0010 if is_coupled else 0.0011))
+    base_gap = float(ov.get("coupling_gap_m", 0.0005))
+
+    def _build_fresh_board(tw_m: float, gap_m: float) -> tuple[PrismBoardModel, np.ndarray | None]:
+        cur_ov = dict(ov)
+        cur_ov["trace_width_m"] = float(tw_m)
+        if is_coupled:
+            cur_ov["coupling_gap_m"] = float(gap_m)
+            allowed = {
+                "board_width_m",
+                "trace_width_m",
+                "coupling_gap_m",
+                "sub_height_m",
+                "air_height_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+            }
+            return build_prism_coupled_filter(**{k: v for k, v in cur_ov.items() if k in allowed})
+        allowed_ms = {
+            "board_width_m",
+            "trace_width_m",
+            "sub_height_m",
+            "air_height_m",
+            "length_m",
+            "eps_r",
+            "tan_delta",
+            "copper_thickness_m",
+            "sigma_s_per_m",
+            "rough_top_area_ratio",
+            "rough_bot_area_ratio",
+            "pml_sigma_z",
+            "pml_thickness_m",
+            "eps_snap_m",
+            "use_snap_cdt",
+            "use_voronoi_lfs",
+        }
+        # Use structured grid when snapping is not explicitly requested so etch steps are crisp
+        cur_ov.setdefault("use_snap_cdt", False)
+        return (
+            build_prism_microstrip_50ohm(**{k: v for k, v in cur_ov.items() if k in allowed_ms}),
+            None,
+        )
+
+    def _corner_objective(s_mats: np.ndarray) -> float:
+        return float(np.max(np.abs(s_mats[rf_mask, 0, 0])))
+
+    def _smooth_minimax(vals: Sequence[float], tau: float = 25.0) -> float:
+        arr = np.asarray(vals, dtype=np.float64)
+        m = float(np.max(arr))
+        return m + float(np.log(np.mean(np.exp(tau * (arr - m))))) / tau
+
+    # Step 1: Baseline 3-corner check & buffer-ring Minimax optimization steps
+    cur_tw = base_tw
+    cur_gap = base_gap
+    history: list[dict[str, Any]] = []
+
+    def _eval_3_corners_fresh(tw_nom: float, gap_nom: float) -> dict[str, Any]:
+        # Under-etch (+delta per edge => width + 2*delta, gap - 2*delta)
+        # Over-etch  (-delta per edge => width - 2*delta, gap + 2*delta)
+        corners_spec = [
+            ("etch_minus", max(min_trace_width_m, tw_nom - 2.0 * delta_m), gap_nom + 2.0 * delta_m),
+            ("nominal", tw_nom, gap_nom),
+            ("etch_plus", tw_nom + 2.0 * delta_m, max(min_space_m, gap_nom - 2.0 * delta_m)),
+        ]
+        results: dict[str, Any] = {}
+        for cid, tw_c, gap_c in corners_spec:
+            mod_c, vel_c = _build_fresh_board(tw_c, gap_c)
+            sw_c = mod_c.sweep_affine_krylov(freqs, max_anchors=max_anchors)
+            results[cid] = {
+                "model": mod_c,
+                "vel": vel_c,
+                "sweep": sw_c,
+                "trace_width_m": tw_c,
+                "coupling_gap_m": gap_c,
+                "worst_abs_s11": _corner_objective(sw_c.s_matrices),
+                "poynting_passed": bool(sw_c.poynting_audit.passed),
+                "poynting_residual": float(sw_c.poynting_audit.max_power_balance_residual),
+            }
+        objs = [results[k]["worst_abs_s11"] for k in ("etch_minus", "nominal", "etch_plus")]
+        return {
+            "corners": results,
+            "worst_corner_s11": float(max(objs)),
+            "smooth_minimax_s11": _smooth_minimax(objs),
+        }
+
+    base_eval = _eval_3_corners_fresh(cur_tw, cur_gap)
+    best_eval = base_eval
+    best_tw, best_gap = cur_tw, cur_gap
+    history.append(
+        {
+            "iter": 0,
+            "trace_width_m": cur_tw,
+            "coupling_gap_m": cur_gap,
+            "worst_corner_s11": base_eval["worst_corner_s11"],
+            "smooth_minimax_s11": base_eval["smooth_minimax_s11"],
+        }
+    )
+
+    f_mid = float(freqs[rf_mask][int(np.sum(rf_mask)) // 2])
+    for it in range(1, max(0, int(optimize_steps)) + 1):
+        # Use buffer-ring gradient on nominal + worst corner to pick DRC-safe centering direction
+        nom_c = best_eval["corners"]["nominal"]
+        mod_nom: PrismBoardModel = nom_c["model"]
+        vel_nom: np.ndarray | None = nom_c["vel"]
+        step_dir = 0.0
+        if vel_nom is not None:
+            direct_nom = mod_nom.solve_direct_ruiz(f_mid, precision="c64_direct")
+            g_nom = mod_nom.compute_buffer_ring_gradient(f_mid, direct_nom["x"], vel_nom)
+            ds11 = complex(g_nom["dS_dp"][0, 0])
+            grad_s11 = float(np.real(np.conj(direct_nom["s"][0, 0]) * ds11))
+            step_dir = -1.0 if grad_s11 >= 0.0 else 1.0
+        else:
+            # Direction from etch_plus vs etch_minus worst-corner slope (zero extra solve!)
+            s_plus = best_eval["corners"]["etch_plus"]["worst_abs_s11"]
+            s_minus = best_eval["corners"]["etch_minus"]["worst_abs_s11"]
+            step_dir = -1.0 if s_plus >= s_minus else 1.0
+
+        step_mag = 1.5 * delta_m / float(it)
+        if is_coupled:
+            cand_tw = best_tw
+            cand_gap = max(min_space_m + 2.0 * delta_m, best_gap + step_dir * step_mag)
+        else:
+            cand_tw = max(min_trace_width_m + 2.0 * delta_m, best_tw + step_dir * step_mag)
+            cand_gap = best_gap
+
+        cand_eval = _eval_3_corners_fresh(cand_tw, cand_gap)
+        improved = cand_eval["worst_corner_s11"] <= best_eval["worst_corner_s11"]
+        if improved:
+            best_eval = cand_eval
+            best_tw, best_gap = cand_tw, cand_gap
+        history.append(
+            {
+                "iter": int(it),
+                "trace_width_m": cand_tw,
+                "coupling_gap_m": cand_gap,
+                "worst_corner_s11": cand_eval["worst_corner_s11"],
+                "smooth_minimax_s11": cand_eval["smooth_minimax_s11"],
+                "accepted": bool(improved),
+            }
+        )
+
+    # Step 2: Export rfauto-contract compatible corner_manifest.json + 3 independent .s2p files
+    manifest_path_str: str | None = None
+    manifest_obj: dict[str, Any] | None = None
+    if out_dir is not None:
+        od = Path(out_dir)
+        od.mkdir(parents=True, exist_ok=True)
+        corners_meta: list[dict[str, Any]] = []
+        file_map = {
+            "nominal": "nominal.s2p",
+            "etch_minus": "corner_minus.s2p",
+            "etch_plus": "corner_plus.s2p",
+        }
+        for cid, fname in file_map.items():
+            c_rec = best_eval["corners"][cid]
+            mod_c = c_rec["model"]
+            sw_c = c_rec["sweep"]
+            sp_c = SParamData(
+                freqs_hz=sw_c.freqs_hz,
+                s_matrix=sw_c.s_matrices,
+                port_z=np.full(mod_c.n_ports, mod_c.z0_ohms, dtype=np.float64),
+                source=f"rfauto-helm:etch_corner:{case}:{cid}",
+            )
+            write_touchstone(od / fname, sp_c)
+            if cid != "nominal":
+                corners_meta.append(
+                    {
+                        "id": cid,
+                        "path": fname,
+                        "params": {
+                            "etch_delta_um": float(-delta_um if cid == "etch_minus" else delta_um),
+                            "trace_width_m": float(c_rec["trace_width_m"]),
+                            "coupling_gap_m": float(c_rec["coupling_gap_m"]),
+                        },
+                    }
+                )
+        manifest_obj = {
+            "schema_version": "1.0",
+            "source": "rfauto-helm",
+            "nominal_path": "nominal.s2p",
+            "corners": corners_meta,
+        }
+        mp = od / "corner_manifest.json"
+        mp.write_text(json.dumps(manifest_obj, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        manifest_path_str = str(mp)
+
+    all_poy_ok = all(
+        bool(best_eval["corners"][k]["poynting_passed"])
+        for k in ("etch_minus", "nominal", "etch_plus")
+    )
+    return {
+        "case": case,
+        "delta_um": float(delta_um),
+        "independent_meshes_verified": 3,
+        "all_corners_poynting_passed": all_poy_ok,
+        "baseline_worst_corner_s11": float(base_eval["worst_corner_s11"]),
+        "final_worst_corner_s11": float(best_eval["worst_corner_s11"]),
+        "final_smooth_minimax_s11": float(best_eval["smooth_minimax_s11"]),
+        "final_trace_width_m": float(best_tw),
+        "final_coupling_gap_m": float(best_gap),
+        "manifest_path": manifest_path_str,
+        "manifest": manifest_obj,
+        "corners_summary": {
+            cid: {
+                "trace_width_m": float(best_eval["corners"][cid]["trace_width_m"]),
+                "coupling_gap_m": float(best_eval["corners"][cid]["coupling_gap_m"]),
+                "worst_abs_s11": float(best_eval["corners"][cid]["worst_abs_s11"]),
+                "poynting_passed": bool(best_eval["corners"][cid]["poynting_passed"]),
+                "poynting_residual": float(best_eval["corners"][cid]["poynting_residual"]),
+                "n_2d_tris": int(best_eval["corners"][cid]["model"].tris.shape[0]),
+            }
+            for cid in ("etch_minus", "nominal", "etch_plus")
+        },
+        "history": history,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1270,8 +2115,10 @@ def build_prism_microstrip_50ohm(
     pml_thickness_m: float = 0.0015,
     eps_snap_m: float = 2.0e-6,
     use_snap_cdt: bool = True,
+    use_voronoi_lfs: bool = False,
+    lfs_scale: float = 1.0,
 ) -> PrismBoardModel:
-    """Build 50-Ohm microstrip board using Snap-Rounding + copper grading + GSTC + optional PML."""
+    """Build 50-Ohm microstrip board using Snap-Rounding + Voronoi LFS / copper grading + GSTC."""
     x0 = 0.5 * (board_width_m - trace_width_m)
     x1 = 0.5 * (board_width_m + trace_width_m)
     trace_poly = [[x0, 0.0], [x1, 0.0], [x1, length_m], [x0, length_m]]
@@ -1289,6 +2136,8 @@ def build_prism_microstrip_50ohm(
             2,
             24.0,
             0.025 * board_width_m * length_m,
+            bool(use_voronoi_lfs),
+            float(lfs_scale),
         )
         verts_2d = np.asarray(tri_res["vertices"], dtype=np.float64)
         tris = np.asarray(tri_res["tris"], dtype=np.int64)
@@ -1297,7 +2146,12 @@ def build_prism_microstrip_50ohm(
             "min_angle_deg": float(tri_res["min_angle_deg"]),
             "max_angle_deg": float(tri_res["max_angle_deg"]),
             "n_snapped_merges": int(tri_res["n_snapped_merges"]),
+            "use_voronoi_lfs": bool(use_voronoi_lfs),
         }
+        if "voronoi_lfs" in tri_res:
+            snap_meta["voronoi_lfs"] = {
+                k: float(v) for k, v in dict(tri_res["voronoi_lfs"]).items()
+            }
     else:
         xs = np.array(
             [0.0, 0.5 * x0, x0, 0.5 * (x0 + x1), x1, 0.5 * (x1 + board_width_m), board_width_m]
@@ -1538,9 +2392,17 @@ def run_board_case(
     freqs_hz: np.ndarray,
     *,
     compute_adjoint: bool = False,
+    compute_sensitivity_map: bool = False,
     export_spice_subckt_path: str | None = None,
     max_anchors: int = 8,
     spec_overrides: Mapping[str, Any] | None = None,
+    use_voronoi_lfs: bool = False,
+    prefix_v_real: np.ndarray | None = None,
+    solver_hints: str | Path | Mapping[str, Any] | None = None,
+    contract_mask: str | Path | Mapping[str, Any] | None = None,
+    optimize_homotopy_alpha: float | None = None,
+    etch_corners_um: float | None = None,
+    etch_out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """High-level entry point executing a canonical 2.5D board-level prism sweep."""
     from rfauto_helm.io.passive_spice_rom import (
@@ -1549,6 +2411,8 @@ def run_board_case(
     )
 
     ov = dict(spec_overrides) if spec_overrides is not None else {}
+    if use_voronoi_lfs:
+        ov["use_voronoi_lfs"] = True
     vel: np.ndarray | None = None
     if case in ("microstrip_50ohm", "prism_microstrip_50ohm"):
         allowed = {
@@ -1567,6 +2431,8 @@ def run_board_case(
             "pml_thickness_m",
             "eps_snap_m",
             "use_snap_cdt",
+            "use_voronoi_lfs",
+            "lfs_scale",
         }
         model = build_prism_microstrip_50ohm(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("stripline_50ohm", "prism_stripline_50ohm"):
@@ -1606,35 +2472,89 @@ def run_board_case(
             "coupled_filter, or waveguide_prism"
         )
 
-    sweep = model.sweep_affine_krylov(freqs_hz, max_anchors=max_anchors)
+    f_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    f_max_pos = float(np.max(f_arr[f_arr > 0.0])) if bool(np.any(f_arr > 0.0)) else 10.0e9
+    es_prior = model.compute_electrostatic_prior(f_max_pos)
+
+    def _default_interior_velocity(mod: PrismBoardModel) -> np.ndarray:
+        v_gen = np.zeros_like(mod.verts_2d_m)
+        x_min = float(np.min(mod.verts_2d_m[:, 0]))
+        x_max = float(np.max(mod.verts_2d_m[:, 0]))
+        y_min = float(np.min(mod.verts_2d_m[:, 1]))
+        y_max = float(np.max(mod.verts_2d_m[:, 1]))
+        for vi in range(mod.verts_2d_m.shape[0]):
+            vx, vy = float(mod.verts_2d_m[vi, 0]), float(mod.verts_2d_m[vi, 1])
+            if (
+                vx > x_min + 1e-9
+                and vx < x_max - 1e-9
+                and vy > y_min + 1e-9
+                and vy < y_max - 1e-9
+            ):
+                wx = math.sin(math.pi * (vx - x_min) / (x_max - x_min))
+                wy = math.sin(math.pi * (vy - y_min) / (y_max - y_min))
+                v_gen[vi, 0] = 0.5 * wx * wy
+        return v_gen
+
+    homotopy_out: dict[str, Any] | None = None
+    if optimize_homotopy_alpha is not None:
+        a0 = max(0.0, float(optimize_homotopy_alpha))
+        if vel is None:
+            vel = _default_interior_velocity(model)
+        sched = (a0, 0.35 * a0, 0.0) if a0 > 0.0 else (0.0,)
+        homotopy_out = model.optimize_with_homotopy_damping(
+            f_arr,
+            vel,
+            homotopy_alpha_schedule=sched,
+            trace_width_m=float(ov["trace_width_m"]) if "trace_width_m" in ov else None,
+            coupling_gap_m=float(ov["coupling_gap_m"]) if "coupling_gap_m" in ov else None,
+            max_anchors=max_anchors,
+        )
+        model = homotopy_out["final_model"]
+        sweep = homotopy_out["final_sweep"]
+    else:
+        sweep = model.sweep_affine_krylov(
+            f_arr,
+            max_anchors=max_anchors,
+            prefix_v_real=prefix_v_real,
+            solver_hints=solver_hints,
+        )
+
+    fsi_out: dict[str, Any] | None = None
+    if contract_mask is not None:
+        from rfauto_helm.solver.contract_mask import (
+            evaluate_fsi_early_kill,
+            load_contract_mask,
+        )
+
+        mask_obj = load_contract_mask(contract_mask)
+        fsi_out = evaluate_fsi_early_kill(sweep.freqs_hz, sweep.s_matrices, mask_obj)
 
     adjoint_out: dict[str, Any] | None = None
-    if compute_adjoint:
-        mid_f = float(freqs_hz[freqs_hz.size // 2])
+    sens_map_out: dict[str, Any] | None = None
+    if compute_adjoint or compute_sensitivity_map:
+        mid_f = float(f_arr[f_arr.size // 2])
         if mid_f <= 0.0:
-            pos = freqs_hz[freqs_hz > 0.0]
+            pos = f_arr[f_arr > 0.0]
             mid_f = float(pos[pos.size // 2])
         direct = model.solve_direct_ruiz(mid_f, precision="c64_direct")
         if vel is None:
-            # Generic interior width perturbation velocity for non-coupled cases
-            vel = np.zeros_like(model.verts_2d_m)
-            x_min = float(np.min(model.verts_2d_m[:, 0]))
-            x_max = float(np.max(model.verts_2d_m[:, 0]))
-            y_min = float(np.min(model.verts_2d_m[:, 1]))
-            y_max = float(np.max(model.verts_2d_m[:, 1]))
-            for vi in range(model.verts_2d_m.shape[0]):
-                vx, vy = float(model.verts_2d_m[vi, 0]), float(model.verts_2d_m[vi, 1])
-                if (
-                    vx > x_min + 1e-9
-                    and vx < x_max - 1e-9
-                    and vy > y_min + 1e-9
-                    and vy < y_max - 1e-9
-                ):
-                    wx = math.sin(math.pi * (vx - x_min) / (x_max - x_min))
-                    wy = math.sin(math.pi * (vy - y_min) / (y_max - y_min))
-                    vel[vi, 0] = 0.5 * wx * wy
-        adjoint_out = model.compute_buffer_ring_gradient(mid_f, direct["x"], vel)
-        adjoint_out["freq_hz"] = mid_f
+            vel = _default_interior_velocity(model)
+        if compute_adjoint:
+            adjoint_out = model.compute_buffer_ring_gradient(mid_f, direct["x"], vel)
+            adjoint_out["freq_hz"] = mid_f
+        if compute_sensitivity_map:
+            sens_map_out = model.compute_sensitivity_attribution(mid_f, direct["x"], vel)
+
+    etch_out: dict[str, Any] | None = None
+    if etch_corners_um is not None:
+        etch_out = evaluate_and_optimize_etch_corners(
+            case,
+            f_arr,
+            delta_um=float(etch_corners_um),
+            out_dir=etch_out_dir,
+            spec_overrides=ov,
+            max_anchors=min(max_anchors, 6),
+        )
 
     spice_info: dict[str, Any] | None = None
     if export_spice_subckt_path is not None:
@@ -1654,7 +2574,20 @@ def run_board_case(
         "model": model,
         "sweep": sweep,
         "poynting_audit": sweep.poynting_audit,
+        "electrostatic_prior": es_prior.to_summary_dict(),
         "adjoint": adjoint_out,
+        "sensitivity_map": sens_map_out,
+        "homotopy_optimization": (
+            {
+                k: v
+                for k, v in homotopy_out.items()
+                if k not in ("final_model", "final_sweep")
+            }
+            if homotopy_out is not None
+            else None
+        ),
+        "etch_corners": etch_out,
+        "fsi_early_kill": fsi_out,
         "spice_rom": spice_info,
         "backends": list_sparse_direct_backends(),
     }
@@ -1662,6 +2595,7 @@ def run_board_case(
 
 __all__ = [
     "CopperPlaneSpec",
+    "ElectrostaticPriorResult",
     "PoyntingAuditCertificate",
     "PrismBoardModel",
     "PrismLayerSpec",
@@ -1670,6 +2604,8 @@ __all__ = [
     "build_prism_microstrip_50ohm",
     "build_prism_stripline_50ohm",
     "build_prism_waveguide_cavity",
+    "evaluate_and_optimize_etch_corners",
     "list_sparse_direct_backends",
+    "project_2p5d_drc_and_ale_cbf",
     "run_board_case",
 ]

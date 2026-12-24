@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-本文用清晰简洁的方式，介绍 **`rfauto-helm`（`v1.6.0`）如何在保持全波物理精度的前提下实现高速频域扫频**的整体架构与关键技术细节。完整公式推导见 [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md)，跨求解器对标与已知边界见 [`FIDELITY.md`](FIDELITY.md)。
+本文用清晰简洁的方式，介绍 **`rfauto-helm`（`v1.7.0`）如何在保持全波物理精度的前提下实现高速频域扫频**的整体架构与关键技术细节。完整公式推导见 [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md)，跨求解器对标与已知边界见 [`FIDELITY.md`](FIDELITY.md)。
 
 ---
 
@@ -35,7 +35,7 @@
 
 ## 4. 可移植纯 Rust 计算核（`helm_core`，零 OpenMP）
 
-核心算力模块采用净室 Rust（`PyO3` + `rayon` + `faer`，28 个 `.rs` 源码模块、59 项 PyO3 导出，零冗余 Python 导出）编写，**严禁 C/C++ OpenMP**（杜绝 Windows 上 `libiomp5md.dll` 冲突），也**不绑定 `-C target-cpu=native`**（兼容 Intel、AMD、ARM64 与 Apple Silicon）：
+核心算力模块采用净室 Rust（`PyO3` + `rayon` + `faer`，28 个 `.rs` 源码模块、60 项 PyO3 导出，零冗余 Python 导出）编写，**严禁 C/C++ OpenMP**（杜绝 Windows 上 `libiomp5md.dll` 冲突），也**不绑定 `-C target-cpu=native`**（兼容 Intel、AMD、ARM64 与 Apple Silicon）：
 
 - **板级 2.5D 三棱柱 FEM、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 Schur 热盒（`prism_2p5d.rs`、`gstc_thin_copper.rs`、`csc_ruiz.rs`、`schur_hotbox.rs`）**：支持跨层 2D Snap-Rounding（`2 µm` 容差、`q=1.8` 铜边几何加密、`spade 2.15` CDT 最小角 `>= 22°`）共形挤出 `(p_xy=2, p_z=1)`/`(p_xy=2, p_z=2)` 三棱柱与精确离散 de Rham 零空间（`2.19e-16`）；`1e-3 Hz..100 GHz` 零抵消奇偶解耦双面 GSTC 薄铜与非对称因果 Huray 粗糙度（切换点连续性 `1.99e-14`）；严格上三角复对称 CSC（`||A - A^T||_inf == 0.0`）+ 对称 `l_inf` Ruiz 均衡 + `c32`/`c64` GMRES-IR（`cond = 1.06e22` 仅 `1` 步达 `3.13e-25`）；Woodbury（`k <= 300`，`1.43e-14`）与 `mkl_pardiso_iparm35`/`faer_sparse_schur` 热盒（`<= 3.71e-14`）及零额外求解缓冲层精确复对称梯度（`3.65e-8` vs 5 点有限差分）。
 
@@ -47,7 +47,7 @@
 
 ## 5. 调和 ALE 精确伴随、板级 DC-Krylov、统一扫频中心与 26 项插件分层
 
-- **板级 DC 锚点 Krylov、在线复坡印廷自检与显式可选无源 SPICE 宏模型（`prism_board_solver.py`、`affine_rational_krylov.py`、`poynting_audit.py`、`passive_spice_rom.py`）**：直通 CLI `rfauto-helm solve-board` 与 MCP `helm_solve_board`。采用 0 阶 `0 Hz` 直流导电泊松锚点（`G^T M_sigma G Phi = I`，免疫 Djordjevic-Sarkar `1 kHz` 对数支点）+ 实正交基 `V_real` 射频锚点（`0 Hz..20 GHz` 仅 `6` 次分解、`201` 频点在线 `31.8 ms`、未锚中点误差 `2.98e-14`）；在线复坡印廷能量守恒自检（`I - S^H S == x_hat^H R_diss_hat x_hat`，残差 `7.17e-15`，可拦截未收敛解与薄 PML 外壁泄漏）并输出 `poynting_audit.json`；显式可选的 Vector Fitting + 半尺寸哈密顿认证无源一阶 `G-C` SPICE `.subckt` 导出（`0` 违约、`max_sv = 0.9963 <= 1.0`、非线性二极管瞬态稳定，绝不篡改 `.sNp`）。
+- **板级 DC/Gram/Loewner Krylov、收敛加速栈（`v1.7.0`）、在线复坡印廷自检与显式可选无源 SPICE 宏模型（`prism_board_solver.py`、`affine_rational_krylov.py`、`error_estimator.py`、`poynting_audit.py`、`passive_spice_rom.py`）**：直通 CLI `rfauto-helm solve-board`、`solve-geom --cascadic-dwr`、`mesh-gen --use-voronoi-lfs` 与 MCP `helm_solve_board`。集成纯 Rust 对偶 Voronoi LFS Step-0 尺寸场（`0.283 ms`）、标量拉普拉斯 `|grad phi|^2` 先验（`3.92 ms`）、`p=1→p=2` 级联互易 DWR + Rust NVB（零额外 LU，`2.47×` 提速）、精确 `r×r` Gram/QR 全阶残差（`20.69×` vs SpMM，`2.87e-12`）+ Loewner/无源违约选锚 + 固定拓扑 `prefix_v_real` 复用、零额外求解互易伴随区域敏感度归因排序（`5.60e-14` 求和误差、`3.64e-8` vs 5 点 FD）、复频人工阻尼同伦退火（严格退回 `alpha = 0` + 实频 Poynting 终审）、2.5D DRC + Rust ALE-CBF 护栏、`±15 µm` 3 角点刻蚀极小极大与 3 份独立重建网格终验（输出 `corner_manifest.json`）、`solver_hints.json` + 宽窗 FSI 早杀、在线复坡印廷自检（`7.17e-15`）及显式可选无源 `G-C` SPICE `.subckt` 导出（绝不篡改 `.sNp`）。
 - **调和 PDE ALE 与精确 `p=2` 形状伴随（`harmonic_ale.py`、`geometric_adjoint.py`）**：基于反体积刚化离散拉普拉斯方程 `L_harm u = 0` 生成平滑线性形变模态 `V_k = dv/dtheta_k`，由 Rust ALE-CBF（`min_det_ratio >= 0.25`）与铁律 8 规范拉回不变性守护，跨几何步复用不变 CSR/CSC 符号 LU（`symbolic_reuses > 0`），结合解析 6 标量 Rust 导数以非共轭双线性公式计算 `dS/dtheta = -Y^T (dA/dtheta) X`（有损膜片腔相对有限差分误差 `1.57e-8`）。未支持算例诚实标注，绝不以 `dS/df` 冒充参数导数。
 - **因果色散材料库与导体粗糙度 SIBC（`fem/materials.py`、`fem/operators/dispersive.py`）**：`Djordjevic-Sarkar`、`Debye`、`Lorentz`、`Drude`、`CausalHurayConductor` 与 64 层严格正实 Gold-Helmreich `GradientRoughnessConductor` 直接接入半仿射 3D 组装，配套 `validate_material_passivity_causality` 严审无源因果。
 - **6 通用默认开 + 20 专属按需开（共 26 项）与 6 路统一 `sweep_engine.py`**：6 项无损/带兜底的通用加速默认开启；20 项特定场景扩展默认严格关闭按需开启（`rfauto-helm plugins --json`，经 `load_plugin()` 惰性加载），在 `v1.6.0` 新增 `prism_2p5d_board_solver` 与 `affine_rational_krylov_rom` 之外，完整涵盖协调 3D Red-Green AMR、曲面 10 节点等参 `p=2` 四面体、共形混合 `p=1/p=2` 切片、稀疏 CORK/FEAST（`10 万` DOF 仅 `< 0.5 s`）、`p=2` 分层 Hiptmair-Xu AMS + 纯代数 AMG、双通道 Robin ORAS-DDM + GenEO、`iSAM2` 脏子树消元树（`24.3×`）、GSM 砖缓存与 `RadixOperatorTree`、`±15 µm` 刻蚀鲁棒像素 Schur 拓扑优化（`9.61e-7` 伴随）、低频 `E-phi` + AL-Schur、耦合全矢量 RWG FE-BI（`bc_kind="febi"`）、3D 惠更斯 NTFF + EPR 损耗分解、双向 EM-Thermal-ALE 与 GDSII/OASIS/KiCad 版图桥接。
@@ -56,5 +56,5 @@
 
 - 导出为**原始物理 S 参数**，绝不静默做无源强制或互易修正（无源 SPICE `.subckt` 导出仅显式按需执行，绝不改动 `.sNp`）。
 - 每次求解均附带冻结的 `AccuracyCertificate`（`schema_version: "3.0"`），并遵守 `#314` `measured_mask` 部分激励纪律；中性 `.rfpack.zip` 包保持 `manifest.schema_version = "1.0"`，包含 15 项真实有效载荷（名义 Touchstone + 14 项可选 JSON 键，含 `poynting_audit.json`）。
-- 发布版本严格对齐 Python（`1.6.0`）与 Cargo（`1.6.0`），并在 `rfauto-helm self-test --json` 中自动核验双端一致性。
+- 发布版本严格对齐 Python（`1.7.0`）与 Cargo（`1.7.0`），并在 `rfauto-helm self-test --json` 中自动核验双端一致性。
 - 始终保持**纯确定性全波物理求解器**定位（不退化为黑盒正向代理、零大模型运行期依赖、零 GPL/AGPL 代码、零死孤岛，`strumpack_rocm`/`cudss` 在真机测试前严守纯接口声明）。

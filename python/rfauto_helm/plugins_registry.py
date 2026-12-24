@@ -83,9 +83,12 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         name="goal_oriented_dwr_amr",
         category="specialized",
         default_enabled=False,
-        summary="Conforming 3D NVB mesh refinement guided by p=2 primal+adjoint DWR indicators.",
+        summary=(
+            "Conforming 3D NVB mesh refinement guided by cascadic p=1->p=2 reciprocal DWR "
+            "(zero extra LU on A^T=A) and p=2 primal+adjoint DWR indicators."
+        ),
         when_to_enable="Multi-pass adaptive refinement targeting S-parameter accuracy near peaks.",
-        potential_overhead="Requires an extra adjoint solve and mesh refinement pass.",
+        potential_overhead="Adds a coarse p=1 screening solve and conforming NVB refinement pass.",
     ),
     "implicit_krylov_schur_ddm": PluginDescriptor(
         name="implicit_krylov_schur_ddm",
@@ -139,9 +142,12 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         name="layout_neutral_bridge",
         category="specialized",
         default_enabled=False,
-        summary="Clean-room GDSII/OASIS/KiCad -> LayoutDesignIR -> spade 2D CDT + Dompierre 3D.",
+        summary=(
+            "Clean-room GDSII/OASIS/KiCad -> LayoutDesignIR -> spade 2D CDT + Voronoi LFS "
+            "Step-0 sizing + Dompierre 3D extrusion."
+        ),
         when_to_enable="PCB/IC/package stackup import without embedding any CAD/GPL kernel.",
-        potential_overhead="IR parsing and conforming 3D extrusion time.",
+        potential_overhead="IR parsing, Voronoi medial sizing, and conforming 3D extrusion time.",
     ),
     "adaptive_hp_local": PluginDescriptor(
         name="adaptive_hp_local",
@@ -228,8 +234,9 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         category="specialized",
         default_enabled=False,
         summary=(
-            "Board-level 2.5D conforming triangular prism FEM with Snap-Rounding, dual-sided "
-            "GSTC thin copper, Ruiz c32/c64 GMRES-IR, and Schur hotbox / Woodbury updates."
+            "Board-level 2.5D conforming triangular prism FEM with Snap-Rounding, Voronoi LFS, "
+            "electrostatic prior, dual-sided GSTC copper, Ruiz c32/c64 GMRES-IR, zero-extra-solve "
+            "adjoint attribution, DRC+ALE-CBF guard, homotopy damping, and 3-corner etch Minimax."
         ),
         when_to_enable=(
             "Planar RF/mmWave PCBs, striplines, microstrips, and coupled planar filters."
@@ -241,12 +248,13 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         category="specialized",
         default_enabled=False,
         summary=(
-            "DC-anchored real-orthogonal affine rational Krylov sweep with online Complex Poynting "
-            "power audit and opt-in passive first-order G-C SPICE .subckt export."
+            "DC-anchored real-orthogonal affine rational Krylov sweep with exact r x r Gram/QR "
+            "full-order residual, Loewner/passivity anchor selection, fixed-topology V_real prefix "
+            "reuse, Complex Poynting audit, and opt-in passive G-C SPICE .subckt export."
         ),
         when_to_enable="0 Hz-to-mmWave dispersive sweeps and opt-in transient SPICE macromodels.",
         potential_overhead=(
-            "Projects affine real sparse blocks onto V_real and runs Hamiltonian check."
+            "Projects affine real blocks onto V_real and runs Gram/Poynting/Hamiltonian checks."
         ),
     ),
 }

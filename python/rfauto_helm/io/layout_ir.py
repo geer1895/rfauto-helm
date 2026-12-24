@@ -68,6 +68,8 @@ def _build_pslg_triangulation(
     nx: int,
     nz: int,
     min_angle_deg: float = 20.0,
+    use_voronoi_lfs: bool = False,
+    lfs_scale: float = 1.0,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -160,16 +162,21 @@ def _build_pslg_triangulation(
         None,
         8000,
         False,
+        bool(use_voronoi_lfs),
+        float(lfs_scale),
     )
     uv_2d = np.asarray(cdt_out["uv_verts"], dtype=np.float64)
     base_tris = np.asarray(cdt_out["tris"], dtype=np.int64)
-    cdt_stats = {
+    cdt_stats: dict[str, Any] = {
         "refinement_complete": bool(cdt_out["refinement_complete"]),
         "min_tri_angle_deg": float(cdt_out["min_tri_angle_deg"]),
         "max_tri_area": float(cdt_out["max_tri_area"]),
         "n_2d_vertices": int(uv_2d.shape[0]),
         "n_2d_tris": int(base_tris.shape[0]),
+        "use_voronoi_lfs": bool(use_voronoi_lfs),
     }
+    if "voronoi_lfs" in cdt_out:
+        cdt_stats["voronoi_lfs"] = {k: float(v) for k, v in dict(cdt_out["voronoi_lfs"]).items()}
     return uv_2d, base_tris, cdt_stats, via_polys, antipad_polys
 
 
@@ -310,6 +317,8 @@ def _mesh_layout_ir_unified(
     hilbert_order: bool = True,
     use_cdt: bool | None = None,
     min_angle_deg: float = 20.0,
+    use_voronoi_lfs: bool = False,
+    lfs_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Unified Dompierre-extruded 3D RF layout mesher with pure-Rust `spade` 2D CDT + Ruppert.
 
@@ -358,7 +367,11 @@ def _mesh_layout_ir_unified(
         return np.asarray(keep, dtype=np.float64)
 
     ys = _dedupe_coords(np.array(sorted(y_pts), dtype=np.float64))
-    need_cdt = bool(ir.vias or ir.trace_polys or ir.antipads) if use_cdt is None else bool(use_cdt)
+    need_cdt = (
+        bool(ir.vias or ir.trace_polys or ir.antipads or use_voronoi_lfs)
+        if use_cdt is None
+        else bool(use_cdt)
+    )
 
     cdt_stats: dict[str, Any] | None = None
     via_polys: list[tuple[list[tuple[float, float]], float, float]] = []
@@ -367,7 +380,12 @@ def _mesh_layout_ir_unified(
 
     if need_cdt:
         uv_2d, base_tris, cdt_stats, via_polys, antipad_polys = _build_pslg_triangulation(
-            ir, nx=nx, nz=nz, min_angle_deg=min_angle_deg
+            ir,
+            nx=nx,
+            nz=nz,
+            min_angle_deg=min_angle_deg,
+            use_voronoi_lfs=use_voronoi_lfs,
+            lfs_scale=lfs_scale,
         )
         verts, all_tets, _ = _extrude_dompierre_fast(uv_2d, base_tris, ys, extrude_axis=1)
         mesher_backend = "spade_cdt_dompierre"
@@ -724,6 +742,8 @@ def extrude_layout_ir_to_3d_tagged_mesh(
     nx: int = 4,
     nz: int = 6,
     ny_per_layer: int = 1,
+    use_voronoi_lfs: bool = False,
+    lfs_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Build a Dompierre 3D tagged mesh with finite solid copper traces and `ViaCyl` walls."""
     t_cu = max(float(copper_thickness_um) * 1e-6, 0.0)
@@ -733,6 +753,8 @@ def extrude_layout_ir_to_3d_tagged_mesh(
         nx=nx,
         nz=nz,
         ny_per_layer=ny_per_layer,
+        use_voronoi_lfs=use_voronoi_lfs,
+        lfs_scale=lfs_scale,
     )
 
 
@@ -747,6 +769,8 @@ def build_layout_3d_system(
     port_freq_range_hz: tuple[float, float] | None = None,
     sibc_sigma: float | None = None,
     mesher: str = "spade",
+    use_voronoi_lfs: bool = False,
+    lfs_scale: float = 1.0,
 ) -> tuple[Any, dict[str, Any]]:
     """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR`.
 
@@ -766,6 +790,8 @@ def build_layout_3d_system(
         nx=nx,
         nz=nz,
         ny_per_layer=ny_per_layer,
+        use_voronoi_lfs=use_voronoi_lfs,
+        lfs_scale=lfs_scale,
     )
     mats = {
         int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))

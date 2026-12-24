@@ -2,6 +2,28 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [1.7.0] - 2026-12-24 — Pure-Math & Geometry Convergence Acceleration (Wave 1: Voronoi LFS, Electrostatic Prior, Cascadic `p=1→p=2` DWR, Affine Gram/Loewner/Prefix Krylov, Adjoint Attribution, Homotopy Damping, DRC+ALE-CBF & Etch Minimax)
+
+### Pure-Rust Dual-Voronoi LFS Sizing (`ABS-012`, `60` Active PyO3 Exports, Zero Unused)
+- **`crates/helm_core/src/rf_mesher.rs`, `prism_2p5d.rs`, `lib.rs`**: added `compute_voronoi_lfs_sizing_rs` (`60th` PyO3 export) and `subdivide_pslg_by_voronoi_lfs` reusing `spade 2.15` dual Voronoi circumcenters + non-adjacent constrained-segment half-distances (`0.283 ms`, `min_lfs = 50.0 µm` vs `2,213.7 µm` far-field = `44.3×` contrast on a `0.10 mm` slit PSLG; `0.306 ms` triangulation with `min_angle = 22.12°` raising far-field/slit area ratio `117.95× → 143.80×`). Wired optional `use_voronoi_lfs` into `triangulate_pslg_2d_rs`, `snap_round_and_triangulate_2d_rs`, `io/layout_ir.py`, `fem/rf_mesher.py`, `fem/prism_board_solver.py`, CLI `mesh-gen --use-voronoi-lfs`, `solve-geom --use-voronoi-lfs`, and `solve-board --use-voronoi-lfs`.
+
+### Electro-Quasistatic Prior, Cascadic `p=1→p=2` Reciprocal DWR & Exact Affine Gram/Loewner/Prefix Krylov (`ABS-013`, `ABS-014`, `ABS-010`, `ABS-005`)
+- **`python/rfauto_helm/solver/affine_rational_krylov.py`**:
+  - Added `compute_electrostatic_laplace_prior` (`ABS-013`) reusing `solve_dc_conduction_anchor` (`G^T M_sigma G Phi = I`, `3.92 ms`, `8,711.5×` `|grad phi|^2` singularity concentration) combined with `lambda_g / 10` sizing, exposed in `PrismBoardModel.compute_electrostatic_prior` & `solve-board --json`;
+  - Added `AffineGramResidualCertifier` (`ABS-010`) with exact `r × r` real Gram blocks `M_{p,q} = W_p^T W_q`, cancellation-free vectorized BLAS DGEMM QR mode (`15.90 ms` vs `328.95 ms` direct SpMM = `20.69×` speedup across `200` freqs, max diff `2.87e-12 < 1e-11`), and wide-basis pure `r × r` Gram fallback;
+  - Added `select_next_anchor_loewner_passivity` (Barycentric AAA / Loewner surrogate + passivity-breach priority, guarded against `T-10` & `RC-06`);
+  - Added fixed-topology `prefix_v_real` Krylov reuse (`ABS-005`): cuts `stripline_50ohm` (`eps_r: 3.48 → 3.55`, `201f`) from `97.4 ms` (`4` facs) to `38.4 ms` (`0` facs, `100%` hit rate, `2.54×` speedup), and multi-step `coupled_filter` morph trajectory (`p0 → p1 → p2`, `201f`) from `343.1 ms` (`7` facs) to `297.2 ms` (`1` fac, `85.5%` hit rate, `1.15×` speedup).
+- **`python/rfauto_helm/fem/error_estimator.py`**: added `run_cascadic_p1_to_p2_dwr` (`ABS-014`) executing `p=1` coarse screening (`266` DOFs, `30.13 ms`) → Reciprocal DWR (`A^T == A` ⇒ `extra_adjoint_lu_count = 0`, strict `bilin_dot`, zero `.vdot(`) → Rust `refine_tet_mesh_nvb_rs` (`0.12 ms`, `0` hanging nodes, `0` inverted) → `p=2` signoff (`2,378` DOFs, `217.62 ms`), achieving `252.9 ms` total vs `624.6 ms` uniform fine `p=2` (`2.47×` speedup, `-73.4%` DOFs). Wired into CLI `rfauto-helm solve-geom --cascadic-dwr`.
+
+### Zero-Extra-Solve Adjoint Attribution, Homotopy Damping, 2.5D DRC+ALE-CBF, `±15 µm` Etch Minimax & `solver_hints`/FSI (`ABS-004`, `ABS-008`, `ABS-006`, `ABS-009`)
+- **`python/rfauto_helm/fem/prism_board_solver.py`**:
+  - Added `compute_sensitivity_attribution` (`ABS-004`, honest `"reciprocal adjoint region sensitivity attribution ranking"`, `0` extra solves, `89.06 ms` across `12` disjoint regions vs `165.98 ms` 5-pt FD, additive sum consistency `5.60e-14 < 1e-11`, 5-pt FD parity `3.64e-8 < 1e-6`), wired into CLI `solve-board --sensitivity-map` and MCP `helm_solve_board`;
+  - Added `project_2p5d_drc_and_ale_cbf` (`ABS-006`) combining min trace width/space DRC clamps with Rust `extrude_tri_mesh_dompierre_rs` + `ale_cbf_morph_and_check` (`det_ratio >= 0.25`, `0` inverted prisms);
+  - Added `optimize_with_homotopy_damping` (`ABS-008`) operating strictly on compact reduced `A_hat(s)` (`s = jω + α`) and annealing strictly to `alpha = 0.0` with mandatory real-axis Poynting signoff (`|S11|^2`: `0.7308 → 0.2417`, `poynting_res = 1.23e-12`), wired into CLI `solve-board --optimize --homotopy-alpha`;
+  - Added `evaluate_and_optimize_etch_corners` (`ABS-009`) optimizing 3-corner (`-Δ, 0, +Δ`) smooth LogSumExp Minimax with final verification on `3` independently rebuilt fresh meshes and exporting `rfauto-contract`-ready `corner_manifest.json` (`schema_version = "1.0"`), wired into CLI `solve-board --etch-corners-um --etch-out-dir`;
+  - Wired `solver_hints.json` anchor seeding and Iron-Law-9 wide-window FSI early-kill (`--solver-hints`, `--contract-mask`) into `solve-board`, `helm_solve_board`, and `sweep_engine.py` (`prism_krylov`).
+- **Verification & Parity**: added `tests/test_v170_convergence_accel.py` (`8/8 PASS`), synchronized Python `1.7.0` == Cargo `1.7.0` (`36/36` Rust unit tests, `60` PyO3 exports / `0` unused, `VDOT_AST_NODES = 0`, `unreachable = 0`, `AccuracyCertificate schema_version = "3.0"`, `.rfpack.zip manifest.schema_version = "1.0"`).
+
 ## [1.6.0] - 2026-12-24 — Board-Level 2.5D Triangular Prism FEM, Dual-Sided GSTC Thin Copper, Ruiz `c32`/`c64` GMRES-IR, Schur Hotbox, DC-Anchored Krylov & Poynting Audit (C-160-JIT)
 
 ### 4 New Pure-Rust `helm_core` Kernels & `mkl_bridge.rs` Schur Upgrade (Zero New Cargo Crates)

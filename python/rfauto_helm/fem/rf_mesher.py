@@ -111,6 +111,80 @@ def apply_hilbert_tet_order(mesh: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def compute_voronoi_lfs_sizing(
+    points: np.ndarray,
+    segments: np.ndarray,
+    *,
+    h_min: float | None = None,
+    h_max: float | None = None,
+    lfs_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Compute dual-Voronoi medial axis & per-vertex Local Feature Size (LFS) sizing (`ABS-012`).
+
+    Uses pure-Rust `spade 2.15` CDT dual circumcenters combined with exact distances to
+    non-incident constrained PSLG segments so narrow slits/gaps/corners receive dense
+    target edge sizes while far-field boundaries remain coarse.
+    """
+    from rfauto_helm import _helm_core
+
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    segs = np.ascontiguousarray(segments, dtype=np.int64)
+    res = _helm_core.compute_voronoi_lfs_sizing_rs(
+        pts, segs, h_min, h_max, float(lfs_scale)
+    )
+    return {
+        "lfs_per_vertex": np.asarray(res["lfs_per_vertex"], dtype=np.float64),
+        "h_target_per_vertex": np.asarray(res["h_target_per_vertex"], dtype=np.float64),
+        "voronoi_medial_points": np.asarray(res["voronoi_medial_points"], dtype=np.float64),
+        "n_voronoi_medial_pts": int(res["n_voronoi_medial_pts"]),
+        "min_lfs": float(res["min_lfs"]),
+        "max_lfs": float(res["max_lfs"]),
+        "median_lfs": float(res["median_lfs"]),
+        "min_h_target": float(res["min_h_target"]),
+        "max_h_target": float(res["max_h_target"]),
+    }
+
+
+def triangulate_pslg_2d(
+    points: np.ndarray,
+    segments: np.ndarray,
+    *,
+    min_angle_deg: float = 22.0,
+    max_area: float | None = None,
+    min_area: float | None = None,
+    max_additional_vertices: int = 8000,
+    exclude_outer_faces: bool = False,
+    use_voronoi_lfs: bool = False,
+    lfs_scale: float = 1.0,
+) -> dict[str, Any]:
+    """Triangulate a 2D PSLG via pure-Rust `spade` CDT + optional Voronoi LFS Step-0 grading."""
+    from rfauto_helm import _helm_core
+
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    segs = np.ascontiguousarray(segments, dtype=np.int64)
+    raw = _helm_core.triangulate_pslg_2d_rs(
+        pts,
+        segs,
+        float(min_angle_deg),
+        max_area,
+        min_area,
+        int(max_additional_vertices),
+        bool(exclude_outer_faces),
+        bool(use_voronoi_lfs),
+        float(lfs_scale),
+    )
+    out: dict[str, Any] = {
+        "uv_verts": np.asarray(raw["uv_verts"], dtype=np.float64),
+        "tris": np.asarray(raw["tris"], dtype=np.int64),
+        "refinement_complete": bool(raw["refinement_complete"]),
+        "min_tri_angle_deg": float(raw["min_tri_angle_deg"]),
+        "max_tri_area": float(raw["max_tri_area"]),
+    }
+    if "voronoi_lfs" in raw:
+        out["voronoi_lfs"] = {k: float(v) for k, v in dict(raw["voronoi_lfs"]).items()}
+    return out
+
+
 def audit_tet_mesh_quality(
     mesh: dict[str, Any],
     *,
@@ -1187,10 +1261,12 @@ __all__ = [
     "apply_hilbert_tet_order",
     "audit_tet_mesh_quality",
     "build_rf_system_from_spec",
+    "compute_voronoi_lfs_sizing",
     "mesh_coax_ogrid",
     "mesh_multilayer_microstrip",
     "mesh_rect_patch_antenna",
     "mesh_rect_waveguide_iris",
     "mesh_sdf_csg_domain",
+    "triangulate_pslg_2d",
     "write_tagged_gmsh_msh",
 ]
