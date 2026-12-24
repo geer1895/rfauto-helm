@@ -11,6 +11,11 @@ use numpy::{PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArra
 use pyo3::prelude::*;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+static OOC_ENV_LOCK: Mutex<()> = Mutex::new(());
+static OOC_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 type PardisoInitFn = unsafe extern "C" fn(*mut *mut c_void, *const i32, *mut i32);
 
@@ -47,7 +52,7 @@ pub fn has_pardiso_64(lib_path: &str) -> bool {
 
 type OocEnvState = (Option<PathBuf>, Option<String>, Option<String>);
 
-/// Write an isolated temporary `pardiso_ooc.cfg` inside `ooc_dir` (never touching the system drive or repo root).
+/// Write an isolated temporary `pardiso_ooc.cfg` inside a unique per-pool subdir of `ooc_dir`.
 fn configure_ooc_env(
     ooc_mode: i64,
     ooc_dir: Option<&str>,
@@ -56,14 +61,13 @@ fn configure_ooc_env(
     if ooc_mode == 0 {
         return Ok((None, None, None));
     }
-    let dir_str = match ooc_dir {
-        Some(s) if !s.trim().is_empty() => s.trim().to_string(),
-        _ => {
-            let tmp = std::env::temp_dir().join("rfauto_helm_pardiso_ooc");
-            tmp.to_string_lossy().to_string()
-        }
+    let _guard = OOC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base_dir = match ooc_dir {
+        Some(s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
+        _ => std::env::temp_dir().join("rfauto_helm_pardiso_ooc"),
     };
-    let dir_path = PathBuf::from(&dir_str);
+    let seq = OOC_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir_path = base_dir.join(format!("pool_{}_{}", std::process::id(), seq));
     std::fs::create_dir_all(&dir_path)
         .map_err(|e| format!("Failed to create OOC scratch dir {dir_path:?}: {e}"))?;
     let cfg_path = dir_path.join("pardiso_ooc.cfg");
@@ -87,14 +91,18 @@ fn configure_ooc_env(
     Ok((Some(cfg_path), prev_cfg_path, prev_cfg_file))
 }
 
-/// Restore environment variables modified for MKL PARDISO OOC and clean up temp config file.
+/// Restore environment variables modified for MKL PARDISO OOC and clean up per-pool scratch dir.
 fn restore_ooc_env(
     cfg_path: &mut Option<PathBuf>,
     prev_cfg_path: &mut Option<String>,
     prev_cfg_file: &mut Option<String>,
 ) {
     if let Some(p) = cfg_path.take() {
+        let _guard = OOC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(&p);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::remove_dir_all(parent);
+        }
         match prev_cfg_path.take() {
             Some(v) => std::env::set_var("MKL_PARDISO_OOC_CFG_PATH", v),
             None => std::env::remove_var("MKL_PARDISO_OOC_CFG_PATH"),
@@ -189,7 +197,19 @@ impl RustMklSymbolicPool64 {
         nrhs: usize,
         transpose: bool,
     ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        if self.closed {
+            return Err("RustMkl64 pool is already closed".to_string());
+        }
+        if mnum < 1 || mnum >= self.next_slot {
+            return Err(format!(
+                "Invalid mnum={mnum}: must satisfy 1 <= mnum < {}",
+                self.next_slot
+            ));
+        }
         let n = self.n as usize;
+        if b_re.len() != n * nrhs || b_im.len() != n * nrhs {
+            return Err("RHS length mismatch in solve_slot_colmajor".to_string());
+        }
         let phase = 33i64;
         let nrhs_i = nrhs as i64;
         let msglvl = 0i64;
@@ -206,6 +226,9 @@ impl RustMklSymbolicPool64 {
 
         let idx = (mnum - 1) as usize;
         if self.is_c32 {
+            if idx >= self.slot_vals_c32.len() {
+                return Err(format!("Slot index {idx} out of bounds for c32 pool"));
+            }
             let mut b_buf: Vec<[f32; 2]> = b_re
                 .iter()
                 .zip(b_im.iter())
@@ -241,6 +264,9 @@ impl RustMklSymbolicPool64 {
                 x_buf.iter().map(|v| v[1] as f64).collect(),
             ))
         } else {
+            if idx >= self.slot_vals_c64.len() {
+                return Err(format!("Slot index {idx} out of bounds for c64 pool"));
+            }
             let mut b_buf: Vec<[f64; 2]> = b_re
                 .iter()
                 .zip(b_im.iter())
@@ -296,6 +322,9 @@ impl RustMklSymbolicPool64 {
         ooc_dir: Option<&str>,
         ooc_max_core_mb: i64,
     ) -> PyResult<Self> {
+        if n == 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err("n must be >= 1"));
+        }
         if !(0..=2).contains(&ooc_mode) {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "ooc_mode must be 0 (IC), 1 (auto IC/OOC), or 2 (forced OOC); got {ooc_mode}"
@@ -303,6 +332,37 @@ impl RustMklSymbolicPool64 {
         }
         if maxfct < 1 {
             return Err(pyo3::exceptions::PyValueError::new_err("maxfct must be >= 1"));
+        }
+        let ia = ia_0based.as_slice()?.to_vec();
+        let ja = ja_0based.as_slice()?.to_vec();
+        if ia.len() != n + 1 || ia[0] != 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Invalid CSR ia: expected length {} starting at 0, got len={} ia[0]={}",
+                n + 1,
+                ia.len(),
+                ia.first().copied().unwrap_or(-1)
+            )));
+        }
+        for i in 0..n {
+            if ia[i] < 0 || ia[i + 1] < ia[i] {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "CSR ia must be non-negative and non-decreasing",
+                ));
+            }
+        }
+        if (ia[n] as usize) != ja.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "CSR ia[n]={} does not match ja.len()={}",
+                ia[n],
+                ja.len()
+            )));
+        }
+        for &col in &ja {
+            if col < 0 || (col as usize) >= n {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "CSR column index {col} out of range 0..{n}"
+                )));
+            }
         }
         let lib = unsafe { Library::new(lib_path) }.map_err(|e| {
             pyo3::exceptions::PyRuntimeError::new_err(format!("Load MKL failed: {e}"))
@@ -332,8 +392,6 @@ impl RustMklSymbolicPool64 {
             configure_ooc_env(ooc_mode, ooc_dir, ooc_max_core_mb)
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
-        let ia = ia_0based.as_slice()?.to_vec();
-        let ja = ja_0based.as_slice()?.to_vec();
         let mtype32 = if is_complex_symmetric { 6i32 } else { 13i32 };
         let mtype = mtype32 as i64;
         let mut pt = [0usize; 64];
@@ -481,6 +539,14 @@ impl RustMklSymbolicPool64 {
         }
         let vr = val_re.as_slice()?.to_vec();
         let vi = val_im.as_slice()?.to_vec();
+        if vr.len() != self.ja.len() || vi.len() != self.ja.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "val_re/val_im lengths ({}, {}) must match nnz={}",
+                vr.len(),
+                vi.len(),
+                self.ja.len()
+            )));
+        }
         let mnum = self.next_slot;
         let phase = 22i64;
         let nrhs = 0i64;
@@ -625,12 +691,21 @@ pub fn extract_schur_mkl64_sym(
     };
 
     // Convert upper-triangular CSC (col j, row i <= j) into upper-triangular CSR (row i, col j >= i)
-    // Because A^T == A, upper-triangular CSC IS lower-triangular CSR; its transpose is upper CSR!
+    // Guarantee an explicit diagonal (i, i) in every row (inserting 0+0j if absent) for MKL mtype=6.
     let n = a_sym.dim;
     let mut row_counts = vec![0usize; n];
+    let mut has_diag = vec![false; n];
     for j in 0..n {
-        for idx in a_sym.col_ptr[j]..a_sym.col_ptr[j + 1] {
-            row_counts[a_sym.row_idx[idx]] += 1;
+        for &i in &a_sym.row_idx[a_sym.col_ptr[j]..a_sym.col_ptr[j + 1]] {
+            row_counts[i] += 1;
+            if i == j {
+                has_diag[i] = true;
+            }
+        }
+    }
+    for i in 0..n {
+        if !has_diag[i] {
+            row_counts[i] += 1;
         }
     }
     let mut ia = vec![0i64; n + 1];
@@ -641,6 +716,14 @@ pub fn extract_schur_mkl64_sym(
     let mut ja = vec![0i64; nnz];
     let mut a_vals = vec![[0.0_f64; 2]; nnz];
     let mut cursor: Vec<usize> = ia[..n].iter().map(|&v| v as usize).collect();
+    for i in 0..n {
+        if !has_diag[i] {
+            let pos = cursor[i];
+            ja[pos] = i as i64;
+            a_vals[pos] = [0.0, 0.0];
+            cursor[i] += 1;
+        }
+    }
     for j in 0..n {
         for idx in a_sym.col_ptr[j]..a_sym.col_ptr[j + 1] {
             let i = a_sym.row_idx[idx];

@@ -399,6 +399,7 @@ def _solve_single_space(
     )
     owned_pools: list[Any] = []
     pools: list[Any] = persistent_pools if persistent_pools is not None else owned_pools
+    standalone_backends: list[LinearBackend] = []
     owns_pool = persistent_pools is None
 
     solved_mask = np.zeros(n_freqs, dtype=bool)
@@ -598,6 +599,7 @@ def _solve_single_space(
             backend_inst.factorize(
                 A_eq, is_complex_symmetric=is_sym, precision=eff_prec
             )
+            standalone_backends.append(backend_inst)
             dt_fac = time.perf_counter() - t_fac
             accounting.t_anchor_factor_s += dt_fac
             backend_obj = backend_inst
@@ -646,6 +648,7 @@ def _solve_single_space(
                 A_eq_fb, d_scale = symmetric_diagonal_equilibrate(A_use)
                 backend_fb: LinearBackend = select_backend(eff_backend)
                 backend_fb.factorize(A_eq_fb, is_complex_symmetric=is_sym, precision="complex128")
+                standalone_backends.append(backend_fb)
                 backend_obj = backend_fb
             accounting.t_anchor_factor_s += time.perf_counter() - t_fac2
             entry = _AnchorEntry(
@@ -890,10 +893,16 @@ def _solve_single_space(
                                 if config.max_anchors is None
                                 else max(0, config.max_anchors - len(anchor_indices))
                             )
-                            for p_fi in picked[:allow_k]:
-                                if not solved_mask[p_fi]:
-                                    build_anchor(p_fi, None)
-                            continue
+                            # P0-3: Only execute speculative batch and `continue` when allow_k > 0
+                            # (prevents infinite loop once max_anchors budget is exhausted!).
+                            if allow_k > 0:
+                                anchored_any = False
+                                for p_fi in picked[:allow_k]:
+                                    if not solved_mask[p_fi]:
+                                        build_anchor(p_fi, None)
+                                        anchored_any = True
+                                if anchored_any:
+                                    continue
                     best_draft_fwd = rb.predict(all_coeffs[best_fi], B_exc)
                 else:
                     # Unexpected RB failure: fall back to black-box MRI sweep below
@@ -1040,6 +1049,7 @@ def _solve_single_space(
                 X_f = np.asarray(gcro_res.x, dtype=np.complex128).reshape(n_dof, n_exc)
                 if is_sym:
                     X_a = X_f
+                    adj_res_max = 0.0
                 else:
                     gcro_adj = block_gcro_dr_solve(
                         A_best.T.tocsr(),
@@ -1049,7 +1059,23 @@ def _solve_single_space(
                         max_restart_m=config.max_restart_m,
                         recycle_k=config.recycle_k,
                     )
-                    X_a = np.asarray(gcro_adj.x, dtype=np.complex128).reshape(n_dof, n_ports)
+                    # P0-3: Verify adjoint convergence; fall back to direct transpose solve
+                    if gcro_adj.converged:
+                        X_a = np.asarray(gcro_adj.x, dtype=np.complex128).reshape(n_dof, n_ports)
+                        adj_res_max = (
+                            float(np.max(gcro_adj.rel_residuals))
+                            if gcro_adj.rel_residuals.size > 0
+                            else 0.0
+                        )
+                    else:
+                        from scipy.sparse import linalg as spla
+
+                        X_a = np.asarray(
+                            spla.spsolve(A_best.T.tocsc(), C_obs), dtype=np.complex128
+                        ).reshape(n_dof, n_ports)
+                        r_adj_num = float(np.linalg.norm(C_obs - A_best.T @ X_a))
+                        r_adj_den = max(float(np.linalg.norm(C_obs)), 1e-30)
+                        adj_res_max = r_adj_num / r_adj_den
                 if rb is not None:
                     rb.add_snapshots(X_f, None if is_sym else X_a)
                 S_blk = bilin_batch_dot(C_obs, X_f)
@@ -1058,7 +1084,9 @@ def _solve_single_space(
                 solved_mask[best_fi] = True
                 accounting.n_iter_converged += 1
                 accounting.max_rel_residual = max(
-                    accounting.max_rel_residual, float(np.max(gcro_res.rel_residuals))
+                    accounting.max_rel_residual,
+                    float(np.max(gcro_res.rel_residuals)),
+                    adj_res_max,
                 )
                 anchor_indices.append(best_fi)
                 anchor_snaps_fwd.append(X_f)
@@ -1082,6 +1110,11 @@ def _solve_single_space(
                         S_out[best_fi, :, port_i] = S_blk[:, loc_c]
                     solved_mask[best_fi] = True
     finally:
+        # P1-6: Close standalone non-pool anchor backends to avoid leaking native solver handles
+        for _sb in standalone_backends:
+            _close_fn = getattr(_sb, "close", None)
+            if callable(_close_fn):
+                _close_fn()
         if owns_pool:
             for pool in owned_pools:
                 pool.close()
@@ -1417,6 +1450,7 @@ def run_frequency_sweep(
                 tau_abs_per_freq=sub_tau_per_freq,
                 progress_cb=_safe_progress if progress_cb is not None else None,
                 cancel_token=cancel_token,
+                seed_anchor_indices=seed_anchor_indices,
             )
             return s_idx, S_sub, local_acc
 
@@ -1488,11 +1522,14 @@ def run_frequency_sweep(
         else None
     )
     max_sv = float(np.max(np.linalg.svd(S_total, compute_uv=False))) if S_total.size > 0 else 0.0
-    rec_err = (
-        float(np.max(np.abs(S_total - np.swapaxes(S_total, 1, 2))))
-        if S_total.shape[1] > 1
-        else 0.0
-    )
+    # P1-7: Evaluate reciprocity strictly on the excited/measured port submatrix
+    # so unexcited zero columns never trigger false non-reciprocity alerts.
+    if len(excited_cols) > 1:
+        _exc_idx = np.asarray(excited_cols, dtype=np.int64)
+        _S_meas = S_total[:, _exc_idx, :][:, :, _exc_idx]
+        rec_err = float(np.max(np.abs(_S_meas - np.swapaxes(_S_meas, 1, 2))))
+    else:
+        rec_err = 0.0
     pz_arr = np.atleast_1d(np.asarray(port_z)).ravel()
     pz_tuple = tuple(float(np.real(v)) for v in pz_arr)
     cert = AccuracyCertificate(
@@ -1904,6 +1941,7 @@ class _AMSP2SweepPlugin:
         t0 = time.perf_counter()
         s_all = np.empty((freqs.size, n_ports, n_ports), dtype=np.complex128)
         total_iters = 0
+        n_converged = 0
         max_res = 0.0
 
         for fi, fh in enumerate(freqs):
@@ -1937,6 +1975,17 @@ class _AMSP2SweepPlugin:
                     max_cycles=max_cycles,
                 )
             total_iters += int(sol.iterations)
+            if sol.converged:
+                n_converged += 1
+            else:
+                import warnings as _warnings
+
+                _warnings.warn(
+                    f"_AMSP2SweepPlugin did not converge at f={float(fh) / 1e9:.4f} GHz "
+                    f"(max rel_res={float(np.max(sol.rel_residuals)):.3e} > tol={tol:.3e}).",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             rel_arr = np.asarray(sol.rel_residuals, dtype=np.float64)
             if rel_arr.size > 0:
                 max_res = max(max_res, float(np.max(rel_arr)))
@@ -1950,7 +1999,7 @@ class _AMSP2SweepPlugin:
             t_iter_s=elapsed,
             t_total_e2e_s=elapsed,
             n_freqs=int(freqs.size),
-            n_iter_converged=int(freqs.size),
+            n_iter_converged=n_converged,
             max_rel_residual=max_res,
             backend_name="ams_p2_block_gcro_dr",
             is_complex_symmetric=True,

@@ -31,6 +31,7 @@ from rfauto_helm.backends.mkl_pardiso_backend import (
     _align_csr_values_to_pattern,
     _prepare_upper_csr_with_explicit_diag,
 )
+from rfauto_helm.solver.bilin import check_complex_symmetry
 
 
 def _barycentric_lagrange_weights(x_pts: np.ndarray) -> np.ndarray:
@@ -176,6 +177,7 @@ class LocalPatchSchur3D:
 
         self._G_pp: list[np.ndarray] = []
         self._G_pb: list[np.ndarray] = []
+        self._G_bp: list[np.ndarray] = []
         self._S_bb: list[np.ndarray] = []
 
         n = int(self._B.shape[0])
@@ -193,33 +195,48 @@ class LocalPatchSchur3D:
 
         g_pp_anc: list[np.ndarray] = []
         g_pb_anc: list[np.ndarray] = []
+        g_bp_anc: list[np.ndarray] = []
         s_bb_anc: list[np.ndarray] = []
 
         use_mkl = MKLPardisoBackend.is_available() and n >= 128
         pool: MKLPardisoSymbolicPool | None = None
-        ia_u: np.ndarray | None = None
-        ja_u: np.ndarray | None = None
+        pool_is_sym: bool | None = None
+        ia_p: np.ndarray | None = None
+        ja_p: np.ndarray | None = None
         try:
             for fh in solve_freqs:
                 A_bg = assemble_bg(float(fh)).tocsr()
+                A_bg.sum_duplicates()
+                A_bg.sort_indices()
+                # P0-6: Detect complex symmetry dynamically instead of assuming A^T == A!
+                is_sym_f, _ = check_complex_symmetry(A_bg)
                 if use_mkl:
-                    A_u = _prepare_upper_csr_with_explicit_diag(A_bg)
-                    if pool is None or ia_u is None or ja_u is None or not pool.has_capacity():
-                        ia_u = np.ascontiguousarray(A_u.indptr, dtype=np.int32)
-                        ja_u = np.ascontiguousarray(A_u.indices, dtype=np.int32)
+                    A_pat = _prepare_upper_csr_with_explicit_diag(A_bg) if is_sym_f else A_bg
+                    if (
+                        pool is None
+                        or ia_p is None
+                        or ja_p is None
+                        or pool_is_sym != is_sym_f
+                        or not pool.has_capacity()
+                    ):
+                        ia_p = np.ascontiguousarray(A_pat.indptr, dtype=np.int32)
+                        ja_p = np.ascontiguousarray(A_pat.indices, dtype=np.int32)
                         if pool is not None:
                             pool.close()
                         pool = MKLPardisoSymbolicPool(
                             n,
-                            ia_u,
-                            ja_u,
-                            is_complex_symmetric=True,
+                            ia_p,
+                            ja_p,
+                            is_complex_symmetric=is_sym_f,
                             precision="complex128",
                             maxfct=max(16, int(solve_freqs.size)),
-                            a_init=A_u.data,
+                            a_init=A_pat.data,
                         )
-                    u_vals = _align_csr_values_to_pattern(A_bg, ia_u, ja_u, upper_only=True)
-                    slot = pool.factorize_values(u_vals)
+                        pool_is_sym = is_sym_f
+                    p_vals = _align_csr_values_to_pattern(
+                        A_bg, ia_p, ja_p, upper_only=is_sym_f
+                    )
+                    slot = pool.factorize_values(p_vals)
                     X_all = np.asarray(slot.solve(rhs_all), dtype=np.complex128)
                 else:
                     lu = spla.splu(A_bg.tocsc())
@@ -230,6 +247,8 @@ class LocalPatchSchur3D:
                 X_b = X_all[:, self._k_opt :]
                 g_pp_anc.append(X_p[self._patch_dofs, :])
                 g_pb_anc.append(X_b[self._patch_dofs, :])
+                # Exact B^T A^{-1} Z_p (equals G_pb.T for symmetric A, exact for non-reciprocal A!)
+                g_bp_anc.append(self._B.T @ X_p)
                 s_bb_anc.append(self._B.T @ X_b)
         finally:
             if pool is not None:
@@ -238,10 +257,12 @@ class LocalPatchSchur3D:
         if anc_ids.size < self._freqs.size:
             self._G_pp = _interp_matrix_list(solve_freqs, g_pp_anc, self._freqs)
             self._G_pb = _interp_matrix_list(solve_freqs, g_pb_anc, self._freqs)
+            self._G_bp = _interp_matrix_list(solve_freqs, g_bp_anc, self._freqs)
             self._S_bb = _interp_matrix_list(solve_freqs, s_bb_anc, self._freqs)
         else:
             self._G_pp = g_pp_anc
             self._G_pb = g_pb_anc
+            self._G_bp = g_bp_anc
             self._S_bb = s_bb_anc
 
         # Incremental iSAM2-style pixel elimination-tree state (lazy initialized)
@@ -284,8 +305,9 @@ class LocalPatchSchur3D:
             else:
                 G_mm = self._G_pp[fi][np.ix_(m_loc, m_loc)]
                 g_mb = self._G_pb[fi][m_loc, :]
+                g_bm = self._G_bp[fi][:, m_loc]
                 lam = linalg.solve(G_mm, g_mb, check_finite=False)
-                s_raw = self._S_bb[fi] - (g_mb.T @ lam)
+                s_raw = self._S_bb[fi] - (g_bm @ lam)
             S_out[fi] = self._s_post(float(fh), s_raw) if self._s_post is not None else s_raw
         return S_out
 
@@ -333,8 +355,9 @@ class LocalPatchSchur3D:
                 )
                 for fi, fh in enumerate(self._freqs):
                     g_mb = self._G_pb[fi][m_old, :]
+                    g_bm = self._G_bp[fi][:, m_old]
                     lam = self._last_G_inv[fi] @ g_mb
-                    s_raw = self._S_bb[fi] - (g_mb.T @ lam)
+                    s_raw = self._S_bb[fi] - (g_bm @ lam)
                     S_out[fi] = (
                         self._s_post(float(fh), s_raw) if self._s_post is not None else s_raw
                     )
@@ -388,8 +411,9 @@ class LocalPatchSchur3D:
                         Inv_cur = Inv_cur[np.ix_(perm, perm)]
                     new_invs.append(Inv_cur)
                     g_mb = self._G_pb[fi][m_final, :]
+                    g_bm = self._G_bp[fi][:, m_final]
                     lam = Inv_cur @ g_mb
-                    s_raw = self._S_bb[fi] - (g_mb.T @ lam)
+                    s_raw = self._S_bb[fi] - (g_bm @ lam)
                     S_out[fi] = (
                         self._s_post(float(fh), s_raw) if self._s_post is not None else s_raw
                     )
@@ -413,8 +437,9 @@ class LocalPatchSchur3D:
                 G_inv = linalg.inv(G_mm, check_finite=False)
                 invs.append(G_inv)
                 g_mb = self._G_pb[fi][m_new, :]
+                g_bm = self._G_bp[fi][:, m_new]
                 lam = G_inv @ g_mb
-                s_raw = self._S_bb[fi] - (g_mb.T @ lam)
+                s_raw = self._S_bb[fi] - (g_bm @ lam)
             S_out[fi] = self._s_post(float(fh), s_raw) if self._s_post is not None else s_raw
         self._last_mask = mask.copy()
         self._last_m_loc = m_new

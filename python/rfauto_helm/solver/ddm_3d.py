@@ -26,7 +26,7 @@ from scipy import linalg, sparse
 from scipy.sparse import linalg as spla
 
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
-from rfauto_helm.solver.bilin import bilin_batch_dot
+from rfauto_helm.solver.bilin import bilin_batch_dot, check_complex_symmetry
 
 
 @dataclass(slots=True)
@@ -35,6 +35,8 @@ class _SubdomainCache:
     iface_idx_local: np.ndarray
     S_contrib: np.ndarray
     b_contrib: np.ndarray
+    S_int_contrib: np.ndarray
+    C_int_contrib: np.ndarray
 
 
 class _SparseFactor:
@@ -47,8 +49,10 @@ class _SparseFactor:
         if self._n == 0:
             return
         if MKLPardisoBackend.is_available() and self._n >= 128:
+            # P0-6: Detect actual complex symmetry instead of hardcoding True!
+            is_sym, _ = check_complex_symmetry(A_ii)
             bk = MKLPardisoBackend()
-            bk.factorize(A_ii.tocsr(), is_complex_symmetric=True, precision="complex128")
+            bk.factorize(A_ii.tocsr(), is_complex_symmetric=is_sym, precision="complex128")
             self._mkl = bk
         else:
             self._lu = spla.splu(A_ii.tocsc())
@@ -368,15 +372,32 @@ class ORASDDMSolver3D:
                     probes[:, m] = rng.normal(size=n_loc)
 
             # 2-step local Robin inverse iteration isolates exact near-kernel / harmonic modes!
+            # P2-2: Reuse factorized Rust `OrasSubdomainPool` or `_py_lus[i]` (no duplicate splu)
             try:
-                lu_i = spla.splu(local_a_robs[i])
                 Y = probes.copy()
-                for _ in range(2):
-                    for col in range(k_req):
-                        v_next = lu_i.solve(Y[:, col])
-                        vn = float(np.linalg.norm(v_next))
-                        Y[:, col] = v_next / max(vn, 1e-30)
-                    Y, _ = linalg.qr(Y, mode="economic", check_finite=False)
+                if self._using_rust and self._rust_pool is not None:
+                    for _ in range(2):
+                        yr, yi = self._rust_pool.solve_subdomain_local(
+                            i,
+                            np.ascontiguousarray(Y.real, dtype=np.float64),
+                            np.ascontiguousarray(Y.imag, dtype=np.float64),
+                        )
+                        Y = np.asarray(yr + 1j * yi, dtype=np.complex128)
+                        col_norms = np.maximum(np.linalg.norm(Y, axis=0), 1e-30)
+                        Y = Y / col_norms[np.newaxis, :]
+                        Y, _ = linalg.qr(Y, mode="economic", check_finite=False)
+                else:
+                    lu_i = (
+                        self._py_lus[i]
+                        if (i < len(self._py_lus) and self._py_lus[i] is not None)
+                        else spla.splu(local_a_robs[i])
+                    )
+                    for _ in range(2):
+                        for col in range(k_req):
+                            v_next = lu_i.solve(Y[:, col])
+                            vn = float(np.linalg.norm(v_next))
+                            Y[:, col] = v_next / max(vn, 1e-30)
+                        Y, _ = linalg.qr(Y, mode="economic", check_finite=False)
             except Exception:  # noqa: BLE001
                 Y = np.ones((n_loc, 1), dtype=np.complex128)
 
@@ -629,9 +650,16 @@ class SubdomainSchur3D:
         for lbl in self.sub_labels:
             i_idx = np.flatnonzero((part == lbl) & (~is_gamma))
             self._sub_interiors.append(i_idx)
-            if i_idx.size > 0:
-                A_ig = A_csr[i_idx, :][:, self.gamma_idx]
-                used_g_loc = np.unique(A_ig.indices).astype(np.int64)
+            if i_idx.size > 0 and self.gamma_idx.size > 0:
+                # P0-6: Union of A_ig nonzero cols AND A_gi nonzero rows for non-symmetric A!
+                A_ig_chk = A_csr[i_idx, :][:, self.gamma_idx]
+                A_gi_chk = A_csr[self.gamma_idx, :][:, i_idx]
+                used_mask = np.zeros(self.gamma_idx.size, dtype=bool)
+                if A_ig_chk.nnz > 0:
+                    used_mask[np.unique(A_ig_chk.indices)] = True
+                if A_gi_chk.nnz > 0:
+                    used_mask[np.unique(A_gi_chk.tocoo().row)] = True
+                used_g_loc = np.flatnonzero(used_mask).astype(np.int64)
             else:
                 used_g_loc = np.empty(0, dtype=np.int64)
             self._sub_gamma_local.append(used_g_loc)
@@ -642,6 +670,8 @@ class SubdomainSchur3D:
                     iface_idx_local=used_g_loc,
                     S_contrib=np.zeros((0, 0), dtype=np.complex128),
                     b_contrib=np.zeros((used_g_loc.size, self.n_ports), dtype=np.complex128),
+                    S_int_contrib=np.zeros((self.n_ports, self.n_ports), dtype=np.complex128),
+                    C_int_contrib=np.zeros((self.n_ports, used_g_loc.size), dtype=np.complex128),
                 )
             )
             self._impl.append(
@@ -680,7 +710,9 @@ class SubdomainSchur3D:
             old = self._impl[m]
             if old.factor is not None:
                 old.factor.close()
-            if i_idx.size == 0 or g_gl.size == 0:
+            b_i = self._B[i_idx, :]
+            has_b_int = bool(i_idx.size > 0 and np.any(b_i != 0.0))
+            if i_idx.size == 0 or (g_gl.size == 0 and not has_b_int):
                 self._impl[m] = _ImplicitSubdomain(
                     interior_idx=i_idx,
                     iface_idx_local=g_loc,
@@ -694,7 +726,11 @@ class SubdomainSchur3D:
             A_ig = self._A[i_idx, :][:, g_gl].tocsr()
             A_gi = self._A[g_gl, :][:, i_idx].tocsr()
             fac = _SparseFactor(A_ii)
-            b_contrib = A_gi @ fac.solve(self._B[i_idx, :])
+            b_contrib = (
+                A_gi @ fac.solve(b_i)
+                if g_gl.size > 0
+                else np.zeros((0, self.n_ports), dtype=np.complex128)
+            )
             self._impl[m] = _ImplicitSubdomain(
                 interior_idx=i_idx,
                 iface_idx_local=g_loc,
@@ -705,25 +741,52 @@ class SubdomainSchur3D:
             )
             return
 
-        if i_idx.size == 0 or g_gl.size == 0:
+        b_i = self._B[i_idx, :]
+        has_b_int = bool(i_idx.size > 0 and np.any(b_i != 0.0))
+        if i_idx.size == 0 or (g_gl.size == 0 and not has_b_int):
             self._caches[m] = _SubdomainCache(
                 interior_idx=i_idx,
                 iface_idx_local=g_loc,
                 S_contrib=np.zeros((g_loc.size, g_loc.size), dtype=np.complex128),
                 b_contrib=np.zeros((g_loc.size, self.n_ports), dtype=np.complex128),
+                S_int_contrib=np.zeros((self.n_ports, self.n_ports), dtype=np.complex128),
+                C_int_contrib=np.zeros((self.n_ports, g_loc.size), dtype=np.complex128),
             )
             return
         A_ii_c = self._A[i_idx, :][:, i_idx].tocsc()
-        A_ig_d = self._A[i_idx, :][:, g_gl].toarray()
-        A_gi_d = self._A[g_gl, :][:, i_idx].toarray()
-        rhs_all = np.hstack([A_ig_d, self._B[i_idx, :]])
-        sol_all = _solve_sparse_block(A_ii_c, rhs_all)
-        k_g = g_gl.size
+        k_g = int(g_gl.size)
+        if k_g > 0:
+            A_ig_d = self._A[i_idx, :][:, g_gl].toarray()
+            A_gi_d = self._A[g_gl, :][:, i_idx].toarray()
+            rhs_all = np.hstack([A_ig_d, b_i])
+            sol_all = _solve_sparse_block(A_ii_c, rhs_all)
+            sol_ig = sol_all[:, :k_g]
+            sol_b = sol_all[:, k_g:]
+            s_contrib = A_gi_d @ sol_ig
+            b_contrib_d = A_gi_d @ sol_b
+            s_int = (
+                bilin_batch_dot(b_i, sol_b)
+                if has_b_int
+                else np.zeros((self.n_ports, self.n_ports), dtype=np.complex128)
+            )
+            c_int = (
+                b_i.T @ sol_ig
+                if has_b_int
+                else np.zeros((self.n_ports, k_g), dtype=np.complex128)
+            )
+        else:
+            sol_b = _solve_sparse_block(A_ii_c, b_i)
+            s_contrib = np.zeros((0, 0), dtype=np.complex128)
+            b_contrib_d = np.zeros((0, self.n_ports), dtype=np.complex128)
+            s_int = bilin_batch_dot(b_i, sol_b)
+            c_int = np.zeros((self.n_ports, 0), dtype=np.complex128)
         self._caches[m] = _SubdomainCache(
             interior_idx=i_idx,
             iface_idx_local=g_loc,
-            S_contrib=A_gi_d @ sol_all[:, :k_g],
-            b_contrib=A_gi_d @ sol_all[:, k_g:],
+            S_contrib=s_contrib,
+            b_contrib=b_contrib_d,
+            S_int_contrib=s_int,
+            C_int_contrib=c_int,
         )
 
     def _condense_subdomains(self, indices: list[int]) -> None:
@@ -788,7 +851,9 @@ class SubdomainSchur3D:
                 continue
             S_gam[np.ix_(gl, gl)] -= c.S_contrib
             b_gam[gl, :] -= c.b_contrib
-        if self.blr_compress_tol is not None and self.n_gamma >= 16:
+        if self.n_gamma == 0:
+            x_gam = np.zeros((0, self.n_ports), dtype=np.complex128)
+        elif self.blr_compress_tol is not None and self.n_gamma >= 16:
             M_blr = self._build_blr_precond(S_gam, float(self.blr_compress_tol))
             op = spla.LinearOperator(
                 (self.n_gamma, self.n_gamma), matvec=lambda v: S_gam @ v, dtype=np.complex128
@@ -817,9 +882,20 @@ class SubdomainSchur3D:
                 x_gam[:, p] = xp
                 total_it += it_box[0]
             self.last_krylov_iters = total_it
-            return bilin_batch_dot(self._B[self.gamma_idx, :], x_gam)
-        x_gam = linalg.solve(S_gam, b_gam, check_finite=False)
-        return bilin_batch_dot(self._B[self.gamma_idx, :], x_gam)
+        else:
+            x_gam = linalg.solve(S_gam, b_gam, check_finite=False)
+        # P0-6: Include exact interior B_int^T x_int when port_dofs_override omits nonzero B rows!
+        s_raw = (
+            bilin_batch_dot(self._B[self.gamma_idx, :], x_gam)
+            if self.n_gamma > 0
+            else np.zeros((self.n_ports, self.n_ports), dtype=np.complex128)
+        )
+        for c in self._caches:
+            if np.any(c.S_int_contrib != 0.0) or np.any(c.C_int_contrib != 0.0):
+                s_raw = s_raw + c.S_int_contrib
+                if c.iface_idx_local.size > 0:
+                    s_raw = s_raw - (c.C_int_contrib @ x_gam[c.iface_idx_local, :])
+        return s_raw
 
     def _solve_raw_s_implicit(self) -> np.ndarray:
         A_gg = self._A[self.gamma_idx, :][:, self.gamma_idx].tocsr()
@@ -874,7 +950,26 @@ class SubdomainSchur3D:
             x_gam[:, p] = xp
             total_it += it_box[0]
         self.last_krylov_iters = total_it
-        return bilin_batch_dot(self._B[self.gamma_idx, :], x_gam)
+        # P0-6: Recover interior B_int^T x_int if port_dofs_override omits nonzero B rows
+        s_raw = (
+            bilin_batch_dot(self._B[self.gamma_idx, :], x_gam)
+            if ng > 0
+            else np.zeros((self.n_ports, self.n_ports), dtype=np.complex128)
+        )
+        for item in self._impl:
+            if item.factor is None or item.interior_idx.size == 0:
+                continue
+            b_i = self._B[item.interior_idx, :]
+            if not np.any(b_i != 0.0):
+                continue
+            rhs_i = (
+                b_i - (item.A_ig @ x_gam[item.iface_idx_local, :])
+                if item.iface_idx_local.size > 0
+                else b_i
+            )
+            x_i = item.factor.solve(rhs_i)
+            s_raw = s_raw + bilin_batch_dot(b_i, x_i)
+        return s_raw
 
     def update_subdomain_operator(self, subdomain_idx: int, A_new: sparse.spmatrix) -> None:
         """Re-factor ONLY `subdomain_idx` while reusing all untouched subdomains."""

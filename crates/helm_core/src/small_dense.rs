@@ -87,27 +87,29 @@ pub fn harmonic_ritz_vectors_rs(
         }
     }
 
-    // Solve M_eig = (H_top^H)^{-1} (H^H H) via QR with tiny diagonal shift if ill-conditioned
+    // P1-4: Solve well-posed inverted eigenproblem M_inv = (H^H H)^{-1} H_top^H where mu = 1/theta!
+    // Even when H_top is singular (infinite harmonic Ritz value), G = H^H H is positive definite
+    // whenever H has full column rank, so singular H_top cleanly yields mu = 0 instead of NaN.
     let mut max_diag = 0.0f64;
     for i in 0..m {
-        let d = b_mat[(i, i)].norm();
+        let d = g_mat[(i, i)].norm();
         if d > max_diag {
             max_diag = d;
         }
     }
     let shift = 1e-13 * max_diag.max(1.0);
-    let b_qr = b_mat.qr();
-    let m_eig = {
-        let mut candidate = g_mat.clone();
-        b_qr.solve_lstsq_in_place_with_conj(Conj::No, candidate.as_mut());
+    let g_qr = g_mat.qr();
+    let m_inv = {
+        let mut candidate = b_mat.clone();
+        g_qr.solve_lstsq_in_place_with_conj(Conj::No, candidate.as_mut());
         let has_bad = (0..m).any(|i| (0..m).any(|j| !candidate[(i, j)].is_finite()));
         if has_bad {
-            let mut b_reg = b_mat.clone();
+            let mut g_reg = g_mat.clone();
             for i in 0..m {
-                b_reg[(i, i)] += Complex64::new(shift, 0.0);
+                g_reg[(i, i)] += Complex64::new(shift, 0.0);
             }
-            let mut rhs_reg = g_mat.clone();
-            b_reg
+            let mut rhs_reg = b_mat.clone();
+            g_reg
                 .qr()
                 .solve_lstsq_in_place_with_conj(Conj::No, rhs_reg.as_mut());
             rhs_reg
@@ -116,17 +118,20 @@ pub fn harmonic_ritz_vectors_rs(
         }
     };
 
-    let eigen = m_eig
+    let eigen = m_inv
         .eigen()
         .map_err(|_| "faer complex eigendecomposition failed to converge".to_string())?;
-    let evals = eigen.S();
+    let mu_vals = eigen.S();
     let evecs = eigen.U();
 
-    // Sort eigenvalues by ascending magnitude |theta|
+    // Smallest |theta| = 1 / |mu| corresponds to LARGEST |mu| (descending sort)!
     let mut order: Vec<(f64, usize)> = (0..m)
-        .map(|i| (evals[i].norm(), i))
+        .map(|i| {
+            let mag = mu_vals[i].norm();
+            (if mag.is_finite() { mag } else { -1.0 }, i)
+        })
         .collect();
-    order.sort_by(|a, b| a.0.total_cmp(&b.0));
+    order.sort_by(|a, b| b.0.total_cmp(&a.0));
 
     let mut p_re = vec![0.0f64; m * k_eff];
     let mut p_im = vec![0.0f64; m * k_eff];
@@ -134,9 +139,14 @@ pub fn harmonic_ritz_vectors_rs(
     let mut lam_im = vec![0.0f64; k_eff];
 
     for (out_col, &(_, eig_idx)) in order.iter().take(k_eff).enumerate() {
-        let ev = evals[eig_idx];
-        lam_re[out_col] = ev.re;
-        lam_im[out_col] = ev.im;
+        let mu = mu_vals[eig_idx];
+        let theta = if mu.norm() > 1e-300 {
+            Complex64::new(1.0, 0.0) / mu
+        } else {
+            Complex64::new(1e30, 0.0)
+        };
+        lam_re[out_col] = theta.re;
+        lam_im[out_col] = theta.im;
         let mut norm2 = 0.0f64;
         for r in 0..m {
             norm2 += evecs[(r, eig_idx)].norm_sqr();

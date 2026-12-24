@@ -101,8 +101,9 @@ def redheffer_star_cascade(left: GSMBrick, right: GSMBrick, *, key: str = "") ->
         d2 = np.linalg.solve(eye - a22 @ b11, np.eye(m_mid, dtype=np.complex128))
         d3 = np.linalg.solve(eye - b11 @ a22, np.eye(m_mid, dtype=np.complex128))
         s11[fi] = a11 + a12 @ d1 @ a21
-        s12[fi] = a12 @ d2 @ b12
-        s21[fi] = b21 @ d3 @ a21
+        # P0-2: Exact multi-mode Redheffer star: d3=(I-B11 A22)^{-1}, d2=(I-A22 B11)^{-1}
+        s12[fi] = a12 @ d3 @ b12
+        s21[fi] = b21 @ d2 @ a21
         s22[fi] = b22 + b21 @ a22 @ d3 @ b12
     return GSMBrick(
         key=key or f"{left.key[:8]}_{right.key[:8]}",

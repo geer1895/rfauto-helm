@@ -112,8 +112,12 @@ def build_two_tone_grid(
     f0 = float(f0_hz)
     df = float(df_hz)
     order = int(max_order)
-    if f0 <= 0.0 or df <= 0.0 or 0.5 * df >= f0:
-        raise ValueError(f"Invalid two-tone frequencies: f0_hz={f0}, df_hz={df}")
+    # P0-28: Require 2*f1 - f2 = f0 - 1.5*df > 0 so im3_lo stays strictly positive (no aliasing)
+    if f0 <= 0.0 or df <= 0.0 or 1.5 * df >= f0:
+        raise ValueError(
+            f"Invalid two-tone frequencies (require 0 < df < 2/3 f0 for positive IM3): "
+            f"f0_hz={f0}, df_hz={df}"
+        )
     if order < 3:
         raise ValueError(f"two-tone max_order must be >= 3 to capture IMD3, got {order}")
 
@@ -175,8 +179,18 @@ def sparam_to_yparam(s_mat: np.ndarray, z0_ohm: float | np.ndarray = 50.0) -> np
         )
         inv_sq = 1.0 / np.sqrt(z0)
         eye = np.eye(p, dtype=np.complex128)
-        # (I - S) (I + S)^{-1} = solve((I + S)^T, (I - S)^T)^T
-        y_norm = np.linalg.solve((eye + s).T, (eye - s).T).T
+        ips = eye + s
+        # P0-28: Reject singular (I + S) (e.g. ideal short S = -I) with explicit ValueError
+        try:
+            cond_ips = float(np.linalg.cond(ips))
+            if not np.isfinite(cond_ips) or cond_ips > 1.0e14:
+                raise ValueError(
+                    f"Singular (I + S) matrix in S->Y conversion (cond={cond_ips:.3e})."
+                )
+            # (I - S) (I + S)^{-1} = solve((I + S)^T, (I - S)^T)^T
+            y_norm = np.linalg.solve(ips.T, (eye - s).T).T
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("Singular (I + S) matrix in S->Y conversion.") from exc
         return (inv_sq[:, np.newaxis] * y_norm) * inv_sq[np.newaxis, :]
     if s.ndim == 3:
         out = np.empty_like(s)
@@ -205,7 +219,16 @@ def dsparam_to_dyparam(
         )
         inv_sq = 1.0 / np.sqrt(z0)
         eye = np.eye(p, dtype=np.complex128)
-        inv_ips = np.linalg.inv(eye + s)
+        ips = eye + s
+        try:
+            cond_ips = float(np.linalg.cond(ips))
+            if not np.isfinite(cond_ips) or cond_ips > 1.0e14:
+                raise ValueError(
+                    f"Singular (I + S) matrix in dS->dY conversion (cond={cond_ips:.3e})."
+                )
+            inv_ips = np.linalg.inv(ips)
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("Singular (I + S) matrix in dS->dY conversion.") from exc
         dy_norm = -2.0 * (inv_ips @ ds @ inv_ips)
         return (inv_sq[:, np.newaxis] * dy_norm) * inv_sq[np.newaxis, :]
     if s.ndim == 3:
@@ -940,11 +963,13 @@ def compute_pin_sweep_and_p1db(
     g0_db = float(m0["gain_db"])
 
     # 2. Power sweep with warm starts
+    # P0-28: Seed bracket tracking with small-signal baseline (p_small, phi=+1.0 dB) so if
+    # the very first sweep point is already compressed (phi <= 0), P1dB is still bracketed!
     sweep_rows: list[dict[str, float]] = []
     v_warm: np.ndarray | None = res0.v_int
     bracket: tuple[float, float] | None = None
-    prev_pin: float | None = None
-    prev_phi: float | None = None
+    prev_pin: float | None = p_small
+    prev_phi: float | None = 1.0
 
     for pin in [float(p) for p in pin_sweep_dbm]:
         emb = embed_at_pin_fn(pin)
@@ -1177,10 +1202,19 @@ def _run_custom_spec(
 
     def _build_direct_embed(p_dbm: float) -> dict[str, Any]:
         p_w = _power_dbm_to_watts(p_dbm)
-        if "i_src_re" in spec and p_dbm == pin_dbm:
+        has_custom_i_src = "i_src_re" in spec
+        if has_custom_i_src:
             sr = np.asarray(spec["i_src_re"], dtype=np.float64)
             si = np.asarray(spec.get("i_src_im", np.zeros_like(sr)), dtype=np.float64)
-            i_src = sr + 1j * si
+            i_src = (sr + 1j * si).astype(np.complex128, copy=True)
+            if i_src.shape != (k_freqs, n_ports):
+                raise ValueError(
+                    f"Expected i_src shape ({k_freqs}, {n_ports}), got {i_src.shape}"
+                )
+            # P0-28: Preserve DC bias and scale RF harmonics smoothly across pin_sweep
+            if k_freqs > 1 and p_dbm != pin_dbm:
+                amp_scale = 10.0 ** ((float(p_dbm) - float(pin_dbm)) / 20.0)
+                i_src[1:, :] *= amp_scale
         else:
             i_src = np.zeros((k_freqs, n_ports), dtype=np.complex128)
             if device_kind == "shockley_diode":
@@ -1206,13 +1240,17 @@ def _run_custom_spec(
             else np.full(k_freqs, 1.0 / z0_ohm, dtype=np.float64)
         )
         load_port = int(spec.get("load_port", n_ports - 1))
+        g_dc_eff = (
+            float(y_em[0, 1, 1].real)
+            if (device_kind == "angelov_hemt" and n_ports >= 2)
+            else 0.0
+        )
+        v_dd_eff = (
+            float(i_src[0, 1].real) / g_dc_eff
+            if (device_kind == "angelov_hemt" and g_dc_eff > 1.0e-12)
+            else float(spec.get("v_dd_dc", 5.0))
+        )
         if device_kind == "angelov_hemt":
-            g_dc_eff = float(y_em[0, 1, 1].real)
-            v_dd_eff = (
-                float(i_src[0, 1].real) / g_dc_eff
-                if g_dc_eff > 1.0e-12
-                else float(spec.get("v_dd_dc", 5.0))
-            )
             p_dc_const = v_dd_eff * float(i_src[0, 1].real)
             p_dc_v_coeff = -v_dd_eff * g_dc_eff
         else:
@@ -1222,13 +1260,60 @@ def _run_custom_spec(
         d_y_map: dict[str, np.ndarray] = {}
         d_i_map: dict[str, np.ndarray] = {}
         d_h_map: dict[str, np.ndarray] = {}
+        dp_dc_const_map: dict[str, float] = {}
+        dp_dc_v_coeff_map: dict[str, float] = {}
+        raw_di = spec.get("d_i_src_dp")
+        custom_di_spec: Mapping[str, Any] = raw_di if isinstance(raw_di, Mapping) else {}
+        raw_dh = spec.get("d_h_load_dp")
+        custom_dh_spec: Mapping[str, Any] = raw_dh if isinstance(raw_dh, Mapping) else {}
         if "d_y_em_dp" in spec and isinstance(spec["d_y_em_dp"], Mapping):
-            for pname, entry in spec["d_y_em_dp"].items():
+            for pname_raw, entry in spec["d_y_em_dp"].items():
+                pname = str(pname_raw)
                 dyr = np.asarray(entry["re"], dtype=np.float64)
                 dyi = np.asarray(entry.get("im", np.zeros_like(dyr)), dtype=np.float64)
-                d_y_map[str(pname)] = dyr + 1j * dyi
-                d_i_map[str(pname)] = np.zeros((k_freqs, n_ports), dtype=np.complex128)
-                d_h_map[str(pname)] = np.zeros(k_freqs, dtype=np.complex128)
+                dy_mat = dyr + 1j * dyi
+                d_y_map[pname] = dy_mat
+                if pname in custom_di_spec:
+                    dir_e = custom_di_spec[pname]
+                    di_r = np.asarray(dir_e["re"], dtype=np.float64)
+                    di_i = np.asarray(dir_e.get("im", np.zeros_like(di_r)), dtype=np.float64)
+                    di_mat = (di_r + 1j * di_i).astype(np.complex128, copy=True)
+                    if k_freqs > 1 and p_dbm != pin_dbm:
+                        di_mat[1:, :] *= 10.0 ** ((float(p_dbm) - float(pin_dbm)) / 20.0)
+                else:
+                    di_mat = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+                    if not has_custom_i_src:
+                        if device_kind == "shockley_diode":
+                            v_bias = float(spec.get("v_bias_dc", 0.25))
+                            di_mat[0, 0] = v_bias * float(dy_mat[0, 0, 0].real)
+                        else:
+                            v_gg = float(spec.get("v_gg_dc", -0.30))
+                            v_dd = float(spec.get("v_dd_dc", 5.00))
+                            di_mat[0, 0] = v_gg * float(dy_mat[0, 0, 0].real)
+                            if n_ports >= 2:
+                                di_mat[0, 1] = v_dd * float(dy_mat[0, 1, 1].real)
+                d_i_map[pname] = di_mat
+
+                if pname in custom_dh_spec:
+                    dhe = custom_dh_spec[pname]
+                    dh_r = np.asarray(dhe["re"], dtype=np.float64)
+                    dh_i = np.asarray(dhe.get("im", np.zeros_like(dh_r)), dtype=np.float64)
+                    d_h_map[pname] = dh_r + 1j * dh_i
+                else:
+                    d_h_map[pname] = np.zeros(k_freqs, dtype=np.complex128)
+
+                # P0-28: Propagate exact quotient-rule DC power derivatives for dPAE/dp
+                if device_kind == "angelov_hemt" and n_ports >= 2:
+                    dg_dc = float(dy_mat[0, 1, 1].real)
+                    di_dc = float(di_mat[0, 1].real)
+                    if g_dc_eff > 1.0e-12:
+                        dp_dc_const_map[pname] = (
+                            2.0 * v_dd_eff * di_dc - (v_dd_eff * v_dd_eff) * dg_dc
+                        )
+                        dp_dc_v_coeff_map[pname] = -di_dc
+                    else:
+                        dp_dc_const_map[pname] = v_dd_eff * di_dc
+                        dp_dc_v_coeff_map[pname] = -v_dd_eff * dg_dc
 
         return {
             "y_em": y_em,
@@ -1242,8 +1327,8 @@ def _run_custom_spec(
             "p_in_tone_w": p_w,
             "p_dc_const": p_dc_const,
             "p_dc_v_coeff": p_dc_v_coeff,
-            "dp_dc_const_dp": {},
-            "dp_dc_v_coeff_dp": {},
+            "dp_dc_const_dp": dp_dc_const_map,
+            "dp_dc_v_coeff_dp": dp_dc_v_coeff_map,
         }
 
     emb = _build_direct_embed(pin_dbm)

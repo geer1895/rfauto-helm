@@ -337,6 +337,16 @@ pub fn fused_cgs2_project_subtract_soa<'py>(
     let mut x_out_re = xr_in.to_vec();
     let mut x_out_im = xi_in.to_vec();
 
+    // P0-10: Guard empty dimensions before rayon par_chunks_mut(0), which panics!
+    if n == 0 || s == 0 || p == 0 {
+        return Ok((
+            PyArray1::from_vec(py, h_re),
+            PyArray1::from_vec(py, h_im),
+            PyArray1::from_vec(py, x_out_re),
+            PyArray1::from_vec(py, x_out_im),
+        ));
+    }
+
     py.allow_threads(|| {
         // Parallelize strictly across independent target columns `0..p` (bit-deterministic!)
         h_re.par_chunks_mut(s)

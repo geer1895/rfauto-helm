@@ -288,8 +288,8 @@ class SemiAffineReducedBasis:
         self._invalidate_rhs_caches()
 
     def _invalidate_rhs_caches(self) -> None:
-        self._cached_B_key: tuple[int, tuple[int, ...], int] | None = None
-        self._cached_C_key: tuple[int, tuple[int, ...], int] | None = None
+        self._cached_B_key: tuple[bytes, tuple[int, ...], int] | None = None
+        self._cached_C_key: tuple[bytes, tuple[int, ...], int] | None = None
         self._WTB: np.ndarray | None = None
         self._VTC: np.ndarray | None = None
         self._B_qr_coords: np.ndarray | None = None
@@ -298,6 +298,64 @@ class SemiAffineReducedBasis:
         self._C_perp_sq: np.ndarray | None = None
         self._B_norms: np.ndarray | None = None
         self._C_norms: np.ndarray | None = None
+        # P0-9: Invalidate cached CountSketch tables whenever basis/QR dimension grows
+        self._srht_signs = None
+        self._srht_idx = None
+
+    @staticmethod
+    def _array_fingerprint(arr: np.ndarray) -> bytes:
+        import hashlib
+
+        buf = np.ascontiguousarray(arr, dtype=np.complex128).view(np.uint8)
+        return hashlib.blake2b(buf, digest_size=16).digest()
+
+    def _pair_non_sym_bases(
+        self,
+        old_r: int,
+        V_add: np.ndarray,
+        W_add: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """P0-9: Balance Petrov-Galerkin (V_add, W_add) without discarding new snapshots."""
+        dv = int(V_add.shape[1])
+        dw = int(W_add.shape[1])
+        if dv == dw:
+            return V_add, W_add
+        if dv > dw:
+            # Supplement W_add with orthonormalized columns from V_add against [W_old, W_add]
+            w_exist = (
+                np.hstack([self._W_arena[:, :old_r], W_add])
+                if (old_r > 0 and dw > 0)
+                else (self._W_arena[:, :old_r] if old_r > 0 else W_add)
+            )
+            need = dv - dw
+            w_cand = V_add.copy()
+            if w_exist.shape[1] > 0:
+                for _ in range(2):
+                    w_cand = w_cand - w_exist @ _blas3_herm_dot(w_exist, w_cand)
+            extra = self._project_new_cols(
+                np.zeros((self._n, 0), dtype=np.complex128), 0, w_cand
+            )
+            if extra.shape[1] > 0:
+                W_add = np.hstack([W_add, extra[:, :need]]) if dw > 0 else extra[:, :need]
+        else:
+            # Supplement V_add with orthonormalized columns from W_add against [V_old, V_add]
+            v_exist = (
+                np.hstack([self._V_arena[:, :old_r], V_add])
+                if (old_r > 0 and dv > 0)
+                else (self._V_arena[:, :old_r] if old_r > 0 else V_add)
+            )
+            need = dw - dv
+            v_cand = W_add.copy()
+            if v_exist.shape[1] > 0:
+                for _ in range(2):
+                    v_cand = v_cand - v_exist @ _blas3_herm_dot(v_exist, v_cand)
+            extra = self._project_new_cols(
+                np.zeros((self._n, 0), dtype=np.complex128), 0, v_cand
+            )
+            if extra.shape[1] > 0:
+                V_add = np.hstack([V_add, extra[:, :need]]) if dv > 0 else extra[:, :need]
+        d_min = min(int(V_add.shape[1]), int(W_add.shape[1]))
+        return V_add[:, :d_min], W_add[:, :d_min]
 
     @property
     def size(self) -> int:
@@ -388,9 +446,7 @@ class SemiAffineReducedBasis:
             W_add = V_add
         elif X_adj is not None:
             W_add = self._project_new_cols(self._W_arena, old_r, X_adj)
-            d_min = min(V_add.shape[1], W_add.shape[1])
-            V_add = V_add[:, :d_min]
-            W_add = W_add[:, :d_min]
+            V_add, W_add = self._pair_non_sym_bases(old_r, V_add, W_add)
         else:
             W_add = V_add
 
@@ -407,8 +463,7 @@ class SemiAffineReducedBasis:
                 else self._project_new_cols(self._W_arena, old_r, X_adj)
             )
             if not self._is_sym and X_adj is not None:
-                d_min = min(V_add.shape[1], W_add.shape[1])
-                V_add, W_add = V_add[:, :d_min], W_add[:, :d_min]
+                V_add, W_add = self._pair_non_sym_bases(old_r, V_add, W_add)
             delta = int(V_add.shape[1])
             if delta == 0:
                 return 0
@@ -512,7 +567,8 @@ class SemiAffineReducedBasis:
 
     def _ensure_rhs_cache(self, B: np.ndarray, obs_C: np.ndarray | None = None) -> None:
         s_fwd = self._qr_fwd.s
-        b_key = (id(B), B.shape, s_fwd)
+        # P0-9: Content-hashed cache key (immune to in-place array mutation or id() reuse)
+        b_key = (self._array_fingerprint(B), B.shape, s_fwd)
         if self._cached_B_key != b_key or self._WTB is None:
             Q_f = self._qr_fwd.get_Q()
             b_hat = _blas3_herm_dot(Q_f, B)
@@ -525,7 +581,7 @@ class SemiAffineReducedBasis:
 
         if obs_C is not None:
             s_adj = self._qr_adj.s
-            c_key = (id(obs_C), obs_C.shape, s_adj)
+            c_key = (self._array_fingerprint(obs_C), obs_C.shape, s_adj)
             if self._cached_C_key != c_key or self._VTC is None:
                 Q_a = self._qr_adj.get_Q()
                 c_hat = _blas3_herm_dot(Q_a, obs_C)
@@ -548,7 +604,12 @@ class SemiAffineReducedBasis:
             return None
         del tau_res
         rng = np.random.default_rng(2026)
-        if self._srht_signs is None or self._srht_idx is None:
+        if (
+            self._srht_signs is None
+            or self._srht_idx is None
+            or self._srht_signs.size != self._qr_fwd.s
+            or self._srht_idx.size != self._qr_fwd.s
+        ):
             self._srht_signs = rng.choice([-1.0, 1.0], size=self._qr_fwd.s)
             self._srht_idx = rng.integers(0, self._srht_m, size=self._qr_fwd.s)
         R_f = self._qr_fwd.get_R()  # (Q, s, r)

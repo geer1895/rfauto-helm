@@ -228,6 +228,36 @@ class AffineGramResidualCertifier:
             self.r_blocks = []
             self.r_port = None
 
+    def _eval_rel_residual_direct_single(
+        self,
+        c_vec: np.ndarray,
+        x_hat: np.ndarray,
+        *,
+        port_amps: np.ndarray | None = None,
+        b_full: np.ndarray | None = None,
+    ) -> float:
+        """Cancellation-free direct residual `||B - sum_q c_q (W_q x_hat)||_F / ||B||_F`."""
+        c_arr = np.asarray(c_vec, dtype=np.complex128)
+        xh = np.asarray(x_hat, dtype=np.complex128)
+        n_dof = int(self.w_blocks[0].shape[0])
+        n_p = int(xh.shape[1]) if xh.ndim == 2 else 1
+        ax = np.zeros((n_dof, n_p), dtype=np.complex128)
+        for q in self._nz_blocks:
+            cq = complex(c_arr[q])
+            if cq != 0.0:
+                ax += cq * (self.w_blocks[q] @ xh)
+        if self.has_port_basis and self.u_port is not None and port_amps is not None:
+            amps = np.asarray(port_amps, dtype=np.complex128).ravel()
+            b_arr = self.u_port * amps[np.newaxis, :]
+        elif b_full is not None:
+            b_arr = np.asarray(b_full, dtype=np.complex128)
+        else:
+            raise ValueError("Require either (port_mode_vecs + port_amps) or b_full")
+        b_norm = float(np.linalg.norm(b_arr))
+        if b_norm <= 1.0e-30:
+            return float(np.linalg.norm(ax))
+        return float(np.linalg.norm(b_arr - ax)) / b_norm
+
     def _eval_rel_residual_gram_single(
         self,
         c_vec: np.ndarray,
@@ -268,8 +298,13 @@ class AffineGramResidualCertifier:
             cross = float(
                 np.real(np.sum(np.conj(c_arr)[:, np.newaxis] * xh_g * amps[np.newaxis, :]))
             )
-            res_sq = max(0.0, ax_sq - 2.0 * cross + b_sq)
-            return math.sqrt(res_sq / b_sq)
+            diff_sq = ax_sq - 2.0 * cross + b_sq
+            # P0-7: Guard normal-equation catastrophic cancellation (`ax_sq - 2*cross + b_sq`)!
+            if diff_sq <= 1.0e-8 * max(ax_sq, b_sq):
+                return self._eval_rel_residual_direct_single(
+                    c_arr, xh, port_amps=amps
+                )
+            return math.sqrt(diff_sq / b_sq)
 
         if b_full is None:
             raise ValueError("Require either (port_mode_vecs + port_amps) or b_full")
@@ -283,8 +318,10 @@ class AffineGramResidualCertifier:
             if cq != 0.0:
                 w_b = self.w_blocks[q].T @ b_arr
                 cross += float(np.real(np.conj(cq) * np.sum(xh.conj() * w_b)))
-        res_sq = max(0.0, ax_sq - 2.0 * cross + b_sq)
-        return math.sqrt(res_sq / b_sq)
+        diff_sq = ax_sq - 2.0 * cross + b_sq
+        if diff_sq <= 1.0e-8 * max(ax_sq, b_sq):
+            return self._eval_rel_residual_direct_single(c_arr, xh, b_full=b_arr)
+        return math.sqrt(diff_sq / b_sq)
 
     def eval_rel_residual(
         self,
@@ -379,8 +416,17 @@ class AffineGramResidualCertifier:
         b_sq = np.real(np.sum((np.abs(amps_b) ** 2) * h_diag[np.newaxis, :], axis=1))
         xh_g = np.einsum("kap,qap->kqp", xh_b.conj(), self.g_port)
         cross = np.real(np.einsum("kq,kqp,kp->k", c_b.conj(), xh_g, amps_b))
-        res_sq = np.maximum(0.0, ax_sq - 2.0 * cross + b_sq)
-        return np.asarray(np.sqrt(res_sq / np.maximum(b_sq, 1.0e-30)), dtype=np.float64)
+        diff_sq = ax_sq - 2.0 * cross + b_sq
+        res_out = np.sqrt(np.maximum(0.0, diff_sq) / np.maximum(b_sq, 1.0e-30))
+        # P0-7: Re-evaluate any near-cancellation frequencies directly (never clamp to false 0.0!)
+        scale_ref = np.maximum(ax_sq, b_sq)
+        cancel_idx = np.flatnonzero(diff_sq <= 1.0e-8 * scale_ref)
+        for fi_c in cancel_idx:
+            k_i = int(fi_c)
+            res_out[k_i] = self._eval_rel_residual_direct_single(
+                c_b[k_i], xh_b[k_i], port_amps=amps_b[k_i]
+            )
+        return np.asarray(res_out, dtype=np.float64)
 
 
 def _fit_loewner_aaa_peak_scores(
@@ -724,7 +770,10 @@ def run_affine_rational_krylov_sweep(
                 b_hat = v_port_hat * amps_rf_cache[j_rf][np.newaxis, :]
             else:
                 b_hat = v_real.T @ np.asarray(port_rhs_fn(f_eval), dtype=np.complex128)
-            xh = np.linalg.solve(a_hat, b_hat)
+            try:
+                xh = np.linalg.solve(a_hat, b_hat)
+            except np.linalg.LinAlgError:
+                xh = np.linalg.lstsq(a_hat, b_hat, rcond=None)[0]
             xh_out[k] = xh
             s_out[k] = postprocess_s_fn(f_eval, v_real @ xh)
         sw_ms = (time.perf_counter() - t_sw0) * 1.0e3

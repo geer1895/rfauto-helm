@@ -211,7 +211,8 @@ def compute_operator_adjoint_sweep(
                 # Apply exact directional derivative of parameter-independent s_postprocess_fn
                 ds_norm = float(np.linalg.norm(dS_raw))
                 if ds_norm > 0.0:
-                    step = 1e-6 / max(ds_norm, 1.0)
+                    # P0-10: Scale perturbation so ||step * dS_raw|| == 1e-6 * max(||s_raw||, 1.0)
+                    step = 1e-6 * max(float(np.linalg.norm(s_raw)), 1.0) / ds_norm
                     sp = np.asarray(s_postprocess_fn(f_hz, s_raw + step * dS_raw))
                     sm = np.asarray(s_postprocess_fn(f_hz, s_raw - step * dS_raw))
                     dS_phys = (sp - sm) / (2.0 * step)

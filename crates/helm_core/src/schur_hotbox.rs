@@ -140,8 +140,8 @@ pub fn woodbury_update_sym_rs<'py>(
     yu_re: PyReadonlyArray2<'py, f64>,
     yu_im: PyReadonlyArray2<'py, f64>,
 ) -> PyResult<ComplexMatPair<'py>> {
-    let ld: Vec<usize> = local_dofs.as_slice()?.iter().map(|&v| v as usize).collect();
-    let k = ld.len();
+    let ld_raw = local_dofs.as_slice()?;
+    let k = ld_raw.len();
     let dr = delta_re.as_array();
     let di = delta_im.as_array();
     let xr = x0_re.as_array();
@@ -161,6 +161,15 @@ pub fn woodbury_update_sym_rs<'py>(
             "Dimension mismatch in woodbury_update_sym_rs",
         ));
     }
+    let mut ld = Vec::with_capacity(k);
+    for &v in ld_raw {
+        if v < 0 || (v as usize) >= n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "local_dofs entry {v} out of bounds for n={n}"
+            )));
+        }
+        ld.push(v as usize);
+    }
 
     let dr_v: Vec<f64> = dr.iter().copied().collect();
     let di_v: Vec<f64> = di.iter().copied().collect();
@@ -169,40 +178,55 @@ pub fn woodbury_update_sym_rs<'py>(
     let yr_v: Vec<f64> = yr.iter().copied().collect();
     let yi_v: Vec<f64> = yi.iter().copied().collect();
 
-    let (out_r, out_i) = py.allow_threads(|| {
-        let delta = Mat::<c64>::from_fn(k, k, |i, j| c64::new(dr_v[i * k + j], di_v[i * k + j]));
-        let yu_loc = Mat::<c64>::from_fn(k, k, |i, j| {
-            let gi = ld[i];
-            c64::new(yr_v[gi * k + j], yi_v[gi * k + j])
-        });
-        let x0_loc = Mat::<c64>::from_fn(k, nrhs, |i, p| {
-            let gi = ld[i];
-            c64::new(xr_v[gi * nrhs + p], xi_v[gi * nrhs + p])
-        });
+    let (out_r, out_i) = py
+        .allow_threads(|| -> Result<(Vec<f64>, Vec<f64>), String> {
+            let delta =
+                Mat::<c64>::from_fn(k, k, |i, j| c64::new(dr_v[i * k + j], di_v[i * k + j]));
+            let yu_loc = Mat::<c64>::from_fn(k, k, |i, j| {
+                let gi = ld[i];
+                c64::new(yr_v[gi * k + j], yi_v[gi * k + j])
+            });
+            let x0_loc = Mat::<c64>::from_fn(k, nrhs, |i, p| {
+                let gi = ld[i];
+                c64::new(xr_v[gi * nrhs + p], xi_v[gi * nrhs + p])
+            });
 
-        // Capacitance matrix C = I_k + Delta_A * Y_u[local, :]
-        let mut cap = &delta * &yu_loc;
-        for i in 0..k {
-            cap[(i, i)] += c64::new(1.0, 0.0);
-        }
-        let mut rhs = &delta * &x0_loc;
-        cap.partial_piv_lu()
-            .solve_in_place_with_conj(Conj::No, rhs.as_mut());
-
-        // X_new = X_0 - Y_u * W
-        let yu_full = Mat::<c64>::from_fn(n, k, |i, j| c64::new(yr_v[i * k + j], yi_v[i * k + j]));
-        let corr = &yu_full * &rhs;
-        let mut out_r = vec![0.0_f64; n * nrhs];
-        let mut out_i = vec![0.0_f64; n * nrhs];
-        for i in 0..n {
-            for p in 0..nrhs {
-                let c_ip = corr[(i, p)];
-                out_r[i * nrhs + p] = xr_v[i * nrhs + p] - c_ip.re;
-                out_i[i * nrhs + p] = xi_v[i * nrhs + p] - c_ip.im;
+            // Capacitance matrix C = I_k + Delta_A * Y_u[local, :]
+            let mut cap = &delta * &yu_loc;
+            for i in 0..k {
+                cap[(i, i)] += c64::new(1.0, 0.0);
             }
-        }
-        (out_r, out_i)
-    });
+            let mut rhs = &delta * &x0_loc;
+            cap.partial_piv_lu()
+                .solve_in_place_with_conj(Conj::No, rhs.as_mut());
+            for i in 0..k {
+                for p in 0..nrhs {
+                    let v = rhs[(i, p)];
+                    if !v.re.is_finite() || !v.im.is_finite() {
+                        return Err(
+                            "Singular capacitance matrix in woodbury_update_sym_rs (non-finite LU output)"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+
+            // X_new = X_0 - Y_u * W
+            let yu_full =
+                Mat::<c64>::from_fn(n, k, |i, j| c64::new(yr_v[i * k + j], yi_v[i * k + j]));
+            let corr = &yu_full * &rhs;
+            let mut out_r = vec![0.0_f64; n * nrhs];
+            let mut out_i = vec![0.0_f64; n * nrhs];
+            for i in 0..n {
+                for p in 0..nrhs {
+                    let c_ip = corr[(i, p)];
+                    out_r[i * nrhs + p] = xr_v[i * nrhs + p] - c_ip.re;
+                    out_i[i * nrhs + p] = xi_v[i * nrhs + p] - c_ip.im;
+                }
+            }
+            Ok((out_r, out_i))
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     Ok((
         PyArray1::from_vec(py, out_r).reshape([n, nrhs])?,
@@ -395,23 +419,32 @@ pub fn solve_schur_hotbox_rs<'py>(
     let b_rv: Vec<f64> = br.iter().copied().collect();
     let b_iv: Vec<f64> = bi.iter().copied().collect();
 
-    let (xr, xi) = py.allow_threads(|| {
-        let a = Mat::<c64>::from_fn(m, m, |i, j| c64::new(a_re[i * m + j], a_im[i * m + j]));
-        let mut rhs =
-            Mat::<c64>::from_fn(m, nrhs, |i, j| c64::new(b_rv[i * nrhs + j], b_iv[i * nrhs + j]));
-        a.partial_piv_lu()
-            .solve_in_place_with_conj(Conj::No, rhs.as_mut());
-        let mut xr = vec![0.0_f64; m * nrhs];
-        let mut xi = vec![0.0_f64; m * nrhs];
-        for i in 0..m {
-            for j in 0..nrhs {
-                let v = rhs[(i, j)];
-                xr[i * nrhs + j] = v.re;
-                xi[i * nrhs + j] = v.im;
+    let (xr, xi) = py
+        .allow_threads(|| -> Result<(Vec<f64>, Vec<f64>), String> {
+            let a = Mat::<c64>::from_fn(m, m, |i, j| c64::new(a_re[i * m + j], a_im[i * m + j]));
+            let mut rhs = Mat::<c64>::from_fn(m, nrhs, |i, j| {
+                c64::new(b_rv[i * nrhs + j], b_iv[i * nrhs + j])
+            });
+            a.partial_piv_lu()
+                .solve_in_place_with_conj(Conj::No, rhs.as_mut());
+            let mut xr = vec![0.0_f64; m * nrhs];
+            let mut xi = vec![0.0_f64; m * nrhs];
+            for i in 0..m {
+                for j in 0..nrhs {
+                    let v = rhs[(i, j)];
+                    if !v.re.is_finite() || !v.im.is_finite() {
+                        return Err(
+                            "Singular Schur hotbox system in solve_schur_hotbox_rs (non-finite LU output)"
+                                .to_string(),
+                        );
+                    }
+                    xr[i * nrhs + j] = v.re;
+                    xi[i * nrhs + j] = v.im;
+                }
             }
-        }
-        (xr, xi)
-    });
+            Ok((xr, xi))
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     Ok((
         PyArray1::from_vec(py, xr).reshape([m, nrhs])?,

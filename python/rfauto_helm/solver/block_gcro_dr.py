@@ -354,24 +354,19 @@ def block_gcro_dr_solve(
     use_async = bool(async_ritz and recycle_k > 0 and max_cycles > 1)
     pending_ritz: Future[np.ndarray | None] | None = None
     pending_Z: np.ndarray | None = None
-    pending_U_prev: np.ndarray | None = None
 
     for _cycle in range(max_cycles):
         if not active_idx or fused:
             break
 
         # Collect any completed async harmonic Ritz job from previous cycle
+        # P0-8: H_bar has width == pending_Z.shape[1] (deflated Z_eff = Z_mat - U B_c),
+        # so P.shape[0] matches pending_Z.shape[1] cleanly on every cycle!
         if pending_ritz is not None:
             P = pending_ritz.result()
             pending_ritz = None
-            if P is not None and pending_Z is not None:
-                U_comb = (
-                    np.hstack([pending_U_prev, pending_Z])
-                    if (pending_U_prev is not None and pending_U_prev.shape[1] > 0)
-                    else pending_Z
-                )
-                if P.shape[0] == U_comb.shape[1]:
-                    cur_recycle = _refresh_recycle_space(A_op, U_comb @ P, recycle_k)
+            if P is not None and pending_Z is not None and P.shape[0] == pending_Z.shape[1]:
+                cur_recycle = _refresh_recycle_space(A_op, pending_Z @ P, recycle_k)
 
         # Restrict work strictly to unconverged active columns (column-wise Active-Set)
         R_act = R[:, active_idx]
@@ -383,12 +378,22 @@ def block_gcro_dr_solve(
         W_blocks: list[np.ndarray] = []
 
         V0, beta_blk, m0 = adaptive_cholesky_qr(R_act)
+        if m0 == "householder_qr":
+            q0_p, r0_p, piv0 = linalg.qr(R_act, mode="economic", pivoting=True, check_finite=False)
+            d0 = np.abs(np.diag(r0_p))
+            d0_max = float(d0[0]) if d0.size > 0 else 0.0
+            rk0 = int(np.sum(d0 > 1e-13 * max(d0_max, 1e-30)))
+            if rk0 == 0:
+                break
+            r0_unpiv = np.zeros_like(r0_p)
+            r0_unpiv[:, piv0] = r0_p
+            V0 = q0_p[:, :rk0]
+            beta_blk = r0_unpiv[:rk0, :]
         ortho_methods.append(m0)
         V_blocks.append(V0)
-        col_width = int(V0.shape[1])
 
         # RHS in projected Krylov space: g = [beta_blk; 0; ...]
-        g_rows = col_width
+        g_rows = int(V0.shape[1])
         H_cols: list[np.ndarray] = []
         C_H_cols: list[np.ndarray] = []
         total_dim = 0
@@ -422,14 +427,39 @@ def block_gcro_dr_solve(
                 h_entries.append(hj + hj2)
 
             # Adaptive CholeskyQR on the residual block W
+            # P0-8: On partial/full happy breakdown (rank-deficient W), use column-pivoted QR +
+            # re-orthogonalization against C and V_blocks so Householder dummy columns never
+            # corrupt Arnoldi orthogonality ||V^H V - I||!
             V_next, H_sub, m_tag = adaptive_cholesky_qr(W)
+            happy_breakdown = False
+            if m_tag == "householder_qr":
+                q_p, r_p, piv = linalg.qr(W, mode="economic", pivoting=True, check_finite=False)
+                r_diag = np.abs(np.diag(r_p))
+                r_max = float(r_diag[0]) if r_diag.size > 0 else 0.0
+                rank_w = int(np.sum(r_diag > 1e-13 * max(r_max, 1e-30)))
+                if rank_w == 0:
+                    V_next = np.empty((n, 0), dtype=np.complex128)
+                    H_sub = np.empty((0, Z_cur.shape[1]), dtype=np.complex128)
+                    happy_breakdown = True
+                else:
+                    r_unpiv = np.zeros_like(r_p)
+                    r_unpiv[:, piv] = r_p
+                    V_cand = q_p[:, :rank_w].copy()
+                    # Re-orthogonalize kept range columns against C and V_blocks
+                    if cur_recycle is not None and cur_recycle.C.shape[1] > 0:
+                        V_cand = V_cand - cur_recycle.C @ (cur_recycle.C.conj().T @ V_cand)
+                    for V_j in V_blocks:
+                        V_cand = V_cand - V_j @ (V_j.conj().T @ V_cand)
+                    V_next, R_fix = linalg.qr(V_cand, mode="economic", check_finite=False)
+                    H_sub = R_fix @ r_unpiv[:rank_w, :]
             ortho_methods.append(m_tag)
 
             Z_blocks.append(Z_cur)
             W_blocks.append(W)
-            V_blocks.append(V_next)
+            if not happy_breakdown:
+                V_blocks.append(V_next)
             C_H_cols.append(c_proj)
-            H_cols.append(np.vstack(h_entries + [H_sub]))
+            H_cols.append(np.vstack(h_entries + ([H_sub] if not happy_breakdown else [])))
             total_iters += 1
 
             # Assemble current block Hessenberg matrix H_bar of shape (rows, cols)
@@ -452,15 +482,15 @@ def block_gcro_dr_solve(
             step_dt = time.perf_counter() - t_step
             total_dim = b_cols
 
-            # Early exit if all active columns appear converged
-            if worst_proj <= tol:
+            # Early exit if all active columns appear converged or full happy breakdown occurred
+            if happy_breakdown or worst_proj <= tol:
                 break
             if fsm is not None:
                 action = fsm.observe_step(worst_proj, tol, step_dt)
                 if action == "reanchor_now":
                     fused = True
                     break
-            if total_dim + col_width > max_restart_m:
+            if total_dim + int(V_blocks[-1].shape[1]) > max_restart_m:
                 break
 
         # Recover full FP64 solution update from Z and recycled U
@@ -477,10 +507,12 @@ def block_gcro_dr_solve(
         g_vec[:g_rows, :] = beta_blk
         y_sol = _solve_ls(H_bar, g_vec)
 
-        dX_act = Z_mat @ y_sol
         if cur_recycle is not None and cur_recycle.C.shape[1] > 0:
             B_mat_c = np.hstack(C_H_cols)
-            dX_act = dX_act - cur_recycle.U @ (B_mat_c @ y_sol)
+            Z_eff = Z_mat - cur_recycle.U @ B_mat_c
+        else:
+            Z_eff = Z_mat
+        dX_act = Z_eff @ y_sol
 
         X[:, active_idx] = X[:, active_idx] + dX_act
         # True outer FP64 residual check (Iron Rule 5)
@@ -492,20 +524,19 @@ def block_gcro_dr_solve(
         # Dispatch harmonic Ritz only when more cycles remain and not yet converged
         if recycle_k > 0 and H_bar.shape[1] >= 1 and active_idx and not fused:
             if use_async:
-                pending_Z = Z_mat
-                pending_U_prev = cur_recycle.U.copy() if cur_recycle is not None else None
+                pending_Z = Z_eff
                 pending_ritz = _get_ritz_executor().submit(
                     _harmonic_ritz_vectors, H_bar, min(recycle_k, H_bar.shape[1])
                 )
             else:
                 P = _harmonic_ritz_vectors(H_bar, min(recycle_k, H_bar.shape[1]))
-                if P is not None and P.shape[0] == Z_mat.shape[1]:
-                    cur_recycle = _refresh_recycle_space(A_op, Z_mat @ P, recycle_k)
+                if P is not None and P.shape[0] == Z_eff.shape[1]:
+                    cur_recycle = _refresh_recycle_space(A_op, Z_eff @ P, recycle_k)
         elif recycle_k > 0 and H_bar.shape[1] >= 1 and not active_idx and not fused:
             # Fast synchronous recycle refresh for next frequency only if cheap
             P = _harmonic_ritz_vectors(H_bar, min(recycle_k, H_bar.shape[1]))
-            if P is not None and P.shape[0] == Z_mat.shape[1]:
-                cur_recycle = _refresh_recycle_space(A_op, Z_mat @ P, recycle_k)
+            if P is not None and P.shape[0] == Z_eff.shape[1]:
+                cur_recycle = _refresh_recycle_space(A_op, Z_eff @ P, recycle_k)
 
     # Finalize any pending async harmonic Ritz task
     if pending_ritz is not None:

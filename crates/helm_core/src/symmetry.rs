@@ -96,8 +96,14 @@ pub fn detect_mirror_symmetry_edges_rs(
         // Check a tangent edge on x=0: u=(0,0,0), v=(0,h,0).
         //   mu=u < mv=v => sign = +1.0! Under S x = +x, tangent E_y is kept (PMC); under S x = -x, E_y=0 (PEC)!
         // That sign rule is mathematically exact in ALL cases (parallel, normal, AND diagonal)!
+        // P0-10: Compare mirrored directed pair (mu -> mv) against the ACTUAL stored orientation
+        // edges[m_eid] = [m_u, m_v], handling both sorted (u < v) and unsorted (u > v) input edges!
         perm[eid] = m_eid;
-        sign[eid] = if mu < mv { 1.0 } else { -1.0 };
+        sign[eid] = if mu == edges[m_eid][0] && mv == edges[m_eid][1] {
+            1.0
+        } else {
+            -1.0
+        };
     }
 
     Ok((perm, sign))
@@ -593,6 +599,30 @@ mod tests {
             assert_eq!(clist[0].indices, s.indices);
             assert_eq!(clist[0].val_re, s.val_re);
             assert_eq!(clist[0].val_im, s.val_im);
+        }
+    }
+
+    #[test]
+    fn test_unsorted_edges_mirror_sign_involution() {
+        // Mirror across x = 0: vertices 0=(-1,0,0) <-> 1=(+1,0,0), 2=(0,0,0) self, 3=(0,1,0) self
+        let verts = vec![
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        // Deliberately unsorted edges: [1, 0] (normal to x=0), [3, 2] (tangent on x=0),
+        // and cross pairs with mixed reversed orientations [0, 2] <-> [2, 1], [3, 0] <-> [1, 3]
+        let edges = vec![[1, 0], [3, 2], [0, 2], [2, 1], [3, 0], [1, 3]];
+        let (perm, sgn) = detect_mirror_symmetry_edges_rs(&verts, &edges, 0, 0.0, 1e-9).unwrap();
+        assert_eq!(perm[0], 0);
+        assert_eq!(sgn[0], -1.0);
+        assert_eq!(perm[1], 1);
+        assert_eq!(sgn[1], 1.0);
+        for e in 0..edges.len() {
+            let pe = perm[e];
+            assert_eq!(perm[pe], e);
+            assert_eq!(sgn[e] * sgn[pe], 1.0);
         }
     }
 }

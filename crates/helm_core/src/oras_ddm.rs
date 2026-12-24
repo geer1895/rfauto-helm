@@ -230,9 +230,16 @@ impl OrasSubdomainPool {
                             .lu
                             .as_ref()
                             .ok_or_else(|| "ORAS subdomain not factorized; call factorize_all()".to_string())?;
+                        // P0-4: Forward M = sum R_i^T D_i (A_i^{Rob})^{-1} R_i;
+                        // exact non-conjugate transpose M^T = sum R_i^T (A_i^{Rob})^{-T} D_i R_i.
                         let mut rhs = Mat::<c64>::from_fn(sub.n_loc, 1, |k, _| {
                             let g = sub.local_dofs[k];
-                            c64::new(rr[g], ri[g])
+                            if transpose {
+                                let w = sub.pou_weights[k];
+                                c64::new(w * rr[g], w * ri[g])
+                            } else {
+                                c64::new(rr[g], ri[g])
+                            }
                         });
                         if transpose {
                             lu.solve_transpose_in_place_with_conj(Conj::No, rhs.as_mut());
@@ -241,10 +248,16 @@ impl OrasSubdomainPool {
                         }
                         let mut contrib = Vec::with_capacity(sub.n_loc);
                         for k in 0..sub.n_loc {
-                            let w = sub.pou_weights[k];
-                            if w != 0.0 {
-                                let v = rhs[(k, 0)];
-                                contrib.push((sub.local_dofs[k], w * v.re, w * v.im));
+                            let v = rhs[(k, 0)];
+                            if transpose {
+                                if v.re != 0.0 || v.im != 0.0 {
+                                    contrib.push((sub.local_dofs[k], v.re, v.im));
+                                }
+                            } else {
+                                let w = sub.pou_weights[k];
+                                if w != 0.0 {
+                                    contrib.push((sub.local_dofs[k], w * v.re, w * v.im));
+                                }
                             }
                         }
                         Ok(contrib)
@@ -303,9 +316,16 @@ impl OrasSubdomainPool {
                             .lu
                             .as_ref()
                             .ok_or_else(|| "ORAS subdomain not factorized".to_string())?;
+                        // P0-4: Forward multiplies by D_i after solve; transpose multiplies by D_i before solve
                         let mut rhs = Mat::<c64>::from_fn(sub.n_loc, nrhs, |k, c| {
                             let g = sub.local_dofs[k];
-                            c64::new(rr_flat[g * nrhs + c], ri_flat[g * nrhs + c])
+                            let base = g * nrhs + c;
+                            if transpose {
+                                let w = sub.pou_weights[k];
+                                c64::new(w * rr_flat[base], w * ri_flat[base])
+                            } else {
+                                c64::new(rr_flat[base], ri_flat[base])
+                            }
                         });
                         if transpose {
                             lu.solve_transpose_in_place_with_conj(Conj::No, rhs.as_mut());
@@ -314,16 +334,27 @@ impl OrasSubdomainPool {
                         }
                         let mut contrib = Vec::with_capacity(sub.n_loc);
                         for k in 0..sub.n_loc {
-                            let w = sub.pou_weights[k];
-                            if w != 0.0 {
+                            if transpose {
                                 let mut vr = vec![0.0f64; nrhs];
                                 let mut vi = vec![0.0f64; nrhs];
                                 for c in 0..nrhs {
                                     let v = rhs[(k, c)];
-                                    vr[c] = w * v.re;
-                                    vi[c] = w * v.im;
+                                    vr[c] = v.re;
+                                    vi[c] = v.im;
                                 }
                                 contrib.push((sub.local_dofs[k], vr, vi));
+                            } else {
+                                let w = sub.pou_weights[k];
+                                if w != 0.0 {
+                                    let mut vr = vec![0.0f64; nrhs];
+                                    let mut vi = vec![0.0f64; nrhs];
+                                    for c in 0..nrhs {
+                                        let v = rhs[(k, c)];
+                                        vr[c] = w * v.re;
+                                        vi[c] = w * v.im;
+                                    }
+                                    contrib.push((sub.local_dofs[k], vr, vi));
+                                }
                             }
                         }
                         Ok(contrib)
@@ -349,6 +380,64 @@ impl OrasSubdomainPool {
         Ok((
             PyArray1::from_vec(py, zr).reshape([n_global, nrhs])?,
             PyArray1::from_vec(py, zi).reshape([n_global, nrhs])?,
+        ))
+    }
+
+    /// Solve `(A_i^{Rob}) X = Y` directly on already-factorized subdomain `sub_idx` (reused by GenEO).
+    #[allow(clippy::type_complexity)]
+    pub fn solve_subdomain_local<'py>(
+        &self,
+        py: Python<'py>,
+        sub_idx: usize,
+        rhs_re: PyReadonlyArray2<'py, f64>,
+        rhs_im: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<(Bound<'py, PyArray2<f64>>, Bound<'py, PyArray2<f64>>)> {
+        let sub = self.subdomains.get(sub_idx).ok_or_else(|| {
+            pyo3::exceptions::PyIndexError::new_err(format!(
+                "sub_idx {sub_idx} out of range (n_subdomains={})",
+                self.subdomains.len()
+            ))
+        })?;
+        let rr = rhs_re.as_array();
+        let ri = rhs_im.as_array();
+        if rr.nrows() != sub.n_loc || ri.shape() != rr.shape() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "rhs_re/rhs_im shape must match (sub.n_loc, nrhs)",
+            ));
+        }
+        let nrhs = rr.ncols();
+        if sub.n_loc == 0 || nrhs == 0 {
+            return Ok((
+                PyArray1::from_vec(py, Vec::new()).reshape([sub.n_loc, nrhs])?,
+                PyArray1::from_vec(py, Vec::new()).reshape([sub.n_loc, nrhs])?,
+            ));
+        }
+        let rr_flat: Vec<f64> = rr.iter().copied().collect();
+        let ri_flat: Vec<f64> = ri.iter().copied().collect();
+        let lu = sub.lu.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ORAS subdomain not factorized")
+        })?;
+        let n_loc = sub.n_loc;
+        let (xr, xi) = py.allow_threads(|| {
+            let mut m = Mat::<c64>::from_fn(n_loc, nrhs, |k, c| {
+                let idx = k * nrhs + c;
+                c64::new(rr_flat[idx], ri_flat[idx])
+            });
+            lu.solve_in_place_with_conj(Conj::No, m.as_mut());
+            let mut out_r = vec![0.0f64; n_loc * nrhs];
+            let mut out_i = vec![0.0f64; n_loc * nrhs];
+            for k in 0..n_loc {
+                for c in 0..nrhs {
+                    let v = m[(k, c)];
+                    out_r[k * nrhs + c] = v.re;
+                    out_i[k * nrhs + c] = v.im;
+                }
+            }
+            (out_r, out_i)
+        });
+        Ok((
+            PyArray1::from_vec(py, xr).reshape([n_loc, nrhs])?,
+            PyArray1::from_vec(py, xi).reshape([n_loc, nrhs])?,
         ))
     }
 

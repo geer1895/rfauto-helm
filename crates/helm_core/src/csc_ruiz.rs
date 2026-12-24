@@ -358,13 +358,23 @@ impl FaerRuizDirectBackend {
             .ok_or_else(|| "FaerRuizDirectBackend: factorize() must be called first".to_string())?;
         match factor {
             FaerFactor::C32(lu) => {
+                // P1-3: Scale RHS by inf-norm before f32 cast to prevent <1e-38 underflow / >1e38 overflow
+                let scale = vec_inf_norm(rhs);
+                if scale <= 1e-300 {
+                    out.fill(Complex64::new(0.0, 0.0));
+                    return Ok(());
+                }
+                let inv_scale = 1.0 / scale;
                 let mut m = Mat::<c32>::from_fn(n, 1, |i, _| {
-                    c32::new(rhs[i].re as f32, rhs[i].im as f32)
+                    c32::new(
+                        (rhs[i].re * inv_scale) as f32,
+                        (rhs[i].im * inv_scale) as f32,
+                    )
                 });
                 lu.solve_in_place_with_conj(Conj::No, m.as_mut());
                 for i in 0..n {
                     let v = m[(i, 0)];
-                    out[i] = Complex64::new(v.re as f64, v.im as f64);
+                    out[i] = Complex64::new((v.re as f64) * scale, (v.im as f64) * scale);
                 }
             }
             FaerFactor::C64(lu) => {
@@ -551,6 +561,8 @@ impl SparseDirectBackend for FaerRuizDirectBackend {
                     let mut w_tmp = vec![Complex64::new(0.0, 0.0); n];
                     let mut w = vec![Complex64::new(0.0, 0.0); n];
 
+                    // P0-1: Keep immutable initial iterate x0 fixed for the entire GMRES-IR Krylov cycle!
+                    let x0 = x.clone();
                     for k in 0..m_max {
                         matrix_bal.sym_matvec(&basis[k], &mut w_tmp);
                         self.apply_precond(&w_tmp, &mut w)?;
@@ -571,7 +583,7 @@ impl SparseDirectBackend for FaerRuizDirectBackend {
                         h_cols.push(h_col);
 
                         let y_ls = solve_hessenberg_ls(&h_cols, k + 1, beta);
-                        let mut x_cand = x.clone();
+                        let mut x_cand = x0.clone();
                         for (j, &yj) in y_ls.iter().enumerate() {
                             for i in 0..n {
                                 x_cand[i] += yj * basis[j][i];

@@ -268,7 +268,13 @@ class CuDSSBackend:
     def _call_raw_solve(self, solver: Any, rhs: np.ndarray, *, transpose: bool) -> np.ndarray:
         try:
             return np.asarray(solver.solve(rhs, transpose=transpose), dtype=np.complex128)
-        except TypeError:
+        except TypeError as exc:
+            # P0-5: NEVER silently drop transpose=True onto A x = b (Iron Rule 1 violation!).
+            if transpose:
+                raise RuntimeError(
+                    "cuDSS solver backend does not support transpose=True; "
+                    "refusing silent non-transpose solve (Iron Rule 1)."
+                ) from exc
             return np.asarray(solver.solve(rhs), dtype=np.complex128)
 
     def factorize(
@@ -314,6 +320,10 @@ class CuDSSBackend:
         if not np.isfinite(rel_res) or rel_res > self._spot_check_tol:
             self.fallback_triggered = True
             self.active_matching_algorithm = "ALG_1"
+            if self._symbolic_pool is None:
+                _release = getattr(solver, "close", None) or getattr(solver, "free", None)
+                if callable(_release):
+                    _release()
             solver = self._build_solver(
                 A_fac,
                 is_complex_symmetric=self._is_complex_symmetric,

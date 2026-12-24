@@ -305,7 +305,9 @@ def _polish_candidates_sparse_newton(
                 break
             # Exact bordered Newton step: df = -(x^H x) / (x^H v), x_next = v / ||v||_2
             df = -complex(np.dot(xc.conj(), xc)) / denom
-            if not np.isfinite(df) or abs(df) > 2.0 * f_half:
+            if not np.isfinite(df):
+                break
+            if abs(df) > 2.0 * f_half:
                 df = df * min(1.0, (0.5 * f_half) / max(abs(df), 1e-30))
             fc = fc + df
             xc = v / vn

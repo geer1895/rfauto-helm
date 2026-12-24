@@ -732,6 +732,10 @@ fn anderson_candidate(
         return None;
     }
     let cols = h - 1;
+    // P0-28: faer QR solve_lstsq requires n >= cols (tall/square matrix); guard cols > n!
+    if cols == 0 || cols > n {
+        return None;
+    }
     let r_last = &r_hist[h - 1];
     let g_last = &g_hist[h - 1];
 
@@ -869,11 +873,14 @@ fn solve_stage_damped_newton(
         let mut next_norm = best_norm;
 
         // Residual-guarded Type-II Anderson / Pulay acceleration on true residual F(x_next)
-        if use_anderson && anderson_m >= 2 && next_norm / src_scale > tol_rel {
+        // P0-28: Cap effective history depth to n - 1 so dr (n x cols) never exceeds cols > n.
+        let eff_anderson_m = anderson_m.min(n.saturating_sub(1));
+        if use_anderson && anderson_m >= 2 && eff_anderson_m >= 1 && next_norm / src_scale > tol_rel
+        {
             let (f_next, _, _, _) = prob.eval_residual_and_jacobian(&x_next, i_src, false);
             g_hist.push(x_next.clone());
             r_hist.push(f_next);
-            if g_hist.len() > anderson_m + 1 {
+            if g_hist.len() > eff_anderson_m + 1 {
                 g_hist.remove(0);
                 r_hist.remove(0);
             }
