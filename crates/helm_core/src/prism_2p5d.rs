@@ -413,6 +413,8 @@ pub struct Prism2p5DAssembly {
     pub m_x_by_layer: Vec<Vec<f64>>,
     pub m_y_by_layer: Vec<Vec<f64>>,
     pub m_z_by_layer: Vec<Vec<f64>>,
+    pub k_iso_by_layer: Vec<Vec<f64>>,
+    pub m_iso_by_layer: Vec<Vec<f64>>,
     /// Dual-sided GSTC copper boundary blocks per copper plane (aligned to frozen CSC).
     pub gstc_b_even: Vec<Vec<f64>>,
     pub gstc_b_odd: Vec<Vec<f64>>,
@@ -449,9 +451,38 @@ pub fn assemble_prism_2p5d_core(
     layer_pz: &[usize],
     copper_plane_masks: &[(usize, Vec<bool>)], // (plane_k, tri_is_copper[n_tris])
 ) -> Result<Prism2p5DAssembly, String> {
+    assemble_prism_2p5d_core_opts(
+        verts_2d_m,
+        tris,
+        z_planes_m,
+        layer_pz,
+        copper_plane_masks,
+        None,
+    )
+}
+
+/// Assemble a conforming 2.5D triangular prism FEM model, optionally omitting the `6 * n_layers`
+/// directional `kx/ky/kz/mx/my/mz` full-`nnz` vectors on non-PML layers (`layer_has_pml`).
+pub fn assemble_prism_2p5d_core_opts(
+    verts_2d_m: &[[f64; 2]],
+    tris: &[[i64; 3]],
+    z_planes_m: &[f64],
+    layer_pz: &[usize],
+    copper_plane_masks: &[(usize, Vec<bool>)], // (plane_k, tri_is_copper[n_tris])
+    layer_has_pml: Option<&[bool]>,
+) -> Result<Prism2p5DAssembly, String> {
     let n_v = verts_2d_m.len();
     let n_t = tris.len();
     let n_layers = layer_pz.len();
+    if let Some(flags) = layer_has_pml {
+        if flags.len() != n_layers {
+            return Err(format!(
+                "Expected layer_has_pml length {}, got {}",
+                n_layers,
+                flags.len()
+            ));
+        }
+    }
     if z_planes_m.len() != n_layers + 1 {
         return Err(format!(
             "Expected z_planes length {}, got {}",
@@ -870,16 +901,24 @@ pub fn assemble_prism_2p5d_core(
         col_ptr[c] + slice.binary_search(&r).expect("frozen CSC entry missing")
     };
 
-    // 6. Assemble frequency-independent directional real blocks per layer
+    // 6. Assemble frequency-independent directional or isotropic real blocks per layer.
+    //    When `layer_has_pml` is provided, non-PML layers skip allocating 6 full-`nnz` directional
+    //    vectors (`kx, ky, kz, mx, my, mz`) and instead emit only `m_iso_by_layer` (plus
+    //    `k_iso_by_layer` only when mixed with PML layers; when all layers are non-PML,
+    //    `k_inv_mu` already equals the exact total isotropic curl-curl operator!).
+    let any_pml = layer_has_pml.is_none_or(|flags| flags.iter().copied().any(|f| f));
     let mut k_inv_mu = vec![0.0_f64; nnz];
-    let mut k_x_by_layer = vec![vec![0.0_f64; nnz]; n_layers];
-    let mut k_y_by_layer = vec![vec![0.0_f64; nnz]; n_layers];
-    let mut k_z_by_layer = vec![vec![0.0_f64; nnz]; n_layers];
-    let mut m_x_by_layer = vec![vec![0.0_f64; nnz]; n_layers];
-    let mut m_y_by_layer = vec![vec![0.0_f64; nnz]; n_layers];
-    let mut m_z_by_layer = vec![vec![0.0_f64; nnz]; n_layers];
+    let mut k_x_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut k_y_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut k_z_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut m_x_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut m_y_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut m_z_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut k_iso_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
+    let mut m_iso_by_layer: Vec<Vec<f64>> = Vec::with_capacity(n_layers);
 
     for ell in 0..n_layers {
+        let emit_directional = layer_has_pml.is_none_or(|flags| flags[ell]);
         let hz = z_hat[ell + 1] - z_hat[ell];
         let v1d = build_vert_1d_grams(hz, layer_pz[ell]);
         let locals: Vec<PrismLocalDirectional> = (0..n_t)
@@ -887,30 +926,82 @@ pub fn assemble_prism_2p5d_core(
             .map(|ti| assemble_single_prism_directional(&tri_grams[ti], &v1d))
             .collect();
 
-        for (ti, loc) in locals.iter().enumerate() {
-            let dofs = &prism_dofs[ell * n_t + ti];
-            let nd = loc.ndof;
-            for a in 0..nd {
-                let da = dofs[a];
-                for (b, &db) in dofs.iter().enumerate().take(nd).skip(a) {
-                    let pos = find_csc_idx(da, db);
-                    let eidx = a * nd + b;
-                    let mult = if a != b && da == db { 2.0 } else { 1.0 };
-                    let vkx = loc.kx[eidx] * mult;
-                    let vky = loc.ky[eidx] * mult;
-                    let vkz = loc.kz[eidx] * mult;
-                    let vmx = loc.mx[eidx] * mult;
-                    let vmy = loc.my[eidx] * mult;
-                    let vmz = loc.mz[eidx] * mult;
-                    k_x_by_layer[ell][pos] += vkx;
-                    k_y_by_layer[ell][pos] += vky;
-                    k_z_by_layer[ell][pos] += vkz;
-                    m_x_by_layer[ell][pos] += vmx;
-                    m_y_by_layer[ell][pos] += vmy;
-                    m_z_by_layer[ell][pos] += vmz;
-                    k_inv_mu[pos] += vkx + vky + vkz;
+        if emit_directional {
+            let mut kx_l = vec![0.0_f64; nnz];
+            let mut ky_l = vec![0.0_f64; nnz];
+            let mut kz_l = vec![0.0_f64; nnz];
+            let mut mx_l = vec![0.0_f64; nnz];
+            let mut my_l = vec![0.0_f64; nnz];
+            let mut mz_l = vec![0.0_f64; nnz];
+
+            for (ti, loc) in locals.iter().enumerate() {
+                let dofs = &prism_dofs[ell * n_t + ti];
+                let nd = loc.ndof;
+                for a in 0..nd {
+                    let da = dofs[a];
+                    for (b, &db) in dofs.iter().enumerate().take(nd).skip(a) {
+                        let pos = find_csc_idx(da, db);
+                        let eidx = a * nd + b;
+                        let mult = if a != b && da == db { 2.0 } else { 1.0 };
+                        let vkx = loc.kx[eidx] * mult;
+                        let vky = loc.ky[eidx] * mult;
+                        let vkz = loc.kz[eidx] * mult;
+                        let vmx = loc.mx[eidx] * mult;
+                        let vmy = loc.my[eidx] * mult;
+                        let vmz = loc.mz[eidx] * mult;
+                        kx_l[pos] += vkx;
+                        ky_l[pos] += vky;
+                        kz_l[pos] += vkz;
+                        mx_l[pos] += vmx;
+                        my_l[pos] += vmy;
+                        mz_l[pos] += vmz;
+                        k_inv_mu[pos] += vkx + vky + vkz;
+                    }
                 }
             }
+            k_x_by_layer.push(kx_l);
+            k_y_by_layer.push(ky_l);
+            k_z_by_layer.push(kz_l);
+            m_x_by_layer.push(mx_l);
+            m_y_by_layer.push(my_l);
+            m_z_by_layer.push(mz_l);
+            k_iso_by_layer.push(Vec::new());
+            m_iso_by_layer.push(Vec::new());
+        } else {
+            let mut k_iso_l = if any_pml {
+                vec![0.0_f64; nnz]
+            } else {
+                Vec::new()
+            };
+            let mut m_iso_l = vec![0.0_f64; nnz];
+
+            for (ti, loc) in locals.iter().enumerate() {
+                let dofs = &prism_dofs[ell * n_t + ti];
+                let nd = loc.ndof;
+                for a in 0..nd {
+                    let da = dofs[a];
+                    for (b, &db) in dofs.iter().enumerate().take(nd).skip(a) {
+                        let pos = find_csc_idx(da, db);
+                        let eidx = a * nd + b;
+                        let mult = if a != b && da == db { 2.0 } else { 1.0 };
+                        let vk = (loc.kx[eidx] + loc.ky[eidx] + loc.kz[eidx]) * mult;
+                        let vm = (loc.mx[eidx] + loc.my[eidx] + loc.mz[eidx]) * mult;
+                        k_inv_mu[pos] += vk;
+                        if any_pml {
+                            k_iso_l[pos] += vk;
+                        }
+                        m_iso_l[pos] += vm;
+                    }
+                }
+            }
+            k_x_by_layer.push(Vec::new());
+            k_y_by_layer.push(Vec::new());
+            k_z_by_layer.push(Vec::new());
+            m_x_by_layer.push(Vec::new());
+            m_y_by_layer.push(Vec::new());
+            m_z_by_layer.push(Vec::new());
+            k_iso_by_layer.push(k_iso_l);
+            m_iso_by_layer.push(m_iso_l);
         }
     }
 
@@ -1094,6 +1185,8 @@ pub fn assemble_prism_2p5d_core(
         m_x_by_layer,
         m_y_by_layer,
         m_z_by_layer,
+        k_iso_by_layer,
+        m_iso_by_layer,
         gstc_b_even,
         gstc_b_odd,
         gstc_b_cross,
@@ -1426,6 +1519,7 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
     layer_pz,
     copper_plane_indices = None,
     copper_tri_masks = None,
+    layer_has_pml = None,
 ))]
 pub fn assemble_prism_2p5d_rs<'py>(
     py: Python<'py>,
@@ -1435,6 +1529,7 @@ pub fn assemble_prism_2p5d_rs<'py>(
     layer_pz: PyReadonlyArray1<'py, i64>,
     copper_plane_indices: Option<Vec<usize>>,
     copper_tri_masks: Option<Vec<Vec<bool>>>,
+    layer_has_pml: Option<Vec<bool>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let va = verts_2d.as_array();
     let ta = tris.as_array();
@@ -1480,7 +1575,16 @@ pub fn assemble_prism_2p5d_rs<'py>(
     }
 
     let asm = py
-        .allow_threads(|| assemble_prism_2p5d_core(&verts_vec, &tris_vec, &z_vec, &pz_vec, &cu_masks))
+        .allow_threads(|| {
+            assemble_prism_2p5d_core_opts(
+                &verts_vec,
+                &tris_vec,
+                &z_vec,
+                &pz_vec,
+                &cu_masks,
+                layer_has_pml.as_deref(),
+            )
+        })
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
     let out = PyDict::new(py);
@@ -1520,6 +1624,8 @@ pub fn assemble_prism_2p5d_rs<'py>(
     out.set_item("m_x_by_layer", to_py_list(asm.m_x_by_layer)?)?;
     out.set_item("m_y_by_layer", to_py_list(asm.m_y_by_layer)?)?;
     out.set_item("m_z_by_layer", to_py_list(asm.m_z_by_layer)?)?;
+    out.set_item("k_iso_by_layer", to_py_list(asm.k_iso_by_layer)?)?;
+    out.set_item("m_iso_by_layer", to_py_list(asm.m_iso_by_layer)?)?;
     out.set_item("gstc_b_even", to_py_list(asm.gstc_b_even)?)?;
     out.set_item("gstc_b_odd", to_py_list(asm.gstc_b_odd)?)?;
     out.set_item("gstc_b_cross", to_py_list(asm.gstc_b_cross)?)?;
@@ -2056,5 +2162,37 @@ mod tests {
             max_err / k_inf.max(1.0) < 1.0e-13,
             "De Rham ||K * G||_inf = {max_err:.3e} (k_inf={k_inf:.3e})"
         );
+
+        // Verify compact non-PML isotropic mode omits all 6*n_layers directional vectors
+        // while matching k_inv_mu and m_x + m_y + m_z identically!
+        let asm_iso = assemble_prism_2p5d_core_opts(
+            &verts,
+            &tris,
+            &z_planes,
+            &layer_pz,
+            &[],
+            Some(&[false, false]),
+        )
+        .unwrap();
+        assert_eq!(asm_iso.k_inv_mu.len(), asm.k_inv_mu.len());
+        for ell in 0..2 {
+            assert!(asm_iso.k_x_by_layer[ell].is_empty());
+            assert!(asm_iso.k_y_by_layer[ell].is_empty());
+            assert!(asm_iso.k_z_by_layer[ell].is_empty());
+            assert!(asm_iso.m_x_by_layer[ell].is_empty());
+            assert!(asm_iso.m_y_by_layer[ell].is_empty());
+            assert!(asm_iso.m_z_by_layer[ell].is_empty());
+            assert!(asm_iso.k_iso_by_layer[ell].is_empty());
+            assert_eq!(asm_iso.m_iso_by_layer[ell].len(), asm.k_inv_mu.len());
+            for pos in 0..asm.k_inv_mu.len() {
+                let m_sum = asm.m_x_by_layer[ell][pos]
+                    + asm.m_y_by_layer[ell][pos]
+                    + asm.m_z_by_layer[ell][pos];
+                assert!((asm_iso.m_iso_by_layer[ell][pos] - m_sum).abs() <= 1.0e-15);
+            }
+        }
+        for pos in 0..asm.k_inv_mu.len() {
+            assert!((asm_iso.k_inv_mu[pos] - asm.k_inv_mu[pos]).abs() <= 1.0e-15);
+        }
     }
 }

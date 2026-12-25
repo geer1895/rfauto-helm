@@ -93,8 +93,8 @@ def resolve_runtime_plan(
         elif backend in ("cudss", "rocm"):
             prec = "complex64"
             reason += "+gpu_fp32_ir"
-        elif n_dof >= 40_000:
-            # Large 3D systems: factorization dominates triangular solve -> guarded complex64 + IR
+        elif n_dof >= 25_000:
+            # Large 3D systems (incl. symmetry-folded >=25k subspaces): guarded complex64 + IR
             prec = "complex64"
             reason += "+large3d_fp32_ir"
         else:

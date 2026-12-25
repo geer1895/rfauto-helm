@@ -83,6 +83,9 @@ def _cmd_info(args: argparse.Namespace) -> int:
                 "rfpack_v2_optional_keys",
                 "corners_v1",
                 "deembed_phase",
+                "eigen_cork_feast",
+                "ipc2581_rev_bc",
+                "cpwg_diff_qtem",
                 "cli_schema_v1",
                 "mcp_optional",
             ],
@@ -791,6 +794,7 @@ def _load_geometry_target(
     )
     from rfauto_helm.io.layout_importers import (
         import_gdsii_to_layout_ir,
+        import_ipc2581_to_layout_ir,
         import_kicad_pcb_to_layout_ir,
         import_oasis_to_layout_ir,
     )
@@ -835,10 +839,25 @@ def _load_geometry_target(
             ir = import_kicad_pcb_to_layout_ir(
                 lp, str_map, layers, name=lp.stem, margin_x_m=margin_x_m, clean_boolean=True
             )
+        elif suffix in (".xml", ".cvg", ".ipc2581"):
+            raw_map_ipc = raw_cfg.get("layer_y_map")
+            str_map_ipc = (
+                {str(k): float(v) for k, v in raw_map_ipc.items()}
+                if isinstance(raw_map_ipc, dict)
+                else None
+            )
+            ir = import_ipc2581_to_layout_ir(
+                lp,
+                layer_y_map=str_map_ipc,
+                layers=layers if raw_cfg.get("layers") else None,
+                name=lp.stem,
+                margin_x_m=margin_x_m,
+                clean_boolean=True,
+            )
         else:
             raise ValueError(
                 f"Unsupported --layout-file extension {suffix!r}; "
-                "expected .gds, .gdsii, .oas, .oasis, or .kicad_pcb"
+                "expected .gds, .gdsii, .oas, .oasis, .kicad_pcb, .xml, .cvg, or .ipc2581"
             )
         max_er = max((float(ly.eps_r) for ly in ir.layers), default=1.0)
         return "layout_ir", ir, (2.0e9, 8.0e9), max_er
@@ -1057,6 +1076,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
     use_cascadic_dwr = bool(getattr(args, "cascadic_dwr", False))
     use_voronoi_lfs = bool(getattr(args, "use_voronoi_lfs", False))
     cascadic_summary: dict[str, Any] | None = None
+    captured_fields: dict[str, np.ndarray] = {}
 
     try:
         if use_cascadic_dwr:
@@ -1126,6 +1146,13 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 sys_em, mesh = build_rf_system_from_spec(
                     target, mode_freq_hz=mode_freq, port_freq_range_hz=(f_start, f_stop)
                 )
+            sym_invs = sys_em.detect_symmetry_involutions()
+            can_release_unfolded = bool(sym_invs) and not bool(args.adjoint)
+
+            def _release_unfolded() -> None:
+                sym_invs.clear()
+                sys_em.release_unfolded_volume_matrices()
+
             rec, acc = run_frequency_sweep(
                 freqs,
                 sys_em.assemble,
@@ -1133,9 +1160,14 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 config=cfg,
                 semi_affine_components=sys_em.semi_affine_components,
                 coeff_fn=sys_em.coeff_fn,
+                general_symmetry_involutions=sym_invs or None,
                 s_postprocess_fn=sys_em.s_postprocess,
                 s_error_scale_fn=sys_em.s_error_scale,
                 source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
+                capture_fields=bool(args.farfield),
+                captured_fields_out=captured_fields if bool(args.farfield) else None,
+                involutions_preverified=True,
+                on_parity_subspaces_ready=_release_unfolded if can_release_unfolded else None,
             )
     except Exception as exc:  # noqa: BLE001
         print(f"Error building/solving 3D FEM system for {arch}: {exc}", file=sys.stderr)
@@ -1243,10 +1275,13 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
         s11 = rec_final.s_params.s_matrix[:, 0, 0]
         idx_res = int(np.argmin(np.abs(s11)))
         f_res = float(freqs[idx_res])
-        bk = FaerSparseBackend()
-        bk.factorize(sys_em.assemble(f_res), is_complex_symmetric=True, precision="complex128")
-        x_free = np.asarray(bk.solve(sys_em.B[:, 0]), dtype=np.complex128)
-        bk.close()
+        if "fields" in captured_fields:
+            x_free = np.asarray(captured_fields["fields"][idx_res, :, 0], dtype=np.complex128)
+        else:
+            bk = FaerSparseBackend()
+            bk.factorize(sys_em.assemble(f_res), is_complex_symmetric=True, precision="complex128")
+            x_free = np.asarray(bk.solve(sys_em.B[:, 0]), dtype=np.complex128)
+            bk.close()
         sol_full = sys_em.expand_full_field(x_free)
         pos, nrm, wts, e_t, h_t = extract_huygens_currents_p2(
             sys_em.vertices,
@@ -1685,12 +1720,16 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     rth_arg = getattr(args, "rth_k_per_w", None)
     t_amb_arg = getattr(args, "t_amb_c", None)
     cth_arg = getattr(args, "cth", None)
+    z_bb_arg = getattr(args, "z_bb_ohm", None)
     thermal_topo_arg = str(getattr(args, "thermal_topology", "foster"))
     if rth_arg is not None and (not math.isfinite(float(rth_arg)) or float(rth_arg) < 0.0):
         print("Require finite --rth-k-per-w >= 0", file=sys.stderr)
         return 2
     if cth_arg is not None and (not math.isfinite(float(cth_arg)) or float(cth_arg) < 0.0):
         print("Require finite --cth >= 0", file=sys.stderr)
+        return 2
+    if z_bb_arg is not None and (not math.isfinite(float(z_bb_arg)) or float(z_bb_arg) <= 0.0):
+        print("Require finite --z-bb-ohm > 0", file=sys.stderr)
         return 2
 
     if getattr(args, "load_pull", False):
@@ -1706,6 +1745,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
                 n_rings=int(args.lp_rings),
                 n_angles=int(args.lp_angles),
                 two_tone_df_hz=df_hz,
+                z_bb_ohm=z_bb_arg,
                 osdi_lib=args.osdi_lib,
                 osdi_model=args.osdi_model,
                 osdi_params=args.osdi_params,
@@ -1786,6 +1826,8 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             "wall_time_ms": float(lp["wall_time_ms"]),
             "opt_pae": lp["opt_pae"],
             "opt_pout": lp["opt_pout"],
+            "opt_imd3": lp.get("opt_imd3"),
+            "two_tone_summary": lp.get("two_tone_summary"),
             "thermal_summary": lp.get("thermal_summary"),
             "load_pull_receipt": lp["load_pull_receipt"],
             "report": report_str,
@@ -1813,6 +1855,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             pin_dbm=args.pin_dbm,
             pin_sweep=args.pin_sweep,
             two_tone_df_hz=df_hz,
+            z_bb_ohm=z_bb_arg,
             compute_adjoint=bool(args.adjoint),
             osdi_lib=args.osdi_lib,
             osdi_model=args.osdi_model,
@@ -1905,6 +1948,201 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     return 0 if res["converged"] else 1
 
 
+def _resolve_eigen_operator(
+    *,
+    case: str | None = None,
+    archetype: str | None = None,
+    spec_path: str | None = None,
+    layout_file: str | None = None,
+    f_start_hz: float | None = None,
+    f_stop_hz: float | None = None,
+    copper_thickness_um: float = 17.0,
+) -> tuple[str, tuple[Any, ...], Any, float, float, int]:
+    """Resolve `(label, components, coeff_fn, def_f_lo, def_f_hi, n_dofs)` for `eigen` / MCP."""
+    if case is not None and (archetype is not None or layout_file is not None):
+        raise ValueError(
+            "Pass either --case or (--archetype / --layout-file), not both simultaneously"
+        )
+
+    use_geom = (archetype is not None) or (layout_file is not None) or (
+        case is None and spec_path is not None
+    )
+    if use_geom:
+        from rfauto_helm.fem.rf_mesher import build_rf_system_from_spec
+        from rfauto_helm.io.layout_ir import LayoutDesignIR, build_layout_3d_system
+
+        arch, target, def_range, _ = _load_geometry_target(archetype, spec_path, layout_file)
+        f_lo = float(f_start_hz) if f_start_hz is not None else float(def_range[0])
+        f_hi = float(f_stop_hz) if f_stop_hz is not None else float(def_range[1])
+        mode_f = 0.5 * (f_lo + f_hi)
+        if arch == "layout_ir":
+            assert isinstance(target, LayoutDesignIR)
+            sys_3d, _ = build_layout_3d_system(
+                target,
+                copper_thickness_um=float(copper_thickness_um),
+                mode_freq_hz=mode_f,
+                port_freq_range_hz=(f_lo, f_hi),
+            )
+        else:
+            sys_3d, _ = build_rf_system_from_spec(
+                target, mode_freq_hz=mode_f, port_freq_range_hz=(f_lo, f_hi)
+            )
+        return (
+            arch,
+            tuple(sys_3d.semi_affine_components),
+            sys_3d.coeff_fn,
+            f_lo,
+            f_hi,
+            int(sys_3d.n_free_dofs),
+        )
+
+    eff_case = str(case or "cavity_2p5d")
+    def_lo, def_hi = 8.2e9, 12.4e9
+    if eff_case == "cavity_2p5d":
+        sys_em: Any = build_high_q_iris_cavity_2p5d(
+            nz=160,
+            nx=16,
+            a_m=0.02286,
+            pml_cells=40,
+            iris_eps=14.0,
+            loss_tan=1e-4,
+            pml_strength=5.0,
+        )
+        comps: tuple[Any, ...] = (sys_em.K, sys_em.M)
+    elif eff_case == "wr90_waveguide":
+        sys_em = build_wr90_waveguide_2p5d()
+        comps = (sys_em.K, sys_em.M)
+    elif eff_case == "combline_cavity":
+        from rfauto_helm.fem.devices import build_combline_cavity_filter
+
+        sys_em = build_combline_cavity_filter()
+        comps = (sys_em.K, sys_em.M, sys_em.M_sibc)
+        def_lo, def_hi = 2.0e9, 6.0e9
+    elif eff_case == "microstrip_filter":
+        from rfauto_helm.fem.devices import build_microstrip_filter_ds
+
+        sys_em = build_microstrip_filter_ds()
+        comps = (sys_em.K, sys_em.M_air, sys_em.M_sub, sys_em.M_sibc)
+        def_lo, def_hi = 1.0e9, 6.0e9
+    elif eff_case == "wr90_3d_fem":
+        from rfauto_helm.fem.waveguide_3d_ports import build_wr90_waveguide_3d_fem
+
+        sys_em = build_wr90_waveguide_3d_fem()
+        comps = tuple(sys_em.semi_affine_components)
+    elif eff_case == "parallel_plate_3d":
+        from rfauto_helm.fem.waveguide_3d_ports import build_parallel_plate_3d_fem
+
+        sys_em = build_parallel_plate_3d_fem()
+        comps = tuple(sys_em.semi_affine_components)
+        def_lo, def_hi = 1.0e9, 10.0e9
+    else:
+        raise ValueError(f"Unknown eigen --case {eff_case!r}")
+    return eff_case, comps, sys_em.coeff_fn, def_lo, def_hi, int(comps[0].shape[0])
+
+
+def _cmd_eigen(args: argparse.Namespace) -> int:
+    from rfauto_helm.solver.nonlinear_eigen import solve_nonlinear_eigen_cork
+
+    if int(args.n_modes) < 1:
+        print("Error: require --n-modes >= 1", file=sys.stderr)
+        return 2
+    if int(args.poly_deg) < 2 or int(args.n_contour_pts) < 4:
+        print("Error: require --poly-deg >= 2 and --n-contour-pts >= 4", file=sys.stderr)
+        return 2
+    if not math.isfinite(float(args.residual_tol)) or float(args.residual_tol) <= 0.0:
+        print("Error: require finite --residual-tol > 0", file=sys.stderr)
+        return 2
+
+    try:
+        label, comps, coeff_fn, def_lo, def_hi, n_dofs = _resolve_eigen_operator(
+            case=args.case,
+            archetype=args.archetype,
+            spec_path=args.spec,
+            layout_file=getattr(args, "layout_file", None),
+            f_start_hz=args.f_start,
+            f_stop_hz=args.f_stop,
+            copper_thickness_um=float(getattr(args, "copper_thickness_um", 17.0)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error resolving eigen operator: {exc}", file=sys.stderr)
+        return 2
+
+    f_lo = float(args.f_start) if args.f_start is not None else float(def_lo)
+    f_hi = float(args.f_stop) if args.f_stop is not None else float(def_hi)
+    if not math.isfinite(f_lo) or not math.isfinite(f_hi) or f_lo <= 0.0 or f_hi <= f_lo:
+        print("Error: require finite 0 < --f-start < --f-stop", file=sys.stderr)
+        return 2
+
+    t0 = time.perf_counter()
+    try:
+        modes = solve_nonlinear_eigen_cork(
+            comps,
+            coeff_fn,
+            (f_lo, f_hi),
+            n_modes=int(args.n_modes),
+            poly_deg=int(args.poly_deg),
+            residual_tol=float(args.residual_tol),
+            method=args.method,
+            n_contour_pts=int(args.n_contour_pts),
+            subspace_dim=args.subspace_dim,
+            seed=int(args.seed),
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error solving nonlinear eigenvalue problem: {exc}", file=sys.stderr)
+        return 2
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    mode_items: list[dict[str, Any]] = []
+    for idx_m, m in enumerate(modes):
+        fin_q = math.isfinite(m.q_unloaded)
+        mode_items.append(
+            {
+                "mode_index": idx_m,
+                "freq_real_hz": float(m.freq_real_hz),
+                "freq_imag_hz": float(m.freq_complex_hz.imag),
+                "q_unloaded": float(m.q_unloaded) if fin_q else None,
+                "is_lossless_infinite_q": not fin_q,
+                "rel_residual": float(m.rel_residual),
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": "3.0",
+        "ok": True,
+        "engine_version": __version__,
+        "target": label,
+        "method": "cork" if args.method == "auto" else str(args.method),
+        "f_start_hz": f_lo,
+        "f_stop_hz": f_hi,
+        "n_dofs": int(n_dofs),
+        "n_components": len(comps),
+        "n_modes_requested": int(args.n_modes),
+        "n_modes_found": len(mode_items),
+        "wall_time_ms": float(elapsed_ms),
+        "modes": mode_items,
+    }
+    if args.out:
+        op = Path(args.out)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        payload["out"] = str(op)
+
+    if args.json:
+        print(json.dumps(payload, allow_nan=False, indent=2))
+    else:
+        print(
+            f"Eigen ({payload['method']}) {label}: {len(mode_items)} mode(s) in "
+            f"[{f_lo / 1e9:.3f}, {f_hi / 1e9:.3f}] GHz ({elapsed_ms:.1f} ms)"
+        )
+        for item in mode_items:
+            q_str = "inf" if item["q_unloaded"] is None else f"{item['q_unloaded']:.1f}"
+            print(
+                f"  f{item['mode_index']} = {item['freq_real_hz'] / 1e9:.6f} GHz "
+                f"(Im={item['freq_imag_hz']:.3e} Hz, Q_u={q_str}, res={item['rel_residual']:.2e})"
+            )
+    return 0
+
+
 def _cmd_mcp(_args: argparse.Namespace) -> int:
     from rfauto_helm.mcp_server import run_stdio_server
 
@@ -1978,11 +2216,14 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     "stripline_50ohm",
                     "coupled_filter",
                     "waveguide_prism",
+                    "cpwg_50ohm",
+                    "diff_microstrip_100ohm",
                 ],
                 "default": "microstrip_50ohm",
             },
             "board_width_m": {"type": "number", "exclusiveMinimum": 0.0},
             "trace_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "signal_ground_gap_m": {"type": "number", "exclusiveMinimum": 0.0},
             "coupling_gap_m": {"type": "number", "exclusiveMinimum": 0.0},
             "sub_height_m": {"type": "number", "exclusiveMinimum": 0.0},
             "air_height_m": {"type": "number", "exclusiveMinimum": 0.0},
@@ -2010,7 +2251,8 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "layout_file": {
                 "type": "string",
                 "description": (
-                    "Optional .kicad_pcb / .gds / .oas board layout cleaned via i_overlay."
+                    "Optional .kicad_pcb / .gds / .oas / .xml / .cvg (IPC-2581) board layout "
+                    "cleaned via i_overlay."
                 ),
             },
             "max_2d_tris": {"type": "integer", "minimum": 64, "default": 2400},
@@ -2070,6 +2312,30 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 "tan_delta",
             ],
             "waveguide_prism": ["a_m", "b_m", "length_m", "eps_r", "tan_delta", "nx", "ny", "p_z"],
+            "cpwg_50ohm": [
+                "board_width_m",
+                "trace_width_m",
+                "signal_ground_gap_m",
+                "sub_height_m",
+                "air_height_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+                "copper_thickness_m",
+                "sigma_s_per_m",
+            ],
+            "diff_microstrip_100ohm": [
+                "board_width_m",
+                "trace_width_m",
+                "coupling_gap_m",
+                "sub_height_m",
+                "air_height_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+                "copper_thickness_m",
+                "sigma_s_per_m",
+            ],
         },
     }
 
@@ -2181,6 +2447,13 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "n_harmonics": {"type": "integer", "minimum": 1, "default": 5},
             "pin_dbm": {"type": "number"},
             "z0_ohm": {"type": "number", "exclusiveMinimum": 0.0, "default": 50.0},
+            "z_bb_ohm": {
+                "type": "number",
+                "exclusiveMinimum": 0.0,
+                "description": (
+                    "Optional baseband envelope termination resistance Z_bb (Ohm) at df = f2 - f1."
+                ),
+            },
             "r_series": {
                 "type": "array",
                 "items": {"type": "number", "minimum": 0.0},
@@ -2629,7 +2902,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sb.add_argument(
         "--case",
-        choices=("microstrip_50ohm", "stripline_50ohm", "coupled_filter", "waveguide_prism"),
+        choices=(
+            "microstrip_50ohm",
+            "stripline_50ohm",
+            "coupled_filter",
+            "waveguide_prism",
+            "cpwg_50ohm",
+            "diff_microstrip_100ohm",
+        ),
         default="microstrip_50ohm",
     )
     p_sb.add_argument(
@@ -2645,7 +2925,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--layout-file",
         type=str,
         default=None,
-        help="Optional .kicad_pcb / .gds / .oas layout cleaned via i_overlay for 2.5D prism solve",
+        help=(
+            "Optional .kicad_pcb / .gds / .oas / .xml / .cvg (IPC-2581) layout cleaned via "
+            "i_overlay for 2.5D prism solve"
+        ),
     )
     p_sb.add_argument(
         "--ports-out",
@@ -2804,6 +3087,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional two-tone spacing df (MHz) for genuine 2-tone quasi-periodic IMD3",
     )
     p_hb.add_argument(
+        "--z-bb-ohm",
+        type=float,
+        default=None,
+        help=(
+            "Optional baseband envelope termination resistance Z_bb (Ohm) at df = f2 - f1 "
+            "for 2-tone HB / Load-Pull"
+        ),
+    )
+    p_hb.add_argument(
         "--load-pull",
         action="store_true",
         help=(
@@ -2872,6 +3164,65 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hb.add_argument("--rfpack", type=str, default=None)
     p_hb.add_argument("--json", action="store_true")
+
+    p_eig = sub.add_parser(
+        "eigen",
+        help="Extract complex resonant frequencies f_n and unloaded Q_u via sparse CORK/FEAST",
+    )
+    p_eig.add_argument(
+        "--case",
+        choices=(
+            "cavity_2p5d",
+            "wr90_waveguide",
+            "combline_cavity",
+            "microstrip_filter",
+            "wr90_3d_fem",
+            "parallel_plate_3d",
+        ),
+        default=None,
+        help="Built-in 2.5D/3D resonant case (defaults to cavity_2p5d when --archetype omitted)",
+    )
+    p_eig.add_argument(
+        "--archetype",
+        choices=(
+            "rect_waveguide_iris",
+            "multilayer_microstrip",
+            "coax_ogrid",
+            "patch_antenna",
+            "layout_ir",
+        ),
+        default=None,
+        help="Optional 3D RF geometry archetype instead of --case",
+    )
+    p_eig.add_argument("--spec", type=str, default=None, help="Optional JSON geometry spec")
+    p_eig.add_argument(
+        "--layout-file",
+        type=str,
+        default=None,
+        help="Optional .gds/.oas/.kicad_pcb/.xml/.cvg layout file imported to LayoutDesignIR",
+    )
+    p_eig.add_argument("--f-start", type=float, default=None, help="Lower search window bound (Hz)")
+    p_eig.add_argument("--f-stop", type=float, default=None, help="Upper search window bound (Hz)")
+    p_eig.add_argument("--n-modes", type=int, default=4, help="Maximum resonant modes to extract")
+    p_eig.add_argument(
+        "--method",
+        choices=("auto", "cork", "feast"),
+        default="auto",
+        help="Nonlinear eigenvalue algorithm (cork or contour-integral feast; default: auto)",
+    )
+    p_eig.add_argument("--poly-deg", type=int, default=6, help="Chebyshev CORK degree (default: 6)")
+    p_eig.add_argument(
+        "--n-contour-pts",
+        type=int,
+        default=12,
+        help="Quadrature points on complex frequency ellipse for FEAST (default: 12)",
+    )
+    p_eig.add_argument("--subspace-dim", type=int, default=None)
+    p_eig.add_argument("--residual-tol", type=float, default=1.0e-8)
+    p_eig.add_argument("--copper-thickness-um", type=float, default=17.0)
+    p_eig.add_argument("--seed", type=int, default=42)
+    p_eig.add_argument("--out", type=str, default=None, help="Optional JSON output path")
+    p_eig.add_argument("--json", action="store_true")
 
     p_sch = sub.add_parser(
         "schema",
@@ -2945,6 +3296,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_solve_board(args)
     if args.command == "solve-hb":
         return _cmd_solve_hb(args)
+    if args.command == "eigen":
+        return _cmd_eigen(args)
     if args.command == "schema":
         return _cmd_schema(args)
     if args.command == "mcp":

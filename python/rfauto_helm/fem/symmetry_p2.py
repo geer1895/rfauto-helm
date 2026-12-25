@@ -95,18 +95,21 @@ def build_p2_mirror_involution(
     eff_tol = float(tol) if tol is not None else max(1e-7 * max(span, 1e-6), 1e-12)
     inv_tol = 1.0 / eff_tol
 
-    v_lookup: dict[tuple[int, int, int], int] = {}
-    for idx in range(n_verts):
-        v_lookup[_quant_key(verts[idx], inv_tol)] = idx
+    # Vectorized quantized vertex mirror lookup (< 1 ms on 60k+ DOFs)
+    qv = np.rint(verts * inv_tol).astype(np.int64)
+    mp_verts = verts.copy()
+    mp_verts[:, axis] = 2.0 * float(center) - mp_verts[:, axis]
+    qm = np.rint(mp_verts * inv_tol).astype(np.int64)
 
-    v_mirror = np.empty(n_verts, dtype=np.int64)
-    for idx in range(n_verts):
-        mp = verts[idx].copy()
-        mp[axis] = 2.0 * float(center) - mp[axis]
-        tgt = v_lookup.get(_quant_key(mp, inv_tol))
-        if tgt is None:
-            return None
-        v_mirror[idx] = tgt
+    ord_v = np.lexsort((qv[:, 2], qv[:, 1], qv[:, 0]))
+    qv_sorted = np.ascontiguousarray(qv[ord_v])
+    dt_v3 = np.dtype([("x", np.int64), ("y", np.int64), ("z", np.int64)])
+    qv_view = qv_sorted.view(dt_v3).ravel()
+    qm_view = np.ascontiguousarray(qm).view(dt_v3).ravel()
+    pos_v = np.searchsorted(qv_view, qm_view)
+    if bool(np.any(pos_v >= n_verts)) or not np.array_equal(qv_sorted[pos_v], qm):
+        return None
+    v_mirror = ord_v[pos_v]
 
     if edges is None or faces is None:
         edges_arr, faces_arr, _, _, _ = extract_tet_p2_dofs(tets)
@@ -116,93 +119,124 @@ def build_p2_mirror_involution(
     n_edges = int(edges_arr.shape[0])
     n_faces = int(faces_arr.shape[0])
 
-    edge_lookup = {(int(edges_arr[i, 0]), int(edges_arr[i, 1])): i for i in range(n_edges)}
-    face_lookup = {
-        (int(faces_arr[i, 0]), int(faces_arr[i, 1]), int(faces_arr[i, 2])): i
-        for i in range(n_faces)
-    }
-
     free_arr = np.asarray(free_dofs, dtype=np.int64)
     n_field = int(free_arr.size)
     n_total_dofs = 2 * n_edges + 2 * n_faces
     g2f = np.full(n_total_dofs, -1, dtype=np.int64)
     g2f[free_arr] = np.arange(n_field, dtype=np.int64)
 
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
+    row_parts: list[np.ndarray] = []
+    col_parts: list[np.ndarray] = []
+    val_parts: list[np.ndarray] = []
 
-    for ei in range(n_edges):
-        f0 = int(g2f[ei])
-        fg = int(g2f[n_edges + ei])
-        if f0 < 0 and fg < 0:
-            continue
-        u = int(v_mirror[int(edges_arr[ei, 0])])
-        v = int(v_mirror[int(edges_arr[ei, 1])])
-        if u < v:
-            key_t = (u, v)
-            sgn_e = 1.0
-        else:
-            key_t = (v, u)
-            sgn_e = -1.0
-        te = edge_lookup.get(key_t)
-        if te is None:
-            return None
-        if f0 >= 0:
-            tf0 = int(g2f[te])
-            if tf0 < 0:
-                return None
-            # Column ei maps to row tf0 with sign sgn_e
-            rows.append(tf0)
-            cols.append(f0)
-            vals.append(sgn_e)
-        if fg >= 0:
-            tfg = int(g2f[n_edges + te])
-            if tfg < 0:
-                return None
-            # Order-2 gradient edge mode l_u grad(l_v) + l_v grad(l_u) is ALWAYS +1
-            rows.append(tfg)
-            cols.append(fg)
-            vals.append(1.0)
+    if n_edges > 0:
+        f0_all = g2f[:n_edges]
+        fg_all = g2f[n_edges : 2 * n_edges]
+        act_e = np.flatnonzero((f0_all >= 0) | (fg_all >= 0))
+        if act_e.size > 0:
+            e_keys = (edges_arr[:, 0].astype(np.int64) << 32) | edges_arr[:, 1].astype(np.int64)
+            e_ord = np.argsort(e_keys)
+            e_sorted = e_keys[e_ord]
 
-    for fi in range(n_faces):
-        g_src0 = 2 * n_edges + 2 * fi
-        fs0 = int(g2f[g_src0])
-        fs1 = int(g2f[g_src0 + 1])
-        if fs0 < 0 and fs1 < 0:
-            continue
-        m_nodes = (
-            int(v_mirror[int(faces_arr[fi, 0])]),
-            int(v_mirror[int(faces_arr[fi, 1])]),
-            int(v_mirror[int(faces_arr[fi, 2])]),
-        )
-        t_sorted = tuple(sorted(m_nodes))
-        tf_id = face_lookup.get((t_sorted[0], t_sorted[1], t_sorted[2]))
-        if tf_id is None:
-            return None
-        g_tgt0 = 2 * n_edges + 2 * tf_id
-        ft0 = int(g2f[g_tgt0])
-        ft1 = int(g2f[g_tgt0 + 1])
-        if ft0 < 0 or ft1 < 0:
-            return None
-        pos_map = {t_sorted[0]: 0, t_sorted[1]: 1, t_sorted[2]: 2}
-        perm = (pos_map[m_nodes[0]], pos_map[m_nodes[1]], pos_map[m_nodes[2]])
-        t_mat = _FACE_PERM_TF[perm]
-        src_pair = (fs0, fs1)
-        tgt_pair = (ft0, ft1)
-        for c_loc in range(2):
-            if src_pair[c_loc] < 0:
+            u_m = v_mirror[edges_arr[act_e, 0]]
+            v_m = v_mirror[edges_arr[act_e, 1]]
+            sgn_e = np.where(u_m < v_m, 1.0, -1.0)
+            lo_e = np.minimum(u_m, v_m)
+            hi_e = np.maximum(u_m, v_m)
+            mk_e = (lo_e.astype(np.int64) << 32) | hi_e.astype(np.int64)
+            pos_e = np.searchsorted(e_sorted, mk_e)
+            if bool(np.any(pos_e >= n_edges)) or not np.array_equal(e_sorted[pos_e], mk_e):
                 return None
+            te_act = e_ord[pos_e]
+
+            m0 = f0_all[act_e] >= 0
+            if bool(np.any(m0)):
+                tf0 = f0_all[te_act[m0]]
+                if bool(np.any(tf0 < 0)):
+                    return None
+                row_parts.append(tf0)
+                col_parts.append(f0_all[act_e[m0]])
+                val_parts.append(sgn_e[m0])
+
+            mg = fg_all[act_e] >= 0
+            if bool(np.any(mg)):
+                tfg = fg_all[te_act[mg]]
+                if bool(np.any(tfg < 0)):
+                    return None
+                row_parts.append(tfg)
+                col_parts.append(fg_all[act_e[mg]])
+                val_parts.append(np.ones(int(np.count_nonzero(mg)), dtype=np.float64))
+
+    if n_faces > 0:
+        fs0_all = g2f[2 * n_edges :: 2]
+        fs1_all = g2f[2 * n_edges + 1 :: 2]
+        act_f = np.flatnonzero((fs0_all >= 0) | (fs1_all >= 0))
+        if act_f.size > 0:
+            if bool(np.any(fs0_all[act_f] < 0)) or bool(np.any(fs1_all[act_f] < 0)):
+                return None
+            f_keys = (
+                (faces_arr[:, 0].astype(np.int64) << 42)
+                | (faces_arr[:, 1].astype(np.int64) << 21)
+                | faces_arr[:, 2].astype(np.int64)
+            )
+            f_ord = np.argsort(f_keys)
+            f_sorted = f_keys[f_ord]
+
+            m_nodes = v_mirror[faces_arr[act_f]]
+            t_sorted = np.sort(m_nodes, axis=1)
+            mk_f = (
+                (t_sorted[:, 0].astype(np.int64) << 42)
+                | (t_sorted[:, 1].astype(np.int64) << 21)
+                | t_sorted[:, 2].astype(np.int64)
+            )
+            pos_f = np.searchsorted(f_sorted, mk_f)
+            if bool(np.any(pos_f >= n_faces)) or not np.array_equal(f_sorted[pos_f], mk_f):
+                return None
+            tf_act = f_ord[pos_f]
+            ft0 = fs0_all[tf_act]
+            ft1 = fs1_all[tf_act]
+            if bool(np.any(ft0 < 0)) or bool(np.any(ft1 < 0)):
+                return None
+
+            p0 = (m_nodes[:, 0] > m_nodes[:, 1]).astype(np.int64) + (
+                m_nodes[:, 0] > m_nodes[:, 2]
+            ).astype(np.int64)
+            p1 = (m_nodes[:, 1] > m_nodes[:, 0]).astype(np.int64) + (
+                m_nodes[:, 1] > m_nodes[:, 2]
+            ).astype(np.int64)
+            p2 = 3 - p0 - p1
+            perm_idx = p0 * 2 + (p1 > p2).astype(np.int64)
+            tf_lut = np.stack(
+                [
+                    _FACE_PERM_TF[(0, 1, 2)],
+                    _FACE_PERM_TF[(0, 2, 1)],
+                    _FACE_PERM_TF[(1, 0, 2)],
+                    _FACE_PERM_TF[(1, 2, 0)],
+                    _FACE_PERM_TF[(2, 0, 1)],
+                    _FACE_PERM_TF[(2, 1, 0)],
+                ],
+                axis=0,
+            )  # (6, 2, 2)
+            t_mats = tf_lut[perm_idx]  # (M_f, 2, 2)
+            fs0_a = fs0_all[act_f]
+            fs1_a = fs1_all[act_f]
+            tgt_cols = (fs0_a, fs1_a)
+            tgt_rows = (ft0, ft1)
             for r_loc in range(2):
-                v_ij = float(t_mat[r_loc, c_loc])
-                if v_ij != 0.0:
-                    rows.append(tgt_pair[r_loc])
-                    cols.append(src_pair[c_loc])
-                    vals.append(v_ij)
+                for c_loc in range(2):
+                    vij = t_mats[:, r_loc, c_loc]
+                    nz_m = vij != 0.0
+                    if bool(np.any(nz_m)):
+                        row_parts.append(tgt_rows[r_loc][nz_m])
+                        col_parts.append(tgt_cols[c_loc][nz_m])
+                        val_parts.append(vij[nz_m])
 
     n_aug = n_field + max(0, int(n_ports))
+    rows_arr = np.concatenate(row_parts) if row_parts else np.empty(0, dtype=np.int64)
+    cols_arr = np.concatenate(col_parts) if col_parts else np.empty(0, dtype=np.int64)
+    vals_arr = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float64)
     S_field = sparse.csr_matrix(
-        (np.asarray(vals, dtype=np.float64), (np.asarray(rows), np.asarray(cols))),
+        (vals_arr.astype(np.float64, copy=False), (rows_arr, cols_arr)),
         shape=(n_field, n_field),
     )
 
@@ -259,6 +293,19 @@ def _csr_rel_diff_norm(A: sparse.spmatrix, B: sparse.spmatrix) -> float:
     return dn / max(bn, 1e-30)
 
 
+def _as_real_csr_if_possible(mat: sparse.spmatrix) -> sparse.csr_matrix:
+    """Return a zero-imaginary `float64` CSR view/copy when `mat` has no imaginary part."""
+    c_csr = mat.tocsr()
+    if c_csr.nnz == 0:
+        return sparse.csr_matrix(c_csr.shape, dtype=np.float64)
+    if np.iscomplexobj(c_csr.data) and not bool(np.any(np.asarray(c_csr.data).imag != 0.0)):
+        return sparse.csr_matrix(
+            (np.ascontiguousarray(c_csr.data.real, dtype=np.float64), c_csr.indices, c_csr.indptr),
+            shape=c_csr.shape,
+        )
+    return c_csr
+
+
 def verify_involution_invariance(
     S_m: sparse.csr_matrix,
     components: Sequence[sparse.spmatrix],
@@ -272,13 +319,19 @@ def verify_involution_invariance(
     if _csr_rel_diff_norm(s2, eye) > 1e-11:
         return False
     S_t = S_m.T.tocsr()
+    is_orth_sym = _csr_rel_diff_norm(S_t, S_m) <= 1e-11
     for comp in components:
-        c_csr = comp.tocsr()
+        c_csr = _as_real_csr_if_possible(comp)
         if c_csr.nnz == 0:
             continue
-        transformed = (S_t @ c_csr @ S_m).tocsr()
-        if _csr_rel_diff_norm(transformed, c_csr) > tol:
-            return False
+        if is_orth_sym:
+            # Since S_m^T == S_m and S_m^2 == I, ||S_m^T A S_m - A||_F == ||S_m A - A S_m||_F
+            if _csr_rel_diff_norm((S_m @ c_csr).tocsr(), (c_csr @ S_m).tocsr()) > tol:
+                return False
+        else:
+            transformed = (S_t @ c_csr @ S_m).tocsr()
+            if _csr_rel_diff_norm(transformed, c_csr) > tol:
+                return False
     return True
 
 
@@ -368,10 +421,15 @@ def build_general_parity_subspaces(
     involutions: Sequence[sparse.csr_matrix],
     *,
     invariance_tol: float = 1e-10,
+    skip_unexcited: bool = False,
+    excited_cols: Sequence[int] | None = None,
+    already_verified: bool = False,
 ) -> list[ParitySubspace] | None:
     """Decompose `(components, B_all, C_all)` into `2^d` exact decoupled parity subspaces.
 
     Returns `None` if any involution fails algebraic invariance or commutativity.
+    When `skip_unexcited=True`, parity sectors whose projected excitation `Q_sigma^T B` or
+    observation `Q_sigma^T C` vanishes skip the `Q_sigma^T A_q Q_sigma` triple sparse products.
     """
     d = len(involutions)
     if d == 0:
@@ -381,96 +439,183 @@ def build_general_parity_subspaces(
     for idx_i, s_i in enumerate(s_list):
         if s_i.shape != (n, n):
             return None
-        if not verify_involution_invariance(s_i, components, tol=invariance_tol):
-            return None
-        for s_j in s_list[idx_i + 1 :]:
-            if _csr_rel_diff_norm((s_i @ s_j).tocsr(), (s_j @ s_i).tocsr()) > 1e-11:
+        if not already_verified:
+            if not verify_involution_invariance(s_i, components, tol=invariance_tol):
                 return None
+            for s_j in s_list[idx_i + 1 :]:
+                if _csr_rel_diff_norm((s_i @ s_j).tocsr(), (s_j @ s_i).tocsr()) > 1e-11:
+                    return None
 
-    # Build undirected adjacency of all involutions to partition DOFs into tiny orbits (size <= 16)
-    adj = sparse.csr_matrix((n, n), dtype=np.float64)
-    for s_m in s_list:
-        adj = adj + np.abs(s_m) + np.abs(s_m.T)
-    n_orbits, labels = connected_components(adj, directed=False)
-    order = np.argsort(labels, kind="mergesort")
-    sorted_labels = labels[order]
-    splits = np.flatnonzero(np.diff(sorted_labels)) + 1
-    orbits = np.split(order, splits)
-
-    s_raw = [(s.indptr, s.indices, s.data) for s in s_list]
     parities = list(itertools.product((1, -1), repeat=d))
     n_par = len(parities)
     scale = 1.0 / float(n_par)
 
-    q_rows: list[list[int]] = [[] for _ in range(n_par)]
-    q_cols: list[list[int]] = [[] for _ in range(n_par)]
-    q_vals: list[list[float]] = [[] for _ in range(n_par)]
+    q_rows_parts: list[list[np.ndarray]] = [[] for _ in range(n_par)]
+    q_cols_parts: list[list[np.ndarray]] = [[] for _ in range(n_par)]
+    q_vals_parts: list[list[np.ndarray]] = [[] for _ in range(n_par)]
     col_cnt = [0] * n_par
 
-    # Cache SVD basis of oblique projectors keyed by exact local S_m pattern
-    basis_cache: dict[tuple[bytes, ...], list[np.ndarray]] = {}
+    # Fast vectorized path for d == 1 monomial (1-entry row & column) DOFs (>60% of p=2 DOFs)
+    handled_mask = np.zeros(n, dtype=bool)
+    if d == 1:
+        s0 = s_list[0]
+        s0_t = s0.T.tocsr()
+        row_nnz = np.diff(s0.indptr)
+        col_nnz = np.diff(s0_t.indptr)
+        mono = (row_nnz == 1) & (col_nnz == 1)
+        if bool(np.any(mono)):
+            mono_idx = np.flatnonzero(mono)
+            ptr_m = s0.indptr[mono_idx]
+            partner = s0.indices[ptr_m]
+            val_m = s0.data[ptr_m]
+            # Verify partner is also monomial so the 1- or 2-DOF orbit is closed
+            closed = mono[partner]
+            mono_idx = mono_idx[closed]
+            partner = partner[closed]
+            val_m = val_m[closed]
+            handled_mask[mono_idx] = True
 
-    for orb in orbits:
-        k = int(orb.size)
-        g2l = {int(g): loc for loc, g in enumerate(orb)}
-        loc_s = [_extract_local_submatrix(ip, ix, dt, orb, g2l) for ip, ix, dt in s_raw]
-        key = tuple(np.rint(m).astype(np.int8).tobytes() for m in loc_s)
-        cached = basis_cache.get(key)
-        if cached is None:
-            # Generate all 2^d group elements S_g = prod_m S_m^{g_m}
-            group_mats: list[tuple[tuple[int, ...], np.ndarray]] = []
-            for bits in itertools.product((0, 1), repeat=d):
-                mat_g = np.eye(k, dtype=np.float64)
-                for m_idx, bit in enumerate(bits):
-                    if bit:
-                        mat_g = mat_g @ loc_s[m_idx]
-                group_mats.append((bits, mat_g))
-            cached = []
-            for sigma in parities:
-                p_sig = np.zeros((k, k), dtype=np.float64)
-                for bits, mat_g in group_mats:
-                    chi = 1.0
+            fixed_p = mono_idx[ (partner == mono_idx) & (val_m > 0.0) ]
+            fixed_n = mono_idx[ (partner == mono_idx) & (val_m < 0.0) ]
+            pair_m = mono_idx < partner
+            i_pair = mono_idx[pair_m]
+            j_pair = partner[pair_m]
+            sgn_pair = np.where(val_m[pair_m] >= 0.0, 1.0, -1.0)
+            inv_sq2 = float(1.0 / np.sqrt(2.0))
+
+            # Parity 0: (+1,) even sector
+            if fixed_p.size > 0:
+                c0 = col_cnt[0]
+                q_rows_parts[0].append(fixed_p.astype(np.int64))
+                q_cols_parts[0].append(np.arange(c0, c0 + fixed_p.size, dtype=np.int64))
+                q_vals_parts[0].append(np.ones(fixed_p.size, dtype=np.float64))
+                col_cnt[0] += int(fixed_p.size)
+            if i_pair.size > 0:
+                c0 = col_cnt[0]
+                cols_p = np.arange(c0, c0 + i_pair.size, dtype=np.int64)
+                q_rows_parts[0].append(np.concatenate([i_pair, j_pair]).astype(np.int64))
+                q_cols_parts[0].append(np.concatenate([cols_p, cols_p]))
+                q_vals_parts[0].append(
+                    np.concatenate(
+                        [np.full(i_pair.size, inv_sq2, dtype=np.float64), inv_sq2 * sgn_pair]
+                    )
+                )
+                col_cnt[0] += int(i_pair.size)
+
+            # Parity 1: (-1,) odd sector
+            if fixed_n.size > 0:
+                c1 = col_cnt[1]
+                q_rows_parts[1].append(fixed_n.astype(np.int64))
+                q_cols_parts[1].append(np.arange(c1, c1 + fixed_n.size, dtype=np.int64))
+                q_vals_parts[1].append(np.ones(fixed_n.size, dtype=np.float64))
+                col_cnt[1] += int(fixed_n.size)
+            if i_pair.size > 0:
+                c1 = col_cnt[1]
+                cols_p = np.arange(c1, c1 + i_pair.size, dtype=np.int64)
+                q_rows_parts[1].append(np.concatenate([i_pair, j_pair]).astype(np.int64))
+                q_cols_parts[1].append(np.concatenate([cols_p, cols_p]))
+                q_vals_parts[1].append(
+                    np.concatenate(
+                        [np.full(i_pair.size, inv_sq2, dtype=np.float64), -inv_sq2 * sgn_pair]
+                    )
+                )
+                col_cnt[1] += int(i_pair.size)
+
+    rem_dofs = np.flatnonzero(~handled_mask)
+    if rem_dofs.size > 0:
+        # Partition remaining (coupled face or multi-plane) DOFs into small orbits (size <= 16)
+        adj_full = sparse.csr_matrix((n, n), dtype=np.float64)
+        for s_m in s_list:
+            adj_full = adj_full + np.abs(s_m) + np.abs(s_m.T)
+        adj_rem = adj_full[rem_dofs, :][:, rem_dofs].tocsr()
+        _, labels_rem = connected_components(adj_rem, directed=False)
+        order_r = np.argsort(labels_rem, kind="mergesort")
+        sorted_labels = labels_rem[order_r]
+        splits = np.flatnonzero(np.diff(sorted_labels)) + 1
+        orbits = [rem_dofs[sub] for sub in np.split(order_r, splits)]
+
+        s_raw = [(s.indptr, s.indices, s.data) for s in s_list]
+        basis_cache: dict[tuple[bytes, ...], list[np.ndarray]] = {}
+        rem_rows: list[list[int]] = [[] for _ in range(n_par)]
+        rem_cols: list[list[int]] = [[] for _ in range(n_par)]
+        rem_vals: list[list[float]] = [[] for _ in range(n_par)]
+
+        for orb in orbits:
+            k = int(orb.size)
+            g2l = {int(g): loc for loc, g in enumerate(orb)}
+            loc_s = [_extract_local_submatrix(ip, ix, dt, orb, g2l) for ip, ix, dt in s_raw]
+            key = tuple(np.rint(m).astype(np.int8).tobytes() for m in loc_s)
+            cached = basis_cache.get(key)
+            if cached is None:
+                group_mats: list[tuple[tuple[int, ...], np.ndarray]] = []
+                for bits in itertools.product((0, 1), repeat=d):
+                    mat_g = np.eye(k, dtype=np.float64)
                     for m_idx, bit in enumerate(bits):
                         if bit:
-                            chi *= float(sigma[m_idx])
-                    p_sig += chi * mat_g
-                p_sig *= scale
-                u_mat, sv, _ = np.linalg.svd(p_sig, full_matrices=False)
-                keep = sv > 1e-6
-                if np.any(keep):
-                    cached.append(u_mat[:, keep])
-                else:
-                    cached.append(np.zeros((k, 0), dtype=np.float64))
-            basis_cache[key] = cached
+                            mat_g = mat_g @ loc_s[m_idx]
+                    group_mats.append((bits, mat_g))
+                cached = []
+                for sigma in parities:
+                    p_sig = np.zeros((k, k), dtype=np.float64)
+                    for bits, mat_g in group_mats:
+                        chi = 1.0
+                        for m_idx, bit in enumerate(bits):
+                            if bit:
+                                chi *= float(sigma[m_idx])
+                        p_sig += chi * mat_g
+                    p_sig *= scale
+                    u_mat, sv, _ = np.linalg.svd(p_sig, full_matrices=False)
+                    keep = sv > 1e-6
+                    if np.any(keep):
+                        cached.append(u_mat[:, keep])
+                    else:
+                        cached.append(np.zeros((k, 0), dtype=np.float64))
+                basis_cache[key] = cached
 
-        for p_idx, blk in enumerate(cached):
-            nc = int(blk.shape[1])
-            if nc == 0:
-                continue
-            base_c = col_cnt[p_idx]
-            rr, cc = np.nonzero(np.abs(blk) > 1e-15)
-            q_rows[p_idx].extend(orb[rr].tolist())
-            q_cols[p_idx].extend((base_c + cc).tolist())
-            q_vals[p_idx].extend(blk[rr, cc].tolist())
-            col_cnt[p_idx] = base_c + nc
+            for p_idx, blk in enumerate(cached):
+                nc = int(blk.shape[1])
+                if nc == 0:
+                    continue
+                base_c = col_cnt[p_idx]
+                rr, cc = np.nonzero(np.abs(blk) > 1e-15)
+                rem_rows[p_idx].extend(orb[rr].tolist())
+                rem_cols[p_idx].extend((base_c + cc).tolist())
+                rem_vals[p_idx].extend(blk[rr, cc].tolist())
+                col_cnt[p_idx] = base_c + nc
 
-    comps_csr = [c.tocsr() for c in components]
+        for p_idx in range(n_par):
+            if rem_rows[p_idx]:
+                q_rows_parts[p_idx].append(np.asarray(rem_rows[p_idx], dtype=np.int64))
+                q_cols_parts[p_idx].append(np.asarray(rem_cols[p_idx], dtype=np.int64))
+                q_vals_parts[p_idx].append(np.asarray(rem_vals[p_idx], dtype=np.float64))
+
+    exc_idx = list(excited_cols) if excited_cols is not None else list(range(B_all.shape[1]))
+    b_scale = max(float(np.max(np.abs(B_all[:, exc_idx]))), 1e-30) if exc_idx else 1.0
+    c_scale = max(float(np.max(np.abs(C_all))), 1e-30)
+    comps_csr = [_as_real_csr_if_possible(c) for c in components]
     subspaces: list[ParitySubspace] = []
     for p_idx, sigma in enumerate(parities):
         nr = col_cnt[p_idx]
         if nr == 0:
             continue
-        Q_sig = sparse.csc_matrix(
-            (q_vals[p_idx], (q_rows[p_idx], q_cols[p_idx])),
-            shape=(n, nr),
-            dtype=np.float64,
-        )
+        qr = np.concatenate(q_rows_parts[p_idx])
+        qc = np.concatenate(q_cols_parts[p_idx])
+        qv_arr = np.concatenate(q_vals_parts[p_idx])
+        Q_sig = sparse.csc_matrix((qv_arr, (qr, qc)), shape=(n, nr), dtype=np.float64)
         Q_t = Q_sig.T.tocsr()
-        sub_comps = [(Q_t @ comp @ Q_sig).tocsr() for comp in comps_csr]
         B_sig = np.ascontiguousarray(Q_t @ B_all, dtype=np.complex128)
         C_sig = np.ascontiguousarray(Q_t @ C_all, dtype=np.complex128)
+        if skip_unexcited and (
+            float(np.max(np.abs(B_sig[:, exc_idx]))) <= 1e-14 * b_scale
+            or float(np.max(np.abs(C_sig))) <= 1e-14 * c_scale
+        ):
+            sub_comps: list[sparse.csr_matrix] = []
+            Q_keep = sparse.csc_matrix((n, nr), dtype=np.float64)
+        else:
+            sub_comps = [(Q_t @ comp @ Q_sig).tocsr() for comp in comps_csr]
+            Q_keep = Q_sig
         subspaces.append(
-            ParitySubspace(parity=sigma, Q=Q_sig, components=sub_comps, B=B_sig, C=C_sig)
+            ParitySubspace(parity=sigma, Q=Q_keep, components=sub_comps, B=B_sig, C=C_sig)
         )
     return subspaces
 

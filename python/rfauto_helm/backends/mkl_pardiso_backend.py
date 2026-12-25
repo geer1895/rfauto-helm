@@ -27,6 +27,7 @@ import ctypes
 import ctypes.util
 import sys
 import threading
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -433,13 +434,13 @@ class MKLPardisoBackend:
 
 
 class MKLPardisoPoolSlot:
-    """Lightweight handle representing one numerically factorized slot inside a symbolic pool."""
+    """Lightweight handle representing one logical factorized slot inside a symbolic pool."""
 
     name: str = "mkl_pardiso"
 
-    def __init__(self, pool: MKLPardisoSymbolicPool, mnum: int) -> None:
+    def __init__(self, pool: MKLPardisoSymbolicPool, slot_id: int) -> None:
         self._pool = pool
-        self._mnum = int(mnum)
+        self._mnum = int(slot_id)
 
     def factorize(
         self,
@@ -456,7 +457,12 @@ class MKLPardisoPoolSlot:
 
 
 class MKLPardisoSymbolicPool:
-    """Reusable MKL PARDISO symbolic analysis (`phase=11` ONCE, `phase=22` per anchor slot)."""
+    """Reusable MKL PARDISO symbolic analysis (`phase=11` ONCE) with bounded LRU slot eviction.
+
+    Bounds resident PARDISO C factor memory to at most `max_live_slots` physical `mnum` slots
+    (`1..live_slots`, default `2`), evicting the least-recently-used physical factor on new
+    anchor factorizations and lazily re-running `phase=22` if an evicted logical slot is queried.
+    """
 
     def __init__(
         self,
@@ -467,13 +473,14 @@ class MKLPardisoSymbolicPool:
         is_complex_symmetric: bool,
         precision: str = "complex64",
         maxfct: int = 32,
+        max_live_slots: int = 2,
         a_init: np.ndarray | None = None,
     ) -> None:
         self._lib = _load_mkl_rt()
         if self._lib is None:
             raise RuntimeError("Intel oneMKL runtime (mkl_rt) is not available.")
-        if maxfct < 1:
-            raise ValueError("maxfct must be >= 1")
+        if maxfct < 1 or max_live_slots < 1:
+            raise ValueError("maxfct and max_live_slots must be >= 1")
 
         self._n = int(n)
         self._ia = np.ascontiguousarray(ia_0based, dtype=np.int32)
@@ -483,9 +490,14 @@ class MKLPardisoSymbolicPool:
         self._dtype: np.dtype[Any] = np.dtype(
             np.complex64 if precision == "complex64" else np.complex128
         )
-        self._maxfct = int(maxfct)
-        self._next_slot = 1
-        self._slot_values: dict[int, np.ndarray] = {}
+        self._live_limit = min(int(maxfct), int(max_live_slots))
+        self._maxfct = self._live_limit
+        self._next_logical_id = 1
+        self._logical_values: dict[int, np.ndarray] = {}
+        self._lru_logical_to_mnum: OrderedDict[int, int] = OrderedDict()
+        self._free_mnums: list[int] = list(range(self._live_limit, 0, -1))
+        self._eviction_count = 0
+        self._refactor_count = 0
         self._lock = threading.Lock()
         self._closed = False
 
@@ -545,55 +557,77 @@ class MKLPardisoSymbolicPool:
             self._closed = True
             raise RuntimeError(f"MKL PARDISO pool phase=11 failed with error={err_c.value}")
 
+    @property
+    def precision(self) -> str:
+        return self._precision
+
+    @property
+    def live_slot_count(self) -> int:
+        return len(self._lru_logical_to_mnum)
+
+    @property
+    def eviction_count(self) -> int:
+        return self._eviction_count
+
     def has_capacity(self) -> bool:
-        return (not self._closed) and (self._next_slot <= self._maxfct)
+        return not self._closed
+
+    def _run_phase22_locked(self, phys_mnum: int, a_buf: np.ndarray) -> None:
+        assert self._lib is not None
+        maxfct_c = ctypes.c_int32(self._maxfct)
+        mnum_c = ctypes.c_int32(phys_mnum)
+        phase_c = ctypes.c_int32(22)
+        n_c = ctypes.c_int32(self._n)
+        nrhs_c = ctypes.c_int32(0)
+        msglvl_c = ctypes.c_int32(0)
+        err_c = ctypes.c_int32(0)
+        self._lib.pardiso(
+            ctypes.byref(self._pt),
+            ctypes.byref(maxfct_c),
+            ctypes.byref(mnum_c),
+            ctypes.byref(self._mtype),
+            ctypes.byref(phase_c),
+            ctypes.byref(n_c),
+            a_buf.ctypes.data_as(ctypes.c_void_p),
+            self._ia.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self._ja.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            self._perm.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.byref(nrhs_c),
+            self._iparm.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            ctypes.byref(msglvl_c),
+            None,
+            None,
+            ctypes.byref(err_c),
+        )
+        if err_c.value != 0:
+            raise RuntimeError(f"MKL PARDISO pool phase=22 failed with error={err_c.value}")
+
+    def _alloc_phys_mnum_locked(self) -> int:
+        if self._free_mnums:
+            return self._free_mnums.pop()
+        _evicted_logical, phys_mnum = self._lru_logical_to_mnum.popitem(last=False)
+        self._eviction_count += 1
+        return phys_mnum
 
     def factorize_values(self, a_values: np.ndarray) -> MKLPardisoPoolSlot:
-        """Run numerical factorization ONLY (`phase=22`) into the next available slot."""
+        """Run numerical factorization ONLY (`phase=22`) with bounded LRU slot eviction."""
         with self._lock:
             if self._closed or self._lib is None:
                 raise RuntimeError("MKLPardisoSymbolicPool is closed.")
-            if self._next_slot > self._maxfct:
-                raise RuntimeError("MKLPardisoSymbolicPool capacity exhausted.")
-            slot_mnum = self._next_slot
             a_buf = np.ascontiguousarray(a_values, dtype=self._dtype)
             if a_buf.size != self._ja.size:
                 raise ValueError(f"Expected {self._ja.size} CSR values, got {a_buf.size}")
 
-            maxfct_c = ctypes.c_int32(self._maxfct)
-            mnum_c = ctypes.c_int32(slot_mnum)
-            phase_c = ctypes.c_int32(22)
-            n_c = ctypes.c_int32(self._n)
-            nrhs_c = ctypes.c_int32(0)
-            msglvl_c = ctypes.c_int32(0)
-            err_c = ctypes.c_int32(0)
-            self._lib.pardiso(
-                ctypes.byref(self._pt),
-                ctypes.byref(maxfct_c),
-                ctypes.byref(mnum_c),
-                ctypes.byref(self._mtype),
-                ctypes.byref(phase_c),
-                ctypes.byref(n_c),
-                a_buf.ctypes.data_as(ctypes.c_void_p),
-                self._ia.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                self._ja.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                self._perm.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ctypes.byref(nrhs_c),
-                self._iparm.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                ctypes.byref(msglvl_c),
-                None,
-                None,
-                ctypes.byref(err_c),
-            )
-            if err_c.value != 0:
-                raise RuntimeError(f"MKL PARDISO pool phase=22 failed with error={err_c.value}")
-            # Retain buffer reference since phase=33 may access numerical values
-            self._slot_values[slot_mnum] = a_buf
-            self._next_slot += 1
-            return MKLPardisoPoolSlot(self, slot_mnum)
+            logical_id = self._next_logical_id
+            self._next_logical_id += 1
+            phys_mnum = self._alloc_phys_mnum_locked()
+            self._run_phase22_locked(phys_mnum, a_buf)
+            self._logical_values[logical_id] = a_buf
+            self._lru_logical_to_mnum[logical_id] = phys_mnum
+            return MKLPardisoPoolSlot(self, logical_id)
 
-    def solve_slot(self, mnum: int, B: np.ndarray, *, transpose: bool = False) -> np.ndarray:
-        """Solve using factorized slot `mnum` (strict non-conjugate `iparm[11]=2` for transpose)."""
+    def solve_slot(self, slot_id: int, B: np.ndarray, *, transpose: bool = False) -> np.ndarray:
+        """Solve using logical `slot_id` (strict non-conjugate `iparm[11]=2` for transpose)."""
         is_1d = np.ndim(B) == 1
         if not is_1d:
             assert_fortran_rhs(B)
@@ -608,14 +642,23 @@ class MKLPardisoSymbolicPool:
         with self._lock:
             if self._closed or self._lib is None:
                 raise RuntimeError("MKLPardisoSymbolicPool is closed.")
-            a_buf = self._slot_values.get(mnum)
+            a_buf = self._logical_values.get(int(slot_id))
             if a_buf is None:
-                raise KeyError(f"Slot {mnum} has not been factorized.")
+                raise KeyError(f"Slot {slot_id} has not been factorized.")
+            phys_mnum = self._lru_logical_to_mnum.get(int(slot_id))
+            if phys_mnum is None:
+                phys_mnum = self._alloc_phys_mnum_locked()
+                self._run_phase22_locked(phys_mnum, a_buf)
+                self._lru_logical_to_mnum[int(slot_id)] = phys_mnum
+                self._refactor_count += 1
+            else:
+                self._lru_logical_to_mnum.move_to_end(int(slot_id))
+
             self._iparm[11] = 0 if self._is_complex_symmetric else (2 if transpose else 0)
             self._iparm[7] = 0
 
             maxfct_c = ctypes.c_int32(self._maxfct)
-            mnum_c = ctypes.c_int32(mnum)
+            mnum_c = ctypes.c_int32(phys_mnum)
             phase_c = ctypes.c_int32(33)
             n_c = ctypes.c_int32(self._n)
             nrhs_c = ctypes.c_int32(nrhs_val)
@@ -674,7 +717,9 @@ class MKLPardisoSymbolicPool:
                 None,
                 ctypes.byref(err_c),
             )
-            self._slot_values.clear()
+            self._logical_values.clear()
+            self._lru_logical_to_mnum.clear()
+            self._free_mnums.clear()
             self._closed = True
 
     def __enter__(self) -> MKLPardisoSymbolicPool:

@@ -103,10 +103,11 @@ class _IncrementalQRBasis:
         self._n = int(n)
         self._n_q = int(n_q)
         self._max_r = max(2, int(max_r))
-        # Upper capacity grows smoothly if needed (starts compact to stay cache-friendly)
-        cap_s = min(max(self._n_q * self._max_r + 8, 16), max(self._n, 1))
+        # Start compact and grow dynamically via _ensure_capacity to save 150-350 MB on short sweeps
+        init_r = min(self._max_r, 8)
+        cap_s = min(max(self._n_q * init_r + 4, 16), max(self._n, 1))
         self._Q_buf = np.empty((self._n, cap_s), dtype=np.complex128, order="F")
-        self._R_buf = np.zeros((self._n_q, cap_s, self._max_r), dtype=np.complex128)
+        self._R_buf = np.zeros((self._n_q, cap_s, init_r), dtype=np.complex128)
         self._s = 0
         self._r = 0
 
@@ -229,16 +230,18 @@ class SemiAffineReducedBasis:
         self._components_t = (
             self._components if is_complex_symmetric else [c.T.tocsr() for c in self._components]
         )
-        self._soa_fwd = [
+        self._soa_fwd: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = [
             (
                 np.ascontiguousarray(c.indptr, dtype=np.int64),
                 np.ascontiguousarray(c.indices, dtype=np.int64),
                 np.ascontiguousarray(c.data.real, dtype=np.float64),
                 np.ascontiguousarray(c.data.imag, dtype=np.float64),
             )
+            if (np.iscomplexobj(c.data) and bool(np.any(np.asarray(c.data).imag != 0.0)))
+            else None
             for c in self._components
         ]
-        self._soa_adj = (
+        self._soa_adj: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = (
             self._soa_fwd
             if is_complex_symmetric
             else [
@@ -248,6 +251,8 @@ class SemiAffineReducedBasis:
                     np.ascontiguousarray(c.data.real, dtype=np.float64),
                     np.ascontiguousarray(c.data.imag, dtype=np.float64),
                 )
+                if (np.iscomplexobj(c.data) and bool(np.any(np.asarray(c.data).imag != 0.0)))
+                else None
                 for c in self._components_t
             ]
         )
@@ -375,12 +380,17 @@ class SemiAffineReducedBasis:
         return int(self._qr_fwd.get_Q().nbytes + self._qr_fwd.get_R().nbytes)
 
     def _apply_comp(self, q: int, X: np.ndarray, *, transpose: bool = False) -> np.ndarray:
-        if self._n >= 256 and X.ndim == 2 and X.shape[1] >= 2:
-            ip, ix, vr, vi = self._soa_adj[q] if transpose else self._soa_fwd[q]
+        soa_item = self._soa_adj[q] if transpose else self._soa_fwd[q]
+        if soa_item is not None and self._n >= 256 and X.ndim == 2 and X.shape[1] >= 2:
+            ip, ix, vr, vi = soa_item
             res = _try_rust_spmm_cached(ip, ix, vr, vi, X)
             if res is not None:
                 return res
         mat = self._components_t[q] if transpose else self._components[q]
+        if not np.iscomplexobj(mat.data):
+            xr = np.ascontiguousarray(X.real, dtype=np.float64)
+            xi = np.ascontiguousarray(X.imag, dtype=np.float64)
+            return np.asarray((mat @ xr) + 1j * (mat @ xi), dtype=np.complex128)
         return np.asarray(mat @ X, dtype=np.complex128)
 
     def _project_new_cols(
@@ -900,6 +910,28 @@ class SemiAffineReducedBasis:
             dVTC = np.einsum("nk,pnj->pkj", self._V, dC_dtheta, optimize=True)
             dS += np.einsum("pkj,mki->mpji", dVTC, Y_b, optimize=True)
         return np.asarray(dS, dtype=np.complex128)
+
+    def reconstruct_fields_batch(
+        self,
+        coeffs_batch: np.ndarray,
+        B_exc: np.ndarray,
+    ) -> np.ndarray:
+        """Reconstruct full/subspace field vectors `V @ Y_b` of shape `(M, N, n_exc)`."""
+        r = self._r
+        C_mat = np.asarray(coeffs_batch, dtype=np.complex128)
+        if C_mat.ndim == 1:
+            C_mat = C_mat[np.newaxis, :]
+        M = int(C_mat.shape[0])
+        n_exc = int(B_exc.shape[1])
+        if r == 0 or M == 0:
+            return np.zeros((M, self._n, n_exc), dtype=np.complex128)
+        self._ensure_rhs_cache(B_exc)
+        assert self._WTB is not None
+        A_b = np.einsum("mq,qij->mij", C_mat, self._Aq_red_stack, optimize=True)
+        Y_b = np.linalg.solve(A_b, np.broadcast_to(self._WTB, (M, r, n_exc)))
+        return np.ascontiguousarray(
+            np.einsum("nr,mrp->mnp", self._V, Y_b, optimize=True), dtype=np.complex128
+        )
 
     def predict_roussopoulos_r2(
         self,

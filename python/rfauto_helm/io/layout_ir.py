@@ -317,6 +317,7 @@ class LayoutDesignIR:
     lumped_elements: list[LumpedElement] = field(default_factory=list)
     ports: list[AutoPortSpec] = field(default_factory=list)
     trace_segments: list[TraceSegmentRef] = field(default_factory=list)
+    component_pads: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -441,6 +442,12 @@ class LayoutDesignIR:
             )
             for d in raw.get("trace_segments", [])
         ]
+        comp_pads_raw = raw.get("component_pads", {})
+        comp_pads: dict[str, list[dict[str, Any]]] = {}
+        if isinstance(comp_pads_raw, dict):
+            for rk, plist in comp_pads_raw.items():
+                if isinstance(plist, list):
+                    comp_pads[str(rk)] = [dict(p) for p in plist if isinstance(p, dict)]
         return cls(
             name=str(raw["name"]),
             x_span_m=float(raw["x_span_m"]),
@@ -454,6 +461,7 @@ class LayoutDesignIR:
             lumped_elements=lumped,
             ports=ports,
             trace_segments=trace_segments,
+            component_pads=comp_pads,
         )
 
 

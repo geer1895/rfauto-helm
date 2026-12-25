@@ -258,8 +258,9 @@ class Waveguide3DPortSystem:
         self._sym_inv_cache = invs
         return invs
 
-    def _beta_gamma(self, freq_hz: float) -> tuple[complex, complex]:
-        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+    def _beta_gamma(self, freq_hz: float | complex) -> tuple[complex, complex]:
+        f: float | complex = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
         eps_c = complex(self.eps_r)
         if self.mode_type == "te10":
             kc = np.pi / self.a_m
@@ -268,20 +269,23 @@ class Waveguide3DPortSystem:
             if beta.real < -1e-12 or (abs(beta.real) <= 1e-12 and beta.imag > 0.0):
                 beta = -beta
             if abs(beta) <= 1e-18:
-                raise ValueError(f"Frequency {freq_hz / 1e9:.4f} GHz is exactly at TE10 cutoff")
+                raise ValueError(
+                    f"Frequency {float(np.real(f)) / 1e9:.4f} GHz is exactly at TE10 cutoff"
+                )
             z_mod = (k0 * ETA0_OHM) / beta
         else:
             sqrt_e = complex(np.sqrt(eps_c))
             if sqrt_e.real < -1e-12 or (abs(sqrt_e.real) <= 1e-12 and sqrt_e.imag > 0.0):
                 sqrt_e = -sqrt_e
-            beta = k0 * sqrt_e
+            beta = complex(k0 * sqrt_e)
             z_mod = (ETA0_OHM / sqrt_e) * (self.b_m / self.a_m)
         gamma = 1.0 + 0.0j if self.z_ref_ohm is None else (z_mod / float(self.z_ref_ohm))
         return beta, gamma
 
-    def coeff_fn(self, freq_hz: float) -> tuple[complex, complex, complex]:
-        k0_sq = (2.0 * np.pi * float(freq_hz) / C0_M_PER_S) ** 2
-        beta, gamma = self._beta_gamma(freq_hz)
+    def coeff_fn(self, freq_hz: float | complex) -> tuple[complex, complex, complex]:
+        f: float | complex = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+        k0_sq = (2.0 * np.pi * f / C0_M_PER_S) ** 2
+        beta, gamma = self._beta_gamma(f)
         return (1.0, -k0_sq, 1j * beta * gamma)
 
     def assemble(self, freq_hz: float) -> sparse.csr_matrix:

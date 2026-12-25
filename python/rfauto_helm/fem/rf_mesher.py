@@ -831,9 +831,10 @@ def mesh_rect_patch_antenna(
     z_parts.append(z_air_up)
     zs = np.unique(np.concatenate(z_parts))
 
-    # Extrude 2D (x, y) mesh along Z via Dompierre (1999) for zero slivers even with thin Cu
-    uv_xy, base_tris = _build_rect_2d_triangulation(xs, ys, mirror_symmetric=True)
-    verts, all_tets, _ = _extrude_dompierre_fast(uv_xy, base_tris, zs, extrude_axis=2)
+    # Kuhn hex-to-6-tet box with mirror_symmetric=True mirrors lateral diagonals across y = 0
+    # (since ys has strictly even cell count symmetric about y = 0), preserving exact H-plane
+    # mirror symmetry (`detect_symmetry_involutions() > 0`) for 2x DOF folding!
+    verts, all_tets = _generate_graded_box_fast(xs, ys, zs, mirror_symmetric=True)
 
     cens = verts[all_tets].mean(axis=1)
     tol = 1e-9 * max(abs(x_a1 - x_a0), abs(y_a1 - y_a0), abs(z_top - z_bot), 1e-3)
@@ -900,137 +901,129 @@ def mesh_rect_patch_antenna(
             (2, z_h1, z_top),
         )
 
-    # Extract tagged triangles (deduplicated for interior metal sheets, port, and Huygens box)
-    tris_list: list[list[int]] = []
-    tags_list: list[int] = []
-    huygens_list: list[list[int]] = []
-    seen_gnd: set[tuple[int, int, int]] = set()
-    seen_patch: set[tuple[int, int, int]] = set()
-    seen_port: set[tuple[int, int, int]] = set()
-    seen_huyg: set[tuple[int, int, int]] = set()
+    # Vectorized extraction of tagged triangles (outer walls, ground, patch, probe port, Huygens)
+    tri_parts: list[np.ndarray] = []
+    tag_parts: list[np.ndarray] = []
 
-    if t_cu > 0.0:
-        face_adj: dict[tuple[int, int, int], list[tuple[int, list[int]]]] = defaultdict(list)
-        for e in range(all_tets.shape[0]):
-            nd = all_tets[e]
-            for ia, ib, ic in LOCAL_FACES:
-                tri = [int(nd[ia]), int(nd[ib]), int(nd[ic])]
-                sk = sorted(tri)
-                face_adj[(sk[0], sk[1], sk[2])].append((e, tri))
-        for key, entries in face_adj.items():
-            if len(entries) == 2 and (bool(is_cu[entries[0][0]]) != bool(is_cu[entries[1][0]])):
-                seen_patch.add(key)
-                tris_list.append(entries[0][1])
-                tags_list.append(13)
+    if t_cu > 0.0 and all_tets.shape[0] > 0:
+        af = all_tets[:, LOCAL_FACES].reshape(-1, 3)
+        af_owner = np.repeat(np.arange(all_tets.shape[0], dtype=np.int64), 4)
+        af_s = np.sort(af, axis=1)
+        ord_i = np.lexsort((af_s[:, 2], af_s[:, 1], af_s[:, 0]))
+        af_so = af_s[ord_i]
+        same_pair = np.all(af_so[:-1] == af_so[1:], axis=1)
+        cu_diff = is_cu[af_owner[ord_i[:-1]]] != is_cu[af_owner[ord_i[1:]]]
+        pair_pos = np.flatnonzero(same_pair & cu_diff)
+        if pair_pos.size > 0:
+            cu_tris = af[ord_i[pair_pos]]
+            tri_parts.append(cu_tris)
+            tag_parts.append(np.full(cu_tris.shape[0], 13, dtype=np.int64))
 
-    for e in range(tets.shape[0]):
-        nd = tets[e]
-        for ia, ib, ic in LOCAL_FACES:
-            tri = [int(nd[ia]), int(nd[ib]), int(nd[ic])]
-            pt = verts[tri]
-            sk = sorted(tri)
-            key = (sk[0], sk[1], sk[2])
+    faces = tets[:, LOCAL_FACES].reshape(-1, 3)
+    pts = verts[faces]
+    px = pts[:, :, 0]
+    py = pts[:, :, 1]
+    pz = pts[:, :, 2]
 
-            on_outer = (
-                np.all(np.abs(pt[:, 0] - x_a0) <= tol)
-                or np.all(np.abs(pt[:, 0] - x_a1) <= tol)
-                or np.all(np.abs(pt[:, 1] - y_a0) <= tol)
-                or np.all(np.abs(pt[:, 1] - y_a1) <= tol)
-                or np.all(np.abs(pt[:, 2] - z_bot) <= tol)
-                or np.all(np.abs(pt[:, 2] - z_top) <= tol)
-            )
-            if on_outer:
-                tris_list.append(tri)
-                tags_list.append(10 if is_cavity else 14)
+    def _unique_masked_faces(mask_1d: np.ndarray) -> np.ndarray:
+        idx_m = np.flatnonzero(mask_1d)
+        if idx_m.size == 0:
+            return np.zeros((0, 3), dtype=np.int64)
+        sub_f = faces[idx_m]
+        _, first_i = np.unique(np.sort(sub_f, axis=1), axis=0, return_index=True)
+        return sub_f[np.sort(first_i)]
 
-            # Finite ground plane at z = 0 over substrate footprint
-            if (
-                not is_cavity
-                and key not in seen_gnd
-                and np.all(np.abs(pt[:, 2] - z_gnd) <= tol)
-                and np.all(pt[:, 0] >= x_s0 - tol)
-                and np.all(pt[:, 0] <= x_s1 + tol)
-                and np.all(pt[:, 1] >= y_s0 - tol)
-                and np.all(pt[:, 1] <= y_s1 + tol)
-            ):
-                seen_gnd.add(key)
-                tris_list.append(tri)
-                tags_list.append(10)
+    on_outer = (
+        np.all(np.abs(px - x_a0) <= tol, axis=1)
+        | np.all(np.abs(px - x_a1) <= tol, axis=1)
+        | np.all(np.abs(py - y_a0) <= tol, axis=1)
+        | np.all(np.abs(py - y_a1) <= tol, axis=1)
+        | np.all(np.abs(pz - z_bot) <= tol, axis=1)
+        | np.all(np.abs(pz - z_top) <= tol, axis=1)
+    )
+    outer_idx = np.flatnonzero(on_outer)
+    if outer_idx.size > 0:
+        tri_parts.append(faces[outer_idx])
+        tag_parts.append(
+            np.full(outer_idx.size, 10 if is_cavity else 14, dtype=np.int64)
+        )
 
-            # Zero-thickness copper patch sheet at z = z_sub
-            if (
-                t_cu == 0.0
-                and key not in seen_patch
-                and np.all(np.abs(pt[:, 2] - z_sub) <= tol)
-                and np.all(pt[:, 0] >= x_p0 - tol)
-                and np.all(pt[:, 0] <= x_p1 + tol)
-                and np.all(pt[:, 1] >= y_p0 - tol)
-                and np.all(pt[:, 1] <= y_p1 + tol)
-            ):
-                seen_patch.add(key)
-                tris_list.append(tri)
-                tags_list.append(13)
+    if not is_cavity:
+        m_gnd = (
+            np.all(np.abs(pz - z_gnd) <= tol, axis=1)
+            & np.all(px >= x_s0 - tol, axis=1)
+            & np.all(px <= x_s1 + tol, axis=1)
+            & np.all(py >= y_s0 - tol, axis=1)
+            & np.all(py <= y_s1 + tol, axis=1)
+        )
+        gnd_tris = _unique_masked_faces(m_gnd)
+        if gnd_tris.shape[0] > 0:
+            tri_parts.append(gnd_tris)
+            tag_parts.append(np.full(gnd_tris.shape[0], 10, dtype=np.int64))
 
-            # Vertical lumped probe feed at x = x_f, y in [y_f0, y_f1], z in [0, h]
-            if (
-                key not in seen_port
-                and np.all(np.abs(pt[:, 0] - x_f) <= tol)
-                and np.all(pt[:, 1] >= y_f0 - tol)
-                and np.all(pt[:, 1] <= y_f1 + tol)
-                and np.all(pt[:, 2] >= z_gnd - tol)
-                and np.all(pt[:, 2] <= z_sub + tol)
-            ):
-                seen_port.add(key)
-                tris_list.append(tri)
-                tags_list.append(11)
+    if t_cu == 0.0:
+        m_patch = (
+            np.all(np.abs(pz - z_sub) <= tol, axis=1)
+            & np.all(px >= x_p0 - tol, axis=1)
+            & np.all(px <= x_p1 + tol, axis=1)
+            & np.all(py >= y_p0 - tol, axis=1)
+            & np.all(py <= y_p1 + tol, axis=1)
+        )
+        patch_tris = _unique_masked_faces(m_patch)
+        if patch_tris.shape[0] > 0:
+            tri_parts.append(patch_tris)
+            tag_parts.append(np.full(patch_tris.shape[0], 13, dtype=np.int64))
 
-            # Closed free-space Huygens box surface (for open ABC/UPML radiation NTFF)
-            if not is_cavity:
-                on_hx = (
-                    (
-                        np.all(np.abs(pt[:, 0] - x_h0) <= tol)
-                        or np.all(np.abs(pt[:, 0] - x_h1) <= tol)
-                    )
-                    and np.all(pt[:, 1] >= y_h0 - tol)
-                    and np.all(pt[:, 1] <= y_h1 + tol)
-                    and np.all(pt[:, 2] >= z_h0 - tol)
-                    and np.all(pt[:, 2] <= z_h1 + tol)
-                )
-                on_hy = (
-                    (
-                        np.all(np.abs(pt[:, 1] - y_h0) <= tol)
-                        or np.all(np.abs(pt[:, 1] - y_h1) <= tol)
-                    )
-                    and np.all(pt[:, 0] >= x_h0 - tol)
-                    and np.all(pt[:, 0] <= x_h1 + tol)
-                    and np.all(pt[:, 2] >= z_h0 - tol)
-                    and np.all(pt[:, 2] <= z_h1 + tol)
-                )
-                on_hz = (
-                    (
-                        np.all(np.abs(pt[:, 2] - z_h0) <= tol)
-                        or np.all(np.abs(pt[:, 2] - z_h1) <= tol)
-                    )
-                    and np.all(pt[:, 0] >= x_h0 - tol)
-                    and np.all(pt[:, 0] <= x_h1 + tol)
-                    and np.all(pt[:, 1] >= y_h0 - tol)
-                    and np.all(pt[:, 1] <= y_h1 + tol)
-                )
-                if (on_hx or on_hy or on_hz) and key not in seen_huyg:
-                    seen_huyg.add(key)
-                    huygens_list.append(tri)
+    m_port = (
+        np.all(np.abs(px - x_f) <= tol, axis=1)
+        & np.all(py >= y_f0 - tol, axis=1)
+        & np.all(py <= y_f1 + tol, axis=1)
+        & np.all(pz >= z_gnd - tol, axis=1)
+        & np.all(pz <= z_sub + tol, axis=1)
+    )
+    port_tris = _unique_masked_faces(m_port)
+    if port_tris.shape[0] > 0:
+        tri_parts.append(port_tris)
+        tag_parts.append(np.full(port_tris.shape[0], 11, dtype=np.int64))
+
+    if not is_cavity:
+        in_hx = np.all(px >= x_h0 - tol, axis=1) & np.all(px <= x_h1 + tol, axis=1)
+        in_hy = np.all(py >= y_h0 - tol, axis=1) & np.all(py <= y_h1 + tol, axis=1)
+        in_hz = np.all(pz >= z_h0 - tol, axis=1) & np.all(pz <= z_h1 + tol, axis=1)
+        on_hx = (
+            np.all(np.abs(px - x_h0) <= tol, axis=1)
+            | np.all(np.abs(px - x_h1) <= tol, axis=1)
+        ) & in_hy & in_hz
+        on_hy = (
+            np.all(np.abs(py - y_h0) <= tol, axis=1)
+            | np.all(np.abs(py - y_h1) <= tol, axis=1)
+        ) & in_hx & in_hz
+        on_hz = (
+            np.all(np.abs(pz - z_h0) <= tol, axis=1)
+            | np.all(np.abs(pz - z_h1) <= tol, axis=1)
+        ) & in_hx & in_hy
+        huygens_arr = _unique_masked_faces(on_hx | on_hy | on_hz)
+    else:
+        huygens_arr = np.zeros((0, 3), dtype=np.int64)
+
+    tris_arr = (
+        np.vstack(tri_parts).astype(np.int64, copy=False)
+        if tri_parts
+        else np.zeros((0, 3), dtype=np.int64)
+    )
+    tags_arr = (
+        np.concatenate(tag_parts).astype(np.int64, copy=False)
+        if tag_parts
+        else np.zeros(0, dtype=np.int64)
+    )
 
     mesh: dict[str, Any] = {
         "vertices": verts,
         "tets": tets,
         "tet_tags": tet_tags,
-        "tris": np.asarray(tris_list, dtype=np.int64),
-        "tri_tags": np.asarray(tags_list, dtype=np.int64),
-        "huygens_tris": (
-            np.asarray(huygens_list, dtype=np.int64)
-            if huygens_list
-            else np.zeros((0, 3), dtype=np.int64)
-        ),
+        "tris": tris_arr,
+        "tri_tags": tags_arr,
+        "huygens_tris": huygens_arr,
         "huygens_box_center": np.array(
             [0.5 * (x_h0 + x_h1), 0.5 * (y_h0 + y_h1), 0.5 * (z_h0 + z_h1)], dtype=np.float64
         ),

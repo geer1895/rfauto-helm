@@ -132,18 +132,14 @@ def solve_dc_conduction_anchor(
 
 
 class AffineGramResidualCertifier:
-    """Exact affine `r x r` Gram full-order residual certifier (`ABS-010`).
+    """Streaming cancellation-free full-order residual certifier (`ABS-010`, v2.2.0 `~0 MB`).
 
-    Given `Q` real sparse blocks `A_q` (`N x N`) and real orthonormal basis `V_real` (`N x r`):
-    1. Precomputes `W_q = A_q V_real` (`N x r`) and exact `r x r` real Gram blocks
-       `M_{p,q} = W_p^T W_q`, plus cross-Gram `G_q = W_q^T U_port` and `H_u = U_port^T U_port`.
-    2. For moderate stacked width (`m_qr <= qr_col_limit`, skipping zero-norm blocks), builds a
-       thin QR `Q_res` once so `eval_rel_residual_batch` achieves `< 1e-14` cancellation-free
-       precision via `Q` vectorized BLAS DGEMMs.
-    3. For wide accumulated multi-step bases (`m_qr > qr_col_limit`, e.g., multi-step `ABS-005`
-       `prefix_v_real`), evaluates exact full-order residuals directly from the `r x r` Gram
-       blocks `M_{p,q}`, `G_q`, `H_u` in `O(Q^2 r^2)` tiny dense BLAS — completely avoiding
-       expensive `N x (Q*r)` Householder QR while staying exact to `< 1e-11` near `tol >= 1e-5`!
+    Evaluates `||A(f) V_real x_hat - B(f)||_F / ||B(f)||_F` directly against the sparse real
+    blocks `A_q` (`N x N`) and orthonormal basis `V_real` (`N x r`) in bounded column chunks,
+    eliminating the `O(Q^2 r^2)` 4D `gram_blocks` tensor (`5.58 GB` at `Q=185`) and `O(Q N r)`
+    dense `w_blocks` (`2.24 GB`) while staying exact to machine precision (`< 1e-14`) with zero
+    normal-equation cancellation. `gram_blocks` and `w_blocks` remain available as lazy
+    on-demand properties for backward compatibility.
     """
 
     def __init__(
@@ -154,174 +150,60 @@ class AffineGramResidualCertifier:
         port_mode_vecs: np.ndarray | None = None,
         qr_col_limit: int = 600,
     ) -> None:
-        self.n_blocks = len(blocks_csr)
-        self.r_dim = int(v_real.shape[1])
-        self.w_blocks = [np.asarray(b @ v_real, dtype=np.float64) for b in blocks_csr]
-
-        # Exact Q x Q array of r x r real Gram blocks M_{p,q} = W_p^T W_q (skip zero blocks!)
-        self.gram_blocks = np.zeros(
-            (self.n_blocks, self.n_blocks, self.r_dim, self.r_dim), dtype=np.float64
-        )
-        nz_blocks = [q for q, wb in enumerate(self.w_blocks) if float(np.linalg.norm(wb)) > 0.0]
-        self._nz_blocks = nz_blocks
-        for idx_p, p in enumerate(nz_blocks):
-            wp_t = self.w_blocks[p].T
-            for q in nz_blocks[idx_p:]:
-                m_pq = wp_t @ self.w_blocks[q]
-                self.gram_blocks[p, q] = m_pq
-                if p != q:
-                    self.gram_blocks[q, p] = m_pq.T
+        self._blocks_csr: list[sparse.csr_matrix] = [b.tocsr() for b in blocks_csr]
+        self._v_real = np.ascontiguousarray(v_real, dtype=np.float64)
+        self.n_dof = int(self._v_real.shape[0])
+        self.n_blocks = len(self._blocks_csr)
+        self.r_dim = int(self._v_real.shape[1])
+        self._qr_col_limit = int(qr_col_limit)
+        self._nz_blocks = [q for q, b in enumerate(self._blocks_csr) if int(b.nnz) > 0]
 
         self.has_port_basis = False
         self.u_port: np.ndarray | None = None
-        self.g_port: np.ndarray | None = None  # (Q, r, P) = W_q^T U_port
-        self.h_port: np.ndarray | None = None  # (P, P) = U_port^T U_port
         if port_mode_vecs is not None:
             u_port = np.asarray(port_mode_vecs, dtype=np.float64)
             if u_port.ndim == 1:
                 u_port = u_port[:, np.newaxis]
-            if u_port.shape[0] == v_real.shape[0] and u_port.shape[1] > 0:
+            if u_port.shape[0] == self.n_dof and u_port.shape[1] > 0:
                 self.has_port_basis = True
-                self.u_port = u_port
-                self.g_port = np.stack([wb.T @ u_port for wb in self.w_blocks], axis=0)
-                self.h_port = u_port.T @ u_port
+                self.u_port = np.ascontiguousarray(u_port, dtype=np.float64)
 
-        # Build cancellation-free thin QR when total nonzero columns <= qr_col_limit
-        qr_parts: list[np.ndarray] = []
-        block_slices: list[tuple[int, int] | None] = []
-        col_off = 0
-        for wb in self.w_blocks:
-            if float(np.linalg.norm(wb)) > 0.0:
-                qr_parts.append(wb)
-                block_slices.append((col_off, col_off + self.r_dim))
-                col_off += self.r_dim
-            else:
-                block_slices.append(None)
-
-        port_slice: tuple[int, int] | None = None
-        if self.has_port_basis and self.u_port is not None:
-            qr_parts.append(self.u_port)
-            port_slice = (col_off, col_off + int(self.u_port.shape[1]))
-            col_off += int(self.u_port.shape[1])
-
-        self.use_qr = bool(qr_parts) and (col_off <= int(qr_col_limit)) and (
-            col_off <= v_real.shape[0]
+        n_cand_cols = len(self._nz_blocks) * self.r_dim + (
+            int(self.u_port.shape[1]) if (self.has_port_basis and self.u_port is not None) else 0
         )
-        if self.use_qr:
-            stacked = np.hstack(qr_parts)
-            q_res, r_all = np.linalg.qr(stacked, mode="reduced")
-            self.q_res: np.ndarray | None = np.ascontiguousarray(q_res, dtype=np.float64)
-            m_res = int(r_all.shape[0])
-            self.r_blocks: list[np.ndarray] = [
-                np.ascontiguousarray(r_all[:, sl[0] : sl[1]], dtype=np.float64)
-                if sl is not None
-                else np.zeros((m_res, self.r_dim), dtype=np.float64)
-                for sl in block_slices
+        self.use_qr: bool = bool(
+            self.has_port_basis and self._qr_col_limit > 0 and n_cand_cols <= self._qr_col_limit
+        )
+        self._lazy_w_blocks: list[np.ndarray] | None = None
+        self._lazy_gram_blocks: np.ndarray | None = None
+
+    @property
+    def w_blocks(self) -> list[np.ndarray]:
+        """Lazy `W_q = A_q V_real` list (only allocated if explicitly inspected)."""
+        if self._lazy_w_blocks is None:
+            self._lazy_w_blocks = [
+                np.asarray(b @ self._v_real, dtype=np.float64) for b in self._blocks_csr
             ]
-            self.r_port: np.ndarray | None = (
-                np.ascontiguousarray(r_all[:, port_slice[0] : port_slice[1]], dtype=np.float64)
-                if port_slice is not None
-                else None
+        return self._lazy_w_blocks
+
+    @property
+    def gram_blocks(self) -> np.ndarray:
+        """Lazy `(Q, Q, r, r)` Gram tensor (only allocated if explicitly inspected)."""
+        if self._lazy_gram_blocks is None:
+            wb = self.w_blocks
+            gb = np.zeros(
+                (self.n_blocks, self.n_blocks, self.r_dim, self.r_dim), dtype=np.float64
             )
-        else:
-            self.q_res = None
-            self.r_blocks = []
-            self.r_port = None
-
-    def _eval_rel_residual_direct_single(
-        self,
-        c_vec: np.ndarray,
-        x_hat: np.ndarray,
-        *,
-        port_amps: np.ndarray | None = None,
-        b_full: np.ndarray | None = None,
-    ) -> float:
-        """Cancellation-free direct residual `||B - sum_q c_q (W_q x_hat)||_F / ||B||_F`."""
-        c_arr = np.asarray(c_vec, dtype=np.complex128)
-        xh = np.asarray(x_hat, dtype=np.complex128)
-        n_dof = int(self.w_blocks[0].shape[0])
-        n_p = int(xh.shape[1]) if xh.ndim == 2 else 1
-        ax = np.zeros((n_dof, n_p), dtype=np.complex128)
-        for q in self._nz_blocks:
-            cq = complex(c_arr[q])
-            if cq != 0.0:
-                ax += cq * (self.w_blocks[q] @ xh)
-        if self.has_port_basis and self.u_port is not None and port_amps is not None:
-            amps = np.asarray(port_amps, dtype=np.complex128).ravel()
-            b_arr = self.u_port * amps[np.newaxis, :]
-        elif b_full is not None:
-            b_arr = np.asarray(b_full, dtype=np.complex128)
-        else:
-            raise ValueError("Require either (port_mode_vecs + port_amps) or b_full")
-        b_norm = float(np.linalg.norm(b_arr))
-        if b_norm <= 1.0e-30:
-            return float(np.linalg.norm(ax))
-        return float(np.linalg.norm(b_arr - ax)) / b_norm
-
-    def _eval_rel_residual_gram_single(
-        self,
-        c_vec: np.ndarray,
-        x_hat: np.ndarray,
-        *,
-        port_amps: np.ndarray | None = None,
-        b_full: np.ndarray | None = None,
-    ) -> float:
-        """Fast `O(Q^2 r^2)` evaluation directly from precomputed `r x r` Gram blocks `M_{p,q}`."""
-        # ||A(f) V x_hat||_F^2 = Re(sum_{p,q} conj(c_p) c_q trace(x_hat^H M_{p,q} x_hat))
-        # Contract with optimize=True via compact (r, r) Hermitian outer product H = x_hat x_hat^H!
-        c_arr = np.asarray(c_vec, dtype=np.complex128)
-        xh = np.asarray(x_hat, dtype=np.complex128)
-        nz = self._nz_blocks
-        if nz:
-            c_nz = c_arr[nz]
-            # First contract Q-axis: M_eff = sum_{p,q in nz} (conj(c_p) c_q) M_{p,q} via BLAS
-            g_sub = self.gram_blocks[np.ix_(nz, nz)]  # (Qn, Qn, r, r)
-            w_pq = np.conj(c_nz)[:, np.newaxis] * c_nz[np.newaxis, :]  # (Qn, Qn)
-            m_eff = np.tensordot(w_pq, g_sub, axes=([0, 1], [0, 1]))  # (r, r)
-            ax_sq = float(np.real(np.sum(xh.conj() * (m_eff @ xh))))
-        else:
-            ax_sq = 0.0
-
-        if (
-            self.has_port_basis
-            and self.g_port is not None
-            and self.h_port is not None
-            and port_amps is not None
-        ):
-            amps = np.asarray(port_amps, dtype=np.complex128).ravel()
-            # ||B||_F^2 = sum_p |amps_p|^2 * H_u[p, p]
-            b_sq = float(np.real(np.sum((np.abs(amps) ** 2) * np.diag(self.h_port))))
-            if b_sq <= 1.0e-30:
-                return math.sqrt(max(0.0, ax_sq))
-            # Re<A V x_hat, B> = Re(sum_q sum_p conj(c_q) * amps_p * (x_hat[:, p]^H G_q[:, p]))
-            xh_g = np.einsum("ap,qap->qp", xh.conj(), self.g_port)
-            cross = float(
-                np.real(np.sum(np.conj(c_arr)[:, np.newaxis] * xh_g * amps[np.newaxis, :]))
-            )
-            diff_sq = ax_sq - 2.0 * cross + b_sq
-            # P0-7: Guard normal-equation catastrophic cancellation (`ax_sq - 2*cross + b_sq`)!
-            if diff_sq <= 1.0e-8 * max(ax_sq, b_sq):
-                return self._eval_rel_residual_direct_single(
-                    c_arr, xh, port_amps=amps
-                )
-            return math.sqrt(diff_sq / b_sq)
-
-        if b_full is None:
-            raise ValueError("Require either (port_mode_vecs + port_amps) or b_full")
-        b_arr = np.asarray(b_full, dtype=np.complex128)
-        b_sq = float(np.sum(np.abs(b_arr) ** 2))
-        if b_sq <= 1.0e-30:
-            return math.sqrt(max(0.0, ax_sq))
-        cross = 0.0
-        for q in range(self.n_blocks):
-            cq = complex(c_arr[q])
-            if cq != 0.0:
-                w_b = self.w_blocks[q].T @ b_arr
-                cross += float(np.real(np.conj(cq) * np.sum(xh.conj() * w_b)))
-        diff_sq = ax_sq - 2.0 * cross + b_sq
-        if diff_sq <= 1.0e-8 * max(ax_sq, b_sq):
-            return self._eval_rel_residual_direct_single(c_arr, xh, b_full=b_arr)
-        return math.sqrt(diff_sq / b_sq)
+            nz = [q for q in self._nz_blocks if float(np.linalg.norm(wb[q])) > 0.0]
+            for idx_p, p in enumerate(nz):
+                wp_t = wb[p].T
+                for q in nz[idx_p:]:
+                    m_pq = wp_t @ wb[q]
+                    gb[p, q] = m_pq
+                    if p != q:
+                        gb[q, p] = m_pq.T
+            self._lazy_gram_blocks = gb
+        return self._lazy_gram_blocks
 
     def eval_rel_residual(
         self,
@@ -332,101 +214,147 @@ class AffineGramResidualCertifier:
         b_full: np.ndarray | None = None,
     ) -> float:
         """Evaluate exact full-order relative residual `||A(f) V x_hat - B(f)||_F / ||B(f)||_F`."""
-        if not self.use_qr or self.q_res is None:
-            return self._eval_rel_residual_gram_single(
-                c_vec, x_hat, port_amps=port_amps, b_full=b_full
-            )
-
-        m_res = self.q_res.shape[1]
-        r_comb = np.zeros((m_res, self.r_dim), dtype=np.complex128)
-        for q in range(self.n_blocks):
-            cq = complex(c_vec[q])
+        c_arr = np.asarray(c_vec, dtype=np.complex128).ravel()
+        xh = np.asarray(x_hat, dtype=np.complex128)
+        if xh.ndim == 1:
+            xh = xh[:, np.newaxis]
+        x_full = (self._v_real @ xh.real) + 1j * (self._v_real @ xh.imag)
+        ax = np.zeros_like(x_full, dtype=np.complex128)
+        for q in self._nz_blocks:
+            cq = complex(c_arr[q])
             if cq != 0.0:
-                r_comb += cq * self.r_blocks[q]
-        ax_coord = r_comb @ x_hat
+                bq = self._blocks_csr[q]
+                yq = (bq @ x_full.real) + 1j * (bq @ x_full.imag)
+                ax += cq * yq
 
-        if self.has_port_basis and self.r_port is not None and port_amps is not None:
+        if self.has_port_basis and self.u_port is not None and port_amps is not None:
             amps = np.asarray(port_amps, dtype=np.complex128).ravel()
-            b_coord = self.r_port * amps[np.newaxis, :]
-            b_norm = float(np.linalg.norm(b_coord))
-            res_norm = float(np.linalg.norm(b_coord - ax_coord))
-            return res_norm / max(b_norm, 1.0e-30)
-
-        if b_full is None:
+            b_arr = self.u_port * amps[np.newaxis, :]
+        elif b_full is not None:
+            b_arr = np.asarray(b_full, dtype=np.complex128)
+            if b_arr.ndim == 1:
+                b_arr = b_arr[:, np.newaxis]
+        else:
             raise ValueError("Require either (port_mode_vecs + port_amps) or b_full")
-        b_arr = np.asarray(b_full, dtype=np.complex128)
+
         b_norm = float(np.linalg.norm(b_arr))
         if b_norm <= 1.0e-30:
-            return float(np.linalg.norm(ax_coord))
-        b_proj = self.q_res.T @ b_arr
-        b_orth_sq = max(0.0, b_norm * b_norm - float(np.sum(np.abs(b_proj) ** 2)))
-        in_space_sq = float(np.sum(np.abs(b_proj - ax_coord) ** 2))
-        return math.sqrt(in_space_sq + b_orth_sq) / b_norm
+            return float(np.linalg.norm(ax))
+        return float(np.linalg.norm(b_arr - ax)) / b_norm
 
     def eval_rel_residual_batch(
         self,
         c_batch: np.ndarray,
         x_hat_batch: np.ndarray,
         port_amps_batch: np.ndarray,
+        *,
+        precomputed_wq: Sequence[np.ndarray | None] | None = None,
     ) -> np.ndarray:
-        """Vectorized batch evaluation across all `N_f` RF freqs via BLAS DGEMM / `r x r` Gram."""
+        """Streaming chunked batch evaluation across `N_f` RF freqs with `~0 MB` persistent RAM."""
+        if not self.has_port_basis or self.u_port is None:
+            raise ValueError("eval_rel_residual_batch requires port_mode_vecs on init")
         c_b = np.asarray(c_batch, dtype=np.complex128)  # (N_f, Q)
         xh_b = np.asarray(x_hat_batch, dtype=np.complex128)  # (N_f, r, P)
         amps_b = np.asarray(port_amps_batch, dtype=np.complex128)  # (N_f, P)
         n_f, r_dim, n_p = xh_b.shape
+        out = np.empty(n_f, dtype=np.float64)
+        if n_f == 0:
+            return out
 
-        if self.use_qr and self.r_port is not None:
-            # Vectorized QR path: Q BLAS matmuls of (m_res, r) @ (r, N_f * P) -> < 2 ms!
-            m_res = self.r_port.shape[0]
-            xh_flat = np.transpose(xh_b, (1, 0, 2)).reshape(r_dim, n_f * n_p)
-            ax_all = np.zeros((m_res, n_f, n_p), dtype=np.complex128)
-            for q in range(self.n_blocks):
-                cq = c_b[:, q]
-                if np.any(cq != 0.0):
-                    yq = (self.r_blocks[q] @ xh_flat).reshape(m_res, n_f, n_p)
-                    ax_all += yq * cq[np.newaxis, :, np.newaxis]
-            b_all = self.r_port[:, np.newaxis, :] * amps_b[np.newaxis, :, :]
-            diff = b_all - ax_all
-            res_norms = np.sqrt(np.sum(np.abs(diff) ** 2, axis=(0, 2)))
-            b_norms = np.maximum(np.sqrt(np.sum(np.abs(b_all) ** 2, axis=(0, 2))), 1.0e-30)
-            return np.asarray(res_norms / b_norms, dtype=np.float64)
+        chunk_f = max(1, min(n_f, max(1, 16 // max(n_p, 1))))
+        if precomputed_wq is not None:
+            for f0 in range(0, n_f, chunk_f):
+                f1 = min(n_f, f0 + chunk_f)
+                nf_c = f1 - f0
+                xh_c = np.transpose(xh_b[f0:f1], (1, 0, 2)).reshape(r_dim, nf_c * n_p)
+                xh_re = np.ascontiguousarray(xh_c.real)
+                xh_im = np.ascontiguousarray(xh_c.imag)
+                ax_c = np.zeros((self.n_dof, nf_c, n_p), dtype=np.complex128)
+                for q in self._nz_blocks:
+                    wq_pre = precomputed_wq[q]
+                    if wq_pre is None:
+                        continue
+                    cq = c_b[f0:f1, q]
+                    if np.any(cq != 0.0):
+                        yq = ((wq_pre @ xh_re) + 1j * (wq_pre @ xh_im)).reshape(
+                            self.n_dof, nf_c, n_p
+                        )
+                        ax_c += yq * cq[np.newaxis, :, np.newaxis]
+                b_c = self.u_port[:, np.newaxis, :] * amps_b[np.newaxis, f0:f1, :]
+                diff = b_c - ax_c
+                res_n = np.sqrt(np.sum(diff.real * diff.real + diff.imag * diff.imag, axis=(0, 2)))
+                b_n = np.maximum(
+                    np.sqrt(np.sum(b_c.real * b_c.real + b_c.imag * b_c.imag, axis=(0, 2))),
+                    1.0e-30,
+                )
+                out[f0:f1] = res_n / b_n
+            return out
 
-        # Pure r x r Gram vectorized batch path (zero N x (Q*r) Householder QR!)
-        assert self.g_port is not None and self.h_port is not None
-        xh_flat = np.transpose(xh_b, (1, 0, 2)).reshape(r_dim, n_f * n_p)
-        ax_sq = np.zeros(n_f, dtype=np.float64)
-        for p in range(self.n_blocks):
-            cp = c_b[:, p]
-            if not np.any(cp != 0.0):
+        # When r_dim < n_f * n_p, streaming one W_q = A_q V_real (N x r_dim) block at a time
+        # does Q SpMMs of width r_dim (discarding W_q immediately so peak RAM is just 1 (N, r_dim)
+        # buffer + 1 (N, chunk_f * P) accumulator!). When n_f * n_p <= r_dim, multiplying
+        # X_full = V_real @ X_hat directly does even fewer sparse column multiplies!
+        total_cols = n_f * n_p
+        if total_cols <= r_dim:
+            for f0 in range(0, n_f, chunk_f):
+                f1 = min(n_f, f0 + chunk_f)
+                nf_c = f1 - f0
+                xh_c = np.transpose(xh_b[f0:f1], (1, 0, 2)).reshape(r_dim, nf_c * n_p)
+                xf_re = self._v_real @ np.ascontiguousarray(xh_c.real)
+                xf_im = self._v_real @ np.ascontiguousarray(xh_c.imag)
+                ax_c = np.zeros((self.n_dof, nf_c, n_p), dtype=np.complex128)
+                for q in self._nz_blocks:
+                    cq = c_b[f0:f1, q]
+                    if np.any(cq != 0.0):
+                        bq = self._blocks_csr[q]
+                        yq = ((bq @ xf_re) + 1j * (bq @ xf_im)).reshape(self.n_dof, nf_c, n_p)
+                        ax_c += yq * cq[np.newaxis, :, np.newaxis]
+                b_c = self.u_port[:, np.newaxis, :] * amps_b[np.newaxis, f0:f1, :]
+                diff = b_c - ax_c
+                res_n = np.sqrt(np.sum(diff.real * diff.real + diff.imag * diff.imag, axis=(0, 2)))
+                b_n = np.maximum(
+                    np.sqrt(np.sum(b_c.real * b_c.real + b_c.imag * b_c.imag, axis=(0, 2))),
+                    1.0e-30,
+                )
+                out[f0:f1] = res_n / b_n
+            return out
+
+        # Stream W_q = A_q V_real one block q at a time across frequency chunks:
+        # Peak transient allocation: 1 real (N, r) + chunked complex (N, <=32) -> < 15 MB!
+        ax_chunks = [
+            np.zeros((self.n_dof, min(n_f, f0 + chunk_f) - f0, n_p), dtype=np.complex128)
+            for f0 in range(0, n_f, chunk_f)
+        ]
+        for q in self._nz_blocks:
+            cq_all = c_b[:, q]
+            if not np.any(cq_all != 0.0):
                 continue
-            # Diagonal term q == p
-            mp_x = (self.gram_blocks[p, p] @ xh_flat).reshape(r_dim, n_f, n_p)
-            diag_ip = np.real(np.einsum("kni,nki->k", xh_b.conj(), mp_x))
-            ax_sq += (np.abs(cp) ** 2) * diag_ip
-            # Off-diagonal terms q > p (symmetric factor 2 * Re)
-            for q in range(p + 1, self.n_blocks):
-                cq = c_b[:, q]
+            wq = np.asarray(self._blocks_csr[q] @ self._v_real, dtype=np.float64)
+            for ci, f0 in enumerate(range(0, n_f, chunk_f)):
+                f1 = min(n_f, f0 + chunk_f)
+                cq = cq_all[f0:f1]
                 if not np.any(cq != 0.0):
                     continue
-                mpq_x = (self.gram_blocks[p, q] @ xh_flat).reshape(r_dim, n_f, n_p)
-                off_ip = np.einsum("kni,nki->k", xh_b.conj(), mpq_x)
-                ax_sq += 2.0 * np.real(np.conj(cp) * cq * off_ip)
+                nf_c = f1 - f0
+                xh_c = np.transpose(xh_b[f0:f1], (1, 0, 2)).reshape(r_dim, nf_c * n_p)
+                xh_re = np.ascontiguousarray(xh_c.real)
+                xh_im = np.ascontiguousarray(xh_c.imag)
+                yq = ((wq @ xh_re) + 1j * (wq @ xh_im)).reshape(
+                    self.n_dof, nf_c, n_p
+                )
+                ax_chunks[ci] += yq * cq[np.newaxis, :, np.newaxis]
 
-        h_diag = np.diag(self.h_port)
-        b_sq = np.real(np.sum((np.abs(amps_b) ** 2) * h_diag[np.newaxis, :], axis=1))
-        xh_g = np.einsum("kap,qap->kqp", xh_b.conj(), self.g_port)
-        cross = np.real(np.einsum("kq,kqp,kp->k", c_b.conj(), xh_g, amps_b))
-        diff_sq = ax_sq - 2.0 * cross + b_sq
-        res_out = np.sqrt(np.maximum(0.0, diff_sq) / np.maximum(b_sq, 1.0e-30))
-        # P0-7: Re-evaluate any near-cancellation frequencies directly (never clamp to false 0.0!)
-        scale_ref = np.maximum(ax_sq, b_sq)
-        cancel_idx = np.flatnonzero(diff_sq <= 1.0e-8 * scale_ref)
-        for fi_c in cancel_idx:
-            k_i = int(fi_c)
-            res_out[k_i] = self._eval_rel_residual_direct_single(
-                c_b[k_i], xh_b[k_i], port_amps=amps_b[k_i]
+        for ci, f0 in enumerate(range(0, n_f, chunk_f)):
+            f1 = min(n_f, f0 + chunk_f)
+            b_c = self.u_port[:, np.newaxis, :] * amps_b[np.newaxis, f0:f1, :]
+            diff = b_c - ax_chunks[ci]
+            res_n = np.sqrt(np.sum(diff.real * diff.real + diff.imag * diff.imag, axis=(0, 2)))
+            b_n = np.maximum(
+                np.sqrt(np.sum(b_c.real * b_c.real + b_c.imag * b_c.imag, axis=(0, 2))),
+                1.0e-30,
             )
-        return np.asarray(res_out, dtype=np.float64)
+            out[f0:f1] = res_n / b_n
+        return out
 
 
 def _fit_loewner_aaa_peak_scores(
@@ -648,6 +576,7 @@ def run_affine_rational_krylov_sweep(
     postprocess_s_fn: Callable[[float, np.ndarray], np.ndarray],
     *,
     solve_anchor_fn: Callable[[float], tuple[np.ndarray, np.ndarray]] | None = None,
+    solve_anchor_only_fn: Callable[[float], np.ndarray] | None = None,
     dc_g_grad_csr: sparse.csr_matrix | None = None,
     dc_m_sigma_csr: sparse.csr_matrix | None = None,
     dc_s_exact_fn: Callable[[], np.ndarray] | None = None,
@@ -711,7 +640,27 @@ def run_affine_rational_krylov_sweep(
         dx = np.column_stack([lu.solve(rhs_d[:, p]) for p in range(b_mat.shape[1])])
         return x, dx
 
+    def _default_solve_anchor_only(f_hz: float) -> np.ndarray:
+        c_vec, _ = coeff_fn(f_hz)
+        a_mat = sparse.csc_matrix((n_dof, n_dof), dtype=np.complex128)
+        for q in range(n_blocks):
+            cq = complex(c_vec[q])
+            if cq != 0.0:
+                a_mat = a_mat + cq * blocks_csr[q]
+        b_mat = np.asarray(port_rhs_fn(f_hz), dtype=np.complex128)
+        lu = spla.splu(a_mat.tocsc())
+        return np.column_stack([lu.solve(b_mat[:, p]) for p in range(b_mat.shape[1])])
+
     anchor_solver = solve_anchor_fn if solve_anchor_fn is not None else _default_solve_anchor
+    anchor_only_solver = (
+        solve_anchor_only_fn
+        if solve_anchor_only_fn is not None
+        else (
+            (lambda f_hz: anchor_solver(f_hz)[0])
+            if solve_anchor_fn is not None
+            else _default_solve_anchor_only
+        )
+    )
 
     snapshots: list[np.ndarray] = []
     anchor_freqs: list[float] = []
@@ -726,7 +675,10 @@ def run_affine_rational_krylov_sweep(
     if rf_indices.size == 0:
         raise ValueError("At least one positive frequency is required")
     f_rf_first = float(freqs[rf_indices[0]])
-    n_seed_baseline = min(max(3, min_anchors), int(rf_indices.size), max_anchors)
+    if int(rf_indices.size) <= min(5, max_anchors):
+        n_seed_baseline = int(rf_indices.size)
+    else:
+        n_seed_baseline = min(max(3, min_anchors), int(rf_indices.size), max_anchors)
 
     # Pre-evaluate affine coefficients on all positive RF frequencies once (reused for sweep + Gram)
     c_rf_cache = [coeff_fn(float(freqs[int(idx)]))[0] for idx in rf_indices]
@@ -740,8 +692,26 @@ def run_affine_rational_krylov_sweep(
     def _project_sweep_and_certify(
         v_real: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], np.ndarray, float]:
-        hat_blocks = [np.asarray(v_real.T @ (b @ v_real), dtype=np.float64) for b in blocks_csr]
         r_dim = v_real.shape[1]
+        nz_blk_count = sum(1 for b in blocks_csr if b.nnz > 0)
+        cache_wq = (
+            amps_rf_cache is not None
+            and (n_dof * r_dim * max(nz_blk_count, 1) * 8) <= 20_000_000
+        )
+        w_cache: list[np.ndarray | None] | None = None
+        if cache_wq:
+            w_cache = [
+                np.asarray(b @ v_real, dtype=np.float64) if b.nnz > 0 else None
+                for b in blocks_csr
+            ]
+            hat_blocks = [
+                np.asarray(v_real.T @ w, dtype=np.float64)
+                if w is not None
+                else np.zeros((r_dim, r_dim), dtype=np.float64)
+                for w in w_cache
+            ]
+        else:
+            hat_blocks = [np.asarray(v_real.T @ (b @ v_real), dtype=np.float64) for b in blocks_csr]
         b_sample = np.asarray(port_rhs_fn(f_rf_first), dtype=np.complex128)
         n_ports = int(b_sample.shape[1])
 
@@ -790,8 +760,9 @@ def run_affine_rational_krylov_sweep(
             c_batch = np.asarray(c_rf_cache, dtype=np.complex128)
             amps_batch = np.asarray(amps_rf_cache, dtype=np.complex128)
             rel_res_rf = certifier.eval_rel_residual_batch(
-                c_batch, xh_out[rf_indices], amps_batch
+                c_batch, xh_out[rf_indices], amps_batch, precomputed_wq=w_cache
             )
+            w_cache = None
         else:
             rel_res_rf = np.empty(rf_indices.size, dtype=np.float64)
             for j, idx in enumerate(rf_indices):
@@ -935,18 +906,68 @@ def run_affine_rational_krylov_sweep(
                 seed_indices_list.append(idx)
 
         hint_set = set(seed_indices_list[: len(seed_anchor_freqs_hz or ())])
-        for idx in seed_indices_list:
-            used_rf_idx.add(idx)
-            f_a = float(freqs[idx])
-            x_a, dx_a = anchor_solver(f_a)
-            snapshots.append(x_a)
-            snapshots.append(dx_a)
-            anchor_freqs.append(f_a)
-            anchor_reasons.append("solver_hint_seed" if idx in hint_set else "uniform_seed")
-            n_factorizations += 1
+        direct_all_rf = len(seed_indices_list) == int(rf_indices.size)
+        if direct_all_rf:
+            # Every positive RF frequency is already an exact direct anchor (e.g. n_freqs <= 5):
+            # skip wasteful dA/domega assembly, dx_a derivative back-solves, full Q-block ROM
+            # projection, and residual certifier SpMMs!
+            b_sample0 = np.asarray(port_rhs_fn(f_rf_first), dtype=np.complex128)
+            n_ports0 = int(b_sample0.shape[1])
+            s_mats = np.zeros((freqs.size, n_ports0, n_ports0), dtype=np.complex128)
+            direct_x_by_idx: dict[int, np.ndarray] = {}
+            for k_dc, f_dc in enumerate(freqs):
+                if float(f_dc) == 0.0:
+                    if dc_s_exact_fn is not None:
+                        s_mats[k_dc] = dc_s_exact_fn()
+                    else:
+                        f_ev = max(1.0e-3, f_rf_first * 1.0e-6)
+                        x_ev = anchor_only_solver(f_ev)
+                        s_mats[k_dc] = postprocess_s_fn(f_ev, x_ev)
+            for idx in seed_indices_list:
+                used_rf_idx.add(idx)
+                f_a = float(freqs[idx])
+                x_a = anchor_only_solver(f_a)
+                direct_x_by_idx[idx] = x_a
+                s_mats[idx] = postprocess_s_fn(f_a, x_a)
+                snapshots.append(x_a)
+                anchor_freqs.append(f_a)
+                anchor_reasons.append("solver_hint_seed" if idx in hint_set else "uniform_seed")
+                n_factorizations += 1
 
-        v_real = _orthonormalize_real_basis(snapshots)
-        s_mats, x_hats, hat_blocks, rel_res_rf, online_ms = _project_sweep_and_certify(v_real)
+            v_real = _orthonormalize_real_basis(snapshots)
+            r_dim_d = int(v_real.shape[1])
+            x_hats = np.zeros((freqs.size, r_dim_d, n_ports0), dtype=np.complex128)
+            for idx, x_a in direct_x_by_idx.items():
+                x_hats[idx] = (v_real.T @ x_a.real) + 1j * (v_real.T @ x_a.imag)
+            # Only project dissipative non-port blocks (Im(c_q) != 0) needed by Poynting audit!
+            diss_q = {
+                q
+                for q in range(n_blocks)
+                if np_mask[q]
+                and blocks_csr[q].nnz > 0
+                and any(float(np.imag(c_rf_cache[j][q])) != 0.0 for j in range(rf_indices.size))
+            }
+            hat_blocks = [
+                np.asarray(v_real.T @ (blocks_csr[q] @ v_real), dtype=np.float64)
+                if q in diss_q
+                else np.zeros((r_dim_d, r_dim_d), dtype=np.float64)
+                for q in range(n_blocks)
+            ]
+            rel_res_rf = np.zeros(rf_indices.size, dtype=np.float64)
+            online_ms = 0.0
+        else:
+            for idx in seed_indices_list:
+                used_rf_idx.add(idx)
+                f_a = float(freqs[idx])
+                x_a, dx_a = anchor_solver(f_a)
+                snapshots.append(x_a)
+                snapshots.append(dx_a)
+                anchor_freqs.append(f_a)
+                anchor_reasons.append("solver_hint_seed" if idx in hint_set else "uniform_seed")
+                n_factorizations += 1
+
+            v_real = _orthonormalize_real_basis(snapshots)
+            s_mats, x_hats, hat_blocks, rel_res_rf, online_ms = _project_sweep_and_certify(v_real)
 
     # 3. Adaptive greedy enrichment up to max_anchors using exact Gram residual + Loewner/passivity
     while n_factorizations < max_anchors:

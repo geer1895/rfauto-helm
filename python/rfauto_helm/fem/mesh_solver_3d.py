@@ -210,9 +210,26 @@ class PortDispersionSpec:
         f = float(np.clip(float(freq_hz), fx[0], fx[-1]))
         return float(np.interp(f, fx, zy))
 
-    def eval_beta(self, freq_hz: float) -> complex:
+    def eval_beta(self, freq_hz: float | complex) -> complex:
         """Evaluate passive branch (`Re >= 0, Im <= 0`) of `beta(f)`."""
-        f = float(freq_hz)
+        if isinstance(freq_hz, complex) and freq_hz.imag != 0.0:
+            fc = complex(freq_hz)
+            k0_c = 2.0 * np.pi * fc / C0_M_PER_S
+            if self.kind == "waveguide":
+                beta_c = np.sqrt((k0_c**2) * self.eps_asym - self.kc_sq)
+            elif self.poly_ee_re:
+                u_c = (fc - self.f_mid_hz) / max(self.f_span_hz, 1.0)
+                ee_c = complex(np.polyval(self.poly_ee_re, u_c)) + 1j * complex(
+                    np.polyval(self.poly_ee_im, u_c)
+                )
+                beta_c = k0_c * np.sqrt(ee_c)
+            else:
+                ee_c = self.eval_eps_eff(float(fc.real))
+                beta_c = k0_c * np.sqrt(ee_c)
+            if beta_c.real < -1e-12 or (abs(beta_c.real) <= 1e-12 and beta_c.imag > 0.0):
+                beta_c = -beta_c
+            return complex(beta_c)
+        f = float(freq_hz.real)
         k0 = 2.0 * np.pi * f / C0_M_PER_S
         if self.kind == "waveguide":
             beta = np.sqrt((k0**2) * self.eps_asym - self.kc_sq)
@@ -477,6 +494,22 @@ class General3DPortSystem:
         ) > 0
         self._has_lumped_ports = self.M_ports is not None and self.M_ports.nnz > 0
 
+    def release_unfolded_volume_matrices(self) -> None:
+        """Drop unfolded volume CSR matrices once folded parity subspaces are built.
+
+        Preserves `M_ports` (~2 KB, needed for NTFF accepted-power audit), `_has_abc`,
+        `_has_lumped_ports`, `coeff_fn`, `s_postprocess`, `s_error_scale`, and
+        `expand_full_field` while freeing ~100+ MB of idle unfolded volume CSR storage.
+        """
+        empty_c = sparse.csr_matrix(
+            (self.n_free_dofs, self.n_free_dofs), dtype=np.complex128
+        )
+        self.K = empty_c
+        self.M = empty_c
+        if self.M_abc is not None:
+            self.M_abc = empty_c
+        self._sym_inv_cache = None
+
     def detect_symmetry_involutions(
         self,
         *,
@@ -514,34 +547,40 @@ class General3DPortSystem:
         self._sym_inv_cache = invs
         return invs
 
-    def _port_betas_at(self, freq_hz: float) -> np.ndarray:
+    def _port_betas_at(self, freq_hz: float | complex) -> np.ndarray:
         """Compute passive modal propagation constants `beta_p(f)` for every port."""
         if len(self.port_dispersion) == self.n_ports and self.n_ports > 0:
             return np.array(
                 [spec.eval_beta(freq_hz) for spec in self.port_dispersion],
                 dtype=np.complex128,
             )
-        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        f: float | complex = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
         betas = np.empty(self.n_ports, dtype=np.complex128)
         for p in range(self.n_ports):
             betas[p] = _passive_beta(np.sqrt((k0**2) * complex(self.port_eps_eff[p])))
         return betas
 
-    def _port_beta_at(self, freq_hz: float) -> complex:
+    def _port_beta_at(self, freq_hz: float | complex) -> complex:
         """Compute representative scalar modal propagation constant `beta(f)`."""
         betas = self._port_betas_at(freq_hz)
         if betas.size == 0:
-            return 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+            f: float | complex = (
+                complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+            )
+            return complex(2.0 * np.pi * f / C0_M_PER_S)
         return complex(np.mean(betas))
 
-    def coeff_fn(self, freq_hz: float) -> tuple[complex, ...]:
-        f = float(freq_hz)
+    def coeff_fn(self, freq_hz: float | complex) -> tuple[complex, ...]:
+        is_cplx = isinstance(freq_hz, complex) and freq_hz.imag != 0.0
+        f: float | complex = complex(freq_hz) if is_cplx else float(freq_hz.real)
+        f_re = max(float(np.real(f)), 1.0)
         k0 = 2.0 * np.pi * f / C0_M_PER_S
         betas = self._port_betas_at(f)
         coeffs: list[complex] = [1.0, -(k0**2)]
         if self.affine_pod_ports and self.affine_pod_components:
             for fn_p, _ in self.affine_pod_components:
-                coeffs.append(complex(fn_p(f)))
+                coeffs.append(complex(fn_p(f_re)))
             for p in range(self.n_ports):
                 bp = betas[p]
                 safe_bp = bp if abs(bp) > 1e-6 else complex(1e-6, 0.0)
@@ -556,18 +595,18 @@ class General3DPortSystem:
             coeffs.append(1j * complex(k0))
         if self.sibc_groups:
             for cond, _ in self.sibc_groups:
-                coeffs.append(cond.eval_sibc_coeff(f))
+                coeffs.append(cond.eval_sibc_coeff(f_re))
         elif self.M_sibc is not None and self.M_sibc.nnz > 0:
             omega = 2.0 * np.pi * f
-            rs = float(np.sqrt(np.pi * f * MU0_H_PER_M / max(self.sibc_sigma, 1.0)))
-            coeffs.append(complex(1.0, 1.0) * (omega * MU0_H_PER_M / (2.0 * max(rs, 1e-30))))
+            rs = np.sqrt(np.pi * f * MU0_H_PER_M / max(self.sibc_sigma, 1.0))
+            coeffs.append(complex(1.0, 1.0) * (omega * MU0_H_PER_M / (2.0 * rs)))
         if self.disp_groups:
             for model, _ in self.disp_groups:
-                eps_c = complex(model.eval_eps_r(f))
+                eps_c = complex(model.eval_eps_r(f_re))
                 coeffs.append(-(k0**2) * eps_c)
         if self.pml_eim_components:
             for fn_q, _ in self.pml_eim_components:
-                coeffs.append(complex(fn_q(f)))
+                coeffs.append(complex(fn_q(f_re)))
         return tuple(coeffs)
 
     @property
@@ -1724,6 +1763,7 @@ def build_general_3d_fem_from_tagged_mesh(
         for fn_q, mat_p in pml_eim_full
         if mat_p.nnz > 0
     ]
+    del K, M, M_ports, M_abc, M_febi_surf, M_sibc, sibc_groups_raw, disp_mats_full, pml_eim_full
     B_field = (
         np.column_stack([e[2][free_dofs] for e in port_entries]).astype(np.complex128)
         if n_ports > 0

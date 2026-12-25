@@ -1,6 +1,6 @@
 """Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
 
-All 8 tools are direct-callable deterministic Python functions returning JSON-serializable
+All 9 tools are direct-callable deterministic Python functions returning JSON-serializable
 dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
 package unless :func:`run_stdio_server` is invoked.
 """
@@ -171,6 +171,8 @@ def helm_solve_board(
     contract_mask: str | None = None,
     out_touchstone: str | None = None,
     out_poynting: str | None = None,
+    out_ports: str | None = None,
+    out_gradients: str | None = None,
     out_spice: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
@@ -221,38 +223,89 @@ def helm_solve_board(
         pp.parent.mkdir(parents=True, exist_ok=True)
         pp.write_text(json.dumps(poy_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8")
         poy_written = str(pp)
+
+    layout_ports_dict = res.get("layout_ports")
+    ports_written: str | None = None
+    if out_ports is not None and layout_ports_dict is not None:
+        lpp = Path(out_ports)
+        lpp.parent.mkdir(parents=True, exist_ok=True)
+        lpp.write_text(
+            json.dumps(layout_ports_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
+        ports_written = str(lpp)
+
+    artifacts: dict[str, Any] = {
+        "sparams": ts_written or "memory:SParamData",
+        "poynting_audit": poy_dict,
+    }
+    conv_board: dict[str, Any] = {
+        "poynting_audit": poy_dict,
+        "accuracy_certificate": {
+            "schema_version": "3.0",
+            "engine_version": __version__,
+            "passed": bool(poy.passed),
+            "max_power_balance_residual": float(poy.max_power_balance_residual),
+        },
+    }
+    if res["adjoint"] is not None:
+        adj = res["adjoint"]
+        ds_single = np.asarray(adj["dS_dp"], dtype=np.complex128)
+        artifacts["adjoint_dS_dp"] = {"buffer_shape_param": ds_single[np.newaxis, :, :]}
+        artifacts["adjoint_freqs_hz"] = np.array([float(adj["freq_hz"])], dtype=np.float64)
+        artifacts["gradients"] = {"buffer_shape_param": float(np.linalg.norm(ds_single))}
+        conv_board["adjoint"] = {
+            "mode": "exact_prism_buffer_ring_adjoint",
+            "freq_hz": float(adj["freq_hz"]),
+            "n_active_tris": int(adj["n_active_tris"]),
+            "min_det_ratio": float(adj["min_det_ratio"]),
+            "max_det_ratio": float(adj["max_det_ratio"]),
+            "max_abs_dS_dp": float(np.max(np.abs(ds_single))),
+        }
+
+    rec = SolveReceipt(
+        engine_identity=EngineIdentity(
+            name="rfauto-helm",
+            version=__version__,
+            engine="prism_2p5d_krylov",
+            backends=tuple(_probe_backends()),
+        ),
+        ir_hash="",
+        s_params=sparam,
+        measured_mask=None,
+        convergence=conv_board,
+        artifacts=artifacts,
+        warnings=[],
+    )
+
+    grad_written: str | None = None
+    if out_gradients is not None and "adjoint_dS_dp" in rec.artifacts:
+        grad_written = str(export_gradients_json(rec, out_gradients, case=str(case)))
+
     rfp_written: str | None = None
     if out_rfpack is not None:
-        rec = SolveReceipt(
-            engine_identity=EngineIdentity(
-                name="rfauto-helm",
-                version=__version__,
-                engine="prism_2p5d_krylov",
-                backends=tuple(_probe_backends()),
-            ),
-            ir_hash="",
-            s_params=sparam,
-            measured_mask=None,
-            convergence={
-                "poynting_audit": poy_dict,
-                "accuracy_certificate": {
-                    "schema_version": "3.0",
-                    "engine_version": __version__,
-                    "passed": bool(poy.passed),
-                    "max_power_balance_residual": float(poy.max_power_balance_residual),
-                },
-            },
-            artifacts={"sparams": "memory:SParamData", "poynting_audit": poy_dict},
-            warnings=[],
-        )
-        rfp_written = str(
-            export_rfpack(
-                out_rfpack,
-                rec,
-                touchstone_path=ts_written,
-                poynting_audit=poy_dict,
+        import tempfile
+
+        tmp_td: tempfile.TemporaryDirectory[str] | None = None
+        grad_src: str | Path | None = grad_written
+        if grad_src is None and "adjoint_dS_dp" in rec.artifacts:
+            tmp_td = tempfile.TemporaryDirectory()
+            grad_src = export_gradients_json(
+                rec, Path(tmp_td.name) / "gradients.json", case=str(case)
             )
-        )
+        try:
+            rfp_written = str(
+                export_rfpack(
+                    out_rfpack,
+                    rec,
+                    touchstone_path=ts_written,
+                    gradients_path=grad_src,
+                    poynting_audit=poy_dict,
+                    layout_ports=layout_ports_dict,
+                )
+            )
+        finally:
+            if tmp_td is not None:
+                tmp_td.cleanup()
 
     out: dict[str, Any] = {
         "ok": bool(poy.passed),
@@ -269,6 +322,7 @@ def helm_solve_board(
         "prefix_hit_rate": float(sw.prefix_hit_rate),
         "saved_factorizations": int(sw.saved_factorizations),
         "poynting_audit": poy_dict,
+        "layout_ports": layout_ports_dict,
         "dc_topology": sw.dc_topology,
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
         "symmetry_folding": res.get("symmetry_folding"),
@@ -277,6 +331,8 @@ def helm_solve_board(
         "fsi_early_kill": res.get("fsi_early_kill"),
         "touchstone_path": ts_written,
         "poynting_path": poy_written,
+        "ports_path": ports_written,
+        "gradients_path": grad_written,
         "rfpack_path": rfp_written,
         "spice_rom": res["spice_rom"],
     }
@@ -309,6 +365,7 @@ def helm_solve_hb(
     pin_dbm: float | None = None,
     pin_sweep: str | None = None,
     two_tone_df_mhz: float | None = None,
+    z_bb_ohm: float | None = None,
     compute_adjoint: bool = False,
     osdi_lib: str | None = None,
     osdi_model: str | None = None,
@@ -340,6 +397,7 @@ def helm_solve_hb(
         pin_dbm=pin_dbm,
         pin_sweep=pin_sweep,
         two_tone_df_hz=df_hz,
+        z_bb_ohm=z_bb_ohm,
         compute_adjoint=bool(compute_adjoint),
         osdi_lib=osdi_lib,
         osdi_model=osdi_model,
@@ -409,6 +467,7 @@ def helm_solve_hb(
         "continuation_strategy": str(res["continuation_strategy"]),
         "metrics": hb_receipt["metrics"],
         "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
+        "two_tone": res.get("two_tone"),
         "hb_receipt": hb_receipt,
         "rfpack_path": rfp_written,
     }
@@ -426,6 +485,7 @@ def helm_load_pull(
     n_rings: int = 5,
     n_angles: int = 12,
     two_tone_df_mhz: float | None = None,
+    z_bb_ohm: float | None = None,
     osdi_lib: str | None = None,
     osdi_model: str | None = None,
     osdi_params: str | Mapping[str, float] | None = None,
@@ -456,6 +516,7 @@ def helm_load_pull(
         n_rings=int(n_rings),
         n_angles=int(n_angles),
         two_tone_df_hz=df_hz,
+        z_bb_ohm=z_bb_ohm,
         osdi_lib=osdi_lib,
         osdi_model=osdi_model,
         osdi_params=osdi_params,
@@ -525,11 +586,101 @@ def helm_load_pull(
         "wall_time_ms": float(lp["wall_time_ms"]),
         "opt_pae": lp["opt_pae"],
         "opt_pout": lp["opt_pout"],
+        "opt_imd3": lp.get("opt_imd3"),
+        "two_tone_summary": lp.get("two_tone_summary"),
         "thermal_summary": lp.get("thermal_summary"),
         "load_pull_receipt": lp["load_pull_receipt"],
         "report_html_path": report_written,
         "rfpack_path": rfp_written,
     }
+
+
+def helm_extract_poles_q(
+    case: str | None = None,
+    *,
+    archetype: str | None = None,
+    spec_path: str | None = None,
+    layout_file: str | None = None,
+    f_start_hz: float | None = None,
+    f_stop_hz: float | None = None,
+    n_modes: int = 4,
+    method: str = "auto",
+    poly_deg: int = 6,
+    n_contour_pts: int = 12,
+    subspace_dim: int | None = None,
+    residual_tol: float = 1.0e-8,
+    seed: int = 42,
+    out_json: str | None = None,
+) -> dict[str, Any]:
+    """Extract complex resonant frequencies `f_n` and unloaded `Q_u` via sparse CORK/FEAST."""
+    import json
+    import math
+
+    from rfauto_helm.cli import _resolve_eigen_operator
+    from rfauto_helm.solver.nonlinear_eigen import solve_nonlinear_eigen_cork
+
+    if n_modes < 1:
+        raise ValueError("n_modes must be >= 1")
+    if method not in ("auto", "cork", "feast"):
+        raise ValueError(f"method must be 'auto', 'cork', or 'feast', got {method!r}")
+
+    label, comps, coeff_fn, def_lo, def_hi, n_dofs = _resolve_eigen_operator(
+        case=case,
+        archetype=archetype,
+        spec_path=spec_path,
+        layout_file=layout_file,
+        f_start_hz=f_start_hz,
+        f_stop_hz=f_stop_hz,
+    )
+    f_lo = float(f_start_hz) if f_start_hz is not None else float(def_lo)
+    f_hi = float(f_stop_hz) if f_stop_hz is not None else float(def_hi)
+    if not math.isfinite(f_lo) or not math.isfinite(f_hi) or f_lo <= 0.0 or f_hi <= f_lo:
+        raise ValueError(f"Require 0 < f_start_hz < f_stop_hz, got ({f_lo}, {f_hi})")
+
+    eff_method: Any = str(method)
+    modes = solve_nonlinear_eigen_cork(
+        comps,
+        coeff_fn,
+        (f_lo, f_hi),
+        n_modes=int(n_modes),
+        poly_deg=int(poly_deg),
+        residual_tol=float(residual_tol),
+        method=eff_method,
+        n_contour_pts=int(n_contour_pts),
+        subspace_dim=subspace_dim,
+        seed=int(seed),
+    )
+    mode_list: list[dict[str, Any]] = []
+    for idx_m, m in enumerate(modes):
+        fin_q = math.isfinite(m.q_unloaded)
+        mode_list.append(
+            {
+                "mode_index": idx_m,
+                "freq_real_hz": float(m.freq_real_hz),
+                "freq_imag_hz": float(m.freq_complex_hz.imag),
+                "q_unloaded": float(m.q_unloaded) if fin_q else None,
+                "is_lossless_infinite_q": not fin_q,
+                "rel_residual": float(m.rel_residual),
+            }
+        )
+    out: dict[str, Any] = {
+        "ok": len(mode_list) > 0,
+        "engine_version": __version__,
+        "target": label,
+        "method": "cork" if method == "auto" else str(method),
+        "f_start_hz": f_lo,
+        "f_stop_hz": f_hi,
+        "n_dofs": int(n_dofs),
+        "n_components": len(comps),
+        "n_modes_found": len(mode_list),
+        "modes": mode_list,
+    }
+    if out_json is not None:
+        op = Path(out_json)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(out, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        out["out_path"] = str(op)
+    return out
 
 
 def run_stdio_server() -> None:
@@ -550,6 +701,7 @@ def run_stdio_server() -> None:
     server.tool()(helm_solve_board)
     server.tool()(helm_solve_hb)
     server.tool()(helm_load_pull)
+    server.tool()(helm_extract_poles_q)
     server.tool()(helm_export_rfpack)
     server.run(transport="stdio")
 
@@ -557,6 +709,7 @@ def run_stdio_server() -> None:
 __all__ = [
     "helm_audit_snp",
     "helm_export_rfpack",
+    "helm_extract_poles_q",
     "helm_info",
     "helm_load_pull",
     "helm_recommend_plugins",

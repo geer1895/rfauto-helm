@@ -32,11 +32,12 @@ class ComblineCavitySystem:
     def B(self) -> np.ndarray:
         return self.base.B
 
-    def coeff_fn(self, freq_hz: float) -> tuple[complex, complex, complex]:
-        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+    def coeff_fn(self, freq_hz: float | complex) -> tuple[complex, complex, complex]:
+        f = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
         # Include gentle wall-loss admittance scaling from Leontovich SIBC
-        zs = self.sibc.eval_zs(freq_hz)
-        c_sibc = complex(1j * 2.0 * np.pi * float(freq_hz) * 4e-7 * np.pi / zs) * 1e-4
+        zs = self.sibc.eval_zs(f)
+        c_sibc = complex(1j * 2.0 * np.pi * f * 4e-7 * np.pi / zs) * 1e-4
         return (1.0, -(k0**2), c_sibc)
 
     def assemble(self, freq_hz: float) -> sparse.csr_matrix:

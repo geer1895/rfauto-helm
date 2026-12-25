@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.1.0" src="https://img.shields.io/badge/Version-2.1.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.2.0" src="https://img.shields.io/badge/Version-2.2.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -102,7 +102,7 @@ All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-
 
 *Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`).
 
-## Universal Default-ON vs Opt-In Specialized Plugins (v2.1.0 — 27 Total)
+## Universal Default-ON vs Opt-In Specialized Plugins (v2.2.0 — 27 Total)
 
 Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `21` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)`, lazily loaded via `load_plugin(name)`, or listed via `rfauto-helm plugins --json`.
 
@@ -136,7 +136,12 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
 | Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (built-in Shockley diode & Angelov HEMT + clean-room OSDI v0.3/v0.4 dynamic loader + external `.sNp`) + Smith-chart Load-Pull + 1-solve layout/load adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`, `grad_{Gamma_L}`) |
 
-## Key Capabilities in v2.1.0
+## Key Capabilities in v2.2.0
+- **Q1 Order-of-Magnitude Memory/Speed Reclaim & Q2 Multi-Conductor QTEM, General N-Port `.sNp` Kurokawa Schur, 2-Tone `--z-bb-ohm`/`opt_imd3`, `D != 0` Passive SPICE ROM, `eigen` CORK/FEAST & Clean-Room IPC-2581 Rev B/C XML (`v2.2.0`, `C-220HELM-12M`)**:
+  - **Streaming `~0 MB` Board Krylov (`Q <= 11`), Unfilled KiCad `(zone ...)` `i_overlay` Fill, RF-Net/ROI Cropping & Woodbury Sparse Ports (`affine_rational_krylov.py`, `prism_board_solver.py`, `layout_importers.py`, `prism_2p5d.rs`)**: sums untuned 2-terminal SMD `R`/`L`/`C` into `<= 3` affine blocks + merges equal-`alpha` ports (`Q <= 11` vs `185+`), streams residual certification in `~0 MB` (eliminating `5.58 GB` 4D `gram_blocks` + `2.24 GB` `w_blocks`), bypasses `dx_a` & ROM projection when `n_freqs <= 5`, fills unfilled KiCad `(zone ...)` pours via `i_overlay` + RF-Net/ROI auto-cropping, omits 24 non-PML layer vectors, solves 2D QTEM port Laplacians sparsely, and solves dense-port anchors via exact rank-$P$ Woodbury — cutting `kicad_four_channel_rf_frontend` from `5,582.9 MB / 35.47 s` to **`< 350 MB` RSS / `< 3.0 s`** and `microstrip_50ohm` in-proc from `627.9 MB / 2.48 s` to **`~215 MB` RSS (`< 220 MB`) / `~0.62 s` (`< 0.70 s`)**.
+  - **Mirrored-Kuhn 3D Patch H-Plane Symmetry, Bounded MKL LRU & Zero-Extra-LU `--farfield` (`rf_mesher.py`, `symmetry_p2.py`, `mkl_pardiso_backend.py`, `sweep_engine.py`, `cli.py`)**: mirrors Kuhn hex-to-6-tet diagonals across `y = 0` so H-plane symmetry folds 3D patch sweeps (`2` subspaces), vectorizes boundary face extraction (`1.48 s -> ms`), drops 4 duplicate `(Q, nnz)` template arrays (`-304 MB`), adds bounded LRU eviction to `MKLPardisoSymbolicPool`, and reuses the solved sweep field in `solve-geom --farfield` (`0` extra `FaerSparseBackend` LU) — cutting `patch_antenna` (+ `--farfield`) from `1,398.8–7,112.0 MB / 9.42–19.63 s` to **`~426 MB` RSS (`< 450 MB`) / `~1.7 s` (`< 2.0 s`)**.
+  - **Multi-Conductor QTEM (`cpwg_50ohm`, `diff_microstrip_100ohm`), General N-Port `.sNp` Kurokawa Schur Cascade & Clean-Room IPC-2581 Rev B/C XML (`prism_board_solver.py`, `smd_schur_cascade.py`, `layout_importers.py`)**: adds coplanar-ground `cpwg_50ohm` and 4-port `diff_microstrip_100ohm` QTEM modes; generalizes `--smd-bind` to N-port `.sNp` with per-port Kurokawa `Z0` renormalization + `"smd_pad"` lumped admittance scaling; and integrates clean-room XXE-guarded **IPC-2581 Rev B/C XML** (`solve-board`, `mesh-gen`, `solve-geom`, `eigen --layout-file`).
+  - **2-Tone `--z-bb-ohm` / `opt_imd3` / `raw2`, `D != 0` Passive SPICE ROM, `eigen` CLI & 9th MCP Tool `helm_extract_poles_q` (`piecewise_hb.py`, `passive_spice_rom.py`, `nonlinear_eigen.py`, `cli.py`, `mcp_server.py`)**: adds 2-tone baseband termination `--z-bb-ohm`, `imd3_asymmetry_db`, Load-Pull `opt_imd3` & `two_tone_summary` (`raw2`), and custom `y_em` `solve-hb --rfpack`; supports proper `D != 0` direct-feedthrough passive SPICE `.subckt` ROMs; wires sparse CORK/FEAST into `rfauto-helm eigen` and 9th MCP tool `helm_extract_poles_q`; exposes `layout_ports`/`gradients_path` in `helm_solve_board`.
 - **RFExam Physics, Memory, Perturbed 3D Slivers, Millisecond SMD Schur, Electro-Thermal OSDI & Differentiable KiCad Patch (`v2.1.0`, `C-210HELM-RFEXAM`)**:
   - **Edge-Graded Microstrip vs `openEMS v0.37` & 2-Plane Board PEC/PMC Symmetry (`IDEA-21`/`77`/`83`, `prism_board_solver.py`, `prism_2p5d.rs`)**: trace-edge singularity grading + 4-layer graded Z stackup fixes `microstrip_50ohm` against blind `openEMS v0.37` (**`E_max = -36.09 dB <= -20 dB`**, **`RFBench FSV GDM = 0.5856 <= 0.60`**, `ADM = 0.0021`); algebraically gated PEC/PMC board mirror folding cuts active subspaces from `4` to `2` (**`2.78×`** speedup, `fold_diff = 1.64e-13`).
   - **WR-90 Memory & Wall-Clock Reclaim (`IDEA-29`, `fdfd_2p5d.py`, `sweep_engine.py`)**: 2-plane (`z` + `x`) mirror symmetry with zero-RHS subspace skip and tightened MKL pool cuts `wr90_waveguide` peak RSS from `401.7 MB` to **`129.2 MB`** (**`3.11×`**) and wall-clock to **`0.632 s`** while maintaining **`E_max = -57.07 dB <= -55 dB`**.
@@ -160,7 +165,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.1.0/rfauto_helm-2.1.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.2.0/rfauto_helm-2.2.0-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -187,8 +192,9 @@ rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out
 rfauto-helm solve-geom --spec examples/specs/geom_waveguide_min.json --n-freqs 9 --json
 rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json
 
-# 5. Run a 101-frequency high-Q sweep with .s2p, adjoint gradients, rfpack & HTML report
+# 5. Run a 101-frequency high-Q sweep or extract complex eigenmodes & unloaded Q_u via sparse CORK/FEAST
 rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json
+rfauto-helm eigen --case cavity_2p5d --f-start 8.2e9 --f-stop 12.4e9 --n-modes 4 --method cork --out eigen.json --json
 
 # 6. Solve an external Gmsh v4.1 mesh, generate corners, or phase de-embed
 rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out mesh.s2p --json
@@ -201,7 +207,7 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 python scripts/verify_rx9070xt_strumpack.py
 
 # Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.2.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.3.0"
 ```
 
 ## Documentation
@@ -215,4 +221,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.1.0` (Cargo `2.1.0`) delivers `C-210HELM-RFEXAM` (`33` Rust `.rs` modules, `72` active PyO3 exports / `0` unused, `8` MCP tools, `17` `.rfpack.zip` payloads with `manifest.schema_version = "1.0"`, `AccuracyCertificate 3.0`, zero PyPI, zero GPL/AGPL, zero `.vdot`): edge-singularity graded `microstrip_50ohm` + 4-layer Z grading matching blind `openEMS v0.37` at `E_max = -36.09 dB <= -20 dB` and `RFBench FSV GDM = 0.5856 <= 0.60` (`IDEA-21`/`77`); algebraically gated 2-plane PEC/PMC board mirror folding (`2.78×` speedup, `fold_diff = 1.64e-13`, `IDEA-83`); 2-plane WR-90 waveguide symmetry + zero-RHS subspace skip cutting peak RSS from `401.7 MB` to `129.2 MB` (`3.11×`) and wall-clock to `0.632 s` while keeping `E_max = -57.07 dB <= -55 dB` (`IDEA-29`); perturbed 3D Delaunay sliver elimination via active-set nonsmooth smoothing + coplanar 2-2/2-3/3-2/4-4/SPR flips lifting `min_dihedral` from `14.44°` to `> 20°` (`n_inv = 0`, `n_hang = 0`, `144k–186k tet/s`, `IDEA-27`); KiCad SMD real vendor `.s2p` / tunable R-L-C millisecond N-port Schur cascade (`--smd-bind`, `--smd-tune`, `0` extra EM solves, `< 1e-7` analytical `dS/d(R,L,C)`, `IDEA-23`/`78`); electro-thermal OSDI HB & Load-Pull coupling 5th thermal node `t` to compact Foster/Cauer `Rth`/`Cth` (`--rth-k-per-w`, `--t-amb-c`, `--cth`, `asmhemt.osdi` blind parity vs `ngspice-46` DC `|ddT| = 2.71e-7 K` / RF `1.89e-3 K`, 5-pt FD `9.67e-14..2.63e-10`, `IDEA-24`); differentiable KiCad per-segment edge-sensitivity patch (`--emit-layout-patch` + safe copy applier `apply_kicad_layout_patch`, `IDEA-22`); complete antenna far-field metrics (`gain_dbi`, `realized_gain_dbi`, `rad_efficiency`, `front_to_back_db`, `axial_ratio_db`, `IDEA-82`), `--deterministic` bit-reproducible parallel reductions (`IDEA-80`), and `.s<N>p` auto-suffix normalization (`IDEA-52`). Current version: `v2.1.0`.
+Release Notes: `rfauto-helm v2.2.0` (Cargo `2.2.0`) delivers `C-220HELM-12M` (`33` Rust `.rs` modules, `72` active PyO3 exports / `0` unused, `9` MCP tools incl. `helm_extract_poles_q`, `17` `.rfpack.zip` payloads with `manifest.schema_version = "1.0"`, `AccuracyCertificate 3.0`, zero PyPI, zero GPL/AGPL, zero `.vdot`): `Q <= 11` lumped SMD + equal-`alpha` port grouping, `~0 MB` streaming `AffineGramResidualCertifier`, `<= 5`-freq direct-anchor bypass, unfilled KiCad `(zone ...)` `i_overlay` polygon fill, RF-Net/ROI auto-cropping, non-PML layer omission, sparse 2D QTEM port Laplacian solves, and Woodbury rank-$P$ sparse port anchor solves (`kicad_four_channel_rf_frontend`: `5,582.9 MB / 35.47 s` -> `< 350 MB` RSS / `< 3.0 s`; `microstrip_50ohm` in-proc: `627.9 MB / 2.48 s` -> `~215 MB` RSS `< 220 MB` / `~0.62 s < 0.70 s`); mirrored-Kuhn 3D `patch_antenna` H-plane symmetry, vectorized boundary faces, 4-array template deduplication (`-304 MB`), bounded MKL PARDISO LRU eviction, and zero-extra-LU `solve-geom --farfield` field reuse (`patch_antenna` + `--farfield`: `1,398.8–7,112.0 MB / 9.42–19.63 s` -> `~426 MB` RSS `< 450 MB` / `~1.7 s < 2.0 s`); multi-conductor QTEM modes `cpwg_50ohm` and `diff_microstrip_100ohm`; general N-port `.sNp` Kurokawa-renormalized Schur cascade + `"smd_pad"` lumped admittance scaling; 2-tone HB `--z-bb-ohm`, `imd3_asymmetry_db`, Load-Pull `opt_imd3` & `two_tone_summary` (`raw2`), and custom `y_em` `solve-hb --rfpack`; proper `D != 0` passive SPICE `.subckt` ROMs; `rfauto-helm eigen` CORK/FEAST CLI + 9th MCP tool `helm_extract_poles_q`; `helm_solve_board` `layout_ports`/`gradients_path`; and clean-room XXE-guarded IPC-2581 Rev B/C XML PCB import. Current version: `v2.2.0`.

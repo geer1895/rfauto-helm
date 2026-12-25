@@ -150,6 +150,8 @@ def build_two_tone_grid(
     lookup = {pair: i for i, pair in enumerate(hk_list)}
     for name, key in (
         ("dc", (0, 0)),
+        ("bb_df", (-1, 1)),
+        ("bb_2df", (-2, 2)),
         ("f1", (1, 0)),
         ("f2", (0, 1)),
         ("im3_lo", (2, -1)),
@@ -163,8 +165,36 @@ def build_two_tone_grid(
 
 
 # ---------------------------------------------------------------------------
-# Exact S -> Y conversion & chain-rule derivative dS/dp -> dY/dp
+# Exact S <-> Y conversions & chain-rule derivative dS/dp -> dY/dp
 # ---------------------------------------------------------------------------
+
+
+def yparam_to_sparam(y_mat: np.ndarray, z0_ohm: float | np.ndarray = 50.0) -> np.ndarray:
+    """Convert Y-matrix `(P, P)` or `(K, P, P)` to scattering matrix `S` (`Z0`-normalized)."""
+    y = np.asarray(y_mat, dtype=np.complex128)
+    if y.ndim == 2:
+        p = int(y.shape[0])
+        z0 = (
+            np.full(p, float(z0_ohm), dtype=np.float64)
+            if np.ndim(z0_ohm) == 0
+            else np.asarray(z0_ohm, dtype=np.float64)
+        )
+        sq = np.sqrt(np.maximum(z0, 1.0e-30))
+        y_norm = (sq[:, np.newaxis] * y) * sq[np.newaxis, :]
+        eye = np.eye(p, dtype=np.complex128)
+        ipy = eye + y_norm
+        try:
+            return np.linalg.solve(ipy.T, (eye - y_norm).T).T
+        except np.linalg.LinAlgError as exc:
+            raise ValueError(
+                "Singular (I + Z0^{1/2} Y Z0^{1/2}) matrix in Y->S conversion."
+            ) from exc
+    if y.ndim == 3:
+        out = np.empty_like(y)
+        for k in range(y.shape[0]):
+            out[k] = yparam_to_sparam(y[k], z0_ohm=z0_ohm)
+        return out
+    raise ValueError(f"Expected 2D or 3D Y-matrix, got shape {y.shape}")
 
 
 def sparam_to_yparam(s_mat: np.ndarray, z0_ohm: float | np.ndarray = 50.0) -> np.ndarray:
@@ -1278,11 +1308,15 @@ def compute_two_tone_imd3_and_adjoint(
     imd3_dbc = 10.0 * math.log10(max(p_im3, 1.0e-30) / max(p_fund, 1.0e-30))
     im3_lo_dbc = 10.0 * math.log10(max(pim_lo, 1.0e-30) / max(pf1, 1.0e-30))
     im3_hi_dbc = 10.0 * math.log10(max(pim_hi, 1.0e-30) / max(pf2, 1.0e-30))
+    asym_db = float(im3_hi_dbc - im3_lo_dbc)
 
-    out_m = {
+    out_m: dict[str, Any] = {
         "imd3_dbc": float(imd3_dbc),
         "im3_lo_dbc": float(im3_lo_dbc),
         "im3_hi_dbc": float(im3_hi_dbc),
+        "imd3_asymmetry_db": asym_db,
+        "abs_imd3_asymmetry_db": abs(asym_db),
+        "memory_asymmetry_flag": bool(abs(asym_db) > 1.0),
         "p_fund_tone_dbm": _watts_to_dbm(p_fund),
         "p_im3_tone_dbm": _watts_to_dbm(p_im3),
     }
@@ -1605,6 +1639,16 @@ def build_hb_receipt(run_out: Mapping[str, Any]) -> dict[str, Any]:
             "imd3_dbc": m.get("imd3_dbc"),
             **(
                 {
+                    "im3_lo_dbc": float(m["im3_lo_dbc"]),
+                    "im3_hi_dbc": float(m["im3_hi_dbc"]),
+                    "imd3_asymmetry_db": float(m["imd3_asymmetry_db"]),
+                    "memory_asymmetry_flag": bool(m["memory_asymmetry_flag"]),
+                }
+                if m.get("imd3_asymmetry_db") is not None
+                else {}
+            ),
+            **(
+                {
                     "t_j_c": float(m["t_j_c"]),
                     "delta_t_k": float(m["delta_t_k"]),
                     "rth_k_per_w": float(m["rth_k_per_w"]),
@@ -1639,6 +1683,7 @@ def _run_custom_spec(
     pin_dbm_override: float | None = None,
     pin_sweep: Sequence[float] | None = None,
     two_tone_df_hz: float | None = None,
+    z_bb_ohm: float | None = None,
     compute_adjoint: bool = False,
     tol_rel: float = 1.0e-11,
     use_source_stepping: bool = True,
@@ -1689,6 +1734,11 @@ def _run_custom_spec(
         y_re = np.asarray(spec["y_em_re"], dtype=np.float64)
         y_im = np.asarray(spec.get("y_em_im", np.zeros_like(y_re)), dtype=np.float64)
         y_em = y_re + 1j * y_im
+        try:
+            s_cand = yparam_to_sparam(y_em, z0_ohm=z0_ohm)
+            s_em_nom = s_cand if bool(np.all(np.isfinite(s_cand))) else None
+        except (np.linalg.LinAlgError, ValueError):
+            s_em_nom = None
     elif "s_em_re" in spec:
         s_re = np.asarray(spec["s_em_re"], dtype=np.float64)
         s_im = np.asarray(spec.get("s_em_im", np.zeros_like(s_re)), dtype=np.float64)
@@ -1892,8 +1942,17 @@ def _run_custom_spec(
         metrics["p_in_1db_dbm"] = None
         grads["d_p1db_dp"] = {}
 
+    eff_z_bb = (
+        float(z_bb_ohm)
+        if z_bb_ohm is not None
+        else (float(spec["z_bb_ohm"]) if spec.get("z_bb_ohm") is not None else None)
+    )
+    if eff_z_bb is not None and (not math.isfinite(eff_z_bb) or eff_z_bb <= 0.0):
+        raise ValueError(f"z_bb_ohm must be finite and > 0, got {eff_z_bb}")
+
     metrics["imd3_dbc"] = None
     grads["d_imd3_dp"] = {}
+    two_tone_out: dict[str, Any] | None = None
 
     if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
         f2, ph2, _pairs, imap = build_two_tone_grid(f0_hz, float(two_tone_df_hz), max_order=3)
@@ -1902,6 +1961,12 @@ def _run_custom_spec(
         for i, fk in enumerate(f2):
             nearest = int(np.argmin(np.abs(freqs_hz - fk)))
             y2[i] = y_em[nearest]
+        g_load_2 = np.full(k2, 1.0 / z0_ohm, dtype=np.float64)
+        lp_bb = int(emb["load_port"])
+        if eff_z_bb is not None and "bb_df" in imap:
+            b_bb = imap["bb_df"]
+            y2[b_bb, lp_bb, lp_bb] = complex(1.0 / eff_z_bb, 0.0)
+            g_load_2[b_bb] = 1.0 / eff_z_bb
         s2 = np.zeros((k2, n_ports), dtype=np.complex128)
         s2[0] = emb["i_src"][0]
         p_tone_2 = _power_dbm_to_watts(pin_dbm)
@@ -1911,8 +1976,8 @@ def _run_custom_spec(
             "y_em": y2,
             "i_src": s2,
             "h_load": np.ones(k2, dtype=np.complex128),
-            "g_load": np.full(k2, 1.0 / z0_ohm, dtype=np.float64),
-            "load_port": int(emb["load_port"]),
+            "g_load": g_load_2,
+            "load_port": lp_bb,
             "d_y_em": {},
             "d_i_src": {},
             "d_h_load": {},
@@ -1933,6 +1998,18 @@ def _run_custom_spec(
         )
         m2, _g2 = compute_two_tone_imd3_and_adjoint(res2, emb2, imap, compute_adjoint=False)
         metrics["imd3_dbc"] = m2["imd3_dbc"]
+        metrics["im3_lo_dbc"] = m2["im3_lo_dbc"]
+        metrics["im3_hi_dbc"] = m2["im3_hi_dbc"]
+        metrics["imd3_asymmetry_db"] = m2["imd3_asymmetry_db"]
+        metrics["memory_asymmetry_flag"] = m2["memory_asymmetry_flag"]
+        two_tone_out = {
+            "metrics": m2,
+            "z_bb_ohm": eff_z_bb,
+            "converged": res2.converged,
+            "rel_residual": res2.rel_residual,
+            "newton_iters": res2.newton_iters,
+            "wall_time_ms": res2.wall_time_ms,
+        }
 
     out: dict[str, Any] = {
         "case": str(spec.get("name", "custom_spec")),
@@ -1957,6 +2034,7 @@ def _run_custom_spec(
         "metrics": metrics,
         "layout_adjoint_gradients": grads,
         "pin_sweep": pin_sweep_out,
+        "two_tone": two_tone_out,
     }
     out["hb_receipt"] = build_hb_receipt(out)
     return out
@@ -1971,6 +2049,7 @@ def run_hb_case(
     pin_dbm: float | None = None,
     pin_sweep: str | Sequence[float] | None = None,
     two_tone_df_hz: float | None = None,
+    z_bb_ohm: float | None = None,
     compute_adjoint: bool = False,
     tol_rel: float = 1.0e-11,
     use_source_stepping: bool = True,
@@ -2075,6 +2154,18 @@ def run_hb_case(
         )
     )
 
+    eff_z_bb = (
+        float(z_bb_ohm)
+        if z_bb_ohm is not None
+        else (
+            float(spec_dict["z_bb_ohm"])
+            if (spec_dict and spec_dict.get("z_bb_ohm") is not None)
+            else None
+        )
+    )
+    if eff_z_bb is not None and (not math.isfinite(eff_z_bb) or eff_z_bb <= 0.0):
+        raise ValueError(f"z_bb_ohm must be finite and > 0, got {eff_z_bb}")
+
     if spec_dict is not None and ("y_em_re" in spec_dict or "s_em_re" in spec_dict):
         return _run_custom_spec(
             spec_dict,
@@ -2083,6 +2174,7 @@ def run_hb_case(
             pin_dbm_override=pin_dbm,
             pin_sweep=pin_sweep_list,
             two_tone_df_hz=two_tone_df_hz,
+            z_bb_ohm=eff_z_bb,
             compute_adjoint=compute_adjoint,
             tol_rel=tol_rel,
             use_source_stepping=use_source_stepping,
@@ -2284,6 +2376,11 @@ def run_hb_case(
                 (imap["f1"], imap["f2"]),
                 dy_cf2 if (compute_adjoint and dy_cf2) else None,
             )
+            if eff_z_bb is not None and "bb_df" in imap:
+                b_bb = imap["bb_df"]
+                lp_bb = int(emb2["load_port"])
+                emb2["y_em"][b_bb, lp_bb, lp_bb] = complex(1.0 / eff_z_bb, 0.0)
+                emb2["g_load"][b_bb] = 1.0 / eff_z_bb
             res2 = solve_piecewise_hb(
                 f2,
                 ph2,
@@ -2301,11 +2398,18 @@ def run_hb_case(
                 res2, emb2, imap, compute_adjoint=compute_adjoint
             )
             metrics["imd3_dbc"] = m2["imd3_dbc"]
+            metrics["im3_lo_dbc"] = m2["im3_lo_dbc"]
+            metrics["im3_hi_dbc"] = m2["im3_hi_dbc"]
+            metrics["imd3_asymmetry_db"] = m2["imd3_asymmetry_db"]
+            metrics["memory_asymmetry_flag"] = m2["memory_asymmetry_flag"]
             grads["d_imd3_dp"] = g2
             two_tone_out = {
                 "metrics": m2,
+                "z_bb_ohm": eff_z_bb,
                 "converged": res2.converged,
                 "rel_residual": res2.rel_residual,
+                "newton_iters": res2.newton_iters,
+                "wall_time_ms": res2.wall_time_ms,
             }
 
         out_d: dict[str, Any] = {
@@ -2471,6 +2575,11 @@ def run_hb_case(
             r_dc_feed=r_dc_feed,
             dy_out_dp=dy_cf2 if (compute_adjoint and dy_cf2) else None,
         )
+        if eff_z_bb is not None and "bb_df" in imap:
+            b_bb = imap["bb_df"]
+            lp_bb = int(emb2["load_port"])
+            emb2["y_em"][b_bb, lp_bb, lp_bb] = complex(1.0 / eff_z_bb, 0.0)
+            emb2["g_load"][b_bb] = 1.0 / eff_z_bb
         if thermal_active and eff_rth is not None:
             emb2 = _augment_embed_with_thermal_port(
                 emb2,
@@ -2498,9 +2607,14 @@ def run_hb_case(
             res2, emb2, imap, compute_adjoint=compute_adjoint
         )
         metrics["imd3_dbc"] = m2["imd3_dbc"]
+        metrics["im3_lo_dbc"] = m2["im3_lo_dbc"]
+        metrics["im3_hi_dbc"] = m2["im3_hi_dbc"]
+        metrics["imd3_asymmetry_db"] = m2["imd3_asymmetry_db"]
+        metrics["memory_asymmetry_flag"] = m2["memory_asymmetry_flag"]
         grads["d_imd3_dp"] = g2
         two_tone_out = {
             "metrics": m2,
+            "z_bb_ohm": eff_z_bb,
             "converged": res2.converged,
             "rel_residual": res2.rel_residual,
             "newton_iters": res2.newton_iters,
@@ -2814,6 +2928,10 @@ def build_load_pull_receipt(lp_out: Mapping[str, Any]) -> dict[str, Any]:
         "derived": True,
         "is_health_verdict": False,
     }
+    if lp_out.get("opt_imd3") is not None:
+        rec["opt_imd3"] = dict(lp_out["opt_imd3"])
+    if lp_out.get("two_tone_summary") is not None:
+        rec["two_tone_summary"] = dict(lp_out["two_tone_summary"])
     if lp_out.get("thermal_summary") is not None:
         rec["thermal_summary"] = dict(lp_out["thermal_summary"])
     return rec
@@ -2832,6 +2950,7 @@ def run_hb_load_pull(
     n_angles: int = 16,
     gammas: Sequence[complex] | None = None,
     two_tone_df_hz: float | None = None,
+    z_bb_ohm: float | None = None,
     tol_rel: float = 1.0e-11,
     osdi_lib: str | Path | None = None,
     osdi_model: str | None = None,
@@ -2954,6 +3073,17 @@ def run_hb_load_pull(
     v_dd = float(spec_dict.get("v_dd_dc", 5.00)) if spec_dict else 5.00
     v_bias = float(spec_dict.get("v_bias_dc", 0.35)) if spec_dict else 0.35
     r_dc_feed = float(spec_dict.get("r_dc_feed", 2.0)) if spec_dict else 2.0
+    eff_z_bb = (
+        float(z_bb_ohm)
+        if z_bb_ohm is not None
+        else (
+            float(spec_dict["z_bb_ohm"])
+            if (spec_dict and spec_dict.get("z_bb_ohm") is not None)
+            else None
+        )
+    )
+    if eff_z_bb is not None and (not math.isfinite(eff_z_bb) or eff_z_bb <= 0.0):
+        raise ValueError(f"z_bb_ohm must be finite and > 0, got {eff_z_bb}")
     dev_overrides = dict(spec_dict.get("device_params") or {}) if spec_dict else {}
     dev_overrides.update(parsed_osdi_params)
 
@@ -2992,6 +3122,19 @@ def run_hb_load_pull(
         if n_ports == 2:
             m_in = build_prism_stripline_50ohm()
             y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
+    if s_em_nom is None:
+        if spec_dict is not None and "s_em_re" in spec_dict:
+            sr_lp = np.asarray(spec_dict["s_em_re"], dtype=np.float64)
+            si_lp = np.asarray(spec_dict.get("s_em_im", np.zeros_like(sr_lp)), dtype=np.float64)
+            s_em_nom = sr_lp + 1j * si_lp
+        elif spec_dict is not None and "y_em_re" in spec_dict:
+            yr_lp = np.asarray(spec_dict["y_em_re"], dtype=np.float64)
+            yi_lp = np.asarray(spec_dict.get("y_em_im", np.zeros_like(yr_lp)), dtype=np.float64)
+            try:
+                s_cand_lp = yparam_to_sparam(yr_lp + 1j * yi_lp, z0_ohm=z0_ohm)
+                s_em_nom = s_cand_lp if bool(np.all(np.isfinite(s_cand_lp))) else None
+            except (np.linalg.LinAlgError, ValueError):
+                s_em_nom = None
 
     osdi_lib_str = str(eff_osdi_lib) if eff_osdi_lib is not None else None
     p_terms: list[int] | None = None
@@ -3182,8 +3325,15 @@ def run_hb_load_pull(
 
     # Optional 2-tone IMD3 Load-Pull pass on the exact same Smith grid
     imd3_vals: list[float | None] = [None] * n_pts
+    im3_lo_vals: list[float | None] = [None] * n_pts
+    im3_hi_vals: list[float | None] = [None] * n_pts
+    imd3_asym_vals: list[float | None] = [None] * n_pts
     dimd3_dre_vals: list[float | None] = [None] * n_pts
     dimd3_dim_vals: list[float | None] = [None] * n_pts
+    conv2_all: list[bool] | None = None
+    rres2_all: np.ndarray | None = None
+    iters2_all: np.ndarray | None = None
+    wall2_ms = 0.0
     if two_tone_df_hz is not None and two_tone_df_hz > 0.0:
         f2, ph2, _pairs, imap = build_two_tone_grid(eff_f0, float(two_tone_df_hz), max_order=3)
         y_in2: np.ndarray | None = None
@@ -3218,6 +3368,11 @@ def run_hb_load_pull(
             n_ports=n_ports,
             v_bias_dc=v_bias,
         )
+        if eff_z_bb is not None and "bb_df" in imap:
+            b_bb = imap["bb_df"]
+            lp_bb = int(emb2_0["load_port"])
+            emb2_0["y_em"][b_bb, lp_bb, lp_bb] = complex(1.0 / eff_z_bb, 0.0)
+            emb2_0["g_load"][b_bb] = 1.0 / eff_z_bb
         if et_active and eff_rth is not None:
             emb2_0 = _augment_embed_with_thermal_port(
                 emb2_0,
@@ -3258,6 +3413,11 @@ def run_hb_load_pull(
                 n_ports=n_ports,
                 v_bias_dc=v_bias,
             )
+            if eff_z_bb is not None and "bb_df" in imap:
+                b_bb = imap["bb_df"]
+                lp_bb = int(ep2["load_port"])
+                ep2["y_em"][b_bb, lp_bb, lp_bb] = complex(1.0 / eff_z_bb, 0.0)
+                ep2["g_load"][b_bb] = 1.0 / eff_z_bb
             ep2_list.append(ep2)
             for bi, b in enumerate(bins2):
                 yv = complex(ep2["y_em"][b, target_port, target_port])
@@ -3309,6 +3469,10 @@ def run_hb_load_pull(
             g_terms,
             eff_temp_k,
         )
+        conv2_all = [bool(c) for c in raw2["converged"]]
+        rres2_all = np.asarray(raw2["rel_residual"], dtype=np.float64)
+        iters2_all = np.asarray(raw2["newton_iters"], dtype=np.int64)
+        wall2_ms = float(raw2["wall_time_ms"])
         v2_all = np.asarray(raw2["v_ext_re"], dtype=np.float64) + 1j * np.asarray(
             raw2["v_ext_im"], dtype=np.float64
         )
@@ -3354,7 +3518,12 @@ def run_hb_load_pull(
             pi2, dpi2_r, dpi2_i = _tone_p_and_d(idx, imap["im3_hi"])
             pf = 0.5 * (pf1 + pf2)
             pim = 0.5 * (pi1 + pi2)
+            im3_lo_v = float(10.0 * math.log10(max(pi1, 1.0e-30) / max(pf1, 1.0e-30)))
+            im3_hi_v = float(10.0 * math.log10(max(pi2, 1.0e-30) / max(pf2, 1.0e-30)))
             imd3_vals[idx] = float(10.0 * math.log10(max(pim, 1.0e-30) / max(pf, 1.0e-30)))
+            im3_lo_vals[idx] = im3_lo_v
+            im3_hi_vals[idx] = im3_hi_v
+            imd3_asym_vals[idx] = float(im3_hi_v - im3_lo_v)
             dpf_r = 0.5 * (dpf1_r + dpf2_r)
             dpf_i = 0.5 * (dpf1_i + dpf2_i)
             dpim_r = 0.5 * (dpi1_r + dpi2_r)
@@ -3431,12 +3600,19 @@ def run_hb_load_pull(
             "d_pae_dre": float(dpae_dre),
             "d_pae_dim": float(dpae_dim),
             "imd3_dbc": imd3_vals[idx],
+            "im3_lo_dbc": im3_lo_vals[idx],
+            "im3_hi_dbc": im3_hi_vals[idx],
+            "imd3_asymmetry_db": imd3_asym_vals[idx],
             "d_imd3_dre": dimd3_dre_vals[idx],
             "d_imd3_dim": dimd3_dim_vals[idx],
             "converged": bool(conv_all[idx]),
             "rel_residual": float(rres_all[idx]),
             "newton_iters": int(iters_all[idx]),
         }
+        if conv2_all is not None and rres2_all is not None and iters2_all is not None:
+            pt_rec["two_tone_converged"] = bool(conv2_all[idx])
+            pt_rec["two_tone_rel_residual"] = float(rres2_all[idx])
+            pt_rec["two_tone_newton_iters"] = int(iters2_all[idx])
         if et_active:
             dt_k = float(v_ext_all[idx, 0, 2].real)
             pt_rec["delta_t_k"] = dt_k
@@ -3490,6 +3666,67 @@ def run_hb_load_pull(
         opt_pout_d["t_j_c"] = best_pout["t_j_c"]
         opt_pout_d["delta_t_k"] = best_pout["delta_t_k"]
 
+    opt_imd3_d: dict[str, Any] | None = None
+    two_tone_summary: dict[str, Any] | None = None
+    if (
+        two_tone_df_hz is not None
+        and two_tone_df_hz > 0.0
+        and conv2_all is not None
+        and rres2_all is not None
+        and iters2_all is not None
+    ):
+        pool2 = [
+            pt
+            for pt in points
+            if pt["converged"] and pt.get("two_tone_converged", True) and pt["imd3_dbc"] is not None
+        ]
+        if not pool2:
+            pool2 = [pt for pt in points if pt["imd3_dbc"] is not None]
+        if pool2:
+            best_imd3 = min(pool2, key=lambda pt: float(pt["imd3_dbc"]))
+            opt_imd3_d = {
+                "gamma_re": best_imd3["gamma_re"],
+                "gamma_im": best_imd3["gamma_im"],
+                "z_re_ohm": best_imd3["z_re_ohm"],
+                "z_im_ohm": best_imd3["z_im_ohm"],
+                "imd3_dbc": best_imd3["imd3_dbc"],
+                "im3_lo_dbc": best_imd3["im3_lo_dbc"],
+                "im3_hi_dbc": best_imd3["im3_hi_dbc"],
+                "imd3_asymmetry_db": best_imd3["imd3_asymmetry_db"],
+                "p_out_dbm": best_imd3["p_out_dbm"],
+                "pae_pct": best_imd3["pae_pct"],
+                "gain_db": best_imd3["gain_db"],
+            }
+            if et_active:
+                opt_imd3_d["t_j_c"] = best_imd3["t_j_c"]
+                opt_imd3_d["delta_t_k"] = best_imd3["delta_t_k"]
+        asym_abs = [abs(float(v)) for v in imd3_asym_vals if v is not None]
+        two_tone_summary = {
+            "df_hz": float(two_tone_df_hz),
+            "z_bb_ohm": eff_z_bb,
+            "n_points": n_pts,
+            "n_converged": int(sum(1 for c in conv2_all if c)),
+            "all_converged": bool(all(conv2_all)),
+            "max_rel_residual": float(np.max(rres2_all)),
+            "total_newton_iters": int(np.sum(iters2_all)),
+            "wall_time_ms": wall2_ms,
+            "max_abs_imd3_asymmetry_db": float(max(asym_abs)) if asym_abs else 0.0,
+            "memory_asymmetry_detected": bool(any(a > 1.0 for a in asym_abs)),
+        }
+
+    eff_n_conv = (
+        int(sum(1 for c1, c2 in zip(conv_all, conv2_all, strict=True) if c1 and c2))
+        if conv2_all is not None
+        else int(sum(1 for c in conv_all if c))
+    )
+    eff_all_conv = bool(all(conv_all) and (conv2_all is None or all(conv2_all)))
+    eff_max_rres = (
+        max(float(np.max(rres_all)), float(np.max(rres2_all)))
+        if rres2_all is not None
+        else float(np.max(rres_all))
+    )
+    wall1_ms = float(raw["wall_time_ms"])
+
     out_lp: dict[str, Any] = {
         "case": eff_case,
         "device_kind": device_kind_disp,
@@ -3502,17 +3739,21 @@ def run_hb_load_pull(
         "n_rings": int(n_rings),
         "n_angles": int(n_angles),
         "n_points": n_pts,
-        "n_converged": int(sum(1 for c in conv_all if c)),
-        "all_converged": bool(all(conv_all)),
-        "max_rel_residual": float(np.max(rres_all)),
+        "n_converged": eff_n_conv,
+        "all_converged": eff_all_conv,
+        "max_rel_residual": eff_max_rres,
         "max_abs_lim_rhs": float(raw["max_abs_lim_rhs"]),
         "n_internal_nodes": int(raw["n_internal_nodes"]),
-        "wall_time_ms": float(raw["wall_time_ms"]),
+        "wall_time_ms": wall1_ms + wall2_ms,
+        "single_tone_wall_time_ms": wall1_ms,
+        "two_tone_wall_time_ms": wall2_ms,
         "freqs_hz": freqs_hz,
         "s_em_nominal": s_em_nom,
         "thermal_summary": thermal_summary,
         "opt_pae": opt_pae_d,
         "opt_pout": opt_pout_d,
+        "opt_imd3": opt_imd3_d,
+        "two_tone_summary": two_tone_summary,
         "points": points,
     }
     out_lp["load_pull_receipt"] = build_load_pull_receipt(out_lp)
@@ -3548,4 +3789,5 @@ __all__ = [
     "run_hb_load_pull",
     "solve_piecewise_hb",
     "sparam_to_yparam",
+    "yparam_to_sparam",
 ]

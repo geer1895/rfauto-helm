@@ -5,6 +5,7 @@
 ## Core Runtime Dependencies
 - **NumPy** (`numpy`): BSD-3-Clause
 - **SciPy** (`scipy`): BSD-3-Clause
+- **Python Standard Library** (`xml.etree.ElementTree`, `zipfile`, etc., powering clean-room GDSII/OASIS/KiCad/IPC-2581 Rev B/C importers and `.rfpack.zip`): PSF-2.0
 
 ## Rust Crate Dependencies (`crates/helm_core`)
 - **pyo3** / **rust-numpy**: MIT / Apache-2.0

@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.1.0" src="https://img.shields.io/badge/Version-2.1.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.2.0" src="https://img.shields.io/badge/Version-2.2.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -102,7 +102,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.1.0 — 共 27 项）
+## 通用默认开启 vs 专属按需插件架构（v2.2.0 — 共 27 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`21` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)`、惰性加载器 `load_plugin(name)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -136,7 +136,12 @@
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（内置解析二极管与 Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 + 外部 `.sNp`）+ 史密斯圆图 Load-Pull + 单次求解大信号版图/负载伴随（`dPAE/dp`、`dP1dB/dp`、`dIMD3/dp`、`grad_{Gamma_L}`） |
 
-## v2.1.0 核心能力
+## v2.2.0 核心能力
+- **Q1 数量级内存/速度回收与 Q2 多导体 QTEM、通用 N 端口 `.sNp` Kurokawa Schur、双音 `--z-bb-ohm`/`opt_imd3`、`D != 0` 无源 SPICE 宏模型、`eigen` CORK/FEAST 与净室 IPC-2581 Rev B/C XML（`v2.2.0`，`C-220HELM-12M`）**：
+  - **流式 `~0 MB` 板级 Krylov（`Q <= 11`）、未填充 KiCad `(zone ...)` `i_overlay` 自动覆铜、RF-Net/ROI 裁剪与 Woodbury 稀疏端口求解（`affine_rational_krylov.py`、`prism_board_solver.py`、`layout_importers.py`、`prism_2p5d.rs`）**：将未调谐双端 SMD `R`/`L`/`C` 合并为 `<= 3` 个仿射块并合并等相位常数端口（`Q <= 11` 替代 `185+`），以 `~0 MB` 分块流式残差认证消除 `5.58 GB` 4D `gram_blocks` 与 `2.24 GB` `w_blocks`，`n_freqs <= 5` 时自动跳过 `dx_a` 与 ROM 投影，经 `i_overlay` 自动填充未展开 KiCad `(zone ...)` 覆铜并配合 RF-Net/ROI 裁剪，非 PML 板级模型省略 24 个方向层向量，2D QTEM 端口拉普拉斯纯稀疏单次求解，并以精确秩-$P$ Woodbury 消除稠密端口团填充——`kicad_four_channel_rf_frontend` 由 `5,582.9 MB / 35.47 s` 降至 **`< 350 MB` RSS / `< 3.0 s`**，`microstrip_50ohm` 进程内由 `627.9 MB / 2.48 s` 降至 **`~215 MB` RSS（`< 220 MB`）/ `~0.62 s`（`< 0.70 s`）**。
+  - **镜像 Kuhn 3D 贴片 H 面对称、MKL 有界 LRU 与零额外 LU `--farfield`（`rf_mesher.py`、`symmetry_p2.py`、`mkl_pardiso_backend.py`、`sweep_engine.py`、`cli.py`）**：跨 `y = 0` 镜像 Kuhn 六面体拆 6 四面体对角线使 3D 贴片严格满足 H 面对称折叠（`2` 子空间），向量化边界面提取（`1.48 s -> ms`），消除 `_SemiAffineSubspaceTemplate` 4 份重复 `(Q, nnz)` 数组（`-304 MB`），为 `MKLPardisoSymbolicPool` 增加有界 LRU 槽淘汰，并在 `solve-geom --farfield` 直接复用已解扫频场（零额外 `FaerSparseBackend` LU）——`patch_antenna`（含 `--farfield`）由 `1,398.8–7,112.0 MB / 9.42–19.63 s` 降至 **`~426 MB` RSS（`< 450 MB`）/ `~1.7 s`（`< 2.0 s`）**。
+  - **多导体 QTEM（`cpwg_50ohm`、`diff_microstrip_100ohm`）、通用 N 端口 `.sNp` Kurokawa Schur 级联与净室 IPC-2581 Rev B/C XML（`prism_board_solver.py`、`smd_schur_cascade.py`、`layout_importers.py`）**：新增共面地 `cpwg_50ohm` 与 4 端口 `diff_microstrip_100ohm` QTEM 模；`--smd-bind` 推广至任意 N 端口 `.sNp` 并支持逐端口 Kurokawa `Z0` 重整化与 `"smd_pad"` 集总导纳缩放；新增防 XXE 纯标准库 **IPC-2581 Rev B/C XML** 版图导入器（全量接入 `solve-board`、`mesh-gen`、`solve-geom`、`eigen --layout-file`）。
+  - **双音 `--z-bb-ohm` / `opt_imd3` / `raw2`、`D != 0` 无源 SPICE 宏模型、`eigen` CLI 与第 9 项 MCP `helm_extract_poles_q`（`piecewise_hb.py`、`passive_spice_rom.py`、`nonlinear_eigen.py`、`cli.py`、`mcp_server.py`）**：新增双音基带包络终端 `--z-bb-ohm`、`imd3_asymmetry_db`、Load-Pull `opt_imd3` 与 `two_tone_summary`（`raw2`）及自定义 `y_em` `solve-hb --rfpack`；`build_passive_spice_rom` 支持真直通项 `D != 0` 与哈密顿无源认证；将稀疏 CORK/FEAST 接入 `rfauto-helm eigen` 与第 9 项 MCP 工具 `helm_extract_poles_q`，并在 `helm_solve_board` 暴露 `layout_ports`/`gradients_path`。
 - **RFExam 物理精修、内存回收、扰动 3D 退化四面体消除、毫秒 SMD Schur 调谐、电-热 OSDI 与可微 KiCad 补丁（`v2.1.0`，`C-210HELM-RFEXAM`）**：
   - **边奇异性加密微带对标 `openEMS v0.37` 与板级 2 面 PEC/PMC 对称折叠（`IDEA-21`/`77`/`83`，`prism_board_solver.py`、`prism_2p5d.rs`）**：走线边缘奇异性加密 + 4 层 Z 向分级栈消除 `microstrip_50ohm` 与盲测 `openEMS v0.37` 偏差（**`E_max = -36.09 dB <= -20 dB`**，**`RFBench FSV GDM = 0.5856 <= 0.60`**，`ADM = 0.0021`）；代数门控板级 PEC/PMC 镜像折叠将有效子空间从 `4` 减至 `2`（提速 **`2.78×`**，`fold_diff = 1.64e-13`）。
   - **WR-90 内存与墙钟回收（`IDEA-29`，`fdfd_2p5d.py`、`sweep_engine.py`）**：2 面（`z` + `x`）镜像对称配合零激励子空间跳过与紧凑 MKL 符号池，将 `wr90_waveguide` 峰值 RSS 从 `401.7 MB` 降至 **`129.2 MB`**（**`3.11×`**）、墙钟压至 **`0.632 s`**，同时保持 **`E_max = -57.07 dB <= -55 dB`**。
@@ -160,7 +165,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.1.0/rfauto_helm-2.1.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.2.0/rfauto_helm-2.2.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -187,8 +192,9 @@ rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out
 rfauto-helm solve-geom --spec examples/specs/geom_waveguide_min.json --n-freqs 9 --json
 rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json
 
-# 5. 执行 101 频点高 Q 扫频并导出 .s2p、伴随梯度、rfpack 与 HTML 报告
+# 5. 执行 101 频点高 Q 扫频，或用稀疏 CORK/FEAST 提取复特征频率与无载 Q_u
 rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json
+rfauto-helm eigen --case cavity_2p5d --f-start 8.2e9 --f-stop 12.4e9 --n-modes 4 --method cork --out eigen.json --json
 
 # 6. 求解外部 Gmsh v4.1 网格、生成角点扫描或逐端口相位去嵌
 rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out mesh.s2p --json
@@ -201,7 +207,7 @@ python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
 python scripts/verify_rx9070xt_strumpack.py
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.2.0"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.3.0"
 ```
 
 ## 文档索引
@@ -215,4 +221,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.1.0`（`C-210HELM-RFEXAM`，`33` 个 Rust `.rs` 模块、`72` 项活跃 PyO3 导出零未使用、`8` 项 MCP 工具、`17` 项 `.rfpack.zip` 载荷保持 `manifest.schema_version = "1.0"` 与 `AccuracyCertificate 3.0`）：新增微带走线边奇异性加密与 4 层 Z 向分级栈（`microstrip_50ohm` 盲测对标 `openEMS v0.37` 达 `E_max = -36.09 dB <= -20 dB`、`RFBench FSV GDM = 0.5856 <= 0.60`，`IDEA-21`/`77`）及板级 2 面 PEC/PMC 镜像折叠（提速 `2.78×`、`fold_diff = 1.64e-13`，`IDEA-83`）；新增 `wr90_waveguide` 2 面（`z` + `x`）对称折叠与零激励跳过（峰值 RSS 由 `401.7 MB` 降至 `129.2 MB`、墙钟 `0.632 s`、保持 `E_max = -57.07 dB <= -55 dB`，`IDEA-29`）；升级并行 3D Delaunay 活动集非光滑最大-最小二面角光顺与共面 2-2/2-3/3-2/4-4/SPR 翻转（扰动点云 `min_dihedral` 由 `14.44°` 升至 `> 20°`、零反转零悬挂点、保持 `144k–186k tet/s`，`IDEA-27`）；新增 KiCad 真实 SMD `.s2p` / 可调 R-L-C 毫秒 N 端口 Schur 补级联调谐（`--smd-bind`/`--smd-tune`，零额外 EM 重算、解析梯度 5 点 FD `< 1e-7`，`IDEA-23`/`78`）、电-热 OSDI 谐波平衡与 Load-Pull（第 5 自热节点 `t` + 紧凑 Foster/Cauer `Rth`/`Cth`，`--rth-k-per-w`/`--t-amb-c`/`--cth`，`asmhemt.osdi` 与 `ngspice-46` 盲测 DC `|ddT| = 2.71e-7 K` / RF `1.89e-3 K`、5 点 FD `9.67e-14..2.63e-10`，`IDEA-24`）、可微 KiCad 走线段边缘敏感度补丁（`--emit-layout-patch` + 无损副本应用器 `apply_kicad_layout_patch`，`IDEA-22`）、完整天线远场指标（`gain_dbi`、`realized_gain_dbi`、`rad_efficiency`、`front_to_back_db`、`axial_ratio_db` 直通 `.rfpack.zip`，`IDEA-82`）、`--deterministic` 位级复现归约（`IDEA-80`）与 `.s<N>p` 自动后缀一致化（`IDEA-52`）；以及同步版本号（`2.1.0 == 2.1.0`）与中英文文档/双镜像 `SKILL.md`（保持 `assets/*.svg`、零 PyPI、零 GPL/AGPL、零 `.vdot` 不变）。目前版本 v2.1.0。
+更新日志：本次更新了 `v2.2.0`（`C-220HELM-12M`，`33` 个 Rust `.rs` 模块、`72` 项活跃 PyO3 导出零未使用、`9` 项 MCP 工具含 `helm_extract_poles_q`、`17` 项 `.rfpack.zip` 载荷保持 `manifest.schema_version = "1.0"` 与 `AccuracyCertificate 3.0`）：新增双端未调谐 SMD `R`/`L`/`C` 仿射合并与等相位常数端口合并（`Q <= 11`）、`~0 MB` 流式 `AffineGramResidualCertifier`、`<= 5` 频点直解旁路、未填充 KiCad `(zone ...)` `i_overlay` 自动覆铜、RF-Net/ROI 自动裁剪、非 PML 层向量省略、2D QTEM 端口纯稀疏单次求解与秩-$P$ Woodbury 稀疏端口锚点求解（`kicad_four_channel_rf_frontend` 由 `5,582.9 MB / 35.47 s` 降至 `< 350 MB` RSS / `< 3.0 s`，`microstrip_50ohm` 进程内由 `627.9 MB / 2.48 s` 降至 `~215 MB` RSS `< 220 MB` / `~0.62 s < 0.70 s`）；新增镜像 Kuhn 3D `patch_antenna` H 面对称折叠、向量化边界面提取、`_SemiAffineSubspaceTemplate` 4 份重复数组消除（`-304 MB`）、`MKLPardisoSymbolicPool` 有界 LRU 槽淘汰与 `solve-geom --farfield` 零额外 LU 场复用（`patch_antenna` 含 `--farfield` 由 `1,398.8–7,112.0 MB / 9.42–19.63 s` 降至 `~426 MB` RSS `< 450 MB` / `~1.7 s < 2.0 s`）；新增多导体 QTEM 模 `cpwg_50ohm` 与 `diff_microstrip_100ohm`、通用 N 端口 `.sNp` Kurokawa 重整化 Schur 级联 + `"smd_pad"` 集总导纳缩放、双音 HB `--z-bb-ohm`/`imd3_asymmetry_db`/Load-Pull `opt_imd3` 与 `two_tone_summary`（`raw2`）及自定义 `y_em` `solve-hb --rfpack`、`D != 0` 直通无源 SPICE `.subckt` 宏模型、`rfauto-helm eigen` CORK/FEAST CLI + 第 9 项 MCP `helm_extract_poles_q`、`helm_solve_board` `layout_ports`/`gradients_path` 以及防 XXE 净室 IPC-2581 Rev B/C XML 版图导入；同步版本号（`2.2.0 == 2.2.0`）与中英文文档/双镜像 `SKILL.md`（保持 `assets/*.svg`、零 PyPI、零 GPL/AGPL、零 `.vdot` 不变）。目前版本 v2.2.0。

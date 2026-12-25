@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -106,7 +107,7 @@ def parse_smd_bindings_arg(
                 )
             elif isinstance(val, str):
                 vs = val.strip()
-                if vs.lower().endswith((".s2p", ".s1p")):
+                if re.search(r"\.(?:s\d+p|snp|ts)$", vs.lower()):
                     out[name_s] = SmdBindingSpec(name=name_s, kind="s2p", s2p_path=vs)
                 else:
                     from rfauto_helm.io.layout_importers import _parse_kicad_smd_value
@@ -257,17 +258,21 @@ def eval_rlc_series_2port_s_and_deriv(
     return s_out, ds_out
 
 
-def load_vendor_s2p_interpolated(
-    s2p_path: str | Path,
+def load_vendor_snp_interpolated(
+    snp_path: str | Path,
     freqs_hz: np.ndarray,
-) -> tuple[np.ndarray, float]:
-    """Load real vendor `.s1p`/`.s2p` Touchstone and interpolate cleanly onto `freqs_hz`."""
-    sp = read_touchstone(s2p_path)
+) -> tuple[np.ndarray, np.ndarray]:
+    """Load real vendor N-port `.sNp` Touchstone (`N >= 1`) and interpolate onto `freqs_hz`.
+
+    Returns `(s_interp, port_z_arr)` where `s_interp` has shape `(F, N, N)` and `port_z_arr`
+    has shape `(N,)` (`complex128` per-port reference impedance from the Touchstone header).
+    """
+    sp = read_touchstone(snp_path)
     f_src = np.asarray(sp.freqs_hz, dtype=np.float64)
     s_src = np.asarray(sp.s_matrix, dtype=np.complex128)
     n_p = int(s_src.shape[1])
-    if n_p not in (1, 2):
-        raise ValueError(f"Vendor SMD Touchstone {s2p_path} must be 1-port or 2-port, got {n_p}")
+    if n_p < 1:
+        raise ValueError(f"Vendor Touchstone {snp_path} must have at least 1 port, got {n_p}")
     f_tgt = np.asarray(freqs_hz, dtype=np.float64).ravel()
     s_interp = np.empty((f_tgt.size, n_p, n_p), dtype=np.complex128)
     for r in range(n_p):
@@ -275,8 +280,41 @@ def load_vendor_s2p_interpolated(
             re_i = np.interp(f_tgt, f_src, s_src[:, r, c].real)
             im_i = np.interp(f_tgt, f_src, s_src[:, r, c].imag)
             s_interp[:, r, c] = re_i + 1j * im_i
-    z0_dev = float(np.real(sp.port_z[0])) if sp.port_z.size > 0 else 50.0
+    pz_raw = np.asarray(sp.port_z, dtype=np.complex128).ravel()
+    if pz_raw.size == n_p:
+        port_z_arr = pz_raw.copy()
+    elif pz_raw.size >= 1:
+        port_z_arr = np.full(n_p, pz_raw[0], dtype=np.complex128)
+    else:
+        port_z_arr = np.full(n_p, 50.0 + 0.0j, dtype=np.complex128)
+    return s_interp, port_z_arr
+
+
+def load_vendor_s2p_interpolated(
+    s2p_path: str | Path,
+    freqs_hz: np.ndarray,
+) -> tuple[np.ndarray, float]:
+    """Load real vendor `.s1p`/`.s2p`/`.sNp` Touchstone and interpolate onto `freqs_hz`."""
+    s_interp, port_z_arr = load_vendor_snp_interpolated(s2p_path, freqs_hz)
+    z0_dev = float(np.real(port_z_arr[0])) if port_z_arr.size > 0 else 50.0
     return s_interp, z0_dev
+
+
+def _renorm_snp_batch_kurokawa(
+    s_batch: np.ndarray,
+    z_from: np.ndarray,
+    z_to_ohm: float,
+) -> np.ndarray:
+    """Renormalize `(F, N, N)` S-parameters from per-port `z_from` to `z_to_ohm` (Kurokawa)."""
+    z_tgt = np.full(s_batch.shape[1], complex(float(z_to_ohm), 0.0), dtype=np.complex128)
+    if np.allclose(z_from, z_tgt, rtol=1.0e-11, atol=1.0e-11):
+        return s_batch
+    from rfauto_helm.fem.mesh_solver_3d import renormalize_s_matrix_kurokawa
+
+    s_out = np.empty_like(s_batch, dtype=np.complex128)
+    for k in range(s_batch.shape[0]):
+        s_out[k] = renormalize_s_matrix_kurokawa(s_batch[k], z_from, z_tgt)
+    return s_out
 
 
 def schur_cascade_sparams_and_gradients(
@@ -365,13 +403,13 @@ class BoardSmdSchurTuner:
         self.slot_bindings: list[tuple[SmdBindingSpec, tuple[int, ...]]] = [
             (spec, tuple(int(p) for p in ports)) for spec, ports in slot_bindings
         ]
-        # Pre-load any vendor .s2p files once (zero disk I/O during millisecond sweeps!)
-        self._s2p_cache: dict[str, tuple[np.ndarray, float]] = {}
+        # Pre-load any vendor .sNp files once and Kurokawa-renormalize to internal port Z0!
+        self._s2p_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         for spec, _ports in self.slot_bindings:
             if spec.kind == "s2p" and spec.s2p_path is not None:
-                self._s2p_cache[spec.name] = load_vendor_s2p_interpolated(
-                    spec.s2p_path, self.freqs_hz
-                )
+                s_raw, pz_raw = load_vendor_snp_interpolated(spec.s2p_path, self.freqs_hz)
+                s_renorm = _renorm_snp_batch_kurokawa(s_raw, pz_raw, spec.z0_ohm)
+                self._s2p_cache[spec.name] = (s_renorm, pz_raw)
 
     def cascade(
         self,
@@ -392,15 +430,16 @@ class BoardSmdSchurTuner:
         for spec, local_ports in self.slot_bindings:
             n_loc = len(local_ports)
             if spec.name in s2p_ov:
-                s_v, _z0 = load_vendor_s2p_interpolated(s2p_ov[spec.name], self.freqs_hz)
-                if s_v.shape[1] != n_loc:
+                s_v_raw, pz_ov = load_vendor_snp_interpolated(s2p_ov[spec.name], self.freqs_hz)
+                if s_v_raw.shape[1] != n_loc:
                     raise ValueError(
-                        f"Vendor Touchstone for {spec.name!r} has {s_v.shape[1]} ports, "
+                        f"Vendor Touchstone for {spec.name!r} has {s_v_raw.shape[1]} ports, "
                         f"expected {n_loc}"
                     )
+                s_v = _renorm_snp_batch_kurokawa(s_v_raw, pz_ov, spec.z0_ohm)
                 s_blocks.append((local_ports, s_v))
             elif spec.kind == "s2p":
-                s_v, _z0 = self._s2p_cache[spec.name]
+                s_v, _pz = self._s2p_cache[spec.name]
                 if s_v.shape[1] != n_loc:
                     raise ValueError(
                         f"Vendor Touchstone for {spec.name!r} has {s_v.shape[1]} ports, "
@@ -547,6 +586,7 @@ __all__ = [
     "eval_rlc_1port_s_and_deriv",
     "eval_rlc_series_2port_s_and_deriv",
     "load_vendor_s2p_interpolated",
+    "load_vendor_snp_interpolated",
     "parse_smd_bindings_arg",
     "schur_cascade_sparams_and_gradients",
 ]

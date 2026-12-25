@@ -217,10 +217,14 @@ class RfAutoHelmSolverPlugin:
                 "prism_stripline_50ohm",
                 "prism_coupled_filter",
                 "prism_waveguide_cavity",
+                "prism_cpwg_50ohm",
+                "prism_diff_microstrip_100ohm",
                 "microstrip_50ohm",
                 "stripline_50ohm",
                 "coupled_filter",
                 "waveguide_prism",
+                "cpwg_50ohm",
+                "diff_microstrip_100ohm",
             }
             if case_name in board_cases:
                 import time

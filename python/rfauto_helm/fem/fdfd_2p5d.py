@@ -39,8 +39,9 @@ class FDFD2p5DSystem:
     sym_perm_x: np.ndarray | None = None
     sym_sign_x: np.ndarray | None = None
 
-    def coeff_fn(self, freq_hz: float) -> tuple[complex, complex]:
-        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+    def coeff_fn(self, freq_hz: float | complex) -> tuple[complex, complex]:
+        f = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+        k0 = 2.0 * np.pi * f / C0_M_PER_S
         return (1.0, -(k0**2))
 
     def assemble(self, freq_hz: float) -> sparse.csr_matrix:

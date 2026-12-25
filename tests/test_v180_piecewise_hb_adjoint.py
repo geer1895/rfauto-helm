@@ -569,6 +569,7 @@ def test_v180_custom_spec_cli_mcp_plugin_and_rfpack_hb_receipt(
             np.zeros((3, 3), dtype=np.float64),
             np.ones((3, 1), dtype=np.float64),
         )
+    # v2.2.0: Valid custom y_em spec converts Y->S via Cayley transform (`s_em_nominal` populated)
     y_only_spec = tmp_path / "y_only_hb.json"
     y_only_spec.write_text(
         json.dumps(
@@ -577,7 +578,35 @@ def test_v180_custom_spec_cli_mcp_plugin_and_rfpack_hb_receipt(
                 "device_kind": "shockley_diode",
                 "f0_hz": 3.5e9,
                 "n_harmonics": 3,
-                "y_em_re": [[[0.02]], [[0.02]], [[0.02]], [[0.02]]],
+                "y_em_re": [[[0.01]], [[0.01]], [[0.01]], [[0.01]]],
+                "y_em_im": [[[0.0]], [[0.0]], [[0.0]], [[0.0]]],
+                "i_src_re": [[0.0], [0.02], [0.0], [0.0]],
+                "i_src_im": [[0.0], [0.0], [0.0], [0.0]],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_y_rfp = tmp_path / "y_only_ok.rfpack.zip"
+    res_y_ok = helm_solve_hb(
+        spec_path=str(y_only_spec),
+        n_harmonics=3,
+        out_rfpack=str(ok_y_rfp),
+    )
+    assert res_y_ok["ok"] is True and ok_y_rfp.is_file()
+    loaded_y = load_rfpack(ok_y_rfp)
+    assert loaded_y["manifest"]["files"]["hb_receipt"] == "hb_receipt.json"
+
+    # Degenerate custom y_em where (I + Z0*Y) is singular -> s_em_nominal is None -> ValueError
+    y_sing_spec = tmp_path / "y_sing_hb.json"
+    y_sing_spec.write_text(
+        json.dumps(
+            {
+                "case": "y_sing_custom",
+                "device_kind": "shockley_diode",
+                "f0_hz": 3.5e9,
+                "n_harmonics": 3,
+                "z0_ohm": 50.0,
+                "y_em_re": [[[-0.02]], [[0.02]], [[0.02]], [[0.02]]],
                 "y_em_im": [[[0.0]], [[0.0]], [[0.0]], [[0.0]]],
                 "i_src_re": [[0.0], [0.02], [0.0], [0.0]],
                 "i_src_im": [[0.0], [0.0], [0.0], [0.0]],
@@ -587,7 +616,7 @@ def test_v180_custom_spec_cli_mcp_plugin_and_rfpack_hb_receipt(
     )
     with pytest.raises(ValueError, match="s_em_nominal"):
         helm_solve_hb(
-            spec_path=str(y_only_spec),
+            spec_path=str(y_sing_spec),
             n_harmonics=3,
             out_rfpack=str(tmp_path / "should_fail.rfpack.zip"),
         )

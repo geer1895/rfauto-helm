@@ -85,22 +85,30 @@ def check_half_size_hamiltonian_passivity(
 
     a_scale = float(np.max(np.abs(np.linalg.eigvals(A)))) if A.size > 0 else 1.0
     w_scale = max(a_scale, 1.0)
+    sqrt_w = float(np.sqrt(w_scale))
     a_n = A / w_scale
-    b_n = B / w_scale
+    b_n = B / sqrt_w
+    c_n = C / sqrt_w
 
     eye_p = np.eye(p, dtype=np.float64)
-    inv_i_minus_d = np.linalg.inv(eye_p - D)
-    inv_i_plus_d = np.linalg.inv(eye_p + D)
-    m_plus = a_n + b_n @ inv_i_minus_d @ C
-    m_minus = a_n - b_n @ inv_i_plus_d @ C
-    h_half = m_plus @ m_minus
+    r_inv = np.linalg.inv(eye_p - D.T @ D)
+    q_inv = np.linalg.inv(eye_p - D @ D.T)
+    a_til = a_n + b_n @ r_inv @ D.T @ c_n
+    h_full = np.block(
+        [
+            [a_til, b_n @ r_inv @ b_n.T],
+            [-c_n.T @ q_inv @ c_n, -a_til.T],
+        ]
+    )
 
-    eigs = np.linalg.eigvals(h_half)
+    eigs = np.linalg.eigvals(h_full)
     neg_omegas: list[float] = []
     for lam in eigs:
-        scale = max(abs(lam.real), 1.0)
-        if lam.real < -1.0e-11 and abs(lam.imag) <= imag_tol * scale:
-            neg_omegas.append(float(w_scale * np.sqrt(-lam.real)))
+        scale = max(abs(lam.imag), 1.0)
+        if lam.imag >= -1.0e-11 and abs(lam.real) <= imag_tol * scale:
+            w_cand = float(w_scale * max(float(lam.imag), 0.0))
+            if all(abs(w_cand - wp) > 1.0e-5 * max(w_cand, w_scale) for wp in neg_omegas):
+                neg_omegas.append(w_cand)
     neg_omegas.sort()
 
     # Check peak singular value at DC, dense log+lin frequency grid, and crossing midpoints
@@ -261,15 +269,17 @@ def _relocate_poles_vector_fitting(
     return rp, cp
 
 
-def _fit_c_strictly_proper(
+def _fit_cd_proper(
     freqs_hz: np.ndarray,
     s_samples: np.ndarray,
     A: np.ndarray,
     B: np.ndarray,
     *,
     dc_weight: float = 50.0,
+    allow_direct_feedthrough: bool = True,
+    d_sv_cap: float = 0.998,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Solve real least-squares for strictly proper reciprocal `C` (`D = 0`) locking `0 Hz` DC."""
+    """Solve real least-squares for reciprocal `(C, D)` locking `0 Hz` DC (`||D||_2 <= cap`)."""
     n_freqs, n_ports, _ = s_samples.shape
     n_total = A.shape[0]
     n_single = n_total // n_ports
@@ -292,17 +302,71 @@ def _fit_c_strictly_proper(
 
     C = np.zeros((n_ports, n_total), dtype=np.float64)
     D = np.zeros((n_ports, n_ports), dtype=np.float64)
+    if not allow_direct_feedthrough:
+        for i in range(n_ports):
+            for j in range(i, n_ports):
+                y_c = 0.5 * (s_samples[:, i, j] + s_samples[:, j, i]) * wts
+                rhs_v = np.concatenate([y_c.real, y_c.imag])
+                c_vec, _, _, _ = np.linalg.lstsq(mat_r, rhs_v, rcond=1.0e-12)
+                C[i, j * n_single : (j + 1) * n_single] = c_vec
+                C[j, i * n_single : (i + 1) * n_single] = c_vec
+        return C, D, phi
+
+    zeros_f = np.zeros(n_freqs, dtype=np.float64)
+    mat_rd = np.vstack(
+        [
+            np.column_stack([phi_w.real, wts]),
+            np.column_stack([phi_w.imag, zeros_f]),
+        ]
+    )
     for i in range(n_ports):
         for j in range(i, n_ports):
             y_c = 0.5 * (s_samples[:, i, j] + s_samples[:, j, i]) * wts
             rhs_v = np.concatenate([y_c.real, y_c.imag])
-            c_vec, _, _, _ = np.linalg.lstsq(mat_r, rhs_v, rcond=1.0e-12)
+            sol, _, _, _ = np.linalg.lstsq(mat_rd, rhs_v, rcond=1.0e-12)
+            c_vec = sol[:n_single]
+            d_ij = float(sol[n_single])
             C[i, j * n_single : (j + 1) * n_single] = c_vec
             C[j, i * n_single : (i + 1) * n_single] = c_vec
+            D[i, j] = d_ij
+            D[j, i] = d_ij
+
+    cap = min(max(float(d_sv_cap), 0.0), 1.0 - 1.0e-6)
+    u_d, sv_d, vt_d = np.linalg.svd(D, full_matrices=False)
+    if sv_d.size > 0 and float(sv_d[0]) > cap:
+        sv_clamped = np.minimum(sv_d, cap)
+        d_proj = (u_d * sv_clamped) @ vt_d
+        D = 0.5 * (d_proj + d_proj.T)
+        for i in range(n_ports):
+            for j in range(i, n_ports):
+                y_c = (0.5 * (s_samples[:, i, j] + s_samples[:, j, i]) - D[i, j]) * wts
+                rhs_v = np.concatenate([y_c.real, y_c.imag])
+                c_vec, _, _, _ = np.linalg.lstsq(mat_r, rhs_v, rcond=1.0e-12)
+                C[i, j * n_single : (j + 1) * n_single] = c_vec
+                C[j, i * n_single : (i + 1) * n_single] = c_vec
     return C, D, phi
 
 
-def _enforce_passivity_first_order_hamiltonian(
+def _fit_c_strictly_proper(
+    freqs_hz: np.ndarray,
+    s_samples: np.ndarray,
+    A: np.ndarray,
+    B: np.ndarray,
+    *,
+    dc_weight: float = 50.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Solve real least-squares for strictly proper reciprocal `C` (`D = 0`) locking `0 Hz` DC."""
+    return _fit_cd_proper(
+        freqs_hz,
+        s_samples,
+        A,
+        B,
+        dc_weight=dc_weight,
+        allow_direct_feedthrough=False,
+    )
+
+
+def _enforce_passivity_cd_hamiltonian(
     A: np.ndarray,
     B: np.ndarray,
     C_init: np.ndarray,
@@ -311,7 +375,7 @@ def _enforce_passivity_first_order_hamiltonian(
     *,
     max_iters: int = 25,
     margin: float = 2.0e-4,
-) -> tuple[np.ndarray, int, bool, list[float], float]:
+) -> tuple[np.ndarray, np.ndarray, int, bool, list[float], float]:
     """Grivet-Talocia energy-weighted first-order Hamiltonian passivity enforcement.
 
     Uses ONLY the peak frequency inside each half-size Hamiltonian violation interval
@@ -321,6 +385,7 @@ def _enforce_passivity_first_order_hamiltonian(
     and `max_sv_over_axis <= 1 + 1e-12`.
     """
     C = C_init.copy()
+    D_work = D.copy()
     n_ports, n_total = C.shape
     n_single = n_total // n_ports
     a1 = A[:n_single, :n_single]
@@ -345,7 +410,7 @@ def _enforce_passivity_first_order_hamiltonian(
         [[0.0], np.geomspace(max(1.0, w_scale * 1e-4), max(10.0, w_scale * 10.0), 120)]
     )
 
-    is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D)
+    is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
     iters = 0
     while not is_pass and iters < max_iters:
         iters += 1
@@ -354,20 +419,22 @@ def _enforce_passivity_first_order_hamiltonian(
         intervals: list[tuple[float, float]] = []
         if len(viol_w) == 1:
             w0 = float(viol_w[0])
-            intervals.append((0.0, max(w0, 1.0)))
-            intervals.append((w0, max(2.0 * w0, w_scale)))
+            if np.isfinite(w0):
+                intervals.append((0.0, max(w0, 1.0)))
+                intervals.append((w0, max(2.0 * w0, w_scale)))
         elif len(viol_w) >= 2:
-            for k in range(len(viol_w) - 1):
-                intervals.append((float(viol_w[k]), float(viol_w[k + 1])))
-            if len(viol_w) % 2 == 1:
-                w_last = float(viol_w[-1])
+            finite_vw = [float(v) for v in viol_w if np.isfinite(v)]
+            for k in range(len(finite_vw) - 1):
+                intervals.append((finite_vw[k], finite_vw[k + 1]))
+            if len(finite_vw) % 2 == 1:
+                w_last = finite_vw[-1]
                 intervals.append((w_last, max(2.0 * w_last, w_scale)))
         for w_lo, w_hi in intervals:
             sub_ws = np.linspace(w_lo, w_hi, 5)[1:-1]
             best_w = 0.5 * (w_lo + w_hi)
             best_sv = 0.0
             for sw in sub_ws:
-                s_w = D.astype(np.complex128) + C @ np.linalg.solve(1j * sw * eye_n - A, B)
+                s_w = D_work.astype(np.complex128) + C @ np.linalg.solve(1j * sw * eye_n - A, B)
                 sv0 = float(np.linalg.svd(s_w, compute_uv=False)[0])
                 if sv0 > best_sv:
                     best_sv = sv0
@@ -377,7 +444,7 @@ def _enforce_passivity_first_order_hamiltonian(
         worst_grid_sv = 0.0
         worst_grid_w = 0.0
         for gw in probe_grid:
-            s_w = D.astype(np.complex128) + C @ np.linalg.solve(1j * gw * eye_n - A, B)
+            s_w = D_work.astype(np.complex128) + C @ np.linalg.solve(1j * gw * eye_n - A, B)
             sv0 = float(np.linalg.svd(s_w, compute_uv=False)[0])
             if sv0 > worst_grid_sv:
                 worst_grid_sv = sv0
@@ -390,7 +457,7 @@ def _enforce_passivity_first_order_hamiltonian(
         viol_constraints: list[tuple[np.ndarray, float]] = []
         for w in peak_omegas:
             x_w = np.linalg.solve(1j * w * eye_n - A, B)
-            s_w = D.astype(np.complex128) + C @ x_w
+            s_w = D_work.astype(np.complex128) + C @ x_w
             u_s, sv_s, vt_s = np.linalg.svd(s_w)
             g_w = np.linalg.solve(1j * w * eye1 - a1, b1)
             for m_idx in range(n_ports):
@@ -409,8 +476,10 @@ def _enforce_passivity_first_order_hamiltonian(
                 viol_constraints.append((grad_row, target_drop))
 
         if not viol_constraints:
-            C *= 1.0 - 1.0e-6
-            is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D)
+            scale_c = 1.0 - 1.0e-6
+            C *= scale_c
+            D_work *= scale_c
+            is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
             continue
 
         j_mat = np.vstack([row for row, _ in viol_constraints])
@@ -435,7 +504,7 @@ def _enforce_passivity_first_order_hamiltonian(
                 c_try[i, j * n_single : (j + 1) * n_single] += dc
                 if i != j:
                     c_try[j, i * n_single : (i + 1) * n_single] += dc
-            ok_t, vw_t, sv_t = check_half_size_hamiltonian_passivity(A, B, c_try, D)
+            ok_t, vw_t, sv_t = check_half_size_hamiltonian_passivity(A, B, c_try, D_work)
             if ok_t or sv_t < best_step_sv - 1.0e-9:
                 best_step_sv = sv_t
                 best_state = (c_try, ok_t, vw_t, sv_t)
@@ -445,15 +514,36 @@ def _enforce_passivity_first_order_hamiltonian(
         if accepted and best_state is not None:
             C, is_pass, viol_w, max_sv = best_state
         else:
-            # Gentle local contraction fallback if multiple lobes oppose each other
-            C *= (1.0 - 0.5 * margin) / max(max_sv, 1.0)
-            is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D)
+            # Uniform scattering contraction fallback when lobes oppose each other (valid for D!=0)
+            scale_fb = (1.0 - 0.5 * margin) / max(max_sv, 1.0)
+            C *= scale_fb
+            D_work *= scale_fb
+            is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
 
     if not is_pass and max_sv > 0.0:
-        C *= (1.0 - 1.0e-7) / max(max_sv, 1.0)
-        is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D)
+        scale_fin = (1.0 - 1.0e-7) / max(max_sv, 1.0)
+        C *= scale_fin
+        D_work *= scale_fin
+        is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
 
-    return C, iters, is_pass, viol_w, max_sv
+    return C, D_work, iters, is_pass, viol_w, max_sv
+
+
+def _enforce_passivity_first_order_hamiltonian(
+    A: np.ndarray,
+    B: np.ndarray,
+    C_init: np.ndarray,
+    D: np.ndarray,
+    phi_fit: np.ndarray,
+    *,
+    max_iters: int = 25,
+    margin: float = 2.0e-4,
+) -> tuple[np.ndarray, int, bool, list[float], float]:
+    """Backward-compatible 5-tuple wrapper over `_enforce_passivity_cd_hamiltonian`."""
+    C_pass, _D_pass, iters, is_pass, viol_w, max_sv = _enforce_passivity_cd_hamiltonian(
+        A, B, C_init, D, phi_fit, max_iters=max_iters, margin=margin
+    )
+    return C_pass, iters, is_pass, viol_w, max_sv
 
 
 def build_passive_spice_rom(
@@ -464,6 +554,8 @@ def build_passive_spice_rom(
     n_cplx_pairs: int = 8,
     z0_ohms: float = 50.0,
     max_passivity_iters: int = 25,
+    allow_direct_feedthrough: bool = True,
+    d_sv_cap: float = 0.998,
 ) -> PassiveScatteringROM:
     """Fit a strictly passive real-coefficient scattering ROM verified by half-size Hamiltonian."""
     freqs = np.asarray(freqs_hz, dtype=np.float64)
@@ -510,17 +602,26 @@ def build_passive_spice_rom(
     cplx_poles = cp_opt * w_max
 
     A, B = _build_real_state_space_from_poles(real_poles, cplx_poles, n_ports)
-    C, D, phi_fit = _fit_c_strictly_proper(freqs, s_arr, A, B)
+    C, D, phi_fit = _fit_cd_proper(
+        freqs,
+        s_arr,
+        A,
+        B,
+        allow_direct_feedthrough=bool(allow_direct_feedthrough),
+        d_sv_cap=float(d_sv_cap),
+    )
 
-    C_pass, pert_iters, _is_pass, viol_w, max_sv = _enforce_passivity_first_order_hamiltonian(
-        A, B, C, D, phi_fit, max_iters=max_passivity_iters
+    C_pass, D_pass, pert_iters, _is_pass, viol_w, max_sv = (
+        _enforce_passivity_cd_hamiltonian(
+            A, B, C, D, phi_fit, max_iters=max_passivity_iters
+        )
     )
 
     rom = PassiveScatteringROM(
         A=A,
         B=B,
         C=C_pass,
-        D=D,
+        D=D_pass,
         z0_ohms=float(z0_ohms),
         fit_rel_err=0.0,
         dc_err=0.0,

@@ -103,33 +103,35 @@ def _emit_progress(
 
 
 class _SemiAffineSubspaceTemplate:
-    """Pre-aligned shared CSR sparsity template for zero-overhead anchor assembly & scaling."""
+    """Pre-aligned shared CSR sparsity template for zero-overhead anchor assembly & scaling.
+
+    v2.2.0: Stores only `comp_f_re` (plus `comp_f_im` ONLY when at least one component has
+    nonzero imaginary entries) and an `int32` upper-triangle gather index `u_from_f_pos`,
+    eliminating the 4 duplicate `(Q, nnz)` arrays (`+304 MB` on 3D patch/waveguide meshes).
+    """
 
     __slots__ = (
-        "comp_f_data",
         "comp_f_im",
         "comp_f_re",
-        "comp_u_data",
-        "comp_u_im",
-        "comp_u_re",
-        "diag_pos_f",
         "diag_pos_u",
         "ia_f",
         "ia_u",
+        "im_q_idx",
         "is_sym",
         "ja_f",
         "ja_u",
         "n",
         "row_ids_u",
+        "u_from_f_pos",
     )
 
     def __init__(self, components: Sequence[sparse.spmatrix], *, is_sym: bool) -> None:
         self.is_sym = bool(is_sym)
         self.n = int(components[0].shape[0])
 
+        comps_csr = [c.tocsr() for c in components]
         pat = sparse.csr_matrix((self.n, self.n), dtype=np.float64)
-        for comp in components:
-            c_csr = comp.tocsr()
+        for c_csr in comps_csr:
             ones = sparse.csr_matrix(
                 (np.ones(c_csr.nnz, dtype=np.float64), c_csr.indices, c_csr.indptr),
                 shape=(self.n, self.n),
@@ -140,71 +142,88 @@ class _SemiAffineSubspaceTemplate:
 
         self.ia_f = np.ascontiguousarray(pat.indptr, dtype=np.int32)
         self.ja_f = np.ascontiguousarray(pat.indices, dtype=np.int32)
-        self.comp_f_data = np.vstack(
-            [
-                _align_csr_values_to_pattern(c, self.ia_f, self.ja_f, upper_only=False)
-                for c in components
-            ]
+        im_qs = [
+            q_i
+            for q_i, c in enumerate(comps_csr)
+            if np.iscomplexobj(c.data) and bool(np.any(np.asarray(c.data).imag != 0.0))
+        ]
+        self.im_q_idx = np.asarray(im_qs, dtype=np.int64)
+        nnz_f = int(self.ja_f.size)
+        n_q = len(comps_csr)
+        self.comp_f_re = np.empty((n_q, nnz_f), dtype=np.float64)
+        self.comp_f_im: np.ndarray | None = (
+            np.empty((len(im_qs), nnz_f), dtype=np.float64) if im_qs else None
         )
+        im_slot = {q_i: slot for slot, q_i in enumerate(im_qs)}
+        for q_idx, c_csr in enumerate(comps_csr):
+            aligned = _align_csr_values_to_pattern(
+                c_csr, self.ia_f, self.ja_f, upper_only=False
+            )
+            self.comp_f_re[q_idx, :] = aligned.real
+            if self.comp_f_im is not None and q_idx in im_slot:
+                self.comp_f_im[im_slot[q_idx], :] = aligned.imag
 
         if self.is_sym:
             pat_u = _prepare_upper_csr_with_explicit_diag(pat)
             self.ia_u = np.ascontiguousarray(pat_u.indptr, dtype=np.int32)
             self.ja_u = np.ascontiguousarray(pat_u.indices, dtype=np.int32)
-            self.comp_u_data = np.vstack(
-                [
-                    _align_csr_values_to_pattern(c, self.ia_u, self.ja_u, upper_only=True)
-                    for c in components
-                ]
-            )
-            # In upper-triangular explicit-diag CSR, every row starts with its diagonal slot!
             self.diag_pos_u = self.ia_u[:-1]
             self.row_ids_u = np.repeat(
                 np.arange(self.n, dtype=np.int32), np.diff(self.ia_u)
             )
+            f_rows = np.repeat(np.arange(self.n, dtype=np.int64), np.diff(self.ia_f))
+            f_keys = (f_rows << 32) | self.ja_f.astype(np.int64)
+            u_keys = (self.row_ids_u.astype(np.int64) << 32) | self.ja_u.astype(np.int64)
+            if f_keys.size > 0:
+                pos = np.searchsorted(f_keys, u_keys)
+                pos_safe = np.minimum(pos, f_keys.size - 1)
+                valid = (pos < f_keys.size) & (f_keys[pos_safe] == u_keys)
+                self.u_from_f_pos = np.where(valid, pos, -1).astype(np.int32)
+            else:
+                self.u_from_f_pos = np.full(u_keys.size, -1, dtype=np.int32)
         else:
             self.ia_u = self.ia_f
             self.ja_u = self.ja_f
-            self.comp_u_data = self.comp_f_data
             self.diag_pos_u = np.empty(0, dtype=np.int32)
             self.row_ids_u = np.repeat(
                 np.arange(self.n, dtype=np.int32), np.diff(self.ia_f)
             )
-        self.diag_pos_f = np.empty(0, dtype=np.int32)
-        self.comp_f_re = np.ascontiguousarray(self.comp_f_data.real, dtype=np.float64)
-        self.comp_f_im = np.ascontiguousarray(self.comp_f_data.imag, dtype=np.float64)
-        self.comp_u_re = np.ascontiguousarray(self.comp_u_data.real, dtype=np.float64)
-        self.comp_u_im = np.ascontiguousarray(self.comp_u_data.imag, dtype=np.float64)
+            self.u_from_f_pos = np.empty(0, dtype=np.int32)
 
-    def _combine_soa(
-        self,
-        c_vec: np.ndarray,
-        data: np.ndarray,
-        d_re: np.ndarray,
-        d_im: np.ndarray,
-    ) -> np.ndarray:
-        if d_re.shape[1] >= 16_384:
-            try:
-                from rfauto_helm import _helm_core
+    def _combine_f(self, c_vec: np.ndarray) -> np.ndarray:
+        cr = np.ascontiguousarray(c_vec.real, dtype=np.float64)
+        ci = np.ascontiguousarray(c_vec.imag, dtype=np.float64)
+        if self.comp_f_im is not None:
+            if (
+                self.comp_f_im.shape[0] == self.comp_f_re.shape[0]
+                and self.comp_f_re.shape[1] >= 16_384
+            ):
+                try:
+                    from rfauto_helm import _helm_core
 
-                fn = getattr(_helm_core, "axpby_csr_complex128_soa", None)
-                if fn is not None:
-                    out_re, out_im = fn(
-                        np.ascontiguousarray(c_vec.real, dtype=np.float64),
-                        np.ascontiguousarray(c_vec.imag, dtype=np.float64),
-                        d_re,
-                        d_im,
-                    )
-                    return np.asarray(out_re, dtype=np.float64) + 1j * np.asarray(
-                        out_im, dtype=np.float64
-                    )
-            except ImportError:
-                pass
-        return c_vec @ data
+                    fn = getattr(_helm_core, "axpby_csr_complex128_soa", None)
+                    if fn is not None:
+                        out_re, out_im = fn(cr, ci, self.comp_f_re, self.comp_f_im)
+                        return np.asarray(out_re, dtype=np.float64) + 1j * np.asarray(
+                            out_im, dtype=np.float64
+                        )
+                except ImportError:
+                    pass
+            cr_im = cr[self.im_q_idx]
+            ci_im = ci[self.im_q_idx]
+            out_c = np.empty(self.comp_f_re.shape[1], dtype=np.complex128)
+            out_c.real = cr @ self.comp_f_re - ci_im @ self.comp_f_im
+            out_c.imag = cr_im @ self.comp_f_im + ci @ self.comp_f_re
+            return out_c
+        # Purely real component matrices (standard K, M, M_ports, M_abc)
+        out = np.empty(self.comp_f_re.shape[1], dtype=np.complex128)
+        out.real = cr @ self.comp_f_re
+        out.imag = ci @ self.comp_f_re
+        return out
 
     def assemble_full(self, coeffs: Sequence[complex] | np.ndarray) -> sparse.csr_matrix:
         c_vec = np.asarray(coeffs, dtype=np.complex128)
-        f_data = self._combine_soa(c_vec, self.comp_f_data, self.comp_f_re, self.comp_f_im)
+        f_data = self._combine_f(c_vec)
         return sparse.csr_matrix((f_data, self.ja_f, self.ia_f), shape=(self.n, self.n))
 
     def assemble_equilibrated_values(
@@ -213,9 +232,21 @@ class _SemiAffineSubspaceTemplate:
     ) -> tuple[np.ndarray, np.ndarray, sparse.csr_matrix]:
         """Return `(u_eq_values, d_scale, A_full_csr)` with zero `triu`/`sort`/`D@A@D`."""
         c_vec = np.asarray(coeffs, dtype=np.complex128)
-        u_data = self._combine_soa(c_vec, self.comp_u_data, self.comp_u_re, self.comp_u_im)
-        A_full = self.assemble_full(c_vec)
-        diag = np.abs(u_data[self.diag_pos_u]) if self.is_sym else np.abs(A_full.diagonal())
+        f_data = self._combine_f(c_vec)
+        A_full = sparse.csr_matrix((f_data, self.ja_f, self.ia_f), shape=(self.n, self.n))
+        if self.is_sym:
+            safe_idx = np.maximum(self.u_from_f_pos, 0)
+            u_data = (
+                f_data[safe_idx]
+                if f_data.size > 0
+                else np.zeros(self.u_from_f_pos.size, dtype=np.complex128)
+            )
+            if bool(np.any(self.u_from_f_pos < 0)):
+                u_data = np.where(self.u_from_f_pos >= 0, u_data, 0.0 + 0.0j)
+            diag = np.abs(u_data[self.diag_pos_u])
+        else:
+            u_data = f_data
+            diag = np.abs(A_full.diagonal())
         if bool(np.any(diag <= 1e-30)):
             row_inf = np.asarray(np.abs(A_full).max(axis=1).toarray()).ravel()
             scale_ref = np.where(diag > 1e-30, diag, np.maximum(row_inf, 1.0))
@@ -263,6 +294,7 @@ def _refine_direct_anchor(
     tol: float,
     transpose: bool = False,
     max_steps: int = 8,
+    monotone_only_after: int | None = None,
 ) -> tuple[np.ndarray, float]:
     """FP64 iterative refinement using equilibrated (possibly `complex64`) anchor factor."""
     X = np.zeros_like(B, dtype=np.complex128)
@@ -270,11 +302,19 @@ def _refine_direct_anchor(
     A_op = A.T.tocsr() if transpose else A
     solve_fn = anchor.precond_transpose if transpose else anchor.precond
     rel = 1.0
-    for _ in range(max_steps):
+    prev_rel = float("inf")
+    for step in range(max_steps):
         R = B - (A_op @ X)
         rel = float(np.max(np.linalg.norm(R, axis=0) / b_norms))
         if rel <= tol:
             break
+        if (
+            monotone_only_after is not None
+            and step >= monotone_only_after
+            and rel >= 0.85 * prev_rel
+        ):
+            break
+        prev_rel = rel
         X = X + solve_fn(R)
     R = B - (A_op @ X)
     rel = float(np.max(np.linalg.norm(R, axis=0) / b_norms))
@@ -339,6 +379,7 @@ def _solve_single_space(
     progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
     cancel_token: Any | None = None,
     seed_anchor_indices: Sequence[int] | None = None,
+    captured_fields_out: list[np.ndarray] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Run the synergistic 4-pillar sweep in one linear space (full or symmetry-folded)."""
     if _is_cancelled(cancel_token):
@@ -349,6 +390,11 @@ def _solve_single_space(
     B_exc = np.ascontiguousarray(B_all[:, excited_cols], dtype=np.complex128)
     C_obs = np.ascontiguousarray(obs_all, dtype=np.complex128)
     n_exc = len(excited_cols)
+    X_cap: np.ndarray | None = (
+        np.zeros((n_freqs, n_dof, n_exc), dtype=np.complex128)
+        if captured_fields_out is not None
+        else None
+    )
 
     use_rb = (
         config.enable_reduced_basis
@@ -397,6 +443,8 @@ def _solve_single_space(
         and eff_backend == "faer_sparse"
         and FaerSparseBackend.is_available()
     )
+    if use_mkl_pool or use_faer_pool:
+        A_mid = None
     owned_pools: list[Any] = []
     pools: list[Any] = persistent_pools if persistent_pools is not None else owned_pools
     standalone_backends: list[LinearBackend] = []
@@ -411,10 +459,14 @@ def _solve_single_space(
 
     rb = persistent_rb
     if rb is None and use_rb and semi_affine_components is not None:
+        eff_max_basis = min(
+            int(config.max_reduced_basis),
+            max(8, n_freqs * (1 + max(int(config.hermite_order), 0)) * max(n_exc, 1) + 4),
+        )
         rb = SemiAffineReducedBasis(
             semi_affine_components,
             is_complex_symmetric=is_sym,
-            max_basis=config.max_reduced_basis,
+            max_basis=eff_max_basis,
             enable_mla_latent=config.enable_mla_latent,
             enable_srht_prescreen=config.enable_srht_prescreen,
         )
@@ -437,6 +489,7 @@ def _solve_single_space(
         fi: int,
         entry: _AnchorEntry,
         X0: np.ndarray,
+        A_use_mat: sparse.spmatrix | None = None,
         *,
         transpose: bool = False,
     ) -> list[np.ndarray]:
@@ -495,17 +548,29 @@ def _solve_single_space(
                     out += q_c * (mat_q @ vec)
             return out
 
+        def _solve_deriv(rhs_normed: np.ndarray) -> np.ndarray:
+            if eff_prec == "complex64" and A_use_mat is not None:
+                return _refine_direct_anchor(
+                    A_use_mat,
+                    rhs_normed,
+                    entry,
+                    tol=config.outer_tol,
+                    transpose=transpose,
+                    max_steps=2,
+                )[0]
+            return solve_fn(rhs_normed)
+
         snaps = [X0]
         rhs1 = -_apply_dA(X0, dc)
         n1 = np.maximum(np.linalg.norm(rhs1, axis=0), 1e-30)
-        X1 = solve_fn(rhs1 / n1[np.newaxis, :])
+        X1 = _solve_deriv(rhs1 / n1[np.newaxis, :])
         if np.all(np.isfinite(X1)):
             snaps.append(X1)
             if order >= 2 and d2c is not None:
                 # X1 was scaled by 1/n1; unscale term consistently while normalizing RHS2
                 rhs2 = -2.0 * _apply_dA(X1 * n1[np.newaxis, :], dc) - _apply_dA(X0, d2c)
                 n2 = np.maximum(np.linalg.norm(rhs2, axis=0), 1e-30)
-                X2 = solve_fn(rhs2 / n2[np.newaxis, :])
+                X2 = _solve_deriv(rhs2 / n2[np.newaxis, :])
                 if np.all(np.isfinite(X2)):
                     snaps.append(X2)
         return snaps
@@ -513,18 +578,32 @@ def _solve_single_space(
     def _acquire_pool_slot(u_eq: np.ndarray, *, prec_override: str | None = None) -> Any:
         assert sa_template is not None
         use_p = eff_prec if prec_override is None else prec_override
+        live_cap = 1 if (owns_pool and n_freqs <= 16) else 2
         if use_mkl_pool:
+            if prec_override is not None:
+                stale_mkl = [
+                    p
+                    for p in pools
+                    if isinstance(p, MKLPardisoSymbolicPool) and p.precision != use_p
+                ]
+                if stale_mkl:
+                    stale_mkl_set = set(stale_mkl)
+                    for mp_old in stale_mkl:
+                        mp_old.close()
+                    pools[:] = [p for p in pools if p not in stale_mkl_set]
+                    for a_fi in [
+                        k
+                        for k, ent in anchors.items()
+                        if getattr(ent.backend, "_pool", None) in stale_mkl_set
+                    ]:
+                        del anchors[a_fi]
             if (
                 prec_override is not None
                 or not pools
                 or not isinstance(pools[-1], MKLPardisoSymbolicPool)
+                or pools[-1].precision != use_p
                 or not pools[-1].has_capacity()
             ):
-                eff_maxfct = (
-                    min(32, max(6, int(config.max_anchors) + 2))
-                    if config.max_anchors is not None
-                    else 8
-                )
                 pools.append(
                     MKLPardisoSymbolicPool(
                         sa_template.n,
@@ -532,7 +611,8 @@ def _solve_single_space(
                         sa_template.ja_u,
                         is_complex_symmetric=is_sym,
                         precision=use_p,
-                        maxfct=eff_maxfct,
+                        maxfct=live_cap,
+                        max_live_slots=live_cap,
                         a_init=u_eq,
                     )
                 )
@@ -572,7 +652,7 @@ def _solve_single_space(
                     A_csc.indptr,
                     A_csc.indices,
                     precision=use_p,
-                    max_live_slots=2,
+                    max_live_slots=live_cap,
                 )
             )
             return pools[-1].factorize_values(A_csc.data)
@@ -639,19 +719,32 @@ def _solve_single_space(
             d_scale=d_scale,
             is_sym=is_sym,
         )
-        # Guarded auto FP32->FP64 promotion (U4): allow 3 IR steps on auto complex64;
-        # if residual fails outer_tol, automatically re-factorize in complex128!
+        # Guarded auto FP32->FP64 promotion (U4 / v2.2.0): allow up to 4 IR steps on auto
+        # complex64 when residual drops monotonically; promote to complex128 only if stalled!
         auto_fp32 = eff_prec == "complex64" and config.anchor_precision == "auto"
-        ir_steps = 3 if auto_fp32 else 8
+        ir_steps = 4 if auto_fp32 else 8
+        mono_after = 2 if auto_fp32 else None
         X_f, rel_f = _refine_direct_anchor(
-            A_use, B_exc, entry, tol=config.outer_tol, transpose=False, max_steps=ir_steps
+            A_use,
+            B_exc,
+            entry,
+            tol=config.outer_tol,
+            transpose=False,
+            max_steps=ir_steps,
+            monotone_only_after=mono_after,
         )
         if is_sym:
             X_a = X_f
             rel_a = rel_f
         else:
             X_a, rel_a = _refine_direct_anchor(
-                A_use, C_obs, entry, tol=config.outer_tol, transpose=True, max_steps=ir_steps
+                A_use,
+                C_obs,
+                entry,
+                tol=config.outer_tol,
+                transpose=True,
+                max_steps=ir_steps,
+                monotone_only_after=mono_after,
             )
         if max(rel_f, rel_a) > config.outer_tol and eff_prec == "complex64":
             import warnings as _warnings
@@ -705,12 +798,12 @@ def _solve_single_space(
 
         if rb is not None:
             t_h0 = time.perf_counter()
-            snaps_f = _compute_hermite_snaps(fi, entry, X_f, transpose=False)
+            snaps_f = _compute_hermite_snaps(fi, entry, X_f, A_use, transpose=False)
             X_f_pack = np.hstack(snaps_f) if len(snaps_f) > 1 else X_f
             if is_sym:
                 X_a_pack: np.ndarray | None = None
             else:
-                snaps_a = _compute_hermite_snaps(fi, entry, X_a, transpose=True)
+                snaps_a = _compute_hermite_snaps(fi, entry, X_a, A_use, transpose=True)
                 n_keep = min(len(snaps_f), len(snaps_a))
                 X_f_pack = np.hstack(snaps_f[:n_keep]) if n_keep > 1 else X_f
                 X_a_pack = np.hstack(snaps_a[:n_keep]) if n_keep > 1 else X_a
@@ -720,6 +813,8 @@ def _solve_single_space(
         S_blk = bilin_batch_dot(C_obs, X_f)
         for loc_c, port_i in enumerate(excited_cols):
             S_out[fi, :, port_i] = S_blk[:, loc_c]
+        if X_cap is not None:
+            X_cap[fi] = X_f
         solved_mask[fi] = True
 
         if fsm is None:
@@ -774,6 +869,8 @@ def _solve_single_space(
                     acc_ids = np.nonzero(acc_m)[0]
                     for loc_c, port_i in enumerate(excited_cols):
                         S_out[acc_ids, :, port_i] = S_b[acc_ids, :, loc_c]
+                    if X_cap is not None:
+                        X_cap[acc_ids] = rb.reconstruct_fields_batch(all_coeffs[acc_ids], B_exc)
                     solved_mask[acc_ids] = True
                     accounting.n_variational_skips += int(acc_ids.size)
                     accounting.max_rel_residual = max(
@@ -875,6 +972,10 @@ def _solve_single_space(
                         acc_ids = rem_arr[acc_pos]
                         for loc_c, port_i in enumerate(excited_cols):
                             S_out[acc_ids, :, port_i] = S_b[acc_pos, :, loc_c]
+                        if X_cap is not None:
+                            X_cap[acc_ids] = rb.reconstruct_fields_batch(
+                                all_coeffs[acc_ids], B_exc
+                            )
                         solved_mask[acc_ids] = True
                         accounting.n_variational_skips += int(acc_ids.size)
                         accounting.max_rel_residual = max(
@@ -1011,6 +1112,8 @@ def _solve_single_space(
                     if all_ok:
                         for loc_c, port_i in enumerate(excited_cols):
                             S_out[fi, :, port_i] = s_cand[:, loc_c]
+                        if X_cap is not None:
+                            X_cap[fi] = x_draft
                         solved_mask[fi] = True
                         accounting.n_variational_skips += 1
                         accounting.max_rel_residual = max(
@@ -1111,6 +1214,8 @@ def _solve_single_space(
                 S_blk = bilin_batch_dot(C_obs, X_f)
                 for loc_c, port_i in enumerate(excited_cols):
                     S_out[best_fi, :, port_i] = S_blk[:, loc_c]
+                if X_cap is not None:
+                    X_cap[best_fi] = X_f
                 solved_mask[best_fi] = True
                 accounting.n_iter_converged += 1
                 accounting.max_rel_residual = max(
@@ -1138,6 +1243,8 @@ def _solve_single_space(
                     S_blk = bilin_batch_dot(C_obs, X_f)
                     for loc_c, port_i in enumerate(excited_cols):
                         S_out[best_fi, :, port_i] = S_blk[:, loc_c]
+                    if X_cap is not None:
+                        X_cap[best_fi] = X_f
                     solved_mask[best_fi] = True
     finally:
         # P1-6: Close standalone non-pool anchor backends to avoid leaking native solver handles
@@ -1149,6 +1256,8 @@ def _solve_single_space(
             for pool in owned_pools:
                 pool.close()
 
+    if captured_fields_out is not None and X_cap is not None:
+        captured_fields_out.append(X_cap)
     return S_out, is_sym
 
 
@@ -1173,6 +1282,10 @@ def run_frequency_sweep(
     progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
     cancel_token: Any | None = None,
     seed_anchor_indices: Sequence[int] | None = None,
+    capture_fields: bool = False,
+    captured_fields_out: dict[str, np.ndarray] | None = None,
+    involutions_preverified: bool = False,
+    on_parity_subspaces_ready: Callable[[], None] | None = None,
 ) -> tuple[SolveReceipt, SweepAccounting]:
     """Execute a full end-to-end frequency-domain EM sweep with zero-concealment accounting."""
     if _is_cancelled(cancel_token):
@@ -1233,20 +1346,35 @@ def run_frequency_sweep(
         from rfauto_helm.fem.symmetry_p2 import build_general_parity_subspaces
 
         gen_subs = build_general_parity_subspaces(
-            semi_affine_components, B_all, obs_all, general_symmetry_involutions
+            semi_affine_components,
+            B_all,
+            obs_all,
+            general_symmetry_involutions,
+            skip_unexcited=True,
+            excited_cols=excited_cols,
+            already_verified=involutions_preverified,
         )
         if gen_subs:
+            semi_affine_components = None
+            general_symmetry_involutions = None
+            if on_parity_subspaces_ready is not None:
+                on_parity_subspaces_ready()
             accounting.n_subspaces = len(gen_subs)
             b_scale = max(float(np.max(np.abs(B_all[:, excited_cols]))), 1e-30)
             c_scale = max(float(np.max(np.abs(obs_all))), 1e-30)
             active_subs = [
                 sub_obj
                 for sub_obj in gen_subs
-                if float(np.max(np.abs(sub_obj.B[:, excited_cols]))) > 1e-14 * b_scale
+                if sub_obj.components
+                and float(np.max(np.abs(sub_obj.B[:, excited_cols]))) > 1e-14 * b_scale
                 and float(np.max(np.abs(sub_obj.C))) > 1e-14 * c_scale
             ]
             if not active_subs:
                 S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
+                if capture_fields and captured_fields_out is not None:
+                    captured_fields_out["fields"] = np.zeros(
+                        (freqs.size, B_all.shape[0], len(excited_cols)), dtype=np.complex128
+                    )
             else:
                 n_subs_denom = max(len(active_subs), 1)
                 sub_tau_per_freq = (
@@ -1255,7 +1383,9 @@ def run_frequency_sweep(
                     else np.full(freqs.size, cfg.gate.tau_abs / n_subs_denom, dtype=np.float64)
                 )
 
-                def _exec_gen_sub(item: tuple[int, Any]) -> tuple[int, np.ndarray, SweepAccounting]:
+                def _exec_gen_sub(
+                    item: tuple[int, Any],
+                ) -> tuple[int, np.ndarray, SweepAccounting, np.ndarray | None]:
                     s_idx, sub_obj = item
                     s_comps = sub_obj.components
 
@@ -1267,6 +1397,7 @@ def run_frequency_sweep(
                         return out_m.tocsr()
 
                     loc_acc = SweepAccounting(n_freqs=int(freqs.size))
+                    loc_cap: list[np.ndarray] | None = [] if capture_fields else None
                     S_sub, _ = _solve_single_space(
                         freqs,
                         _s_asm,
@@ -1281,8 +1412,14 @@ def run_frequency_sweep(
                         progress_cb=_safe_progress if progress_cb is not None else None,
                         cancel_token=cancel_token,
                         seed_anchor_indices=seed_anchor_indices,
+                        captured_fields_out=loc_cap,
                     )
-                    return s_idx, S_sub, loc_acc
+                    return (
+                        s_idx,
+                        S_sub,
+                        loc_acc,
+                        loc_cap[0] if (loc_cap is not None and loc_cap) else None,
+                    )
 
                 gen_items = list(enumerate(active_subs))
                 use_par = (
@@ -1301,20 +1438,40 @@ def run_frequency_sweep(
 
                     def _exec_gen_sub_q(
                         item: tuple[int, Any], _q: int = quota
-                    ) -> tuple[int, np.ndarray, SweepAccounting]:
+                    ) -> tuple[int, np.ndarray, SweepAccounting, np.ndarray | None]:
                         with mkl_local_threads(_q):
                             return _exec_gen_sub(item)
 
                     with ThreadPoolExecutor(max_workers=n_workers) as ex:
-                        results = list(ex.map(_exec_gen_sub_q, gen_items))
+                        results_g = list(ex.map(_exec_gen_sub_q, gen_items))
                 else:
-                    results = [_exec_gen_sub(it) for it in gen_items]
-                results.sort(key=lambda item: item[0])
+                    results_g = [_exec_gen_sub(it) for it in gen_items]
+                results_g.sort(key=lambda item: item[0])
                 S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
-                for _, S_sub, loc_acc in results:
+                X_total_g: np.ndarray | None = (
+                    np.zeros((freqs.size, B_all.shape[0], len(excited_cols)), dtype=np.complex128)
+                    if (capture_fields and captured_fields_out is not None)
+                    else None
+                )
+                for s_idx, S_sub, loc_acc, X_sub in results_g:
                     S_total += S_sub
                     _merge_accounting(accounting, loc_acc)
+                    if X_total_g is not None and X_sub is not None:
+                        q_mat = active_subs[s_idx].Q
+                        n_r_sub = int(X_sub.shape[1])
+                        x_flat = np.transpose(X_sub, (1, 0, 2)).reshape(n_r_sub, -1)
+                        qf_re = q_mat @ np.ascontiguousarray(x_flat.real)
+                        qf_im = q_mat @ np.ascontiguousarray(x_flat.imag)
+                        X_total_g += np.transpose(
+                            (qf_re + 1j * qf_im).reshape(
+                                B_all.shape[0], freqs.size, len(excited_cols)
+                            ),
+                            (1, 0, 2),
+                        )
+                if X_total_g is not None and captured_fields_out is not None:
+                    captured_fields_out["fields"] = X_total_g
         else:
+            full_cap_g: list[np.ndarray] | None = [] if capture_fields else None
             S_total, _ = _solve_single_space(
                 freqs,
                 assemble_fn,
@@ -1329,7 +1486,14 @@ def run_frequency_sweep(
                 progress_cb=progress_cb,
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
+                captured_fields_out=full_cap_g,
             )
+            if (
+                capture_fields
+                and captured_fields_out is not None
+                and full_cap_g
+            ):
+                captured_fields_out["fields"] = full_cap_g[0]
     elif cfg.enable_symmetry_folding and symmetry_perms_signs is not None:
         from rfauto_helm import _helm_core
 
@@ -1536,6 +1700,7 @@ def run_frequency_sweep(
             S_total += S_sub
             _merge_accounting(accounting, loc_acc)
     else:
+        full_cap_u: list[np.ndarray] | None = [] if capture_fields else None
         if cfg.deterministic:
             from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
 
@@ -1554,6 +1719,7 @@ def run_frequency_sweep(
                     progress_cb=progress_cb,
                     cancel_token=cancel_token,
                     seed_anchor_indices=seed_anchor_indices,
+                    captured_fields_out=full_cap_u,
                 )
         else:
             S_total, _ = _solve_single_space(
@@ -1570,7 +1736,10 @@ def run_frequency_sweep(
                 progress_cb=progress_cb,
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
+                captured_fields_out=full_cap_u,
             )
+        if capture_fields and captured_fields_out is not None and full_cap_u:
+            captured_fields_out["fields"] = full_cap_u[0]
 
     if s_postprocess_fn is not None:
         S_phys = np.empty_like(S_total)

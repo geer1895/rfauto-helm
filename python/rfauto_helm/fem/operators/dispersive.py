@@ -60,8 +60,12 @@ class DjordjevicSarkarModel:
         eps_inf = float(self.eps_r_ref - (delta_eps / log_ba) * float(np.real(l_r)))
         return eps_inf, delta_eps / log_ba, w_a, w_b
 
-    def eval_with_derivs(self, freq_hz: float) -> tuple[complex, complex, complex]:
-        f = max(float(freq_hz), 1.0)
+    def eval_with_derivs(self, freq_hz: float | complex) -> tuple[complex, complex, complex]:
+        f: float | complex = (
+            complex(max(freq_hz.real, 1.0), freq_hz.imag)
+            if isinstance(freq_hz, complex) and freq_hz.imag != 0.0
+            else max(float(freq_hz.real), 1.0)
+        )
         w = 2.0 * np.pi * f
         twopi = 2.0 * np.pi
         eps_inf, c_log, w_a, w_b = self._params()
@@ -77,7 +81,7 @@ class DjordjevicSarkarModel:
             d2_dw2 += -2j * self.sigma_dc / ((w**3) * eps0)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
 
-    def eval_eps_r(self, freq_hz: float) -> complex:
+    def eval_eps_r(self, freq_hz: float | complex) -> complex:
         """Return passive complex relative permittivity `eps_r(freq_hz)`."""
         return self.eval_with_derivs(freq_hz)[0]
 
@@ -90,8 +94,9 @@ class DebyeModel:
     delta_eps: float = 1.8
     tau_s: float = 1.0e-11
 
-    def eval_with_derivs(self, freq_hz: float) -> tuple[complex, complex, complex]:
-        w = 2.0 * np.pi * float(freq_hz)
+    def eval_with_derivs(self, freq_hz: float | complex) -> tuple[complex, complex, complex]:
+        f: float | complex = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
+        w = 2.0 * np.pi * f
         twopi = 2.0 * np.pi
         denom = 1.0 + 1j * w * self.tau_s
         eps = self.eps_inf + self.delta_eps / denom
@@ -99,7 +104,7 @@ class DebyeModel:
         d2_dw2 = -2.0 * self.delta_eps * (self.tau_s**2) / (denom**3)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
 
-    def eval_eps_r(self, freq_hz: float) -> complex:
+    def eval_eps_r(self, freq_hz: float | complex) -> complex:
         """Return passive complex relative permittivity `eps_r(freq_hz)`."""
         return self.eval_with_derivs(freq_hz)[0]
 
@@ -113,9 +118,10 @@ class LorentzModel:
     f0_hz: float = 10.0e9
     gamma_hz: float = 0.5e9
 
-    def eval_with_derivs(self, freq_hz: float) -> tuple[complex, complex, complex]:
+    def eval_with_derivs(self, freq_hz: float | complex) -> tuple[complex, complex, complex]:
+        f: float | complex = complex(freq_hz) if isinstance(freq_hz, complex) else float(freq_hz)
         twopi = 2.0 * np.pi
-        w = twopi * float(freq_hz)
+        w = twopi * f
         w0 = twopi * self.f0_hz
         gam = twopi * self.gamma_hz
         num = self.delta_eps * (w0**2)
@@ -127,7 +133,7 @@ class LorentzModel:
         d2_dw2 = -num * (dpp * den - 2.0 * (dp**2)) / (den**3)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
 
-    def eval_eps_r(self, freq_hz: float) -> complex:
+    def eval_eps_r(self, freq_hz: float | complex) -> complex:
         """Return passive complex relative permittivity `eps_r(freq_hz)`."""
         return self.eval_with_derivs(freq_hz)[0]
 
@@ -140,9 +146,14 @@ class DrudeModel:
     fp_hz: float = 2.0e15
     gamma_hz: float = 1.0e13
 
-    def eval_with_derivs(self, freq_hz: float) -> tuple[complex, complex, complex]:
+    def eval_with_derivs(self, freq_hz: float | complex) -> tuple[complex, complex, complex]:
+        f: float | complex = (
+            complex(max(freq_hz.real, 1.0), freq_hz.imag)
+            if isinstance(freq_hz, complex) and freq_hz.imag != 0.0
+            else max(float(freq_hz.real), 1.0)
+        )
         twopi = 2.0 * np.pi
-        w = twopi * max(float(freq_hz), 1.0)
+        w = twopi * f
         wp = twopi * self.fp_hz
         gam = twopi * self.gamma_hz
         den = (w**2) - 1j * gam * w
@@ -153,7 +164,7 @@ class DrudeModel:
         d2_dw2 = (wp**2) * (dpp * den - 2.0 * (dp**2)) / (den**3)
         return complex(eps), complex(d_dw * twopi), complex(d2_dw2 * (twopi**2))
 
-    def eval_eps_r(self, freq_hz: float) -> complex:
+    def eval_eps_r(self, freq_hz: float | complex) -> complex:
         """Return passive complex relative permittivity `eps_r(freq_hz)`."""
         return self.eval_with_derivs(freq_hz)[0]
 

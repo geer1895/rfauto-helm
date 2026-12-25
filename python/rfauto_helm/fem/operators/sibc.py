@@ -32,8 +32,17 @@ class LeontovichSIBC:
         x = 1.4 * (self.rq_m / delta) ** 2
         return float(1.0 + (2.0 / np.pi) * np.arctan(x))
 
-    def eval_zs(self, freq_hz: float) -> complex:
-        f = max(float(freq_hz), 1.0)
+    def eval_zs(self, freq_hz: float | complex) -> complex:
+        if isinstance(freq_hz, complex) and freq_hz.imag != 0.0:
+            fc = complex(max(freq_hz.real, 1.0), freq_hz.imag)
+            rs_c = np.sqrt(np.pi * fc * MU0 / self.sigma_s_per_m)
+            if self.rq_m <= 0.0:
+                kr_c: complex = 1.0 + 0.0j
+            else:
+                x_c = 1.4 * (self.rq_m**2) * (np.pi * fc * MU0 * self.sigma_s_per_m)
+                kr_c = 1.0 + (2.0 / np.pi) * np.arctan(x_c)
+            return complex(complex(1.0, 1.0) * rs_c * kr_c)
+        f = max(float(freq_hz.real), 1.0)
         rs = float(np.sqrt(np.pi * f * MU0 / self.sigma_s_per_m))
         return complex(rs, rs) * self._roughness_factor(f)
 
@@ -59,9 +68,13 @@ class LeontovichSIBC:
         d2 = d2rs * K + 2.0 * drs * dK + rs * d2K
         return complex(val, val), complex(d1, d1), complex(d2, d2)
 
-    def boundary_matrix_coeff(self, freq_hz: float) -> complex:
+    def boundary_matrix_coeff(self, freq_hz: float | complex) -> complex:
         """Semi-affine coefficient `j * omega * mu_0 / Z_s(f)` for boundary mass term."""
-        f = max(float(freq_hz), 1.0)
+        f: float | complex = (
+            complex(max(freq_hz.real, 1.0), freq_hz.imag)
+            if isinstance(freq_hz, complex) and freq_hz.imag != 0.0
+            else max(float(freq_hz.real), 1.0)
+        )
         w = 2.0 * np.pi * f
         zs = self.eval_zs(f)
         return complex((1j * w * MU0) / zs)

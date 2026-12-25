@@ -113,6 +113,48 @@ def _full_sym_csr_to_upper_csc(
     )
 
 
+def _build_frozen_upper_csc_bundle(
+    blocks: Sequence[sparse.csr_matrix],
+    n_dim: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build frozen union upper-CSC `(col_ptr_i64, row_idx_i64, u_mat_f64)` (`(Q, nnz_u)`).
+
+    Enables `O(nnz_u)` BLAS assembly `vals = c_vec @ u_mat` across all anchor solves with zero
+    per-frequency complex CSR construction and strictly frozen symbolic LU pattern.
+    """
+    pat_u = sparse.csc_matrix((n_dim, n_dim), dtype=np.float64)
+    u_blocks: list[sparse.csc_matrix] = []
+    for b in blocks:
+        bu = sparse.triu(b, k=0, format="csc")
+        bu.sum_duplicates()
+        bu.sort_indices()
+        u_blocks.append(bu)
+        if bu.nnz > 0:
+            ones = sparse.csc_matrix(
+                (np.ones(bu.nnz, dtype=np.float64), bu.indices, bu.indptr),
+                shape=(n_dim, n_dim),
+            )
+            pat_u = (pat_u + ones).tocsc()
+    pat_u.sum_duplicates()
+    pat_u.sort_indices()
+    cp = np.ascontiguousarray(pat_u.indptr, dtype=np.int64)
+    ri = np.ascontiguousarray(pat_u.indices, dtype=np.int64)
+    nnz_u = int(ri.size)
+    u_mat = np.zeros((len(blocks), nnz_u), dtype=np.float64)
+    if nnz_u == 0:
+        return cp, ri, u_mat
+    u_cols = np.repeat(np.arange(n_dim, dtype=np.int64), np.diff(cp))
+    u_keys = (u_cols << 32) | ri
+    for q, bu in enumerate(u_blocks):
+        if bu.nnz == 0:
+            continue
+        bc = np.repeat(np.arange(n_dim, dtype=np.int64), np.diff(bu.indptr))
+        bk = (bc << 32) | bu.indices.astype(np.int64)
+        pos = np.searchsorted(u_keys, bk)
+        u_mat[q, pos] = np.asarray(bu.data.real, dtype=np.float64)
+    return cp, ri, u_mat
+
+
 def _eval_layer_eps_and_deriv(
     layer: PrismLayerSpec, freq_hz: float
 ) -> tuple[complex, complex]:
@@ -279,6 +321,7 @@ class PrismBoardModel:
         reference_eps_eff: float = 1.0,
         length_m: float = 0.01,
         snap_meta: dict[str, Any] | None = None,
+        raw_assembly: dict[str, Any] | None = None,
     ) -> None:
         self.name = name
         self.verts_2d_m = np.ascontiguousarray(verts_2d_m, dtype=np.float64)
@@ -296,41 +339,41 @@ class PrismBoardModel:
         layer_pz = np.array([int(ly.p_z) for ly in self.layers], dtype=np.int64)
         self.z_planes_m = z_planes
         self.layer_pz = layer_pz
-
-        cu_idx = [cp.plane_index for cp in self.copper_planes]
-        cu_masks = [cp.tri_mask.astype(bool).tolist() for cp in self.copper_planes]
-
-        raw = _helm_core.assemble_prism_2p5d_rs(
-            self.verts_2d_m,
-            self.tris,
-            z_planes,
-            layer_pz,
-            cu_idx if cu_idx else None,
-            cu_masks if cu_masks else None,
-        )
-        self.raw = raw
-        self.n_total_dofs = int(raw["n_vec_dofs"])
-        self.n_scalar_dofs = int(raw["n_scalar_dofs"])
-        self.col_ptr_full = np.asarray(raw["col_ptr"], dtype=np.int64)
-        self.row_idx_full = np.asarray(raw["row_idx"], dtype=np.int64)
-        self.prism_dofs_full: list[list[int]] = [
-            [int(v) for v in arr] for arr in raw["prism_dofs"]
+        self._layer_has_pml = [
+            bool(ly.pml_sigma_x > 0.0 or ly.pml_sigma_z > 0.0) for ly in self.layers
         ]
 
-        # Build discrete de Rham G (full vector space)
-        self.g_grad_full_csr = sparse.csr_matrix(
+        if raw_assembly is not None:
+            raw = raw_assembly
+        else:
+            cu_idx = [cp.plane_index for cp in self.copper_planes]
+            cu_masks = [cp.tri_mask.astype(bool).tolist() for cp in self.copper_planes]
+            raw = _helm_core.assemble_prism_2p5d_rs(
+                self.verts_2d_m,
+                self.tris,
+                z_planes,
+                layer_pz,
+                cu_idx if cu_idx else None,
+                cu_masks if cu_masks else None,
+                self._layer_has_pml,
+            )
+
+        self.n_total_dofs = int(raw["n_vec_dofs"])
+        self.n_scalar_dofs = int(raw["n_scalar_dofs"])
+        col_ptr_full = np.asarray(raw["col_ptr"], dtype=np.int64)
+        row_idx_full = np.asarray(raw["row_idx"], dtype=np.int64)
+        self.prism_dofs_full: list[Any] = [
+            np.asarray(arr, dtype=np.int32) for arr in raw["prism_dofs"]
+        ]
+
+        # Build discrete de Rham G (full vector space -> sliced immediately to free DOFs)
+        g_grad_full_csr = sparse.csr_matrix(
             (
                 np.asarray(raw["g_data"], dtype=np.float64),
                 np.asarray(raw["g_indices"], dtype=np.int64),
                 np.asarray(raw["g_indptr"], dtype=np.int64),
             ),
             shape=(self.n_total_dofs, self.n_scalar_dofs),
-        )
-        self.k_inv_mu_full_csr = _upper_csc_to_sym_csr(
-            self.n_total_dofs,
-            self.col_ptr_full,
-            self.row_idx_full,
-            np.asarray(raw["k_inv_mu"], dtype=np.float64),
         )
 
         # Eliminate Dirichlet PEC DOFs cleanly
@@ -356,7 +399,8 @@ class PrismBoardModel:
         self.full_to_free[self.free_dofs] = np.arange(self.n_free, dtype=np.int64)
 
         # Free-space discrete de Rham G & PML outer wall audit DOFs
-        self.g_grad_free_csr = self.g_grad_full_csr[self.free_dofs, :].tocsr()
+        self.g_grad_free_csr = g_grad_full_csr[self.free_dofs, :].tocsr()
+        del g_grad_full_csr
         self.pml_outer_free_dofs = np.array(
             [
                 int(self.full_to_free[d])
@@ -366,37 +410,104 @@ class PrismBoardModel:
             dtype=np.int64,
         )
 
-        # Slice per-layer directional real blocks & GSTC copper blocks onto free DOFs
+        # Precompute 1D upper-CSC -> free-DOF symmetric CSR scatter/gather map ONCE:
+        # eliminates 28 temporary (N_total, N_total) CSR matrices & shares (indptr, indices)!
+        cols_full = np.repeat(
+            np.arange(self.n_total_dofs, dtype=np.int32), np.diff(col_ptr_full)
+        )
+        rf_u = self.full_to_free[row_idx_full].astype(np.int32)
+        cf_u = self.full_to_free[cols_full].astype(np.int32)
+        keep_u = np.flatnonzero((rf_u >= 0) & (cf_u >= 0))
+        r_keep = rf_u[keep_u]
+        c_keep = cf_u[keep_u]
+        off_u = r_keep < c_keep
+        all_r_f = np.concatenate([r_keep, c_keep[off_u]])
+        all_c_f = np.concatenate([c_keep, r_keep[off_u]])
+        src_u_f = np.concatenate([keep_u, keep_u[off_u]])
+        if all_r_f.size > 0 and self.n_free > 0:
+            ord_f = np.lexsort((all_c_f, all_r_f))
+            sorted_r_f = np.ascontiguousarray(all_r_f[ord_f], dtype=np.int32)
+            shared_indices_f = np.ascontiguousarray(all_c_f[ord_f], dtype=np.int32)
+            gather_upper_f = np.ascontiguousarray(src_u_f[ord_f], dtype=np.int64)
+            row_counts_f = np.bincount(sorted_r_f, minlength=self.n_free)
+            shared_indptr_f = np.empty(self.n_free + 1, dtype=np.int32)
+            shared_indptr_f[0] = 0
+            np.cumsum(row_counts_f, out=shared_indptr_f[1:])
+        else:
+            sorted_r_f = np.empty(0, dtype=np.int32)
+            shared_indices_f = np.empty(0, dtype=np.int32)
+            gather_upper_f = np.empty(0, dtype=np.int64)
+            shared_indptr_f = np.zeros(self.n_free + 1, dtype=np.int32)
+
         def _slice_upper(vals_full: np.ndarray) -> sparse.csr_matrix:
-            full_m = _upper_csc_to_sym_csr(
-                self.n_total_dofs, self.col_ptr_full, self.row_idx_full, vals_full
+            vf = np.asarray(vals_full, dtype=np.float64)
+            if vf.size == 0 or gather_upper_f.size == 0:
+                return sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64)
+            vals_g = np.ascontiguousarray(vf[gather_upper_f], dtype=np.float64)
+            nz_cnt = int(np.count_nonzero(vals_g))
+            if nz_cnt == 0:
+                return sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64)
+            if nz_cnt < int(0.85 * vals_g.size):
+                nz_m = vals_g != 0.0
+                v_nz = np.ascontiguousarray(vals_g[nz_m], dtype=np.float64)
+                i_nz = np.ascontiguousarray(shared_indices_f[nz_m], dtype=np.int32)
+                rc_nz = np.bincount(sorted_r_f[nz_m], minlength=self.n_free)
+                p_nz = np.empty(self.n_free + 1, dtype=np.int32)
+                p_nz[0] = 0
+                np.cumsum(rc_nz, out=p_nz[1:])
+                return sparse.csr_matrix((v_nz, i_nz, p_nz), shape=(self.n_free, self.n_free))
+            return sparse.csr_matrix(
+                (vals_g, shared_indices_f, shared_indptr_f),
+                shape=(self.n_free, self.n_free),
             )
-            return full_m[self.free_dofs, :][:, self.free_dofs].tocsr()
 
-        self.kx_layers = [
-            _slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["k_x_by_layer"]
-        ]
-        self.ky_layers = [
-            _slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["k_y_by_layer"]
-        ]
-        self.kz_layers = [
-            _slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["k_z_by_layer"]
-        ]
-        self.mx_layers = [
-            _slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["m_x_by_layer"]
-        ]
-        self.my_layers = [
-            _slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["m_y_by_layer"]
-        ]
-        self.mz_layers = [
-            _slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["m_z_by_layer"]
+        any_pml = any(self._layer_has_pml)
+        raw_kx = raw["k_x_by_layer"]
+        raw_ky = raw["k_y_by_layer"]
+        raw_kz = raw["k_z_by_layer"]
+        raw_mx = raw["m_x_by_layer"]
+        raw_my = raw["m_y_by_layer"]
+        raw_mz = raw["m_z_by_layer"]
+        raw_k_iso = raw.get("k_iso_by_layer", [])
+        raw_m_iso = raw.get("m_iso_by_layer", [])
+
+        self.kx_layers: list[sparse.csr_matrix] = []
+        self.ky_layers: list[sparse.csr_matrix] = []
+        self.kz_layers: list[sparse.csr_matrix] = []
+        self.mx_layers: list[sparse.csr_matrix] = []
+        self.my_layers: list[sparse.csr_matrix] = []
+        self.mz_layers: list[sparse.csr_matrix] = []
+        if any_pml:
+            for ell in range(len(self.layers)):
+                if self._layer_has_pml[ell]:
+                    self.kx_layers.append(_slice_upper(raw_kx[ell]))
+                    self.ky_layers.append(_slice_upper(raw_ky[ell]))
+                    self.kz_layers.append(_slice_upper(raw_kz[ell]))
+                    self.mx_layers.append(_slice_upper(raw_mx[ell]))
+                    self.my_layers.append(_slice_upper(raw_my[ell]))
+                    self.mz_layers.append(_slice_upper(raw_mz[ell]))
+                else:
+                    empty_f = sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64)
+                    self.kx_layers.append(empty_f)
+                    self.ky_layers.append(empty_f)
+                    self.kz_layers.append(empty_f)
+                    self.mx_layers.append(empty_f)
+                    self.my_layers.append(empty_f)
+                    self.mz_layers.append(empty_f)
+
+        self.gstc_be = [_slice_upper(v) for v in raw["gstc_b_even"]]
+        self.gstc_bo = [_slice_upper(v) for v in raw["gstc_b_odd"]]
+        empty_free = sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64)
+        self.gstc_bc = [
+            empty_free
+            if (
+                abs(float(cp.rough_top_radius_m) - float(cp.rough_bot_radius_m)) <= 1e-15
+                and abs(float(cp.rough_top_area_ratio) - float(cp.rough_bot_area_ratio)) <= 1e-15
+            )
+            else _slice_upper(v)
+            for cp, v in zip(self.copper_planes, raw["gstc_b_cross"], strict=True)
         ]
 
-        self.gstc_be = [_slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["gstc_b_even"]]
-        self.gstc_bo = [_slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["gstc_b_odd"]]
-        self.gstc_bc = [_slice_upper(np.asarray(v, dtype=np.float64)) for v in raw["gstc_b_cross"]]
-
-        # Port real mode vectors (free space) and rank-1 real symmetric port blocks B_port^{(p)}
         self.port_vecs: list[np.ndarray] = []
         self.port_blocks: list[sparse.csr_matrix] = []
         for v_full in port_mode_vectors:
@@ -405,14 +516,19 @@ class PrismBoardModel:
                 v_f = v_f[self.free_dofs]
             self.port_vecs.append(v_f)
             nz = np.flatnonzero(np.abs(v_f) > 0.0)
-            sub_v = v_f[nz]
-            outer = np.outer(sub_v, sub_v)
-            rows = np.repeat(nz, nz.size)
-            cols = np.tile(nz, nz.size)
-            bp = sparse.coo_matrix(
-                (outer.ravel(), (rows, cols)), shape=(self.n_free, self.n_free)
-            ).tocsr()
-            self.port_blocks.append(bp)
+            if nz.size == 0:
+                self.port_blocks.append(
+                    sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64)
+                )
+            else:
+                sub_v = v_f[nz]
+                outer = np.outer(sub_v, sub_v)
+                rows = np.repeat(nz, nz.size)
+                cols = np.tile(nz, nz.size)
+                bp = sparse.coo_matrix(
+                    (outer.ravel(), (rows, cols)), shape=(self.n_free, self.n_free)
+                ).tocsr()
+                self.port_blocks.append(bp)
 
         self.n_ports = len(self.port_vecs)
         self.pec_walls = tuple(pec_walls)
@@ -420,9 +536,12 @@ class PrismBoardModel:
         self.port_alpha_fn = port_alpha_fn
         self.port_dalpha_domega_fn = port_dalpha_domega_fn
 
-        # ENH-01: 2.5D lumped SMD passive impedance blocks (real symmetric rank-1 w @ w^T)
         self.lumped_elements: list[LumpedBoardElement] = []
         self.lumped_blocks: list[sparse.csr_matrix] = []
+        self._lumped_block_kinds: list[str] = []
+        lumped_coo_by_kind: dict[
+            str, tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]]
+        ] = {}
         for le in lumped_elements:
             vf = np.asarray(le.mode_vec, dtype=np.float64)
             if vf.size == self.n_total_dofs:
@@ -430,65 +549,205 @@ class PrismBoardModel:
             nz_l = np.flatnonzero(np.abs(vf) > 0.0)
             if nz_l.size == 0:
                 continue
+            kd_u = le.kind.upper()
+            val_si = max(float(le.value_si), 1.0e-30)
+            self.lumped_elements.append(
+                LumpedBoardElement(name=le.name, kind=kd_u, value_si=val_si, mode_vec=vf)
+            )
+            if kd_u not in ("R", "L", "C"):
+                continue
+            scale_l = (1.0 / val_si) if kd_u in ("R", "L") else val_si
             sub_l = vf[nz_l]
-            outer_l = np.outer(sub_l, sub_l)
+            outer_l = (scale_l * np.outer(sub_l, sub_l)).ravel()
             rl = np.repeat(nz_l, nz_l.size)
             cl = np.tile(nz_l, nz_l.size)
-            bl = sparse.coo_matrix(
-                (outer_l.ravel(), (rl, cl)), shape=(self.n_free, self.n_free)
-            ).tocsr()
-            self.lumped_elements.append(
-                LumpedBoardElement(
-                    name=le.name, kind=le.kind.upper(), value_si=float(le.value_si), mode_vec=vf
-                )
-            )
-            self.lumped_blocks.append(bl)
+            bucket = lumped_coo_by_kind.setdefault(kd_u, ([], [], []))
+            bucket[0].append(rl)
+            bucket[1].append(cl)
+            bucket[2].append(outer_l)
 
-        # Build master affine real block list & frozen free-DOF upper-triangular CSC pattern
+        for kd_u in ("R", "L", "C"):
+            if kd_u in lumped_coo_by_kind:
+                r_cat, c_cat, v_cat = lumped_coo_by_kind[kd_u]
+                blk_k = sparse.coo_matrix(
+                    (np.concatenate(v_cat), (np.concatenate(r_cat), np.concatenate(c_cat))),
+                    shape=(self.n_free, self.n_free),
+                ).tocsr()
+                blk_k.sum_duplicates()
+                self.lumped_blocks.append(blk_k)
+                self._lumped_block_kinds.append(kd_u)
+
         self.affine_blocks: list[sparse.csr_matrix] = []
         self.non_port_mask: list[bool] = []
-        for ell in range(len(self.layers)):
-            if self.layers[ell].pml_sigma_x > 0.0 or self.layers[ell].pml_sigma_z > 0.0:
-                self.affine_blocks.extend(
-                    [
-                        self.kx_layers[ell],
-                        self.ky_layers[ell],
-                        self.kz_layers[ell],
-                        self.mx_layers[ell],
-                        self.my_layers[ell],
-                        self.mz_layers[ell],
-                    ]
+        self._diel_block_specs: list[tuple[str, int]] = []
+        self._mass_block_indices: list[int] = []
+        self._m_total_free_cache: sparse.csr_matrix | None = None
+        nnz_full = int(row_idx_full.size)
+
+        if not any_pml:
+            self.affine_blocks.append(_slice_upper(np.asarray(raw["k_inv_mu"], dtype=np.float64)))
+            self.non_port_mask.append(True)
+            self._diel_block_specs.append(("k_iso", -1))
+
+            mat_groups: list[tuple[tuple[Any, ...], int, np.ndarray]] = []
+            for ell, ly in enumerate(self.layers):
+                if ell < len(raw_m_iso) and len(raw_m_iso[ell]) == nnz_full:
+                    m_vec = np.asarray(raw_m_iso[ell], dtype=np.float64)
+                else:
+                    m_vec = (
+                        np.asarray(raw_mx[ell], dtype=np.float64)
+                        + np.asarray(raw_my[ell], dtype=np.float64)
+                        + np.asarray(raw_mz[ell], dtype=np.float64)
+                    )
+                m_sig = (
+                    round(float(ly.eps_r), 12),
+                    round(float(ly.tan_delta), 12),
+                    id(ly.dispersive) if ly.dispersive is not None else None,
                 )
-                self.non_port_mask.extend([True] * 6)
-            else:
-                k_iso = (self.kx_layers[ell] + self.ky_layers[ell] + self.kz_layers[ell]).tocsr()
-                m_iso = (self.mx_layers[ell] + self.my_layers[ell] + self.mz_layers[ell]).tocsr()
-                self.affine_blocks.extend([k_iso, m_iso])
-                self.non_port_mask.extend([True, True])
-        for c_idx in range(len(self.copper_planes)):
-            self.affine_blocks.extend(
-                [self.gstc_be[c_idx], self.gstc_bo[c_idx], self.gstc_bc[c_idx]]
+                matched_g = False
+                for g_sig, _rep_ell, g_acc in mat_groups:
+                    if g_sig == m_sig:
+                        g_acc += m_vec
+                        matched_g = True
+                        break
+                if not matched_g:
+                    mat_groups.append((m_sig, ell, m_vec.copy()))
+
+            for _g_sig, rep_ell, g_vals in mat_groups:
+                self._mass_block_indices.append(len(self.affine_blocks))
+                self.affine_blocks.append(_slice_upper(g_vals))
+                self.non_port_mask.append(True)
+                self._diel_block_specs.append(("m_iso", rep_ell))
+        else:
+            for ell in range(len(self.layers)):
+                if self._layer_has_pml[ell]:
+                    base_idx = len(self.affine_blocks)
+                    self.affine_blocks.extend(
+                        [
+                            self.kx_layers[ell],
+                            self.ky_layers[ell],
+                            self.kz_layers[ell],
+                            self.mx_layers[ell],
+                            self.my_layers[ell],
+                            self.mz_layers[ell],
+                        ]
+                    )
+                    self._mass_block_indices.extend([base_idx + 3, base_idx + 4, base_idx + 5])
+                    self.non_port_mask.extend([True] * 6)
+                    self._diel_block_specs.append(("pml", ell))
+                else:
+                    if ell < len(raw_k_iso) and len(raw_k_iso[ell]) == nnz_full:
+                        k_iso = _slice_upper(raw_k_iso[ell])
+                    else:
+                        k_iso = _slice_upper(
+                            np.asarray(raw_kx[ell], dtype=np.float64)
+                            + np.asarray(raw_ky[ell], dtype=np.float64)
+                            + np.asarray(raw_kz[ell], dtype=np.float64)
+                        )
+                    if ell < len(raw_m_iso) and len(raw_m_iso[ell]) == nnz_full:
+                        m_iso = _slice_upper(raw_m_iso[ell])
+                    else:
+                        m_iso = _slice_upper(
+                            np.asarray(raw_mx[ell], dtype=np.float64)
+                            + np.asarray(raw_my[ell], dtype=np.float64)
+                            + np.asarray(raw_mz[ell], dtype=np.float64)
+                        )
+                    self._mass_block_indices.append(len(self.affine_blocks) + 1)
+                    self.affine_blocks.extend([k_iso, m_iso])
+                    self.non_port_mask.extend([True, True])
+                    self._diel_block_specs.append(("k_iso", ell))
+                    self._diel_block_specs.append(("m_iso", ell))
+
+        self._copper_has_cross: list[bool] = []
+        for c_idx, cp in enumerate(self.copper_planes):
+            has_cross = not (
+                abs(float(cp.rough_top_radius_m) - float(cp.rough_bot_radius_m)) <= 1e-15
+                and abs(float(cp.rough_top_area_ratio) - float(cp.rough_bot_area_ratio)) <= 1e-15
             )
-            self.non_port_mask.extend([True, True, True])
+            self._copper_has_cross.append(has_cross)
+            if has_cross:
+                self.affine_blocks.extend(
+                    [self.gstc_be[c_idx], self.gstc_bo[c_idx], self.gstc_bc[c_idx]]
+                )
+                self.non_port_mask.extend([True, True, True])
+            else:
+                self.affine_blocks.extend([self.gstc_be[c_idx], self.gstc_bo[c_idx]])
+                self.non_port_mask.extend([True, True])
+
         for l_idx in range(len(self.lumped_blocks)):
             self.affine_blocks.append(self.lumped_blocks[l_idx])
             self.non_port_mask.append(True)
-        for p_idx in range(self.n_ports):
-            self.affine_blocks.append(self.port_blocks[p_idx])
-            self.non_port_mask.append(False)
 
-        # Total real mass matrix for 0 Hz DC conduction Poisson anchor
-        self.m_total_free_csr = sum(
-            (
-                self.mx_layers[ell] + self.my_layers[ell] + self.mz_layers[ell]
-                for ell in range(len(self.layers))
-            ),
-            sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64),
-        ).tocsr()
+        self._port_group_rep_indices: list[int] = []
+        can_merge_ports = self.n_ports > 1 and any(bp.nnz > 0 for bp in self.port_blocks)
+        if can_merge_ports:
+            a_p1 = self.port_alpha_fn(1.0e9)
+            a_p2 = self.port_alpha_fn(5.3e9)
+            p_groups: list[tuple[tuple[float, float, float, float], int, sparse.csr_matrix]] = []
+            for p_idx in range(self.n_ports):
+                c1 = complex(a_p1[p_idx])
+                c2 = complex(a_p2[p_idx])
+                psig = (
+                    round(c1.real, 12),
+                    round(c1.imag, 12),
+                    round(c2.real, 12),
+                    round(c2.imag, 12),
+                )
+                merged_p = False
+                for idx_g, (gsig, rep_p, gmat) in enumerate(p_groups):
+                    if gsig == psig:
+                        p_groups[idx_g] = (gsig, rep_p, (gmat + self.port_blocks[p_idx]).tocsr())
+                        merged_p = True
+                        break
+                if not merged_p:
+                    p_groups.append((psig, p_idx, self.port_blocks[p_idx]))
+            for _gsig, rep_p, gmat in p_groups:
+                self.affine_blocks.append(gmat)
+                self.non_port_mask.append(False)
+                self._port_group_rep_indices.append(rep_p)
+        else:
+            for p_idx in range(self.n_ports):
+                self.affine_blocks.append(self.port_blocks[p_idx])
+                self.non_port_mask.append(False)
+                self._port_group_rep_indices.append(p_idx)
 
-    def eval_affine_coeffs(self, freq_hz: float) -> tuple[np.ndarray, np.ndarray]:
+        _keep_raw_keys = (
+            "n_vec_dofs",
+            "n_scalar_dofs",
+            "n_2d_verts",
+            "n_2d_edges",
+            "n_2d_tris",
+            "n_layers",
+            "edges_2d",
+            "plane_bot_edge_dofs",
+            "plane_top_edge_dofs",
+            "plane_bot_tri_dofs",
+            "plane_top_tri_dofs",
+            "layer_h_mid_edge_dofs",
+            "layer_h_mid_tri_dofs",
+            "layer_vert_dofs",
+        )
+        self.raw = {k: raw[k] for k in _keep_raw_keys if k in raw}
+        if raw_assembly is not None:
+            keep_set = set(_keep_raw_keys)
+            for k_drop in [k for k in list(raw_assembly.keys()) if k not in keep_set]:
+                del raw_assembly[k_drop]
+
+    @property
+    def m_total_free_csr(self) -> sparse.csr_matrix:
+        """Lazily assemble unweighted free-DOF dielectric mass matrix `M_total` (only for DC)."""
+        if self._m_total_free_cache is None:
+            acc = sparse.csr_matrix((self.n_free, self.n_free), dtype=np.float64)
+            for idx_m in self._mass_block_indices:
+                acc = acc + self.affine_blocks[idx_m]
+            self._m_total_free_cache = acc.tocsr()
+        return self._m_total_free_cache
+
+    def eval_affine_coeffs(self, freq_hz: float | complex) -> tuple[np.ndarray, np.ndarray]:
         """Return `(c_vec, dc_domega_vec)` for every block in `self.affine_blocks`."""
-        omega = 2.0 * math.pi * float(freq_hz)
+        is_complex_f = isinstance(freq_hz, complex) and freq_hz.imag != 0.0
+        f_re = float(freq_hz.real) if isinstance(freq_hz, complex) else float(freq_hz)
+        omega = 2.0 * math.pi * (complex(freq_hz) if is_complex_f else f_re)
         k0_hat = omega * L0_METERS / C0_M_PER_S
         dk0_dw = L0_METERS / C0_M_PER_S
         k0_sq = k0_hat * k0_hat
@@ -497,14 +756,21 @@ class PrismBoardModel:
         c_list: list[complex] = []
         dc_list: list[complex] = []
 
-        for ly in self.layers:
-            eps_c, deps_dw = _eval_layer_eps_and_deriv(ly, freq_hz)
-            if ly.pml_sigma_x > 0.0 or ly.pml_sigma_z > 0.0:
-                sx, dsx = _pml_stretch_and_deriv(ly.pml_sigma_x, omega)
+        for kind_d, ell_idx in self._diel_block_specs:
+            if kind_d == "k_iso":
+                c_list.append(1.0 + 0.0j)
+                dc_list.append(0.0 + 0.0j)
+            elif kind_d == "m_iso":
+                eps_c, deps_dw = _eval_layer_eps_and_deriv(self.layers[ell_idx], f_re)
+                c_list.append(-k0_sq * eps_c)
+                dc_list.append(-(dk0sq_dw * eps_c + k0_sq * deps_dw))
+            else:
+                ly = self.layers[ell_idx]
+                eps_c, deps_dw = _eval_layer_eps_and_deriv(ly, f_re)
+                om_f = float(omega.real) if isinstance(omega, complex) else float(omega)
+                sx, dsx = _pml_stretch_and_deriv(ly.pml_sigma_x, om_f)
                 sy, dsy = 1.0 + 0.0j, 0.0 + 0.0j
-                sz, dsz = _pml_stretch_and_deriv(ly.pml_sigma_z, omega)
-                # Diagonal stretched PML tensor Lambda = diag(sy*sz/sx, sx*sz/sy, sx*sy/sz)
-                # Curl-curl uses Lambda^{-1} = diag(sx/(sy*sz), sy/(sx*sz), sz/(sx*sy))
+                sz, dsz = _pml_stretch_and_deriv(ly.pml_sigma_z, om_f)
                 lx = sy * sz / sx
                 dlx = (dsy * sz + sy * dsz) / sx - sy * sz * dsx / (sx * sx)
                 ly_t = sx * sz / sy
@@ -539,12 +805,9 @@ class PrismBoardModel:
                         -(dk0sq_dw * eps_c * lz + k0_sq * (deps_dw * lz + eps_c * dlz)),
                     ]
                 )
-            else:
-                c_list.extend([1.0 + 0.0j, -k0_sq * eps_c])
-                dc_list.extend([0.0 + 0.0j, -(dk0sq_dw * eps_c + k0_sq * deps_dw)])
 
-        f_arr = np.array([float(freq_hz)], dtype=np.float64)
-        for cp in self.copper_planes:
+        f_arr = np.array([max(f_re, 0.0)], dtype=np.float64)
+        for c_idx, cp in enumerate(self.copper_planes):
             g = _helm_core.eval_dual_sided_gstc_weights_rs(
                 f_arr,
                 cp.thickness_m,
@@ -555,44 +818,49 @@ class PrismBoardModel:
                 cp.rough_bot_radius_m,
                 cp.rough_bot_area_ratio,
             )
-            c_list.extend(
-                [
-                    complex(g["w_even_re"][0], g["w_even_im"][0]),
-                    complex(g["w_odd_re"][0], g["w_odd_im"][0]),
-                    complex(g["w_cross_re"][0], g["w_cross_im"][0]),
-                ]
-            )
-            dc_list.extend(
-                [
-                    complex(g["dw_even_domega_re"][0], g["dw_even_domega_im"][0]),
-                    complex(g["dw_odd_domega_re"][0], g["dw_odd_domega_im"][0]),
-                    complex(g["dw_cross_domega_re"][0], g["dw_cross_domega_im"][0]),
-                ]
-            )
+            we_c = complex(g["w_even_re"][0], g["w_even_im"][0])
+            wo_c = complex(g["w_odd_re"][0], g["w_odd_im"][0])
+            dwe_c = complex(g["dw_even_domega_re"][0], g["dw_even_domega_im"][0])
+            dwo_c = complex(g["dw_odd_domega_re"][0], g["dw_odd_domega_im"][0])
+            if is_complex_f:
+                d_om = complex(0.0, 2.0 * math.pi * float(complex(freq_hz).imag))
+                we_c = we_c + d_om * dwe_c
+                wo_c = wo_c + d_om * dwo_c
+            if self._copper_has_cross[c_idx]:
+                wc_c = complex(g["w_cross_re"][0], g["w_cross_im"][0])
+                dwc_c = complex(g["dw_cross_domega_re"][0], g["dw_cross_domega_im"][0])
+                if is_complex_f:
+                    wc_c = wc_c + complex(0.0, 2.0 * math.pi * float(complex(freq_hz).imag)) * dwc_c
+                c_list.extend([we_c, wo_c, wc_c])
+                dc_list.extend([dwe_c, dwo_c, dwc_c])
+            else:
+                c_list.extend([we_c, wo_c])
+                dc_list.extend([dwe_c, dwo_c])
 
-        # ENH-01: Lumped SMD passive admittance weak form (`j * omega * mu_0 * L_0 * Y(omega)`)
-        # Positive imaginary part for R > 0 matches Poynting active-power dissipation identically!
-        for le in self.lumped_elements:
-            val = max(float(le.value_si), 1e-30)
-            if le.kind == "R":
-                c_le = complex(0.0, omega * MU0_H_PER_M * L0_METERS / val)
-                dc_le = complex(0.0, MU0_H_PER_M * L0_METERS / val)
-            elif le.kind == "L":
-                c_le = complex(MU0_H_PER_M * L0_METERS / val, 0.0)
+        for kd_u in self._lumped_block_kinds:
+            if kd_u == "R":
+                c_le = 1j * omega * MU0_H_PER_M * L0_METERS
+                dc_le = complex(0.0, MU0_H_PER_M * L0_METERS)
+            elif kd_u == "L":
+                c_le = complex(MU0_H_PER_M * L0_METERS, 0.0)
                 dc_le = 0.0 + 0.0j
-            elif le.kind == "C":
-                c_le = complex(-(omega * omega) * MU0_H_PER_M * L0_METERS * val, 0.0)
-                dc_le = complex(-2.0 * omega * MU0_H_PER_M * L0_METERS * val, 0.0)
+            elif kd_u == "C":
+                c_le = -(omega * omega) * MU0_H_PER_M * L0_METERS
+                dc_le = -2.0 * omega * MU0_H_PER_M * L0_METERS
             else:
                 c_le, dc_le = 0.0 + 0.0j, 0.0 + 0.0j
-            c_list.append(c_le)
-            dc_list.append(dc_le)
+            c_list.append(complex(c_le))
+            dc_list.append(complex(dc_le))
 
-        alphas = self.port_alpha_fn(freq_hz)
-        dalphas = self.port_dalpha_domega_fn(freq_hz)
-        for p_idx in range(self.n_ports):
-            c_list.append(1j * complex(alphas[p_idx]))
-            dc_list.append(1j * complex(dalphas[p_idx]))
+        alphas = self.port_alpha_fn(f_re)
+        dalphas = self.port_dalpha_domega_fn(f_re)
+        for rep_p in self._port_group_rep_indices:
+            ap = complex(alphas[rep_p])
+            dap = complex(dalphas[rep_p])
+            if is_complex_f:
+                ap = ap + complex(0.0, 2.0 * math.pi * float(complex(freq_hz).imag)) * dap
+            c_list.append(1j * ap)
+            dc_list.append(1j * dap)
 
         return np.asarray(c_list, dtype=np.complex128), np.asarray(dc_list, dtype=np.complex128)
 
@@ -640,41 +908,11 @@ class PrismBoardModel:
         Strictly used ONLY on the compact reduced affine model `A_hat(s)` during early homotopy
         optimization iterations; `alpha_rad_s == 0.0` reproduces exact real-axis physics.
         """
-        c_real, dc_dw = self.eval_affine_coeffs(freq_hz)
         alpha = float(alpha_rad_s)
         if alpha == 0.0:
-            return c_real
-        # Shift omega -> omega - j * alpha (so s = j*omega_eff = j*omega + alpha, damping > 0)
-        omega = 2.0 * math.pi * float(freq_hz)
-        omega_c = complex(omega, -alpha)
-        k0_hat_c = omega_c * L0_METERS / C0_M_PER_S
-        k0_sq_c = k0_hat_c * k0_hat_c
-
-        c_out = c_real.copy()
-        blk_idx = 0
-        for ly in self.layers:
-            eps_c, _ = _eval_layer_eps_and_deriv(ly, freq_hz)
-            if ly.pml_sigma_x > 0.0 or ly.pml_sigma_z > 0.0:
-                c_out[blk_idx : blk_idx + 6] = c_real[blk_idx : blk_idx + 6] + (
-                    -1j * alpha
-                ) * dc_dw[blk_idx : blk_idx + 6]
-                blk_idx += 6
-            else:
-                c_out[blk_idx] = 1.0 + 0.0j
-                c_out[blk_idx + 1] = -k0_sq_c * eps_c
-                blk_idx += 2
-        for _cp in self.copper_planes:
-            c_out[blk_idx : blk_idx + 3] = c_real[blk_idx : blk_idx + 3] + (
-                -1j * alpha
-            ) * dc_dw[blk_idx : blk_idx + 3]
-            blk_idx += 3
-        for _le in self.lumped_elements:
-            c_out[blk_idx] = c_real[blk_idx] + (-1j * alpha) * dc_dw[blk_idx]
-            blk_idx += 1
-        for _p_idx in range(self.n_ports):
-            c_out[blk_idx] = c_real[blk_idx] + (-1j * alpha) * dc_dw[blk_idx]
-            blk_idx += 1
-        return c_out
+            return self.eval_affine_coeffs(freq_hz)[0]
+        f_complex = complex(float(freq_hz), -alpha / (2.0 * math.pi))
+        return self.eval_affine_coeffs(f_complex)[0]
 
     def _copper_port_connectivity(self) -> tuple[bool, list[tuple[CopperPlaneSpec, float]]]:
         """Inspect actual 2D copper-plane triangle connectivity between Port 0 and Port 1."""
@@ -694,7 +932,7 @@ class PrismBoardModel:
                 base_p = ell * n_tris
                 for ti in range(n_tris):
                     dofs = self.prism_dofs_full[base_p + ti]
-                    if dofs:
+                    if len(dofs) > 0:
                         w_max = float(np.max(v_full[dofs]))
                         if w_max > port_tri_weights[p_idx, ti]:
                             port_tri_weights[p_idx, ti] = w_max
@@ -871,6 +1109,11 @@ class PrismBoardModel:
 
         verts = self.verts_2d_m
         tris = self.tris
+        cached_sym = getattr(self, "_sym_cache", None)
+        if cached_sym is not None:
+            return cached_sym
+        if "plane_bot_edge_dofs" not in raw:
+            return [], []
         edges = np.asarray(raw["edges_2d"], dtype=np.int64)
         n_v = int(verts.shape[0])
         n_e = int(edges.shape[0])
@@ -907,7 +1150,14 @@ class PrismBoardModel:
             sk = tuple(sorted((a, b, c)))
             t_lookup[(sk[0], sk[1], sk[2])] = tid
 
-        a_chk, _ = self.assemble_at(check_freq_hz)
+        c_sym, _ = self.eval_affine_coeffs(check_freq_hz)
+        w_sym = np.asarray(c_sym.real + 0.713 * c_sym.imag, dtype=np.float64)
+        a_chk = float(w_sym[0]) * self.affine_blocks[0]
+        for q_i, b_q in enumerate(self.affine_blocks[1:], start=1):
+            wq = float(w_sym[q_i])
+            if b_q.nnz > 0 and wq != 0.0:
+                a_chk = a_chk + wq * b_q
+        a_chk = a_chk.tocsr()
         a_norm = max(float(sparse.linalg.norm(a_chk)), 1.0e-30)
 
         valid_perms: list[np.ndarray] = []
@@ -973,45 +1223,45 @@ class PrismBoardModel:
             perm_full = np.full(self.n_total_dofs, -1, dtype=np.int64)
             sign_full = np.ones(self.n_total_dofs, dtype=np.float64)
 
-            def _bind(
-                src_d: int,
-                dst_d: int,
-                sgn: float,
+            def _bind_vec(
+                src_arr: np.ndarray,
+                dst_arr: np.ndarray,
+                sgn_arr: np.ndarray | float,
                 _pf: np.ndarray = perm_full,
                 _sf: np.ndarray = sign_full,
             ) -> bool:
-                prev = int(_pf[src_d])
-                if prev >= 0 and (prev != dst_d or abs(_sf[src_d] - sgn) > 1e-12):
+                src_i = np.asarray(src_arr, dtype=np.int64)
+                dst_i = np.asarray(dst_arr, dtype=np.int64)
+                if isinstance(sgn_arr, (int, float)):
+                    sgn_v = np.full(src_i.size, float(sgn_arr), dtype=np.float64)
+                else:
+                    sgn_v = np.asarray(sgn_arr, dtype=np.float64)
+                prev = _pf[src_i]
+                clash = (prev >= 0) & ((prev != dst_i) | (np.abs(_sf[src_i] - sgn_v) > 1e-12))
+                if bool(np.any(clash)):
                     return False
-                _pf[src_d] = dst_d
-                _sf[src_d] = sgn
+                _pf[src_i] = dst_i
+                _sf[src_i] = sgn_v
                 return True
 
+            vi_all = np.arange(n_v, dtype=np.int64)
+            ei_all = np.arange(n_e, dtype=np.int64)
             for k in range(n_layers + 1):
-                for eid in range(n_e):
-                    me = int(e_mir[eid])
-                    sg = float(e_sgn[eid])
-                    if not (
-                        _bind(int(pbe[k][eid, 0]), int(pbe[k][me, 0]), sg)
-                        and _bind(int(pbe[k][eid, 1]), int(pbe[k][me, 1]), 1.0)
-                        and _bind(int(pte[k][eid, 0]), int(pte[k][me, 0]), sg)
-                        and _bind(int(pte[k][eid, 1]), int(pte[k][me, 1]), 1.0)
-                    ):
-                        ok = False
-                        break
-                if not ok:
-                    break
-                for tid in range(n_t):
-                    mt = int(t_mir[tid])
-                    if not (
-                        _bind(int(pbt[k][tid, 0]), int(pbt[k][mt, 1]), 1.0)
-                        and _bind(int(pbt[k][tid, 1]), int(pbt[k][mt, 0]), 1.0)
-                        and _bind(int(ptt[k][tid, 0]), int(ptt[k][mt, 1]), 1.0)
-                        and _bind(int(ptt[k][tid, 1]), int(ptt[k][mt, 0]), 1.0)
-                    ):
-                        ok = False
-                        break
-                if not ok:
+                pbe_k = np.asarray(pbe[k], dtype=np.int64)
+                pte_k = np.asarray(pte[k], dtype=np.int64)
+                pbt_k = np.asarray(pbt[k], dtype=np.int64)
+                ptt_k = np.asarray(ptt[k], dtype=np.int64)
+                if not (
+                    _bind_vec(pbe_k[:, 0], pbe_k[e_mir, 0], e_sgn)
+                    and _bind_vec(pbe_k[:, 1], pbe_k[e_mir, 1], 1.0)
+                    and _bind_vec(pte_k[:, 0], pte_k[e_mir, 0], e_sgn)
+                    and _bind_vec(pte_k[:, 1], pte_k[e_mir, 1], 1.0)
+                    and _bind_vec(pbt_k[:, 0], pbt_k[t_mir, 1], 1.0)
+                    and _bind_vec(pbt_k[:, 1], pbt_k[t_mir, 0], 1.0)
+                    and _bind_vec(ptt_k[:, 0], ptt_k[t_mir, 1], 1.0)
+                    and _bind_vec(ptt_k[:, 1], ptt_k[t_mir, 0], 1.0)
+                ):
+                    ok = False
                     break
             if not ok:
                 continue
@@ -1020,40 +1270,28 @@ class PrismBoardModel:
                 me_arr = lme[ell]
                 mt_arr = lmt[ell]
                 if me_arr is not None:
-                    for eid in range(n_e):
-                        me = int(e_mir[eid])
-                        sg = float(e_sgn[eid])
-                        if not (
-                            _bind(int(me_arr[eid, 0]), int(me_arr[me, 0]), sg)
-                            and _bind(int(me_arr[eid, 1]), int(me_arr[me, 1]), 1.0)
-                        ):
-                            ok = False
-                            break
-                if not ok:
-                    break
-                if mt_arr is not None:
-                    for tid in range(n_t):
-                        mt = int(t_mir[tid])
-                        if not (
-                            _bind(int(mt_arr[tid, 0]), int(mt_arr[mt, 1]), 1.0)
-                            and _bind(int(mt_arr[tid, 1]), int(mt_arr[mt, 0]), 1.0)
-                        ):
-                            ok = False
-                            break
-                if not ok:
-                    break
-                for vd in lvd[ell]:
-                    for vi in range(n_v):
-                        if not _bind(int(vd[vi]), int(vd[int(v_mir[vi])]), 1.0):
-                            ok = False
-                            break
-                    if not ok:
+                    me_i = np.asarray(me_arr, dtype=np.int64)
+                    if not (
+                        _bind_vec(me_i[:, 0], me_i[e_mir, 0], e_sgn)
+                        and _bind_vec(me_i[:, 1], me_i[e_mir, 1], 1.0)
+                    ):
+                        ok = False
                         break
-                    for eid in range(n_e):
-                        if not _bind(int(vd[n_v + eid]), int(vd[n_v + int(e_mir[eid])]), 1.0):
-                            ok = False
-                            break
-                    if not ok:
+                if mt_arr is not None:
+                    mt_i = np.asarray(mt_arr, dtype=np.int64)
+                    if not (
+                        _bind_vec(mt_i[:, 0], mt_i[t_mir, 1], 1.0)
+                        and _bind_vec(mt_i[:, 1], mt_i[t_mir, 0], 1.0)
+                    ):
+                        ok = False
+                        break
+                for vd in lvd[ell]:
+                    vd_i = np.asarray(vd, dtype=np.int64)
+                    if not (
+                        _bind_vec(vd_i[vi_all], vd_i[v_mir], 1.0)
+                        and _bind_vec(vd_i[n_v + ei_all], vd_i[n_v + e_mir], 1.0)
+                    ):
+                        ok = False
                         break
                 if not ok:
                     break
@@ -1074,16 +1312,22 @@ class PrismBoardModel:
             ):
                 continue
 
-            # Algebraic exactness gate: ||S A S^T - A||_F / ||A||_F < 1e-11
+            # Algebraic exactness gate: ||S A S^T - A||_F == ||S A - A S||_F (since S^2=I, S=S^T)
             s_mat = sparse.csr_matrix(
                 (sign_f, (np.arange(self.n_free, dtype=np.int64), perm_f)),
                 shape=(self.n_free, self.n_free),
             )
-            comm_err = float(sparse.linalg.norm(s_mat @ a_chk @ s_mat.T - a_chk)) / a_norm
+            comm_err = float(sparse.linalg.norm((s_mat @ a_chk) - (a_chk @ s_mat))) / a_norm
             if comm_err < 1.0e-11:
                 valid_perms.append(np.ascontiguousarray(perm_f, dtype=np.int64))
                 valid_signs.append(np.ascontiguousarray(sign_f, dtype=np.float64))
 
+        self._sym_cache = (valid_perms, valid_signs)
+        if "edges_2d" in self.raw and len(self.raw) > 2:
+            self.raw = {
+                "edges_2d": np.asarray(self.raw["edges_2d"], dtype=np.int64),
+                "n_vec_dofs": self.n_total_dofs,
+            }
         return valid_perms, valid_signs
 
     def sweep_affine_krylov(
@@ -1091,8 +1335,8 @@ class PrismBoardModel:
         freqs_hz: np.ndarray,
         *,
         max_anchors: int = 8,
-        min_anchors: int = 5,
-        precision: str = "c64_direct",
+        min_anchors: int = 3,
+        precision: str = "auto",
         tol_poynting: float = 1.0e-4,
         tol_residual: float = 1.0e-4,
         prefix_v_real: np.ndarray | None = None,
@@ -1116,8 +1360,100 @@ class PrismBoardModel:
             if hints.get("suggested_tol_rel") is not None:
                 eff_tol_res = min(eff_tol_res, max(float(hints["suggested_tol_rel"]), 1.0e-10))
 
+        f_all_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
+        n_rf_pos = int(np.count_nonzero(f_all_arr > 0.0))
+        n_seed_est = min(max(5, min_anchors), max(n_rf_pos, 1), max_anchors)
+        if precision == "auto":
+            eff_precision = (
+                "c32_gmres_ir"
+                if (n_rf_pos <= n_seed_est and self.n_free > 40_000)
+                else "c64_direct"
+            )
+        else:
+            eff_precision = precision
+        if precision == "auto" and eff_precision == "c32_gmres_ir":
+            eff_ir_tol = 1.0e-10
+            max_ir_steps = 12
+        else:
+            eff_ir_tol = 1.0e-6 if eff_precision == "c32_gmres_ir" else 1.0e-12
+            max_ir_steps = 4 if eff_precision == "c32_gmres_ir" else 12
+
+        n_vol = sum(1 for flag in self.non_port_mask if flag)
+        has_dissipative_interior = (
+            any(
+                float(ly.tan_delta) > 0.0
+                or ly.dispersive is not None
+                or ly.pml_sigma_x > 0.0
+                or ly.pml_sigma_z > 0.0
+                for ly in self.layers
+            )
+            or (len(self.copper_planes) > 0)
+            or any(kd == "R" for kd in self._lumped_block_kinds)
+        )
+        dense_port_cliques = (
+            0 < self.n_ports <= 16
+            and n_vol + len(self._port_group_rep_indices) == len(self.affine_blocks)
+            and all(self.non_port_mask[:n_vol])
+            and not any(self.non_port_mask[n_vol:])
+            and any(bp.nnz >= 256 for bp in self.port_blocks)
+        )
+        use_woodbury_ports = dense_port_cliques and has_dissipative_interior
+        use_bordered_ports = dense_port_cliques and not has_dissipative_interior
+        v_port_full = self.port_mode_mat if dense_port_cliques else None
+
+        def _augment_bordered_blocks(
+            vol_blks: Sequence[sparse.csr_matrix],
+            v_mat: np.ndarray,
+            n_base: int,
+        ) -> list[sparse.csr_matrix]:
+            n_p = int(v_mat.shape[1])
+            n_aug = n_base + n_p
+            out_blks: list[sparse.csr_matrix] = []
+            for blk in vol_blks:
+                b_csr = blk.tocsr()
+                ip_pad = np.concatenate(
+                    [
+                        b_csr.indptr,
+                        np.full(n_p, b_csr.indptr[-1], dtype=b_csr.indptr.dtype),
+                    ]
+                )
+                out_blks.append(
+                    sparse.csr_matrix((b_csr.data, b_csr.indices, ip_pad), shape=(n_aug, n_aug))
+                )
+            rows_v: list[np.ndarray] = []
+            cols_v: list[np.ndarray] = []
+            vals_v: list[np.ndarray] = []
+            for p_i in range(n_p):
+                nz_i = np.flatnonzero(v_mat[:, p_i] != 0.0)
+                if nz_i.size > 0:
+                    aux_i = np.full(nz_i.size, n_base + p_i, dtype=np.int64)
+                    vv = np.asarray(v_mat[nz_i, p_i], dtype=np.float64)
+                    rows_v.extend([nz_i.astype(np.int64), aux_i])
+                    cols_v.extend([aux_i, nz_i.astype(np.int64)])
+                    vals_v.extend([vv, vv])
+            if rows_v:
+                v_blk = sparse.coo_matrix(
+                    (np.concatenate(vals_v), (np.concatenate(rows_v), np.concatenate(cols_v))),
+                    shape=(n_aug, n_aug),
+                ).tocsr()
+            else:
+                v_blk = sparse.csr_matrix((n_aug, n_aug), dtype=np.float64)
+            out_blks.append(v_blk)
+            for p_i in range(n_p):
+                d_idx = np.array([n_base + p_i], dtype=np.int64)
+                out_blks.append(
+                    sparse.coo_matrix(
+                        (np.array([1.0], dtype=np.float64), (d_idx, d_idx)),
+                        shape=(n_aug, n_aug),
+                    ).tocsr()
+                )
+            return out_blks
+
         # IDEA-83: Detect exact PEC/PMC mirror symmetry planes & pre-fold affine blocks once!
         sym_subspaces: list[dict[str, Any]] = []
+        fold_blocks_src = (
+            self.affine_blocks[:n_vol] if dense_port_cliques else self.affine_blocks
+        )
         if enable_symmetry_folding and self.n_free >= 600:
             rf_pos = np.asarray(freqs_hz, dtype=np.float64).ravel()
             rf_pos = rf_pos[rf_pos > 0.0]
@@ -1126,20 +1462,22 @@ class PrismBoardModel:
             if s_perms:
                 perms_arr = np.asarray(s_perms, dtype=np.int64)
                 signs_arr = np.asarray(s_signs, dtype=np.float64)
-                indptrs = [b.indptr.astype(np.int64) for b in self.affine_blocks]
-                indicess = [b.indices.astype(np.int64) for b in self.affine_blocks]
-                vals_re = [
-                    np.ascontiguousarray(b.data.real, dtype=np.float64)
-                    for b in self.affine_blocks
-                ]
-                vals_im = [np.zeros_like(vr) for vr in vals_re]
-                folded_list = _helm_core.fold_symmetric_csr_batch(
-                    indptrs, indicess, vals_re, vals_im, perms_arr, signs_arr
+                # Fold block 0 first to identify excited parity sectors without Q*4 temp dicts
+                b0 = fold_blocks_src[0]
+                z0_im = np.zeros(b0.nnz, dtype=np.float64)
+                fl0 = _helm_core.fold_symmetric_csr_batch(
+                    [b0.indptr.astype(np.int64)],
+                    [b0.indices.astype(np.int64)],
+                    [np.ascontiguousarray(b0.data.real, dtype=np.float64)],
+                    [z0_im],
+                    perms_arr,
+                    signs_arr,
                 )
-                # Filter to subspaces with non-zero port excitation (skips X-odd on microstrip!)
+                del z0_im
                 b_probe = self.port_rhs_at(f_chk)
                 b_norm = max(float(np.linalg.norm(b_probe)), 1.0e-30)
-                for fmeta in folded_list:
+                active_sector_ids: list[int] = []
+                for s_id, fmeta in enumerate(fl0):
                     n_red = int(fmeta["n_red"])
                     if n_red == 0:
                         continue
@@ -1154,18 +1492,27 @@ class PrismBoardModel:
                     )
                     if float(np.linalg.norm(br + 1j * bi)) <= 1.0e-12 * b_norm:
                         continue
-                    red_blocks = [
-                        sparse.csr_matrix(
-                            (
-                                np.asarray(c["val_re"], dtype=np.float64),
-                                np.asarray(c["indices"], dtype=np.int64),
-                                np.asarray(c["indptr"], dtype=np.int64),
-                            ),
-                            shape=(n_red, n_red),
+                    c0 = fmeta["components"][0]
+                    blk0_red = sparse.csr_matrix(
+                        (
+                            np.asarray(c0["val_re"], dtype=np.float64),
+                            np.asarray(c0["indices"], dtype=np.int32),
+                            np.asarray(c0["indptr"], dtype=np.int32),
+                        ),
+                        shape=(n_red, n_red),
+                    )
+                    v_sub_mat: np.ndarray | None = None
+                    if v_port_full is not None:
+                        vr_p, _ = _helm_core.fold_rhs(
+                            np.ascontiguousarray(v_port_full, dtype=np.float64),
+                            np.zeros_like(v_port_full, dtype=np.float64),
+                            f2r,
+                            fsgn,
+                            n_red,
                         )
-                        for c in fmeta["components"]
-                    ]
+                        v_sub_mat = np.ascontiguousarray(vr_p, dtype=np.float64)
                     valid_idx = np.flatnonzero(f2r >= 0)
+                    active_sector_ids.append(s_id)
                     sym_subspaces.append(
                         {
                             "n_red": n_red,
@@ -1174,151 +1521,358 @@ class PrismBoardModel:
                             "valid_idx": valid_idx,
                             "valid_red": f2r[valid_idx],
                             "valid_sgn": fsgn[valid_idx],
-                            "blocks": red_blocks,
+                            "blocks": [blk0_red],
+                            "v_port": v_sub_mat,
                             "pool": None,
                             "cp": None,
                             "ri": None,
                         }
                     )
+                n_total_sectors = len(fl0)
+                del fl0
+                # Fold remaining blocks one-by-one (zero multi-block peak memory!)
+                for b_q in fold_blocks_src[1:]:
+                    zq_im = np.zeros(b_q.nnz, dtype=np.float64)
+                    flq = _helm_core.fold_symmetric_csr_batch(
+                        [b_q.indptr.astype(np.int64)],
+                        [b_q.indices.astype(np.int64)],
+                        [np.ascontiguousarray(b_q.data.real, dtype=np.float64)],
+                        [zq_im],
+                        perms_arr,
+                        signs_arr,
+                    )
+                    del zq_im
+                    for sub_entry, s_id in zip(sym_subspaces, active_sector_ids, strict=True):
+                        n_red = int(sub_entry["n_red"])
+                        cq = flq[s_id]["components"][0]
+                        sub_entry["blocks"].append(
+                            sparse.csr_matrix(
+                                (
+                                    np.asarray(cq["val_re"], dtype=np.float64),
+                                    np.asarray(cq["indices"], dtype=np.int32),
+                                    np.asarray(cq["indptr"], dtype=np.int32),
+                                ),
+                                shape=(n_red, n_red),
+                            )
+                        )
+                    del flq
+                del perms_arr, signs_arr
                 self.snap_meta["symmetry_folding"] = {
                     "n_planes": len(s_perms),
-                    "n_subspaces_total": len(folded_list),
+                    "n_subspaces_total": n_total_sectors,
                     "n_subspaces_active": len(sym_subspaces),
                     "reduced_dofs": [int(s["n_red"]) for s in sym_subspaces],
                     "full_dofs": int(self.n_free),
                 }
 
         ruiz_pool: Any = None
-        ruiz_cp: np.ndarray | None = None
-        ruiz_ri: np.ndarray | None = None
+        full_bundle: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        ir_tol = eff_ir_tol
+        if sym_subspaces:
+            for sub in sym_subspaces:
+                n_red = int(sub["n_red"])
+                if use_bordered_ports and sub["v_port"] is not None:
+                    aug_blks = _augment_bordered_blocks(sub["blocks"], sub["v_port"], n_red)
+                    n_pool = n_red + self.n_ports
+                else:
+                    aug_blks = sub["blocks"]
+                    n_pool = n_red
+                cp_s, ri_s, u_s = _build_frozen_upper_csc_bundle(aug_blks, n_pool)
+                sub["n_pool"] = n_pool
+                sub["cp"] = cp_s
+                sub["ri"] = ri_s
+                sub["u_mat"] = u_s
+                sub["pool"] = None
+                sub["blocks"] = []
+                del aug_blks
+        else:
+            if use_bordered_ports and v_port_full is not None:
+                aug_full = _augment_bordered_blocks(
+                    self.affine_blocks[:n_vol], v_port_full, self.n_free
+                )
+                n_pool_f = self.n_free + self.n_ports
+            elif use_woodbury_ports:
+                aug_full = self.affine_blocks[:n_vol]
+                n_pool_f = self.n_free
+            else:
+                aug_full = self.affine_blocks
+                n_pool_f = self.n_free
+            cp_f, ri_f, u_f = _build_frozen_upper_csc_bundle(aug_full, n_pool_f)
+            full_bundle = (cp_f, ri_f, u_f)
+            ruiz_pool = _helm_core.RuizFaerSymbolicPool(
+                n_pool_f, cp_f, ri_f, eff_precision, 1, ir_tol, max_ir_steps
+            )
 
-        def _solve_anchor(f_hz: float) -> tuple[np.ndarray, np.ndarray]:
-            nonlocal ruiz_pool, ruiz_cp, ruiz_ri
+        def _woodbury_apply(
+            z_mat: np.ndarray,
+            v_mat: np.ndarray,
+            d_vec: np.ndarray,
+            y_mat: np.ndarray,
+        ) -> np.ndarray:
+            k_mat = (v_mat.T @ z_mat.real) + 1j * (v_mat.T @ z_mat.imag)
+            w_mat = np.eye(d_vec.size, dtype=np.complex128) + d_vec[:, np.newaxis] * k_mat
+            vty = (v_mat.T @ y_mat.real) + 1j * (v_mat.T @ y_mat.imag)
+            u_mat_w = np.linalg.solve(w_mat, d_vec[:, np.newaxis] * vty)
+            return np.asarray(y_mat - z_mat @ u_mat_w, dtype=np.complex128)
+
+        def _solve_anchor_core(
+            f_hz: float, *, need_deriv: bool
+        ) -> tuple[np.ndarray, np.ndarray | None]:
             b_mat = self.port_rhs_at(f_hz)
+            c_vec, dc_vec = self.eval_affine_coeffs(f_hz)
+            d_arr = (
+                np.asarray(
+                    [1j * complex(a) for a in self.port_alpha_fn(f_hz)],
+                    dtype=np.complex128,
+                )
+                if dense_port_cliques
+                else np.empty(0, dtype=np.complex128)
+            )
+            dd_p = (
+                np.asarray(
+                    [1j * complex(da) for da in self.port_dalpha_domega_fn(f_hz)],
+                    dtype=np.complex128,
+                )
+                if dense_port_cliques
+                else np.empty(0, dtype=np.complex128)
+            )
+            if use_bordered_ports:
+                inv_neg_d = np.asarray(
+                    [-1.0 / (dp if abs(dp) > 1.0e-18 else 1.0e-18j) for dp in d_arr],
+                    dtype=np.complex128,
+                )
+                c_eff = np.concatenate(
+                    [c_vec[:n_vol], np.array([1.0 + 0.0j]), inv_neg_d]
+                )
+            elif use_woodbury_ports:
+                c_eff = c_vec[:n_vol]
+            else:
+                c_eff = c_vec
+            cr = np.ascontiguousarray(c_eff.real, dtype=np.float64)
+            ci = np.ascontiguousarray(c_eff.imag, dtype=np.float64)
+            amps_f = (
+                self.port_amp_at(f_hz)
+                if use_woodbury_ports
+                else np.empty(0, dtype=np.complex128)
+            )
             if sym_subspaces:
-                c_vec, dc_vec = self.eval_affine_coeffs(f_hz)
                 x_full = np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
-                dx_full = np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
+                dx_full = (
+                    np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
+                    if need_deriv
+                    else None
+                )
+                z_pad = np.zeros((self.n_ports, self.n_ports), dtype=np.float64)
                 for sub in sym_subspaces:
                     n_red = int(sub["n_red"])
-                    blocks = sub["blocks"]
-                    a_s = sparse.csr_matrix((n_red, n_red), dtype=np.complex128)
-                    da_s = sparse.csr_matrix((n_red, n_red), dtype=np.complex128)
-                    for q, blk in enumerate(blocks):
-                        cq = complex(c_vec[q])
-                        if cq != 0.0:
-                            a_s = a_s + cq * blk
-                        dcq = complex(dc_vec[q])
-                        if dcq != 0.0:
-                            da_s = da_s + dcq * blk
-                    br, bi = _helm_core.fold_rhs(
-                        np.ascontiguousarray(b_mat.real, dtype=np.float64),
-                        np.ascontiguousarray(b_mat.imag, dtype=np.float64),
-                        sub["full_to_red"],
-                        sub["full_sign"],
-                        n_red,
-                    )
-                    cp, ri, vals = _full_sym_csr_to_upper_csc(a_s)
-                    if (
-                        sub["pool"] is None
-                        or sub["cp"] is None
-                        or sub["ri"] is None
-                        or cp.shape != sub["cp"].shape
-                        or ri.shape != sub["ri"].shape
-                        or not (np.array_equal(cp, sub["cp"]) and np.array_equal(ri, sub["ri"]))
-                    ):
-                        if sub["pool"] is not None:
-                            sub["pool"].clear()
+                    u_s = sub["u_mat"]
+                    v_sub = sub["v_port"]
+                    if sub["pool"] is None:
                         sub["pool"] = _helm_core.RuizFaerSymbolicPool(
-                            n_red, cp, ri, precision, 8, 1.0e-11, 8
+                            int(sub["n_pool"]),
+                            sub["cp"],
+                            sub["ri"],
+                            eff_precision,
+                            1,
+                            ir_tol,
+                            max_ir_steps,
                         )
-                        sub["cp"] = cp
-                        sub["ri"] = ri
-                    sub["pool"].factorize_anchor(
-                        np.ascontiguousarray(vals.real, dtype=np.float64),
-                        np.ascontiguousarray(vals.imag, dtype=np.float64),
-                    )
-                    res = sub["pool"].solve_rhs(
-                        np.ascontiguousarray(br, dtype=np.float64),
-                        np.ascontiguousarray(bi, dtype=np.float64),
-                    )
-                    xs = np.asarray(res["x_re"], dtype=np.float64) + 1j * np.asarray(
-                        res["x_im"], dtype=np.float64
-                    )
-                    rhs_ds = -(da_s @ xs)
-                    res_d = sub["pool"].solve_rhs(
-                        np.ascontiguousarray(rhs_ds.real, dtype=np.float64),
-                        np.ascontiguousarray(rhs_ds.imag, dtype=np.float64),
-                    )
-                    dxs = np.asarray(res_d["x_re"], dtype=np.float64) + 1j * np.asarray(
-                        res_d["x_im"], dtype=np.float64
-                    )
+                    pool_s = sub["pool"]
+                    vals_re = np.ascontiguousarray(cr @ u_s, dtype=np.float64)
+                    vals_im = np.ascontiguousarray(ci @ u_s, dtype=np.float64)
+                    pool_s.factorize_anchor(vals_re, vals_im)
+                    if use_woodbury_ports and v_sub is not None:
+                        res_z = pool_s.solve_rhs(
+                            np.ascontiguousarray(v_sub, dtype=np.float64),
+                            np.zeros_like(v_sub, dtype=np.float64),
+                        )
+                        z_sub = np.asarray(res_z["x_re"], dtype=np.float64) + 1j * np.asarray(
+                            res_z["x_im"], dtype=np.float64
+                        )
+                        y_sub = z_sub * amps_f[np.newaxis, :]
+                        xs = _woodbury_apply(z_sub, v_sub, d_arr, y_sub)
+                    else:
+                        z_sub = np.empty((0, 0), dtype=np.complex128)
+                        br, bi = _helm_core.fold_rhs(
+                            np.ascontiguousarray(b_mat.real, dtype=np.float64),
+                            np.ascontiguousarray(b_mat.imag, dtype=np.float64),
+                            sub["full_to_red"],
+                            sub["full_sign"],
+                            n_red,
+                        )
+                        if use_bordered_ports:
+                            br_in = np.ascontiguousarray(np.vstack([br, z_pad]), dtype=np.float64)
+                            bi_in = np.ascontiguousarray(np.vstack([bi, z_pad]), dtype=np.float64)
+                        else:
+                            br_in = np.ascontiguousarray(br, dtype=np.float64)
+                            bi_in = np.ascontiguousarray(bi, dtype=np.float64)
+                        res = pool_s.solve_rhs(br_in, bi_in)
+                        xs = (
+                            np.asarray(res["x_re"], dtype=np.float64)
+                            + 1j * np.asarray(res["x_im"], dtype=np.float64)
+                        )[:n_red, :]
                     vi = sub["valid_idx"]
                     vr = sub["valid_red"]
                     vs = sub["valid_sgn"][:, np.newaxis]
                     x_full[vi, :] += vs * xs[vr, :]
-                    dx_full[vi, :] += vs * dxs[vr, :]
+                    if need_deriv and dx_full is not None:
+                        dc_sub = dc_vec[:n_vol] if dense_port_cliques else dc_vec
+                        if use_bordered_ports:
+                            dc_pad = np.zeros(1 + self.n_ports, dtype=np.complex128)
+                            dc_sub = np.concatenate([dc_sub, dc_pad])
+                        dvr = np.ascontiguousarray(dc_sub.real @ u_s, dtype=np.float64)
+                        dvi = np.ascontiguousarray(dc_sub.imag @ u_s, dtype=np.float64)
+                        u_dc = sparse.csc_matrix(
+                            (dvr + 1j * dvi, sub["ri"], sub["cp"]),
+                            shape=(int(sub["n_pool"]), int(sub["n_pool"])),
+                        )
+                        xs_pad = (
+                            np.vstack([xs, np.zeros((self.n_ports, self.n_ports), dtype=xs.dtype)])
+                            if use_bordered_ports
+                            else xs
+                        )
+                        diag_dc = u_dc.diagonal()[:, np.newaxis]
+                        dax = (u_dc @ xs_pad) + (u_dc.T @ xs_pad) - (diag_dc * xs_pad)
+                        rhs_ds = -np.asarray(dax[:n_red, :], dtype=np.complex128)
+                        if dense_port_cliques and v_sub is not None:
+                            xs_re = np.ascontiguousarray(xs.real, dtype=np.float64)
+                            xs_im = np.ascontiguousarray(xs.imag, dtype=np.float64)
+                            vt_xs = (v_sub.T @ xs_re) + 1j * (v_sub.T @ xs_im)
+                            rhs_ds -= v_sub @ (dd_p[:, np.newaxis] * vt_xs)
+                        if use_woodbury_ports and v_sub is not None:
+                            res_yd = pool_s.solve_rhs(
+                                np.ascontiguousarray(rhs_ds.real, dtype=np.float64),
+                                np.ascontiguousarray(rhs_ds.imag, dtype=np.float64),
+                            )
+                            yd_sub = np.asarray(
+                                res_yd["x_re"], dtype=np.float64
+                            ) + 1j * np.asarray(res_yd["x_im"], dtype=np.float64)
+                            dxs = _woodbury_apply(z_sub, v_sub, d_arr, yd_sub)
+                        else:
+                            if use_bordered_ports:
+                                dr_in = np.ascontiguousarray(
+                                    np.vstack([rhs_ds.real, z_pad]), dtype=np.float64
+                                )
+                                di_in = np.ascontiguousarray(
+                                    np.vstack([rhs_ds.imag, z_pad]), dtype=np.float64
+                                )
+                            else:
+                                dr_in = np.ascontiguousarray(rhs_ds.real, dtype=np.float64)
+                                di_in = np.ascontiguousarray(rhs_ds.imag, dtype=np.float64)
+                            res_d = pool_s.solve_rhs(dr_in, di_in)
+                            dxs = (
+                                np.asarray(res_d["x_re"], dtype=np.float64)
+                                + 1j * np.asarray(res_d["x_im"], dtype=np.float64)
+                            )[:n_red, :]
+                        dx_full[vi, :] += vs * dxs[vr, :]
+                    pool_s.clear()
+                    if len(sym_subspaces) >= 2:
+                        sub["pool"] = None
+                        del pool_s
                 return x_full, dx_full
 
-            a_mat, da_mat = self.assemble_at(f_hz)
-            cp, ri, vals = _full_sym_csr_to_upper_csc(a_mat)
-            if (
-                ruiz_pool is None
-                or ruiz_cp is None
-                or ruiz_ri is None
-                or cp.shape != ruiz_cp.shape
-                or ri.shape != ruiz_ri.shape
-                or not (np.array_equal(cp, ruiz_cp) and np.array_equal(ri, ruiz_ri))
-            ):
-                if ruiz_pool is not None:
-                    ruiz_pool.clear()
-                ruiz_pool = _helm_core.RuizFaerSymbolicPool(
-                    self.n_free,
-                    cp,
-                    ri,
-                    precision,
-                    8,
-                    1.0e-11,
-                    8,
+            assert full_bundle is not None and ruiz_pool is not None
+            _, _, u_f = full_bundle
+            vals_re = np.ascontiguousarray(cr @ u_f, dtype=np.float64)
+            vals_im = np.ascontiguousarray(ci @ u_f, dtype=np.float64)
+            ruiz_pool.factorize_anchor(vals_re, vals_im)
+            z_pad_f = np.zeros((self.n_ports, self.n_ports), dtype=np.float64)
+            if use_woodbury_ports and v_port_full is not None:
+                res_zf = ruiz_pool.solve_rhs(
+                    np.ascontiguousarray(v_port_full, dtype=np.float64),
+                    np.zeros_like(v_port_full, dtype=np.float64),
                 )
-                ruiz_cp = cp
-                ruiz_ri = ri
-
-            # V2-10: Reuse 1 SymbolicLu across all anchors & 1 numeric Lu across (x, dx)
-            ruiz_pool.factorize_anchor(
-                np.ascontiguousarray(vals.real, dtype=np.float64),
-                np.ascontiguousarray(vals.imag, dtype=np.float64),
+                z_f = np.asarray(res_zf["x_re"], dtype=np.float64) + 1j * np.asarray(
+                    res_zf["x_im"], dtype=np.float64
+                )
+                x = _woodbury_apply(z_f, v_port_full, d_arr, z_f * amps_f[np.newaxis, :])
+            else:
+                z_f = np.empty((0, 0), dtype=np.complex128)
+                if use_bordered_ports:
+                    br_f = np.ascontiguousarray(
+                        np.vstack([b_mat.real, z_pad_f]), dtype=np.float64
+                    )
+                    bi_f = np.ascontiguousarray(
+                        np.vstack([b_mat.imag, z_pad_f]), dtype=np.float64
+                    )
+                else:
+                    br_f = np.ascontiguousarray(b_mat.real, dtype=np.float64)
+                    bi_f = np.ascontiguousarray(b_mat.imag, dtype=np.float64)
+                res = ruiz_pool.solve_rhs(br_f, bi_f)
+                x = (
+                    np.asarray(res["x_re"], dtype=np.float64)
+                    + 1j * np.asarray(res["x_im"], dtype=np.float64)
+                )[: self.n_free, :]
+            if not need_deriv:
+                ruiz_pool.clear()
+                return x, None
+            rhs_d = np.zeros_like(x, dtype=np.complex128)
+            x_re = np.ascontiguousarray(x.real, dtype=np.float64)
+            x_im = np.ascontiguousarray(x.imag, dtype=np.float64)
+            vol_iter = (
+                self.affine_blocks[:n_vol] if dense_port_cliques else self.affine_blocks
             )
-            res = ruiz_pool.solve_rhs(
-                np.ascontiguousarray(b_mat.real, dtype=np.float64),
-                np.ascontiguousarray(b_mat.imag, dtype=np.float64),
-            )
-            x = np.asarray(res["x_re"], dtype=np.float64) + 1j * np.asarray(
-                res["x_im"], dtype=np.float64
-            )
-            rhs_d = -(da_mat @ x)
-            res_d = ruiz_pool.solve_rhs(
-                np.ascontiguousarray(rhs_d.real, dtype=np.float64),
-                np.ascontiguousarray(rhs_d.imag, dtype=np.float64),
-            )
-            dx = np.asarray(res_d["x_re"], dtype=np.float64) + 1j * np.asarray(
-                res_d["x_im"], dtype=np.float64
-            )
+            for q, blk in enumerate(vol_iter):
+                dcq = complex(dc_vec[q])
+                if dcq != 0.0 and blk.nnz > 0:
+                    rhs_d -= dcq * ((blk @ x_re) + 1j * (blk @ x_im))
+            if dense_port_cliques and v_port_full is not None:
+                vt_x = (v_port_full.T @ x_re) + 1j * (v_port_full.T @ x_im)
+                rhs_d -= v_port_full @ (dd_p[:, np.newaxis] * vt_x)
+            if use_woodbury_ports and v_port_full is not None:
+                res_ydf = ruiz_pool.solve_rhs(
+                    np.ascontiguousarray(rhs_d.real, dtype=np.float64),
+                    np.ascontiguousarray(rhs_d.imag, dtype=np.float64),
+                )
+                yd_f = np.asarray(res_ydf["x_re"], dtype=np.float64) + 1j * np.asarray(
+                    res_ydf["x_im"], dtype=np.float64
+                )
+                dx = _woodbury_apply(z_f, v_port_full, d_arr, yd_f)
+            else:
+                if use_bordered_ports:
+                    dr_f = np.ascontiguousarray(
+                        np.vstack([rhs_d.real, z_pad_f]), dtype=np.float64
+                    )
+                    di_f = np.ascontiguousarray(
+                        np.vstack([rhs_d.imag, z_pad_f]), dtype=np.float64
+                    )
+                else:
+                    dr_f = np.ascontiguousarray(rhs_d.real, dtype=np.float64)
+                    di_f = np.ascontiguousarray(rhs_d.imag, dtype=np.float64)
+                res_d = ruiz_pool.solve_rhs(dr_f, di_f)
+                dx = (
+                    np.asarray(res_d["x_re"], dtype=np.float64)
+                    + 1j * np.asarray(res_d["x_im"], dtype=np.float64)
+                )[: self.n_free, :]
+            ruiz_pool.clear()
             return x, dx
 
-        # Extract unique 2D mesh edges for ABS-001b Tree-Cotree DC topology diagnostics
-        edge_set_2d: set[tuple[int, int]] = set()
-        for tri in self.tris:
-            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
-            for u, v in ((a, b), (b, c), (c, a)):
-                edge_set_2d.add((u, v) if u < v else (v, u))
-        edges_2d = np.asarray(sorted(edge_set_2d), dtype=np.int64)
+        def _solve_anchor(f_hz: float) -> tuple[np.ndarray, np.ndarray]:
+            x, dx = _solve_anchor_core(f_hz, need_deriv=True)
+            assert dx is not None
+            return x, dx
+
+        def _solve_anchor_only(f_hz: float) -> np.ndarray:
+            x, _ = _solve_anchor_core(f_hz, need_deriv=False)
+            return x
+
+        # Reuse precomputed 2D mesh edges from Rust assembly for ABS-001b Tree-Cotree DC topology
+        if "edges_2d" in self.raw:
+            edges_2d = np.asarray(self.raw["edges_2d"], dtype=np.int64)
+        else:
+            edge_set_2d: set[tuple[int, int]] = set()
+            for tri in self.tris:
+                a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+                for u, v in ((a, b), (b, c), (c, a)):
+                    edge_set_2d.add((u, v) if u < v else (v, u))
+            edges_2d = np.asarray(sorted(edge_set_2d), dtype=np.int64)
         dc_topo_mesh: dict[str, Any] = {
             "n_vertices": int(self.verts_2d_m.shape[0]),
             "edges": edges_2d,
             "faces": np.asarray(self.tris, dtype=np.int64),
         }
 
+        has_dc_freq = bool(np.any(np.asarray(freqs_hz, dtype=np.float64) <= 0.0))
         try:
             return run_affine_rational_krylov_sweep(
                 freqs_hz,
@@ -1328,8 +1882,9 @@ class PrismBoardModel:
                 self.port_rhs_at,
                 self.postprocess_s,
                 solve_anchor_fn=_solve_anchor,
-                dc_g_grad_csr=self.g_grad_free_csr,
-                dc_m_sigma_csr=self.m_total_free_csr,
+                solve_anchor_only_fn=_solve_anchor_only,
+                dc_g_grad_csr=self.g_grad_free_csr if has_dc_freq else None,
+                dc_m_sigma_csr=self.m_total_free_csr if has_dc_freq else None,
                 dc_s_exact_fn=self.dc_s_matrix,
                 max_anchors=max_anchors,
                 min_anchors=min_anchors,
@@ -1666,8 +2221,36 @@ class PrismBoardModel:
         k0_hat_sq = (omega * L0_METERS / C0_M_PER_S) ** 2
         x_c = np.asarray(x_sol, dtype=np.complex128)
         layer_rows: list[dict[str, Any]] = []
+        ondemand_m_layers: list[sparse.csr_matrix] | None = None
+        if len(self.mx_layers) != len(self.layers):
+            cu_idx_a = [cp.plane_index for cp in self.copper_planes]
+            cu_masks_a = [cp.tri_mask.astype(bool).tolist() for cp in self.copper_planes]
+            raw_attr = _helm_core.assemble_prism_2p5d_rs(
+                self.verts_2d_m,
+                self.tris,
+                self.z_planes_m,
+                self.layer_pz,
+                cu_idx_a if cu_idx_a else None,
+                cu_masks_a if cu_masks_a else None,
+                [False] * len(self.layers),
+            )
+            cp_a = np.asarray(raw_attr["col_ptr"], dtype=np.int64)
+            ri_a = np.asarray(raw_attr["row_idx"], dtype=np.int64)
+            m_iso_a = raw_attr["m_iso_by_layer"]
+            ondemand_m_layers = []
+            for ell_i in range(len(self.layers)):
+                mf = _upper_csc_to_sym_csr(
+                    self.n_total_dofs,
+                    cp_a,
+                    ri_a,
+                    np.asarray(m_iso_a[ell_i], dtype=np.float64),
+                )
+                ondemand_m_layers.append(mf[self.free_dofs, :][:, self.free_dofs].tocsr())
         for ell, ly in enumerate(self.layers):
-            m_ell = (self.mx_layers[ell] + self.my_layers[ell] + self.mz_layers[ell]).tocsr()
+            if ondemand_m_layers is not None:
+                m_ell = ondemand_m_layers[ell]
+            else:
+                m_ell = (self.mx_layers[ell] + self.my_layers[ell] + self.mz_layers[ell]).tocsr()
             # dA / d(eps_r_ell) = -k0_hat^2 * M_ell => dS / d(eps_r) = +(j/2) * X^T (-k0^2 M_ell) X
             ds_deps = 0.5j * (-k0_hat_sq) * (x_c.T @ (m_ell @ x_c))
             layer_rows.append(
@@ -2610,17 +3193,20 @@ def _build_port_qtem_mode_vector(
     y_target_m: float,
     trace_x_range: tuple[float, float],
     trace_plane_idx: int = 1,
+    *,
+    compute_dielectric: bool = True,
+    coplanar_gnd_x_ranges: Sequence[tuple[float, float]] = (),
+    neg_trace_x_range: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, float, float]:
     """Exact 2D cross-section inhomogeneous quasi-TEM port reaction vector on `y == y_target_m`.
 
-    Because permeability is homogeneous (`mu_r = 1`) while permittivity jumps across the
-    substrate-air interface, the longitudinal bound-charge gradient `grad_t E_y` contributes at
-    `O(beta)` even in the `f -> 0` limit so `n x H_t` is proportional to the free-space
-    magnetostatic dual field `e_0 = -G_p phi_0` (normalized by `C_0 = e_0^T M_{1,p} e_0`).
-    Solving both `(G_p^T M_{1,p} G_p) phi_0 = 0` and `(G_p^T M_{eps,p} G_p) phi_e = 0` in the
-    exact discrete de Rham gradient space yields `v_p = (M_{1,p} e_0) / sqrt(C_0)`, exact
-    mesh-matched `eps_eff = C_e / C_0`, and `Z_0 = eta_0 / sqrt(C_e * C_0)`.
+    Supports single-ended microstrip (`phi_trace = 1`), coplanar waveguide with ground `cpwg_50ohm`
+    (`coplanar_gnd_x_ranges` clamped to `phi = 0`), and 2-conductor differential odd-mode
+    `diff_microstrip_100ohm` (`phi_+ = +0.5`, `phi_- = -0.5` via `neg_trace_x_range`).
+    Solves the 2D port Laplacians sparsely via `scipy.sparse.linalg.spsolve` (zero `.toarray()`),
+    and skips the second dielectric `phie` solve when `compute_dielectric=False` (Port 2).
     """
+    from scipy.sparse import linalg as spla
     n_v = int(raw["n_2d_verts"])
     n_e = int(raw["n_2d_edges"])
     n_t = int(raw["n_2d_tris"])
@@ -2735,7 +3321,11 @@ def _build_port_qtem_mode_vector(
                                 vem.append(er * val)
 
     m1 = sparse.coo_matrix((v1m, (rm, cm)), shape=(n_vec, n_vec)).tocsr()
-    me = sparse.coo_matrix((vem, (rm, cm)), shape=(n_vec, n_vec)).tocsr()
+    me = (
+        sparse.coo_matrix((vem, (rm, cm)), shape=(n_vec, n_vec)).tocsr()
+        if compute_dielectric
+        else None
+    )
     g_csr = sparse.csr_matrix(
         (
             np.asarray(raw["g_data"], dtype=np.float64),
@@ -2762,34 +3352,66 @@ def _build_port_qtem_mode_vector(
             pec_dofs_all.update(int(d) for d in raw[wkey])
     pec_sc = _sc_of(pec_dofs_all & pset)
 
+    if coplanar_gnd_x_ranges:
+        cg_dofs: list[int] = []
+        for eid, va, vb in port_edges:
+            xm = 0.5 * (float(verts_2d_m[va, 0]) + float(verts_2d_m[vb, 0]))
+            if any(gx0 - 1.0e-9 <= xm <= gx1 + 1.0e-9 for gx0, gx1 in coplanar_gnd_x_ranges):
+                cg_dofs.extend(
+                    [
+                        int(pbe[trace_plane_idx][eid, 0]),
+                        int(pte[trace_plane_idx][eid, 0]),
+                        int(pbe[trace_plane_idx][eid, 1]),
+                        int(pte[trace_plane_idx][eid, 1]),
+                    ]
+                )
+        pec_sc.update(_sc_of(cg_dofs))
+
     tx0, tx1 = float(trace_x_range[0]), float(trace_x_range[1])
-    tv_dofs: list[int] = []
-    te_dofs: list[int] = []
+    tv_pos_dofs: list[int] = []
+    te_pos_dofs: list[int] = []
+    tv_neg_dofs: list[int] = []
+    te_neg_dofs: list[int] = []
     for eid, va, vb in port_edges:
         xm = 0.5 * (float(verts_2d_m[va, 0]) + float(verts_2d_m[vb, 0]))
         if tx0 - 1.0e-9 <= xm <= tx1 + 1.0e-9:
-            tv_dofs.extend(
+            tv_pos_dofs.extend(
                 [int(pbe[trace_plane_idx][eid, 0]), int(pte[trace_plane_idx][eid, 0])]
             )
-            te_dofs.extend(
+            te_pos_dofs.extend(
                 [int(pbe[trace_plane_idx][eid, 1]), int(pte[trace_plane_idx][eid, 1])]
             )
-    # Vertex scalar DOFs on trace get phi=1.0; edge-bubble scalar DOFs get phi=0.0 (constant V=1!)
-    tv_sc = _sc_of(tv_dofs) - pec_sc
-    te_sc = _sc_of(te_dofs) - pec_sc - tv_sc
+        elif neg_trace_x_range is not None and (
+            float(neg_trace_x_range[0]) - 1.0e-9 <= xm <= float(neg_trace_x_range[1]) + 1.0e-9
+        ):
+            tv_neg_dofs.extend(
+                [int(pbe[trace_plane_idx][eid, 0]), int(pte[trace_plane_idx][eid, 0])]
+            )
+            te_neg_dofs.extend(
+                [int(pbe[trace_plane_idx][eid, 1]), int(pte[trace_plane_idx][eid, 1])]
+            )
 
-    me_p = me[p_dofs, :][:, p_dofs].tocsr()
+    tv_pos_sc = _sc_of(tv_pos_dofs) - pec_sc
+    tv_neg_sc = (
+        (_sc_of(tv_neg_dofs) - pec_sc - tv_pos_sc) if neg_trace_x_range is not None else set()
+    )
+    te_sc = (_sc_of(te_pos_dofs) | _sc_of(te_neg_dofs)) - pec_sc - tv_pos_sc - tv_neg_sc
+
     m1_p = m1[p_dofs, :][:, p_dofs].tocsr()
     g_pa = g_csr[p_dofs, :][:, active_sc].tocsr()
-    l_air = (g_pa.T @ m1_p @ g_pa).toarray()
-    l_die = (g_pa.T @ me_p @ g_pa).toarray()
+    l_air_csc = (g_pa.T @ m1_p @ g_pa).tocsc()
 
+    v_pos = 0.5 if neg_trace_x_range is not None else 1.0
+    v_neg = -0.5
     phi0 = np.zeros(len(active_sc), dtype=np.float64)
     dir_mask = np.zeros(len(active_sc), dtype=bool)
     for idx, sc in enumerate(active_sc):
         sc_i = int(sc)
-        if sc_i in tv_sc:
-            phi0[idx] = 1.0
+        if sc_i in tv_pos_sc:
+            phi0[idx] = v_pos
+            dir_mask[idx] = True
+        elif sc_i in tv_neg_sc:
+            phi0[idx] = v_neg
             dir_mask[idx] = True
         elif sc_i in te_sc or sc_i in pec_sc:
             phi0[idx] = 0.0
@@ -2797,25 +3419,35 @@ def _build_port_qtem_mode_vector(
 
     free_sc = np.flatnonzero(~dir_mask)
     if free_sc.size > 0:
-        phi0[free_sc] = np.linalg.solve(
-            l_air[np.ix_(free_sc, free_sc)], -(l_air[np.ix_(free_sc, dir_mask)] @ phi0[dir_mask])
-        )
-    phie = phi0.copy()
-    if free_sc.size > 0:
-        phie[free_sc] = np.linalg.solve(
-            l_die[np.ix_(free_sc, free_sc)], -(l_die[np.ix_(free_sc, dir_mask)] @ phie[dir_mask])
+        rhs_air = -(l_air_csc[free_sc, :][:, dir_mask] @ phi0[dir_mask])
+        phi0[free_sc] = np.asarray(
+            spla.spsolve(l_air_csc[free_sc, :][:, free_sc], rhs_air), dtype=np.float64
         )
 
     e0 = -(g_pa @ phi0)
-    ee_v = -(g_pa @ phie)
     c0_hat = float(e0 @ (m1_p @ e0))
-    ce_hat = float(ee_v @ (me_p @ ee_v))
-    if c0_hat <= 1.0e-30 or ce_hat <= 1.0e-30:
+    if c0_hat <= 1.0e-30:
         raise ValueError(f"Degenerate 2D quasi-TEM port mode on y={y_target_m}")
-    eps_eff = ce_hat / c0_hat
-    z0_ohm = Z0_VAC_OHMS / math.sqrt(ce_hat * c0_hat)
     v_p = np.zeros(n_vec, dtype=np.float64)
     v_p[p_dofs] = (m1_p @ e0) / math.sqrt(c0_hat)
+
+    if not compute_dielectric or me is None:
+        return v_p, 1.0, Z0_VAC_OHMS / c0_hat
+
+    me_p = me[p_dofs, :][:, p_dofs].tocsr()
+    l_die_csc = (g_pa.T @ me_p @ g_pa).tocsc()
+    phie = phi0.copy()
+    if free_sc.size > 0:
+        rhs_die = -(l_die_csc[free_sc, :][:, dir_mask] @ phie[dir_mask])
+        phie[free_sc] = np.asarray(
+            spla.spsolve(l_die_csc[free_sc, :][:, free_sc], rhs_die), dtype=np.float64
+        )
+    ee_v = -(g_pa @ phie)
+    ce_hat = float(ee_v @ (me_p @ ee_v))
+    if ce_hat <= 1.0e-30:
+        raise ValueError(f"Degenerate 2D dielectric quasi-TEM port mode on y={y_target_m}")
+    eps_eff = ce_hat / c0_hat
+    z0_ohm = Z0_VAC_OHMS / math.sqrt(ce_hat * c0_hat)
     return v_p, eps_eff, z0_ohm
 
 
@@ -2847,7 +3479,9 @@ def build_prism_waveguide_cavity(
     ]
     z_planes = np.array([0.0, b_m], dtype=np.float64)
     layer_pz = np.array([p_z], dtype=np.int64)
-    raw = _helm_core.assemble_prism_2p5d_rs(verts_2d, tris, z_planes, layer_pz, None, None)
+    raw = _helm_core.assemble_prism_2p5d_rs(
+        verts_2d, tris, z_planes, layer_pz, None, None, [False]
+    )
 
     def _te10(x_m: float) -> float:
         return math.sin(math.pi * x_m / a_m)
@@ -2890,6 +3524,7 @@ def build_prism_waveguide_cavity(
         z0_ohms=50.0,
         reference_eps_eff=eps_r,
         length_m=length_m,
+        raw_assembly=raw,
     )
 
 
@@ -2962,6 +3597,7 @@ def build_prism_stripline_50ohm(
         layer_pz,
         cu_idx if cu_idx else None,
         cu_masks if cu_masks else None,
+        [False, False],
     )
 
     # Symmetric TEM mode: E_z = +1 in lower substrate (layer 0), -1 in upper substrate (layer 1)
@@ -3009,6 +3645,7 @@ def build_prism_stripline_50ohm(
         z0_ohms=50.0,
         reference_eps_eff=eps_r,
         length_m=length_m,
+        raw_assembly=raw,
     )
 
 
@@ -3182,13 +3819,17 @@ def build_prism_microstrip_50ohm(
             rough_bot_area_ratio=rough_bot_area_ratio,
         )
     ]
+    layer_has_pml = [bool(ly.pml_sigma_x > 0.0 or ly.pml_sigma_z > 0.0) for ly in layers]
     raw = _helm_core.assemble_prism_2p5d_rs(
-        verts_2d, tris, z_planes, layer_pz, [trace_plane_idx], [cu_mask.tolist()]
+        verts_2d,
+        tris,
+        z_planes,
+        layer_pz,
+        [trace_plane_idx],
+        [cu_mask.tolist()],
+        layer_has_pml,
     )
 
-    # If PML top layer is present, leave z_top open (PMC) so z_top_dofs stay free and
-    # genuinely audit outer PML wall field leakage (`||E(z_top)|| / ||E||`).
-    # Edge-graded shielded microstrip uses PEC sidewalls matching standard shielded QTEM box.
     pml_outer = raw["z_top_dofs"] if pml_sigma_z > 0.0 else ()
     if pml_sigma_z > 0.0:
         pec_walls: tuple[str, ...] = ("z_bot",)
@@ -3197,10 +3838,18 @@ def build_prism_microstrip_50ohm(
     else:
         pec_walls = ("z_bot", "z_top")
 
-    # Solve exact 2D cross-section inhomogeneous quasi-TEM port mode (free-space H_t dual
-    # potential + dielectric C/C_0 eps_eff), eliminating low-frequency reactive port mismatch!
     v1, eps_eff_mesh, z0_mesh = _build_port_qtem_mode_vector(
-        raw, verts_2d, tris, layers, z_planes, layer_pz, pec_walls, 0.0, (x0, x1), trace_plane_idx
+        raw,
+        verts_2d,
+        tris,
+        layers,
+        z_planes,
+        layer_pz,
+        pec_walls,
+        0.0,
+        (x0, x1),
+        trace_plane_idx,
+        compute_dielectric=True,
     )
     v2, _, _ = _build_port_qtem_mode_vector(
         raw,
@@ -3213,6 +3862,7 @@ def build_prism_microstrip_50ohm(
         length_m,
         (x0, x1),
         trace_plane_idx,
+        compute_dielectric=False,
     )
     er0_nom = max(float(eps_r), 1.0)
     # Exact geometric substrate filling factor q_sub = (eps_eff - 1) / (eps_r - 1)
@@ -3255,6 +3905,342 @@ def build_prism_microstrip_50ohm(
         reference_eps_eff=eps_eff_mesh,
         length_m=length_m,
         snap_meta=snap_meta,
+        raw_assembly=raw,
+    )
+
+
+def _build_multiconductor_symmetric_x(
+    board_width_m: float,
+    half_edges: Sequence[float],
+    *,
+    h_edge_m: float = 55.0e-6,
+    grade_ratio: float = 1.85,
+) -> np.ndarray:
+    """Symmetric geometric X-grid resolving multi-conductor/slot edges `u in [0, board_width/2]`."""
+    xc = 0.5 * float(board_width_m)
+    anchors = sorted(
+        {0.0, xc} | {round(min(max(float(u), 0.0), xc), 11) for u in half_edges}
+    )
+    h0 = max(float(h_edge_m), 8.0e-6)
+    q = max(float(grade_ratio), 1.25)
+    pts_half: set[float] = {round(a, 11) for a in anchors}
+    for i in range(len(anchors) - 1):
+        a, b = anchors[i], anchors[i + 1]
+        span = b - a
+        if span <= 2.2 * h0:
+            pts_half.add(round(0.5 * (a + b), 11))
+            continue
+        half_s = 0.5 * span
+        off = 0.0
+        step = min(h0, 0.25 * span)
+        while off + step < half_s - 0.35 * step:
+            off += step
+            pts_half.add(round(a + off, 11))
+            pts_half.add(round(b - off, 11))
+            step *= q
+        pts_half.add(round(0.5 * (a + b), 11))
+    hp = sorted(pts_half)
+    xs = [xc - u for u in reversed(hp[1:])] + [xc + u for u in hp]
+    return np.asarray(xs, dtype=np.float64)
+
+
+def build_prism_cpwg_50ohm(
+    *,
+    board_width_m: float = 0.006,
+    trace_width_m: float = 0.00092,
+    gap_m: float = 0.00030,
+    sub_height_m: float = 0.000508,
+    air_height_m: float = 0.0020,
+    length_m: float = 0.008,
+    eps_r: float = 3.48,
+    tan_delta: float = 0.0037,
+    copper_thickness_m: float = 18.0e-6,
+    sigma_s_per_m: float = 5.8e7,
+    edge_h_m: float = 55.0e-6,
+    ny_edge_graded: int = 8,
+) -> PrismBoardModel:
+    """Build 50-Ohm Coplanar Waveguide with Ground (`cpwg_50ohm`) with multi-conductor 2D QTEM."""
+    xc = 0.5 * float(board_width_m)
+    hw = 0.5 * float(trace_width_m)
+    hg = hw + float(gap_m)
+    if hg >= xc - 50.0e-6:
+        raise ValueError("CPWG trace_width_m + 2*gap_m must fit strictly inside board_width_m")
+
+    xs = _build_multiconductor_symmetric_x(board_width_m, (hw, hg), h_edge_m=edge_h_m)
+    ny_even = max(4, int(ny_edge_graded) + (int(ny_edge_graded) % 2))
+    ys = np.linspace(0.0, length_m, ny_even + 1, dtype=np.float64)
+    verts_2d, tris = _build_symmetric_2d_grid(xs, ys)
+
+    x_tl, x_tr = xc - hw, xc + hw
+    x_gl, x_gr = xc - hg, xc + hg
+    cx = np.mean(verts_2d[tris, 0], axis=1)
+    cu_mask = (
+        (cx < x_gl - 1.0e-12)
+        | ((cx > x_tl + 1.0e-12) & (cx < x_tr - 1.0e-12))
+        | (cx > x_gr + 1.0e-12)
+    )
+
+    z_split = min(0.24 * sub_height_m, 120.0e-6, 0.25 * air_height_m)
+    layers = [
+        PrismLayerSpec(0.0, sub_height_m - z_split, p_z=1, eps_r=eps_r, tan_delta=tan_delta),
+        PrismLayerSpec(
+            sub_height_m - z_split, sub_height_m, p_z=1, eps_r=eps_r, tan_delta=tan_delta
+        ),
+        PrismLayerSpec(sub_height_m, sub_height_m + z_split, p_z=1, eps_r=1.0, tan_delta=0.0),
+        PrismLayerSpec(
+            sub_height_m + z_split, sub_height_m + air_height_m, p_z=2, eps_r=1.0, tan_delta=0.0
+        ),
+    ]
+    trace_plane_idx = 2
+    z_planes = np.array([layers[0].z_bot_m] + [ly.z_top_m for ly in layers], dtype=np.float64)
+    layer_pz = np.array([ly.p_z for ly in layers], dtype=np.int64)
+    copper_planes = [
+        CopperPlaneSpec(
+            plane_index=trace_plane_idx,
+            tri_mask=cu_mask,
+            thickness_m=copper_thickness_m,
+            sigma_s_per_m=sigma_s_per_m,
+        )
+    ]
+    raw = _helm_core.assemble_prism_2p5d_rs(
+        verts_2d,
+        tris,
+        z_planes,
+        layer_pz,
+        [trace_plane_idx],
+        [cu_mask.tolist()],
+        [False, False, False, False],
+    )
+    pec_walls = ("z_bot", "z_top", "x_min", "x_max")
+    gnd_ranges = ((0.0, x_gl), (x_gr, board_width_m))
+
+    edges_2d = np.asarray(raw["edges_2d"], dtype=np.int64)
+    lvd = raw["layer_vert_dofs"]
+    n_v2 = int(verts_2d.shape[0])
+    cpwg_via_pec: set[int] = set()
+    gnd_v_mask = (verts_2d[:, 0] <= x_gl + 1.0e-9) | (verts_2d[:, 0] >= x_gr - 1.0e-9)
+    for vi in np.flatnonzero(gnd_v_mask):
+        if (
+            verts_2d[vi, 0] <= 0.5 * x_gl + 1.0e-9
+            or verts_2d[vi, 0] >= 0.5 * (x_gr + board_width_m) - 1.0e-9
+        ):
+            for ell in range(trace_plane_idx):
+                for vd_arr in lvd[ell]:
+                    cpwg_via_pec.add(int(vd_arr[int(vi)]))
+    for eid in range(edges_2d.shape[0]):
+        va, vb = int(edges_2d[eid, 0]), int(edges_2d[eid, 1])
+        xm = 0.5 * (verts_2d[va, 0] + verts_2d[vb, 0])
+        if xm <= 0.5 * x_gl + 1.0e-9 or xm >= 0.5 * (x_gr + board_width_m) - 1.0e-9:
+            for ell in range(trace_plane_idx):
+                for vd_arr in lvd[ell]:
+                    cpwg_via_pec.add(int(vd_arr[n_v2 + eid]))
+
+    v1, eps_eff_mesh, z0_mesh = _build_port_qtem_mode_vector(
+        raw,
+        verts_2d,
+        tris,
+        layers,
+        z_planes,
+        layer_pz,
+        pec_walls,
+        0.0,
+        (x_tl, x_tr),
+        trace_plane_idx,
+        compute_dielectric=True,
+        coplanar_gnd_x_ranges=gnd_ranges,
+    )
+    v2, _, _ = _build_port_qtem_mode_vector(
+        raw,
+        verts_2d,
+        tris,
+        layers,
+        z_planes,
+        layer_pz,
+        pec_walls,
+        length_m,
+        (x_tl, x_tr),
+        trace_plane_idx,
+        compute_dielectric=False,
+        coplanar_gnd_x_ranges=gnd_ranges,
+    )
+    er0_nom = max(float(eps_r), 1.0)
+    q_sub = (eps_eff_mesh - 1.0) / (er0_nom - 1.0) if er0_nom > 1.0 + 1.0e-9 else 0.5
+
+    def _alpha_fn(f_hz: float) -> list[complex]:
+        k0_hat = (2.0 * math.pi * f_hz) * L0_METERS / C0_M_PER_S
+        er = max(_eval_layer_eps_and_deriv(layers[0], f_hz)[0].real, 1.0)
+        ee = 1.0 + q_sub * (er - 1.0) if er0_nom > 1.0 + 1.0e-9 else eps_eff_mesh
+        b = complex(k0_hat * math.sqrt(max(ee, 1.0)))
+        return [b, b]
+
+    def _dalpha_fn(f_hz: float) -> list[complex]:
+        er = max(_eval_layer_eps_and_deriv(layers[0], f_hz)[0].real, 1.0)
+        ee = max(1.0 + q_sub * (er - 1.0) if er0_nom > 1.0 + 1.0e-9 else eps_eff_mesh, 1.0)
+        db = complex((L0_METERS / C0_M_PER_S) * math.sqrt(ee))
+        return [db, db]
+
+    snap_meta = {
+        "mesher": "symmetric_cpwg_edge_graded_2p5d",
+        "port_mode": "cpwg_qtem",
+        "port_qtem_eps_eff": float(eps_eff_mesh),
+        "port_qtem_z0_ohms": float(z0_mesh),
+        "nx": int(xs.size - 1),
+        "ny": int(ny_even),
+    }
+    return PrismBoardModel(
+        name="cpwg_50ohm",
+        verts_2d_m=verts_2d,
+        tris=tris,
+        layers=layers,
+        copper_planes=copper_planes,
+        pec_walls=pec_walls,
+        port_mode_vectors=[v1, v2],
+        port_alpha_fn=_alpha_fn,
+        port_dalpha_domega_fn=_dalpha_fn,
+        extra_pec_dofs=sorted(cpwg_via_pec),
+        z0_ohms=50.0,
+        reference_eps_eff=eps_eff_mesh,
+        length_m=length_m,
+        snap_meta=snap_meta,
+        raw_assembly=raw,
+    )
+
+
+def build_prism_diff_microstrip_100ohm(
+    *,
+    board_width_m: float = 0.008,
+    trace_width_m: float = 0.00088,
+    gap_m: float = 0.00034,
+    sub_height_m: float = 0.000508,
+    air_height_m: float = 0.0022,
+    length_m: float = 0.008,
+    eps_r: float = 3.48,
+    tan_delta: float = 0.0037,
+    copper_thickness_m: float = 18.0e-6,
+    sigma_s_per_m: float = 5.8e7,
+    edge_h_m: float = 55.0e-6,
+    ny_edge_graded: int = 8,
+) -> PrismBoardModel:
+    """Build 100-Ohm edge-coupled differential microstrip (`diff_microstrip_100ohm`, odd QTEM)."""
+    xc = 0.5 * float(board_width_m)
+    hs = 0.5 * float(gap_m)
+    ho = hs + float(trace_width_m)
+    if ho >= xc - 50.0e-6:
+        raise ValueError("Differential pair 2*trace_width_m + gap_m must fit inside board_width_m")
+
+    xs = _build_multiconductor_symmetric_x(board_width_m, (hs, ho), h_edge_m=edge_h_m)
+    ny_even = max(4, int(ny_edge_graded) + (int(ny_edge_graded) % 2))
+    ys = np.linspace(0.0, length_m, ny_even + 1, dtype=np.float64)
+    verts_2d, tris = _build_symmetric_2d_grid(xs, ys)
+
+    x_lo_out, x_lo_in = xc - ho, xc - hs
+    x_hi_in, x_hi_out = xc + hs, xc + ho
+    cx = np.mean(verts_2d[tris, 0], axis=1)
+    cu_mask = ((cx > x_lo_out + 1.0e-12) & (cx < x_lo_in - 1.0e-12)) | (
+        (cx > x_hi_in + 1.0e-12) & (cx < x_hi_out - 1.0e-12)
+    )
+
+    z_split = min(0.24 * sub_height_m, 120.0e-6, 0.25 * air_height_m)
+    layers = [
+        PrismLayerSpec(0.0, sub_height_m - z_split, p_z=1, eps_r=eps_r, tan_delta=tan_delta),
+        PrismLayerSpec(
+            sub_height_m - z_split, sub_height_m, p_z=1, eps_r=eps_r, tan_delta=tan_delta
+        ),
+        PrismLayerSpec(sub_height_m, sub_height_m + z_split, p_z=1, eps_r=1.0, tan_delta=0.0),
+        PrismLayerSpec(
+            sub_height_m + z_split, sub_height_m + air_height_m, p_z=2, eps_r=1.0, tan_delta=0.0
+        ),
+    ]
+    trace_plane_idx = 2
+    z_planes = np.array([layers[0].z_bot_m] + [ly.z_top_m for ly in layers], dtype=np.float64)
+    layer_pz = np.array([ly.p_z for ly in layers], dtype=np.int64)
+    copper_planes = [
+        CopperPlaneSpec(
+            plane_index=trace_plane_idx,
+            tri_mask=cu_mask,
+            thickness_m=copper_thickness_m,
+            sigma_s_per_m=sigma_s_per_m,
+        )
+    ]
+    raw = _helm_core.assemble_prism_2p5d_rs(
+        verts_2d,
+        tris,
+        z_planes,
+        layer_pz,
+        [trace_plane_idx],
+        [cu_mask.tolist()],
+        [False, False, False, False],
+    )
+    pec_walls = ("z_bot", "z_top", "x_min", "x_max")
+
+    v1, eps_eff_odd, z_diff_mesh = _build_port_qtem_mode_vector(
+        raw,
+        verts_2d,
+        tris,
+        layers,
+        z_planes,
+        layer_pz,
+        pec_walls,
+        0.0,
+        (x_lo_out, x_lo_in),
+        trace_plane_idx,
+        compute_dielectric=True,
+        neg_trace_x_range=(x_hi_in, x_hi_out),
+    )
+    v2, _, _ = _build_port_qtem_mode_vector(
+        raw,
+        verts_2d,
+        tris,
+        layers,
+        z_planes,
+        layer_pz,
+        pec_walls,
+        length_m,
+        (x_lo_out, x_lo_in),
+        trace_plane_idx,
+        compute_dielectric=False,
+        neg_trace_x_range=(x_hi_in, x_hi_out),
+    )
+    er0_nom = max(float(eps_r), 1.0)
+    q_sub = (eps_eff_odd - 1.0) / (er0_nom - 1.0) if er0_nom > 1.0 + 1.0e-9 else 0.5
+
+    def _alpha_fn(f_hz: float) -> list[complex]:
+        k0_hat = (2.0 * math.pi * f_hz) * L0_METERS / C0_M_PER_S
+        er = max(_eval_layer_eps_and_deriv(layers[0], f_hz)[0].real, 1.0)
+        ee = 1.0 + q_sub * (er - 1.0) if er0_nom > 1.0 + 1.0e-9 else eps_eff_odd
+        b = complex(k0_hat * math.sqrt(max(ee, 1.0)))
+        return [b, b]
+
+    def _dalpha_fn(f_hz: float) -> list[complex]:
+        er = max(_eval_layer_eps_and_deriv(layers[0], f_hz)[0].real, 1.0)
+        ee = max(1.0 + q_sub * (er - 1.0) if er0_nom > 1.0 + 1.0e-9 else eps_eff_odd, 1.0)
+        db = complex((L0_METERS / C0_M_PER_S) * math.sqrt(ee))
+        return [db, db]
+
+    snap_meta = {
+        "mesher": "symmetric_diff_edge_graded_2p5d",
+        "port_mode": "diff_odd_qtem",
+        "port_qtem_eps_eff": float(eps_eff_odd),
+        "port_qtem_z0_ohms": float(z_diff_mesh),
+        "port_qtem_z_odd_ohms": float(0.5 * z_diff_mesh),
+        "nx": int(xs.size - 1),
+        "ny": int(ny_even),
+    }
+    return PrismBoardModel(
+        name="diff_microstrip_100ohm",
+        verts_2d_m=verts_2d,
+        tris=tris,
+        layers=layers,
+        copper_planes=copper_planes,
+        pec_walls=pec_walls,
+        port_mode_vectors=[v1, v2],
+        port_alpha_fn=_alpha_fn,
+        port_dalpha_domega_fn=_dalpha_fn,
+        z0_ohms=100.0,
+        reference_eps_eff=eps_eff_odd,
+        length_m=length_m,
+        snap_meta=snap_meta,
+        raw_assembly=raw,
     )
 
 
@@ -3310,7 +4296,7 @@ def build_prism_coupled_filter(
         CopperPlaneSpec(plane_index=1, tri_mask=cu_mask, thickness_m=18.0e-6, sigma_s_per_m=5.8e7)
     ]
     raw = _helm_core.assemble_prism_2p5d_rs(
-        verts_2d, tris, z_planes, layer_pz, [1], [cu_mask.tolist()]
+        verts_2d, tris, z_planes, layer_pz, [1], [cu_mask.tolist()], [False, False]
     )
 
     u = trace_width_m / sub_height_m
@@ -3353,6 +4339,7 @@ def build_prism_coupled_filter(
         z0_ohms=50.0,
         reference_eps_eff=eps_eff,
         length_m=length_m,
+        raw_assembly=raw,
     )
 
     # Smooth interior buffer-ring vertex velocity: moves interior coupling-gap edges symmetrically
@@ -3404,7 +4391,13 @@ def build_prism_board_from_layout_ir(
     z_span = max(float(ir.z_span_m), 1e-4)
     span_max = max(x_span, z_span)
 
-    # 1. Build 2D triangulation (x, z) -> PrismBoardModel (x, y); enforce RAM budget honestly
+    # 1. Build 2D triangulation (x, z) -> PrismBoardModel (x, y) with RF-Net / ROI auto-cropping
+    from rfauto_helm.fem.smd_schur_cascade import SmdBindingSpec, parse_smd_bindings_arg
+    from rfauto_helm.io.layout_importers import _is_gnd_net_name
+
+    parsed_smd_binds: dict[str, SmdBindingSpec] = parse_smd_bindings_arg(smd_bindings)
+    active_ports = list(ir.ports[:max_ports])
+
     eff_eps_snap = (
         float(eps_snap_m) if eps_snap_m is not None else max(2.0e-6, 1.5e-4 * span_max)
     )
@@ -3428,51 +4421,191 @@ def build_prism_board_from_layout_ir(
     total_poly_verts = sum(len(p) for p in all_polys_raw)
     decimated_budget = False
     n_ly = max(len(sorted_layers), 1)
-    # Budget by total 3D prisms (n_2d_tris * n_layers <= 1600) so boards stay fast & RAM-safe
     eff_max_2d_tris = max(256, min(int(max_2d_tris), 1600 // n_ly))
-    max_area_target = (x_span * z_span) / float(max(min(eff_max_2d_tris, 1400), 64))
 
-    # If a large industrial PCB (>1200 polygon vertices or >120 polygons) exceeds 2.5D RAM budget,
-    # build an honest adaptive coarse structured+port grid preserving GSTC masks & ports!
+    dom_x0, dom_x1 = 0.0, x_span
+    dom_z0, dom_z1 = 0.0, z_span
+    roi_cropped = False
+
     if total_poly_verts > 1200 or len(all_polys_raw) > 120:
-        decimated_budget = True
-        n_side = int(math.sqrt(max(eff_max_2d_tris // 2, 36)))
-        nx_g = max(8, min(n_side, 18))
-        ny_g = max(8, min(n_side, 18))
-        xs_set = {float(v) for v in np.linspace(0.0, x_span, nx_g + 1)}
-        ys_set = {float(v) for v in np.linspace(0.0, z_span, ny_g + 1)}
-        for pt in ir.ports[:max_ports]:
-            xs_set.add(min(max(float(pt.signal_xz_m[0]), 0.0), x_span))
-            ys_set.add(min(max(float(pt.signal_xz_m[1]), 0.0), z_span))
-        xs_arr = np.array(sorted(xs_set), dtype=np.float64)
-        ys_arr = np.array(sorted(ys_set), dtype=np.float64)
-        # Merge lines closer than 50% of target cell pitch to strictly enforce RAM/DOF budget
-        min_dx = 0.5 * x_span / max(nx_g, 1)
-        min_dy = 0.5 * z_span / max(ny_g, 1)
-        xs_clean = [float(xs_arr[0])]
-        for v in xs_arr[1:]:
-            if float(v) - xs_clean[-1] >= min_dx or abs(float(v) - x_span) < 1e-12:
-                xs_clean.append(float(v))
-        if xs_clean[-1] < x_span - 1e-12:
-            xs_clean.append(x_span)
-        ys_clean = [float(ys_arr[0])]
-        for v in ys_arr[1:]:
-            if float(v) - ys_clean[-1] >= min_dy or abs(float(v) - z_span) < 1e-12:
-                ys_clean.append(float(v))
-        if ys_clean[-1] < z_span - 1e-12:
-            ys_clean.append(z_span)
-        verts_2d, tris = _build_structured_2d_grid(
-            np.asarray(xs_clean, dtype=np.float64), np.asarray(ys_clean, dtype=np.float64)
-        )
-        snap_meta: dict[str, Any] = {
-            "mesher": "budget_structured_2p5d",
-            "decimated_to_ram_budget": True,
-            "raw_polygon_count": len(all_polys_raw),
-            "raw_vertex_count": total_poly_verts,
-            "n_2d_tris": int(tris.shape[0]),
-            "n_2d_verts": int(verts_2d.shape[0]),
+        rf_nets: set[str] = {
+            str(pt.signal_net)
+            for pt in active_ports
+            if pt.signal_net and not _is_gnd_net_name(pt.signal_net)
         }
+        comp_pads_map: dict[str, list[dict[str, Any]]] = getattr(ir, "component_pads", {}) or {}
+        for b_name in parsed_smd_binds:
+            for pr in comp_pads_map.get(b_name, ()):
+                nt = str(pr.get("net", ""))
+                if nt and not _is_gnd_net_name(nt):
+                    rf_nets.add(nt)
+        if rf_nets:
+            for le in ir.lumped_elements:
+                n1_s, n2_s = str(le.net1), str(le.net2)
+                if n1_s in rf_nets and n2_s and not _is_gnd_net_name(n2_s):
+                    rf_nets.add(n2_s)
+                elif n2_s in rf_nets and n1_s and not _is_gnd_net_name(n1_s):
+                    rf_nets.add(n1_s)
+
+        roi_xs: list[float] = []
+        roi_zs: list[float] = []
+        for pt in active_ports:
+            roi_xs.extend([float(pt.signal_xz_m[0]), float(pt.ref_gnd_xz_m[0])])
+            roi_zs.extend([float(pt.signal_xz_m[1]), float(pt.ref_gnd_xz_m[1])])
+        for b_name in parsed_smd_binds:
+            for pr in comp_pads_map.get(b_name, ()):
+                px_b, pz_b = pr["xz"]
+                roi_xs.append(float(px_b))
+                roi_zs.append(float(pz_b))
+        for le in ir.lumped_elements:
+            if le.name in parsed_smd_binds or (
+                rf_nets and (le.net1 in rf_nets or le.net2 in rf_nets)
+            ):
+                roi_xs.extend([float(le.pad1_xz_m[0]), float(le.pad2_xz_m[0])])
+                roi_zs.extend([float(le.pad1_xz_m[1]), float(le.pad2_xz_m[1])])
+        if rf_nets:
+            for tp in ir.trace_polys:
+                if tp.net in rf_nets and len(tp.vertices_xz_m) >= 3:
+                    roi_xs.extend(float(p[0]) for p in tp.vertices_xz_m)
+                    roi_zs.extend(float(p[1]) for p in tp.vertices_xz_m)
+            for tr in ir.traces:
+                if tr.net in rf_nets:
+                    roi_xs.extend([float(tr.x_min_m), float(tr.x_max_m)])
+                    roi_zs.extend([float(tr.z_min_m), float(tr.z_max_m)])
+
+        total_h = max(float(sorted_layers[-1].y_top_m - sorted_layers[0].y_bot_m), 0.5e-3)
+        roi_pad = max(3.0 * total_h, 2.5e-3)
+        if roi_xs and roi_zs:
+            cx0 = max(0.0, min(roi_xs) - roi_pad)
+            cx1 = min(x_span, max(roi_xs) + roi_pad)
+            cz0 = max(0.0, min(roi_zs) - roi_pad)
+            cz1 = min(z_span, max(roi_zs) + roi_pad)
+            if (
+                (cx1 - cx0) >= 1.0e-3
+                and (cz1 - cz0) >= 1.0e-3
+                and (cx1 - cx0) * (cz1 - cz0) < 0.85 * (x_span * z_span)
+            ):
+                dom_x0, dom_x1 = cx0, cx1
+                dom_z0, dom_z1 = cz0, cz1
+                roi_cropped = True
+
+        dom_w = max(dom_x1 - dom_x0, 1.0e-4)
+        dom_h = max(dom_z1 - dom_z0, 1.0e-4)
+        roi_area_target = (dom_w * dom_h) / float(max(min(eff_max_2d_tris, 600), 64))
+
+        roi_sig_polys: list[list[list[float]]] = []
+        clean_fn = getattr(_helm_core, "clean_layout_polygons_rs", None)
+        for tp in ir.trace_polys:
+            if rf_nets and tp.net not in rf_nets:
+                continue
+            if len(tp.vertices_xz_m) < 3:
+                continue
+            pxs = [float(p[0]) for p in tp.vertices_xz_m]
+            pzs = [float(p[1]) for p in tp.vertices_xz_m]
+            if max(pxs) < dom_x0 or min(pxs) > dom_x1 or max(pzs) < dom_z0 or min(pzs) > dom_z1:
+                continue
+            clamped = [
+                [min(max(float(p[0]), dom_x0), dom_x1), min(max(float(p[1]), dom_z0), dom_z1)]
+                for p in tp.vertices_xz_m
+            ]
+            roi_sig_polys.append(clamped)
+        if clean_fn is not None and roi_sig_polys:
+            cleaned_roi = clean_fn(
+                roi_sig_polys,
+                None,
+                1.0e-9,
+                1.0e-12,
+                max(eff_eps_snap, 2.5e-5 * max(dom_w, dom_h)),
+            )
+            roi_sig_polys = [
+                [[float(pt[0]), float(pt[1])] for pt in sh["outer"].tolist()]
+                for sh in cleaned_roi
+                if len(sh["outer"].tolist()) >= 3
+            ]
+
+        roi_sig_verts = sum(len(p) for p in roi_sig_polys)
+        cdt_ok = False
+        if 0 < len(roi_sig_polys) <= 64 and roi_sig_verts <= 640:
+            try:
+                snap = _helm_core.snap_round_and_triangulate_2d_rs(
+                    dom_x0,
+                    dom_x1,
+                    dom_z0,
+                    dom_z1,
+                    roi_sig_polys,
+                    max(eff_eps_snap, 2.0e-5 * max(dom_w, dom_h)),
+                    1.8,
+                    0,
+                    22.0,
+                    roi_area_target,
+                    bool(use_voronoi_lfs),
+                    1.0,
+                )
+                cand_v = np.asarray(snap["vertices"], dtype=np.float64)
+                cand_t = np.asarray(snap["tris"], dtype=np.int64)
+                if int(cand_t.shape[0]) <= int(eff_max_2d_tris * 1.4):
+                    verts_2d, tris = cand_v, cand_t
+                    cdt_ok = True
+                    snap_meta: dict[str, Any] = {
+                        "mesher": "rf_roi_i_overlay_cdt_2p5d",
+                        "decimated_to_ram_budget": False,
+                        "rf_roi_cropped": roi_cropped,
+                        "roi_bounds_m": [dom_x0, dom_x1, dom_z0, dom_z1],
+                        "raw_polygon_count": len(all_polys_raw),
+                        "roi_signal_polygon_count": len(roi_sig_polys),
+                        "min_angle_deg": float(snap["min_angle_deg"]),
+                        "n_2d_tris": int(tris.shape[0]),
+                        "n_2d_verts": int(verts_2d.shape[0]),
+                    }
+            except RuntimeError:
+                cdt_ok = False
+
+        if not cdt_ok:
+            decimated_budget = not roi_cropped
+            n_side = int(math.sqrt(max(min(eff_max_2d_tris, 320) // 2, 36)))
+            nx_g = max(8, min(n_side, 14))
+            ny_g = max(8, min(n_side, 14))
+            xs_set = {float(v) for v in np.linspace(dom_x0, dom_x1, nx_g + 1)}
+            ys_set = {float(v) for v in np.linspace(dom_z0, dom_z1, ny_g + 1)}
+            for pt in active_ports:
+                xs_set.add(min(max(float(pt.signal_xz_m[0]), dom_x0), dom_x1))
+                ys_set.add(min(max(float(pt.signal_xz_m[1]), dom_z0), dom_z1))
+            for poly_s in roi_sig_polys[:24]:
+                pxs_s = [p[0] for p in poly_s]
+                pzs_s = [p[1] for p in poly_s]
+                xs_set.update([min(pxs_s), max(pxs_s)])
+                ys_set.update([min(pzs_s), max(pzs_s)])
+            xs_arr = np.array(sorted(xs_set), dtype=np.float64)
+            ys_arr = np.array(sorted(ys_set), dtype=np.float64)
+            min_dx = 0.55 * dom_w / max(nx_g, 1)
+            min_dy = 0.55 * dom_h / max(ny_g, 1)
+            xs_clean = [float(xs_arr[0])]
+            for v in xs_arr[1:]:
+                if float(v) - xs_clean[-1] >= min_dx or abs(float(v) - dom_x1) < 1e-12:
+                    xs_clean.append(float(v))
+            if xs_clean[-1] < dom_x1 - 1e-12:
+                xs_clean.append(dom_x1)
+            ys_clean = [float(ys_arr[0])]
+            for v in ys_arr[1:]:
+                if float(v) - ys_clean[-1] >= min_dy or abs(float(v) - dom_z1) < 1e-12:
+                    ys_clean.append(float(v))
+            if ys_clean[-1] < dom_z1 - 1e-12:
+                ys_clean.append(dom_z1)
+            verts_2d, tris = _build_structured_2d_grid(
+                np.asarray(xs_clean, dtype=np.float64), np.asarray(ys_clean, dtype=np.float64)
+            )
+            snap_meta = {
+                "mesher": "rf_roi_adaptive_2p5d",
+                "decimated_to_ram_budget": decimated_budget,
+                "rf_roi_cropped": roi_cropped,
+                "roi_bounds_m": [dom_x0, dom_x1, dom_z0, dom_z1],
+                "raw_polygon_count": len(all_polys_raw),
+                "raw_vertex_count": total_poly_verts,
+                "n_2d_tris": int(tris.shape[0]),
+                "n_2d_verts": int(verts_2d.shape[0]),
+            }
     else:
+        max_area_target = (x_span * z_span) / float(max(min(eff_max_2d_tris, 1400), 64))
         snap = _helm_core.snap_round_and_triangulate_2d_rs(
             0.0,
             x_span,
@@ -3492,6 +4625,8 @@ def build_prism_board_from_layout_ir(
         snap_meta = {
             "mesher": "i_overlay_snap_cdt_2p5d",
             "decimated_to_ram_budget": False,
+            "rf_roi_cropped": False,
+            "roi_bounds_m": [0.0, x_span, 0.0, z_span],
             "raw_polygon_count": len(all_polys_raw),
             "raw_vertex_count": total_poly_verts,
             "min_angle_deg": float(snap["min_angle_deg"]),
@@ -3587,6 +4722,7 @@ def build_prism_board_from_layout_ir(
         layer_pz,
         cu_idx if cu_idx else None,
         cu_masks if cu_masks else None,
+        [False] * len(prism_layers),
     )
     n_vec_total = int(raw["n_vec_dofs"])
     n_v2 = int(verts_2d.shape[0])
@@ -3594,10 +4730,18 @@ def build_prism_board_from_layout_ir(
     edges_2d = np.asarray(raw["edges_2d"], dtype=np.int64)
     plane_bot_edge_dofs = raw["plane_bot_edge_dofs"]
 
-    # 4. 2.5D Via-Barrel vertical PEC DOFs spanning [via.y_bot_m, via.y_top_m]
+    # 4. 2.5D Via-Barrel vertical PEC DOFs spanning [via.y_bot_m, via.y_top_m] (cropped to ROI)
     via_pec_dofs: set[int] = set()
     n_vias_bound = 0
+    roi_tol_v = max(1.0e-4, 0.02 * max(dom_x1 - dom_x0, dom_z1 - dom_z0))
     for vv in ir.vias:
+        if roi_cropped and (
+            vv.x_m < dom_x0 - roi_tol_v
+            or vv.x_m > dom_x1 + roi_tol_v
+            or vv.z_m < dom_z0 - roi_tol_v
+            or vv.z_m > dom_z1 + roi_tol_v
+        ):
+            continue
         d2_v = (verts_2d[:, 0] - vv.x_m) ** 2 + (verts_2d[:, 1] - vv.z_m) ** 2
         inside_v = np.flatnonzero(d2_v <= (vv.radius_m * 1.15) ** 2)
         if inside_v.size == 0:
@@ -3613,14 +4757,11 @@ def build_prism_board_from_layout_ir(
         if bound_this:
             n_vias_bound += 1
 
-    # 5. ENH-01 + IDEA-23/78: 2.5D lumped SMD R/L/C elements OR promoted Schur internal ports
-    from rfauto_helm.fem.smd_schur_cascade import SmdBindingSpec, parse_smd_bindings_arg
-
-    parsed_smd_binds: dict[str, SmdBindingSpec] = parse_smd_bindings_arg(smd_bindings)
+    # 5. ENH-01 + IDEA-23/78 + v2.2.0 N-port: 2.5D lumped SMDs OR promoted Schur internal ports
     lumped_board_elems: list[LumpedBoardElement] = []
-    # Bound SMDs are promoted to internal EM ports (1-port gap for RLC, 2-port pad-to-GND for .s2p)
     promoted_smd_gap_vecs: list[tuple[SmdBindingSpec, np.ndarray]] = []
     promoted_smd_2p_specs: list[tuple[SmdBindingSpec, Any]] = []
+    handled_smd_names: set[str] = set()
 
     if ir.lumped_elements and edges_2d.shape[0] > 0:
         e_mid = 0.5 * (verts_2d[edges_2d[:, 0]] + verts_2d[edges_2d[:, 1]])
@@ -3629,20 +4770,31 @@ def build_prism_board_from_layout_ir(
         for le in ir.lumped_elements:
             p1 = np.array(le.pad1_xz_m, dtype=np.float64)
             p2 = np.array(le.pad2_xz_m, dtype=np.float64)
+            mid_pt = 0.5 * (p1 + p2)
+            if (
+                roi_cropped
+                and le.name not in parsed_smd_binds
+                and (
+                    mid_pt[0] < dom_x0 - roi_tol_v
+                    or mid_pt[0] > dom_x1 + roi_tol_v
+                    or mid_pt[1] < dom_z0 - roi_tol_v
+                    or mid_pt[1] > dom_z1 + roi_tol_v
+                )
+            ):
+                continue
             gap_vec = p2 - p1
             gap_len = max(float(np.linalg.norm(gap_vec)), 1e-6)
-            mid_pt = 0.5 * (p1 + p2)
             p_plane = int(np.argmin(np.abs(z_planes - float(le.y_m))))
             d_e = np.linalg.norm(e_mid - mid_pt[np.newaxis, :], axis=1)
             best_e = int(np.argmin(d_e))
             w_dof = int(plane_bot_edge_dofs[p_plane][best_e, 0])
             v_l = np.zeros(n_vec_total, dtype=np.float64)
-            # Sign-aligned edge projection scaled by L_0 / gap_len
             align = float(np.dot(e_vec[best_e], gap_vec) / (e_len[best_e] * gap_len))
             sgn = 1.0 if align >= 0.0 else -1.0
             v_l[w_dof] = sgn * (L0_METERS / max(float(e_len[best_e]), 1e-6))
 
             if le.name in parsed_smd_binds:
+                handled_smd_names.add(le.name)
                 bspec = parsed_smd_binds[le.name]
                 if bspec.value_si is None and bspec.kind != "s2p":
                     bspec = SmdBindingSpec(
@@ -3656,7 +4808,7 @@ def build_prism_board_from_layout_ir(
                         max_value_si=bspec.max_value_si,
                         port_topology=bspec.port_topology,
                     )
-                is_2p = (
+                is_multi_pad = (
                     bspec.port_topology == "pad_2port"
                     or (
                         bspec.kind == "s2p"
@@ -3664,7 +4816,7 @@ def build_prism_board_from_layout_ir(
                         and Path(bspec.s2p_path).suffix.lower() != ".s1p"
                     )
                 )
-                if is_2p:
+                if is_multi_pad:
                     promoted_smd_2p_specs.append((bspec, le))
                 else:
                     promoted_smd_gap_vecs.append((bspec, v_l))
@@ -3731,8 +4883,10 @@ def build_prism_board_from_layout_ir(
             used_port_dofs.update(int(i) for i in np.flatnonzero(np.abs(vp) > 0.0))
 
     if not port_vecs:
-        # Clean fallback 2-port launch on opposite ends of the board
-        for px_f, pz_f in ((0.5 * x_span, 0.1 * z_span), (0.5 * x_span, 0.9 * z_span)):
+        for px_f, pz_f in (
+            (0.5 * (dom_x0 + dom_x1), dom_z0 + 0.1 * (dom_z1 - dom_z0)),
+            (0.5 * (dom_x0 + dom_x1), dom_z0 + 0.9 * (dom_z1 - dom_z0)),
+        ):
             vp = _make_localized_port_vec(px_f, pz_f, prism_layers[0].z_top_m)
             if vp is not None:
                 port_vecs.append(vp)
@@ -3780,14 +4934,54 @@ def build_prism_board_from_layout_ir(
         smd_schur_slots.append((bspec, (int_cursor, int_cursor + 1)))
         int_cursor += 2
 
+    comp_pads_all: dict[str, list[dict[str, Any]]] = getattr(ir, "component_pads", {}) or {}
+    for b_name, bspec in parsed_smd_binds.items():
+        if b_name in handled_smd_names:
+            continue
+        cp_list = comp_pads_all.get(b_name, [])
+        if not cp_list:
+            continue
+        target_np = len(cp_list)
+        if bspec.kind == "s2p" and bspec.s2p_path is not None:
+            from rfauto_helm.io.neutral_contract import read_touchstone
+
+            sp_hdr = read_touchstone(bspec.s2p_path)
+            target_np = int(sp_hdr.s_matrix.shape[1])
+        non_gnd_cp = [
+            p for p in cp_list if not _is_gnd_net_name(str(p.get("net", "")))
+        ]
+        sel_pads = non_gnd_cp if len(non_gnd_cp) == target_np else cp_list[:target_np]
+        if len(sel_pads) != target_np:
+            continue
+        loc_vecs: list[np.ndarray] = []
+        loc_dofs: set[int] = set()
+        for pr in sel_pads:
+            vp_n = _make_localized_port_vec(
+                float(pr["xz"][0]),
+                float(pr["xz"][1]),
+                float(pr["y_m"]),
+                exclude_dofs=used_port_dofs | loc_dofs,
+            )
+            if vp_n is None:
+                break
+            loc_vecs.append(vp_n)
+            loc_dofs.update(int(i) for i in np.flatnonzero(np.abs(vp_n) > 0.0))
+        if len(loc_vecs) == target_np:
+            used_port_dofs.update(loc_dofs)
+            slot_ids = tuple(range(int_cursor, int_cursor + target_np))
+            for vp_n in loc_vecs:
+                port_vecs.append(vp_n)
+                port_kinds.append(("smd_pad", float(bspec.z0_ohm)))
+            smd_schur_slots.append((bspec, slot_ids))
+            int_cursor += target_np
+
     def _alpha_fn(f_hz: float) -> list[complex]:
         omega = 2.0 * math.pi * float(f_hz)
         k0_hat = omega * L0_METERS / C0_M_PER_S
         b_ext = complex(max(k0_hat * math.sqrt(eps_eff), 1.0e-6))
         out_a: list[complex] = []
         for pk, z0_p in port_kinds:
-            if pk == "smd_gap":
-                # Exact algebraic equivalence to LumpedBoardElement(R=z0_p): omega*mu_0*L_0/z0_p!
+            if pk in ("smd_gap", "smd_pad"):
                 out_a.append(complex(max(omega * MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6), 1e-12)))
             else:
                 out_a.append(b_ext)
@@ -3797,7 +4991,7 @@ def build_prism_board_from_layout_ir(
         db_ext = complex((L0_METERS / C0_M_PER_S) * math.sqrt(eps_eff))
         out_da: list[complex] = []
         for pk, z0_p in port_kinds:
-            if pk == "smd_gap":
+            if pk in ("smd_gap", "smd_pad"):
                 out_da.append(complex(MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6)))
             else:
                 out_da.append(db_ext)
@@ -3824,8 +5018,9 @@ def build_prism_board_from_layout_ir(
         lumped_elements=lumped_board_elems,
         z0_ohms=50.0,
         reference_eps_eff=eps_eff,
-        length_m=z_span,
+        length_m=max(dom_z1 - dom_z0, 1.0e-4),
         snap_meta=snap_meta,
+        raw_assembly=raw,
     )
     ports_receipt = ir.layout_ports_receipt()
     ports_receipt["n_ports_bound"] = n_ext_ports
@@ -4075,12 +5270,6 @@ def run_board_case(
     etch_out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """High-level entry point executing a canonical or layout-imported 2.5D board prism sweep."""
-    from rfauto_helm.fem.smd_schur_cascade import BoardSmdSchurTuner
-    from rfauto_helm.io.passive_spice_rom import (
-        build_passive_spice_rom,
-        export_passive_spice_subckt,
-    )
-
     ov = dict(spec_overrides) if spec_overrides is not None else {}
     if use_voronoi_lfs:
         ov["use_voronoi_lfs"] = True
@@ -4093,6 +5282,7 @@ def run_board_case(
     if eff_layout is not None:
         from rfauto_helm.io.layout_importers import (
             import_gdsii_to_layout_ir,
+            import_ipc2581_to_layout_ir,
             import_kicad_pcb_to_layout_ir,
             import_oasis_to_layout_ir,
         )
@@ -4138,9 +5328,20 @@ def run_board_case(
                 layers=default_layers,
                 name=lp.stem,
             )
+        elif suf in (".xml", ".cvg", ".ipc2581"):
+            ir_obj = import_ipc2581_to_layout_ir(
+                lp,
+                layer_y_map={str(k): float(v) for k, v in ly_map.items()} if ly_map else None,
+                layers=ly_objs,
+                name=lp.stem,
+                margin_x_m=float(ov.get("margin_x_m", 0.5e-3)),
+                clean_boolean=bool(ov.get("clean_boolean", True)),
+                simplify_tol_m=float(ov.get("simplify_tol_m", 2.0e-6)),
+            )
         else:
             raise ValueError(
-                f"Unsupported --layout-file extension {suf!r}; expected .kicad_pcb, .gds, or .oas"
+                f"Unsupported --layout-file extension {suf!r}; "
+                "expected .kicad_pcb, .xml/.cvg/.ipc2581, .gds, or .oas"
             )
         model, layout_ports_out = build_prism_board_from_layout_ir(
             ir_obj,
@@ -4202,13 +5403,45 @@ def run_board_case(
             "tan_delta",
         }
         model, vel = build_prism_coupled_filter(**{k: v for k, v in ov.items() if k in allowed})
+    elif case in ("cpwg_50ohm", "prism_cpwg_50ohm"):
+        allowed = {
+            "board_width_m",
+            "trace_width_m",
+            "gap_m",
+            "sub_height_m",
+            "air_height_m",
+            "length_m",
+            "eps_r",
+            "tan_delta",
+            "copper_thickness_m",
+            "sigma_s_per_m",
+            "edge_h_m",
+            "ny_edge_graded",
+        }
+        model = build_prism_cpwg_50ohm(**{k: v for k, v in ov.items() if k in allowed})
+    elif case in ("diff_microstrip_100ohm", "prism_diff_microstrip_100ohm"):
+        allowed = {
+            "board_width_m",
+            "trace_width_m",
+            "gap_m",
+            "sub_height_m",
+            "air_height_m",
+            "length_m",
+            "eps_r",
+            "tan_delta",
+            "copper_thickness_m",
+            "sigma_s_per_m",
+            "edge_h_m",
+            "ny_edge_graded",
+        }
+        model = build_prism_diff_microstrip_100ohm(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("waveguide_prism", "prism_waveguide_cavity"):
         allowed = {"a_m", "b_m", "length_m", "eps_r", "tan_delta", "nx", "ny", "p_z"}
         model = build_prism_waveguide_cavity(**{k: v for k, v in ov.items() if k in allowed})
     else:
         raise ValueError(
-            f"Unknown board case {case!r}; expected microstrip_50ohm, stripline_50ohm, "
-            "coupled_filter, or waveguide_prism"
+            f"Unknown board case {case!r}; expected microstrip_50ohm, cpwg_50ohm, "
+            "diff_microstrip_100ohm, stripline_50ohm, coupled_filter, or waveguide_prism"
         )
 
     f_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
@@ -4274,6 +5507,7 @@ def run_board_case(
     smd_tuner: Any = None
     schur_slots = model.snap_meta.get("smd_schur_slots")
     if schur_slots:
+        from rfauto_helm.fem.smd_schur_cascade import BoardSmdSchurTuner
         n_ext_p = int(model.snap_meta.get("n_ext_ports", model.n_ports))
         smd_tuner = BoardSmdSchurTuner(
             sweep.freqs_hz,
@@ -4393,6 +5627,11 @@ def run_board_case(
 
     spice_info: dict[str, Any] | None = None
     if export_spice_subckt_path is not None:
+        from rfauto_helm.io.passive_spice_rom import (
+            build_passive_spice_rom,
+            export_passive_spice_subckt,
+        )
+
         rom = build_passive_spice_rom(sweep.freqs_hz, sweep.s_matrices, z0_ohms=model.z0_ohms)
         export_passive_spice_subckt(
             rom, export_spice_subckt_path, subckt_name=f"HELM_{model.name.upper()}"
@@ -4441,6 +5680,8 @@ __all__ = [
     "audit_subspace_poynting",
     "build_prism_board_from_layout_ir",
     "build_prism_coupled_filter",
+    "build_prism_cpwg_50ohm",
+    "build_prism_diff_microstrip_100ohm",
     "build_prism_microstrip_50ohm",
     "build_prism_stripline_50ohm",
     "build_prism_waveguide_cavity",

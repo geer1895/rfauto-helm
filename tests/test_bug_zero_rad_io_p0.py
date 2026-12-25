@@ -547,9 +547,24 @@ def test_p0_34_solve_hb_spec_precedence_and_no_zero_rfpack(
     assert abs(float(cli_res["f0_hz"]) - f0_spec) < 1.0
     assert int(cli_res["n_harmonics"]) == h_spec
 
-    # CLI solve-hb --spec --rfpack MUST fail cleanly (rc == 2), NOT fabricate zeros
+    # v2.2.0: Valid passive custom y_em spec converts Y->S via Cayley transform (`rc == 0`)
+    spec_doc_100 = dict(spec_doc, y_em_re=[[[0.01]] for _ in range(n_k)])
+    spec_100_file = tmp_path / "hb_spec_100ohm.json"
+    spec_100_file.write_text(json.dumps(spec_doc_100), encoding="utf-8")
+    rfpack_ok = tmp_path / "ok_hb.rfpack.zip"
+    rc_rfp_ok = cli.main(
+        ["solve-hb", "--spec", str(spec_100_file), "--rfpack", str(rfpack_ok), "--json"]
+    )
+    assert rc_rfp_ok == 0
+    _ = capsys.readouterr()
+    assert rfpack_ok.is_file()
+
+    # Degenerate custom y_em where (I + Z0*Y) is singular has no s_em_nominal -> rc == 2
+    spec_sing = dict(spec_doc, y_em_re=[[[-0.02]] for _ in range(n_k)])
+    spec_sing_file = tmp_path / "hb_spec_singular_s.json"
+    spec_sing_file.write_text(json.dumps(spec_sing), encoding="utf-8")
     rfpack_out = tmp_path / "bad_hb.rfpack.zip"
-    rc_rfp = cli.main(["solve-hb", "--spec", str(spec_file), "--rfpack", str(rfpack_out)])
+    rc_rfp = cli.main(["solve-hb", "--spec", str(spec_sing_file), "--rfpack", str(rfpack_out)])
     err_txt = capsys.readouterr().err
     assert rc_rfp == 2
     assert "s_em_nominal" in err_txt
