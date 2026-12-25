@@ -896,12 +896,17 @@ def test_v220_q2_cleanroom_ipc2581_rev_bc_importer_and_xxe_guard(
 def test_v220_q1_mkl_dynamic_restore_hermite_determinism_and_febi_outward_normals() -> None:
     """Referee guard: MKL_Set_Dynamic restored on exit, deterministic Hermite, & 0 inward FE-BI."""
     import ctypes
-
-    from tests.test_v03_metal_and_hermite import test_t22_incremental_qr_and_hermite_sweeps
+    import importlib.util
 
     from rfauto_helm.backends.mkl_pardiso_backend import _load_mkl_rt, mkl_local_threads
     from rfauto_helm.fem.rf_geometry import RectPatchAntennaSpec
     from rfauto_helm.fem.rf_mesher import mesh_rect_patch_antenna
+
+    t22_path = Path(__file__).with_name("test_v03_metal_and_hermite.py")
+    t22_spec = importlib.util.spec_from_file_location("_helm_test_v03_t22", t22_path)
+    assert t22_spec is not None and t22_spec.loader is not None
+    t22_mod = importlib.util.module_from_spec(t22_spec)
+    t22_spec.loader.exec_module(t22_mod)
 
     lib = _load_mkl_rt()
     if lib is not None:
@@ -919,7 +924,7 @@ def test_v220_q1_mkl_dynamic_restore_hermite_determinism_and_febi_outward_normal
     # Must deterministically satisfy acc.n_iter_converged == 0 even right after mkl_local_threads!
     with mkl_local_threads(1):
         pass
-    test_t22_incremental_qr_and_hermite_sweeps()
+    t22_mod.test_t22_incremental_qr_and_hermite_sweeps()
 
     # FE-BI patch outer radiation triangles (tag=14) must be 100% outward-oriented (0 inward!)
     spec_febi = RectPatchAntennaSpec(enclosure_kind="febi")
