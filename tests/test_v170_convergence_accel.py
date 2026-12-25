@@ -251,12 +251,7 @@ def test_abs010_gram_exact_residual_loewner_and_abs005_prefix_reuse() -> None:
         sw1.v_real,
         port_mode_vecs=model.port_mode_mat,
     )
-    assert cert.gram_blocks.shape == (
-        len(model.affine_blocks),
-        len(model.affine_blocks),
-        sw1.v_real.shape[1],
-        sw1.v_real.shape[1],
-    )
+    assert not hasattr(cert, "gram_blocks") and not hasattr(cert, "w_blocks")
     max_gram_diff = 0.0
     for k in range(1, freqs.size, 3):
         f_k = float(freqs[k])

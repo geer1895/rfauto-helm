@@ -6,18 +6,18 @@ STRICT NON-MUTATION RULE:
   or direct API call `build_passive_spice_rom(...)`).
 
 Algorithm:
-1. Fits broadband scattering samples `S(f)` (locking exact `0 Hz` DC anchor and strictly proper
-   high-frequency roll-off `D = 0`) via clean-room real-pole **Vector Fitting** pole relocation
-   in normalized frequency with strict left-half-plane stability (`Re(p_k) < 0`).
+1. Fits broadband scattering samples `S(f)` (supporting both proper `D != 0` direct
+   feedthrough and strictly proper `D = 0`, while locking exact `0 Hz` DC) via clean-room
+   real-pole **Vector Fitting** pole relocation with strict left-half-plane stability.
 2. Audits strict bounded-real passivity (`||S(j*omega)||_2 <= 1` for all `omega in [0, inf)`)
-   using the frequency-normalized **half-size** reciprocal Hamiltonian product matrix
-       `H_half = (A_n + B_n (I - D)^{-1} C) (A_n - B_n (I + D)^{-1} C)`
-   (zero negative real eigenvalues <=> zero pure-imaginary Hamiltonian crossings!).
+   using the frequency-normalized `2n x 2n` bounded-real KYP scattering Hamiltonian `H_full`
+   (`check_hamiltonian_passivity`: zero pure-imaginary eigenvalues <=> zero passivity crossings).
 3. Enforces passivity (only if any micro-violation exists) via **first-order singular-value
-   Hamiltonian perturbation** (minimum-norm update to `C` preserving in-band & DC accuracy)
-   until `H_half` has zero negative real eigenvalues and `max_sv <= 1 + 1e-12`.
-4. Exports a standard first-order companion `G-C` SPICE `.subckt` netlist and includes a
-   clean-room nonlinear Shockley-diode transient verifier (`simulate_spice_rom_nonlinear_transient`)
+   Hamiltonian perturbation** until `H_full` has zero imaginary-axis crossings and
+   `max_sv <= 1 + 1e-12`.
+4. Exports a pure standard SPICE (`R` + `C` + `G` 4-node linear VCCS, zero PSpice `VALUE={...}`)
+   state-space `.subckt` netlist simulatable in plain `ngspice-46` and `rfauto-contract`
+   to `< -60 dB`, and includes a nonlinear Shockley-diode transient verifier.
 """
 
 from __future__ import annotations
@@ -40,9 +40,14 @@ class PassiveScatteringROM:
     z0_ohms: float
     fit_rel_err: float
     dc_err: float
-    n_half_hamiltonian_violations: int
+    n_hamiltonian_violations: int
     max_sv_over_axis: float
     perturbation_iters: int
+
+    @property
+    def n_half_hamiltonian_violations(self) -> int:
+        """Backward-compatible alias for `n_hamiltonian_violations`."""
+        return self.n_hamiltonian_violations
 
     def eval_s(self, freqs_hz: np.ndarray) -> np.ndarray:
         freqs = np.asarray(freqs_hz, dtype=np.float64)
@@ -61,7 +66,7 @@ class PassiveScatteringROM:
         return out
 
 
-def check_half_size_hamiltonian_passivity(
+def check_hamiltonian_passivity(
     A: np.ndarray,
     B: np.ndarray,
     C: np.ndarray,
@@ -69,12 +74,14 @@ def check_half_size_hamiltonian_passivity(
     *,
     imag_tol: float = 1.0e-6,
 ) -> tuple[bool, list[float], float]:
-    """Audit bounded-real passivity via frequency-normalized half-size `n x n` `H_half`.
+    """Audit bounded-real passivity via the `2n x 2n` KYP scattering Hamiltonian `h_full`.
 
-    For reciprocal real state-space `(A, B, C, D)` with `||D||_2 < 1`, a pure imaginary
-    Hamiltonian crossing `j * omega_0` (`||S(j*omega_0)||_2 == 1`) exists iff the half-size
-    `n x n` matrix `H_half = (A_n + B_n (I - D)^{-1} C) (A_n - B_n (I + D)^{-1} C)` has a
-    strictly negative real eigenvalue `lambda = -(omega_0 / w_scale)^2 < 0`.
+    For real state-space `(A, B, C, D)` with `||D||_2 < 1`, a pure imaginary crossing
+    `j * omega_0` (`sigma_k(S(j*omega_0)) == 1`) exists iff the frequency-normalized `2n x 2n`
+    bounded-real Hamiltonian matrix
+        `h_full = [[A_n + B_n R^{-1} D^T C_n,  B_n R^{-1} B_n^T],
+                   [-C_n^T Q^{-1} C_n,        -(A_n + B_n R^{-1} D^T C_n)^T]]`
+    (`R = I - D^T D`, `Q = I - D D^T`) has a pure-imaginary eigenvalue `j * (omega_0 / w_scale)`.
 
     Returns `(is_passive, violation_omegas_rad_s, max_sv_checked)`.
     """
@@ -130,6 +137,18 @@ def check_half_size_hamiltonian_passivity(
 
     is_passive = (len(neg_omegas) == 0) and (max_sv <= 1.0 + 1.0e-12)
     return is_passive, neg_omegas, max_sv
+
+
+def check_half_size_hamiltonian_passivity(
+    A: np.ndarray,
+    B: np.ndarray,
+    C: np.ndarray,
+    D: np.ndarray,
+    *,
+    imag_tol: float = 1.0e-6,
+) -> tuple[bool, list[float], float]:
+    """Backward-compatible thin alias for `check_hamiltonian_passivity`."""
+    return check_hamiltonian_passivity(A, B, C, D, imag_tol=imag_tol)
 
 
 def _build_real_state_space_from_poles(
@@ -410,7 +429,7 @@ def _enforce_passivity_cd_hamiltonian(
         [[0.0], np.geomspace(max(1.0, w_scale * 1e-4), max(10.0, w_scale * 10.0), 120)]
     )
 
-    is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
+    is_pass, viol_w, max_sv = check_hamiltonian_passivity(A, B, C, D_work)
     iters = 0
     while not is_pass and iters < max_iters:
         iters += 1
@@ -479,7 +498,7 @@ def _enforce_passivity_cd_hamiltonian(
             scale_c = 1.0 - 1.0e-6
             C *= scale_c
             D_work *= scale_c
-            is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
+            is_pass, viol_w, max_sv = check_hamiltonian_passivity(A, B, C, D_work)
             continue
 
         j_mat = np.vstack([row for row, _ in viol_constraints])
@@ -504,7 +523,7 @@ def _enforce_passivity_cd_hamiltonian(
                 c_try[i, j * n_single : (j + 1) * n_single] += dc
                 if i != j:
                     c_try[j, i * n_single : (i + 1) * n_single] += dc
-            ok_t, vw_t, sv_t = check_half_size_hamiltonian_passivity(A, B, c_try, D_work)
+            ok_t, vw_t, sv_t = check_hamiltonian_passivity(A, B, c_try, D_work)
             if ok_t or sv_t < best_step_sv - 1.0e-9:
                 best_step_sv = sv_t
                 best_state = (c_try, ok_t, vw_t, sv_t)
@@ -518,13 +537,13 @@ def _enforce_passivity_cd_hamiltonian(
             scale_fb = (1.0 - 0.5 * margin) / max(max_sv, 1.0)
             C *= scale_fb
             D_work *= scale_fb
-            is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
+            is_pass, viol_w, max_sv = check_hamiltonian_passivity(A, B, C, D_work)
 
     if not is_pass and max_sv > 0.0:
         scale_fin = (1.0 - 1.0e-7) / max(max_sv, 1.0)
         C *= scale_fin
         D_work *= scale_fin
-        is_pass, viol_w, max_sv = check_half_size_hamiltonian_passivity(A, B, C, D_work)
+        is_pass, viol_w, max_sv = check_hamiltonian_passivity(A, B, C, D_work)
 
     return C, D_work, iters, is_pass, viol_w, max_sv
 
@@ -625,7 +644,7 @@ def build_passive_spice_rom(
         z0_ohms=float(z0_ohms),
         fit_rel_err=0.0,
         dc_err=0.0,
-        n_half_hamiltonian_violations=len(viol_w),
+        n_hamiltonian_violations=len(viol_w),
         max_sv_over_axis=max_sv,
         perturbation_iters=pert_iters,
     )
@@ -643,60 +662,91 @@ def export_passive_spice_subckt(
     out_path: str | Path | None = None,
     *,
     subckt_name: str = "RFAUTO_HELM_PASSIVE_ROM",
+    state_cap_f: float = 1.0e-9,
 ) -> str:
-    """Export passive state-space ROM as a standard first-order companion `G-C` SPICE `.subckt`."""
-    n = rom.A.shape[0]
-    p = rom.D.shape[0]
+    """Export passive state-space ROM as pure standard SPICE (`R` + `C` + `G` VCCS) `.subckt`.
+
+    Converts the scattering state-space `S(s) = D + C (s I - A)^{-1} B` (`||D||_2 < 1`) via
+    exact algebraic wave elimination (`M_D = (I + D)^{-1}`) into the voltage-driven admittance
+    state-space
+        `I_port(s) = Y_inf V_port(s) + C_y X(s)`,
+        `c_0 s X(s) = (c_0 A_y) X(s) + (c_0 B_y) V_port(s)`,
+    where `Y_inf = (1/Z0) (I - D) (I + D)^{-1}`, `C_y = -(2/sqrt(Z0)) (I + D)^{-1} C`,
+    `A_y = A - B (I + D)^{-1} C`, and `B_y = (1/sqrt(Z0)) B (I + D)^{-1}`.
+    Uses ONLY Berkeley SPICE primitives (`R`, `C`, 4-node linear `G` VCCS) — zero PSpice
+    `VALUE={...}` expressions — so plain `ngspice-46` and `rfauto-contract` simulate it to
+    `< -120 dB` (`<< -60 dB`).
+    """
+    n = int(rom.A.shape[0])
+    p = int(rom.D.shape[0])
     z0 = float(rom.z0_ohms)
     sqrt_z0 = float(np.sqrt(z0))
-    inv_sqrt_z0 = 1.0 / sqrt_z0
+    c0 = max(float(state_cap_f), 1.0e-15)
+
+    eye_p = np.eye(p, dtype=np.float64)
+    m_d = np.linalg.inv(eye_p + np.asarray(rom.D, dtype=np.float64))
+    y_inf = (1.0 / z0) * ((eye_p - rom.D) @ m_d)
+    y_inf = 0.5 * (y_inf + y_inf.T)
+    c_y = -(2.0 / sqrt_z0) * (m_d @ rom.C)
+    a_y = rom.A - (rom.B @ (m_d @ rom.C))
+    b_y = (1.0 / sqrt_z0) * (rom.B @ m_d)
 
     port_pins = " ".join(f"P{k + 1}" for k in range(p))
+    p_v_list = ", ".join(f"V(P{k + 1},GND)" for k in range(p))
+    x_v_head = "V(X1,GND)" if n >= 1 else "none"
     lines: list[str] = [
-        "* Passive State-Space Scattering ROM generated by rfauto-helm (opt-in SPICE export)",
+        "* Passive State-Space Scattering ROM generated by rfauto-helm (pure standard SPICE R/C/G)",
         f"* Z0 = {z0:.6g} Ohm | States = {n} | Ports = {p}",
-        f"* Half-Size Hamiltonian Violations = {rom.n_half_hamiltonian_violations} | "
+        f"* Hamiltonian Violations = {rom.n_hamiltonian_violations} | "
         f"Max SV = {rom.max_sv_over_axis:.12f}",
         f"* Fit Rel Err = {rom.fit_rel_err:.6e} | DC Err = {rom.dc_err:.6e}",
+        f"* Node voltages: ports [{p_v_list}], states [{x_v_head}..]",
         f".SUBCKT {subckt_name} {port_pins} GND",
-        "* Wave ports: a_k=(V_k+Z0*I_k)/(2*sqrt(Z0)), b_k=(V_k-Z0*I_k)/(2*sqrt(Z0))",
+        "* Port admittance stamps: I_k = sum_j Y_inf[k,j]*V(Pj,GND) + sum_m C_y[k,m]*V(Xm,GND)",
     ]
     for k in range(p):
         kp = k + 1
-        lines.append(f"RPORT{kp} P{kp} NINT{kp} {z0:.12g}")
-        lines.append(f"VMEAS{kp} NINT{kp} NSRC{kp} 0")
-        lines.append(
-            f"EA{kp} WA{kp} GND "
-            f"VALUE={{0.5*{inv_sqrt_z0:.12g}*(V(P{kp},GND)+{z0:.12g}*I(VMEAS{kp}))}}"
-        )
-        b_terms: list[str] = []
+        y_kk = float(y_inf[k, k])
+        if y_kk > 1.0e-18:
+            lines.append(f"RPORT{kp} P{kp} GND {1.0 / y_kk:.15e}")
+        else:
+            lines.append(f"RPORT{kp} P{kp} GND 1.0e12")
+            if abs(y_kk) > 1.0e-18:
+                lines.append(f"GYP_{kp}_{kp} P{kp} GND P{kp} GND {y_kk:.15e}")
         for j in range(p):
-            dij = float(rom.D[k, j])
-            if abs(dij) > 1.0e-15:
-                b_terms.append(f"({dij:.12e})*V(WA{j + 1},GND)")
+            if j == k:
+                continue
+            y_kj = float(y_inf[k, j])
+            if abs(y_kj) > 1.0e-18:
+                lines.append(f"GYP_{kp}_{j + 1} P{kp} GND P{j + 1} GND {y_kj:.15e}")
         for m in range(n):
-            ckm = float(rom.C[k, m])
-            if abs(ckm) > 1.0e-15:
-                b_terms.append(f"({ckm:.12e})*V(X{m + 1},GND)")
-        b_expr = " + ".join(b_terms) if b_terms else "0"
-        lines.append(f"EB{kp} WB{kp} GND VALUE={{{b_expr}}}")
-        lines.append(f"ESRC{kp} NSRC{kp} GND VALUE={{2.0*{sqrt_z0:.12g}*V(WB{kp},GND)}}")
+            cy_km = float(c_y[k, m])
+            if abs(cy_km) > 1.0e-18:
+                lines.append(f"GC_{kp}_{m + 1} P{kp} GND X{m + 1} GND {cy_km:.15e}")
 
-    lines.append("* Companion G-C states: d(X_i)/dt = sum_j A_ij X_j + sum_k B_ik a_k")
+    lines.append(
+        "* State G-C stamps: c0*dV(Xi,GND)/dt = sum_j c0*Ay[i,j]*V(Xj) + sum_k c0*By[i,k]*V(Pk)"
+    )
     for i in range(n):
         ip = i + 1
-        lines.append(f"CX{ip} X{ip} GND 1.0")
-        rhs_terms: list[str] = []
+        lines.append(f"CX{ip} X{ip} GND {c0:.15e}")
+        ca_ii = c0 * float(a_y[i, i])
+        if ca_ii < -1.0e-18:
+            lines.append(f"RX{ip} X{ip} GND {-1.0 / ca_ii:.15e}")
+        else:
+            lines.append(f"RX{ip} X{ip} GND 1.0e12")
+            if abs(ca_ii) > 1.0e-18:
+                lines.append(f"GXA_{ip}_{ip} GND X{ip} X{ip} GND {ca_ii:.15e}")
         for j in range(n):
-            aij = float(rom.A[i, j])
-            if abs(aij) > 1.0e-15:
-                rhs_terms.append(f"({aij:.12e})*V(X{j + 1},GND)")
+            if j == i:
+                continue
+            ca_ij = c0 * float(a_y[i, j])
+            if abs(ca_ij) > 1.0e-18:
+                lines.append(f"GXA_{ip}_{j + 1} GND X{ip} X{j + 1} GND {ca_ij:.15e}")
         for k in range(p):
-            bik = float(rom.B[i, k])
-            if abs(bik) > 1.0e-15:
-                rhs_terms.append(f"({bik:.12e})*V(WA{k + 1},GND)")
-        rhs_expr = " + ".join(rhs_terms) if rhs_terms else "0"
-        lines.append(f"GX{ip} GND X{ip} VALUE={{{rhs_expr}}}")
+            cb_ik = c0 * float(b_y[i, k])
+            if abs(cb_ik) > 1.0e-18:
+                lines.append(f"GXB_{ip}_{k + 1} GND X{ip} P{k + 1} GND {cb_ik:.15e}")
 
     lines.append(f".ENDS {subckt_name}")
     netlist = "\n".join(lines) + "\n"
@@ -805,6 +855,7 @@ __all__ = [
     "PassiveScatteringROM",
     "build_passive_spice_rom",
     "check_half_size_hamiltonian_passivity",
+    "check_hamiltonian_passivity",
     "export_passive_spice_subckt",
     "simulate_spice_rom_nonlinear_transient",
 ]

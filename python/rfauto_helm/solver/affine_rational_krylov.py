@@ -136,10 +136,8 @@ class AffineGramResidualCertifier:
 
     Evaluates `||A(f) V_real x_hat - B(f)||_F / ||B(f)||_F` directly against the sparse real
     blocks `A_q` (`N x N`) and orthonormal basis `V_real` (`N x r`) in bounded column chunks,
-    eliminating the `O(Q^2 r^2)` 4D `gram_blocks` tensor (`5.58 GB` at `Q=185`) and `O(Q N r)`
-    dense `w_blocks` (`2.24 GB`) while staying exact to machine precision (`< 1e-14`) with zero
-    normal-equation cancellation. `gram_blocks` and `w_blocks` remain available as lazy
-    on-demand properties for backward compatibility.
+    eliminating the `O(Q^2 r^2)` 4D Gram tensor and `O(Q N r)` dense `A_q V_real` cache while
+    staying exact to machine precision (`< 1e-14`) with zero normal-equation cancellation.
     """
 
     def __init__(
@@ -174,36 +172,6 @@ class AffineGramResidualCertifier:
         self.use_qr: bool = bool(
             self.has_port_basis and self._qr_col_limit > 0 and n_cand_cols <= self._qr_col_limit
         )
-        self._lazy_w_blocks: list[np.ndarray] | None = None
-        self._lazy_gram_blocks: np.ndarray | None = None
-
-    @property
-    def w_blocks(self) -> list[np.ndarray]:
-        """Lazy `W_q = A_q V_real` list (only allocated if explicitly inspected)."""
-        if self._lazy_w_blocks is None:
-            self._lazy_w_blocks = [
-                np.asarray(b @ self._v_real, dtype=np.float64) for b in self._blocks_csr
-            ]
-        return self._lazy_w_blocks
-
-    @property
-    def gram_blocks(self) -> np.ndarray:
-        """Lazy `(Q, Q, r, r)` Gram tensor (only allocated if explicitly inspected)."""
-        if self._lazy_gram_blocks is None:
-            wb = self.w_blocks
-            gb = np.zeros(
-                (self.n_blocks, self.n_blocks, self.r_dim, self.r_dim), dtype=np.float64
-            )
-            nz = [q for q in self._nz_blocks if float(np.linalg.norm(wb[q])) > 0.0]
-            for idx_p, p in enumerate(nz):
-                wp_t = wb[p].T
-                for q in nz[idx_p:]:
-                    m_pq = wp_t @ wb[q]
-                    gb[p, q] = m_pq
-                    if p != q:
-                        gb[q, p] = m_pq.T
-            self._lazy_gram_blocks = gb
-        return self._lazy_gram_blocks
 
     def eval_rel_residual(
         self,

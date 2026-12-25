@@ -310,10 +310,9 @@ def test_w8_kicad_sexpr_ast_zones_arcs_pads_blind_buried_vias_and_3d_solve(
         pcb_path, layer_y_map, layers, name="kicad_4layer", margin_x_m=0.0020
     )
 
-    # Traces: 1 straight segment + 1 SMD rect pad
-    assert len(ir.traces) == 2
-    # TracePolys: 1 arc + 1 45-deg segment + 1 filled zone + 4 circle pads ("*.Cu" x 4 layers)
-    assert len(ir.trace_polys) == 7
+    # All KiCad copper primitives unify via i_overlay into TracePolys (zero legacy TraceRects)
+    assert len(ir.traces) == 0
+    assert len(ir.trace_polys) == 6
     # Vias: 1 THT pad barrel + 1 through via + 1 blind via + 1 buried via = 4
     assert len(ir.vias) == 4
     spans = sorted((round(v.y_bot_m, 6), round(v.y_top_m, 6)) for v in ir.vias)

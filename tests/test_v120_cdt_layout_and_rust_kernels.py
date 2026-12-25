@@ -410,7 +410,7 @@ def test_v120_gdsii_kicad_diagonal_import_and_rfpack_v2_optional_keys(tmp_path: 
         margin_x_m=0.0025,
         via_y_span=(0.0, 0.000525),
     )
-    assert len(ir_kc.traces) == 2
+    assert len(ir_kc.traces) == 0
     assert len(ir_kc.trace_polys) == 1
     assert len(ir_kc.vias) == 1 and ir_kc.vias[0].n_sides == 16
 
@@ -559,4 +559,3 @@ def test_v120_plugin_solve_archetype_and_neutral_si_layout_dict() -> None:
     assert rec_ly.artifacts["mesh_quality"]["n_inverted"] == 0
     assert rec_ly.artifacts["geometry_spec"]["archetype"] == "layout_ir"
     assert rec_ly.artifacts["geometry_spec"]["mesher_backend"] == "spade_cdt_dompierre"
-

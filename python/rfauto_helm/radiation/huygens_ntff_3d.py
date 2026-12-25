@@ -376,12 +376,16 @@ def compute_antenna_farfield_metrics(
     s11_complex: complex = 0.0 + 0.0j,
     accepted_power_w: float | None = None,
     n_theta_cut: int = 91,
+    n_sphere_theta: int = 37,
+    n_sphere_phi: int = 72,
+    rear_cone_min_angle_deg: float = 120.0,
 ) -> dict[str, Any]:
-    """Compute complete IEEE antenna far-field metrics (`IDEA-82`) from Huygens surface fields.
+    """Compute complete IEEE antenna far-field metrics (`IDEA-82` + `H-4`) from Huygens fields.
 
-    Returns exact E-plane / H-plane cuts (`[-90°, +90°]` and full-sphere `front_to_back_db`),
-    `max_directivity_dbi`, `gain_dbi`, `realized_gain_dbi`, `rad_efficiency`,
-    `front_to_back_db`, and `axial_ratio_db` (at main-beam peak + cut arrays).
+    Searches `max_directivity_dbi` over a full 2D `(theta, phi)` sphere grid (`37 x 72` default,
+    evaluated in memory-bounded chunks) plus principal E-plane / H-plane cuts, and computes
+    `front_to_back_db` against the maximum directivity over the entire rear spherical cone
+    (`angular separation >= 120°` from the main-beam peak, including the exact antipode).
     """
     th_cut = np.linspace(-0.5 * np.pi, 0.5 * np.pi, int(max(n_theta_cut, 19)), dtype=np.float64)
     th_abs = np.abs(th_cut)
@@ -397,24 +401,54 @@ def compute_antenna_farfield_metrics(
 
     idx_e = int(np.argmax(ff_e.directivity_linear))
     idx_h = int(np.argmax(ff_h.directivity_linear))
-    if float(ff_e.directivity_linear[idx_e]) >= float(ff_h.directivity_linear[idx_h]):
-        peak_dir_lin = float(ff_e.directivity_linear[idx_e])
-        peak_dir_dbi = float(ff_e.directivity_dbi[idx_e])
-        peak_theta = float(th_abs[idx_e])
-        peak_phi = float(phi_e[idx_e])
-        peak_ar_db = float(ff_e.axial_ratio_db[idx_e])
-    else:
-        peak_dir_lin = float(ff_h.directivity_linear[idx_h])
-        peak_dir_dbi = float(ff_h.directivity_dbi[idx_h])
-        peak_theta = float(th_abs[idx_h])
-        peak_phi = float(phi_h[idx_h])
-        peak_ar_db = float(ff_h.axial_ratio_db[idx_h])
 
-    # Evaluate antipodal back-lobe direction `(pi - theta_peak, phi_peak + pi)` AND back-hemisphere
-    # principal cuts (`theta in [pi/2, pi]`) for rigorous IEEE front-to-back ratio.
+    # Full-sphere 2D `(theta, phi)` grid search (`37 x 72 = 2,664` directions, chunked <= 256)
+    nth_s = int(max(n_sphere_theta, 19))
+    nph_s = int(max(n_sphere_phi, 24))
+    th_1d = np.linspace(0.0, np.pi, nth_s, dtype=np.float64)
+    ph_1d = np.linspace(0.0, 2.0 * np.pi, nph_s, endpoint=False, dtype=np.float64)
+    th_grid, ph_grid = np.meshgrid(th_1d, ph_1d, indexing="ij")
+    th_flat = th_grid.ravel()
+    ph_flat = ph_grid.ravel()
+    n_sph = int(th_flat.size)
+    sph_dir_lin = np.empty(n_sph, dtype=np.float64)
+    sph_dir_dbi = np.empty(n_sph, dtype=np.float64)
+    sph_ar_db = np.empty(n_sph, dtype=np.float64)
+    chunk_sz = 256
+    for i0 in range(0, n_sph, chunk_sz):
+        i1 = min(i0 + chunk_sz, n_sph)
+        ff_c = evaluate_huygens_farfield(
+            positions_m,
+            normals,
+            area_weights,
+            e_tan,
+            h_tan,
+            freq_hz,
+            th_flat[i0:i1],
+            ph_flat[i0:i1],
+        )
+        sph_dir_lin[i0:i1] = ff_c.directivity_linear
+        sph_dir_dbi[i0:i1] = ff_c.directivity_dbi
+        sph_ar_db[i0:i1] = ff_c.axial_ratio_db
+
+    # Combine 2D sphere grid + fine E/H principal cuts for true global peak
+    all_th = np.concatenate([th_flat, th_abs, th_abs])
+    all_ph = np.concatenate([ph_flat, phi_e, phi_h])
+    all_lin = np.concatenate([sph_dir_lin, ff_e.directivity_linear, ff_h.directivity_linear])
+    all_dbi = np.concatenate([sph_dir_dbi, ff_e.directivity_dbi, ff_h.directivity_dbi])
+    all_ar = np.concatenate([sph_ar_db, ff_e.axial_ratio_db, ff_h.axial_ratio_db])
+
+    idx_pk = int(np.argmax(all_lin))
+    peak_dir_lin = float(all_lin[idx_pk])
+    peak_dir_dbi = float(all_dbi[idx_pk])
+    peak_theta = float(all_th[idx_pk])
+    peak_phi = float(all_ph[idx_pk] % (2.0 * np.pi))
+    peak_ar_db = float(all_ar[idx_pk])
+
+    # Evaluate exact antipode + max over entire rear cone (>= rear_cone_min_angle_deg from peak)
     back_theta_antipodal = np.array([np.pi - peak_theta], dtype=np.float64)
     back_phi_antipodal = np.array([(peak_phi + np.pi) % (2.0 * np.pi)], dtype=np.float64)
-    ff_back = evaluate_huygens_farfield(
+    ff_antipode = evaluate_huygens_farfield(
         positions_m,
         normals,
         area_weights,
@@ -424,7 +458,26 @@ def compute_antenna_farfield_metrics(
         back_theta_antipodal,
         back_phi_antipodal,
     )
-    back_dir_lin = float(ff_back.directivity_linear[0])
+    r_peak = np.array(
+        [
+            np.sin(peak_theta) * np.cos(peak_phi),
+            np.sin(peak_theta) * np.sin(peak_phi),
+            np.cos(peak_theta),
+        ],
+        dtype=np.float64,
+    )
+    r_all = np.column_stack(
+        [
+            np.sin(all_th) * np.cos(all_ph),
+            np.sin(all_th) * np.sin(all_ph),
+            np.cos(all_th),
+        ]
+    )
+    cos_thresh = float(np.cos(np.radians(np.clip(rear_cone_min_angle_deg, 90.0, 180.0))))
+    rear_mask = (r_all @ r_peak) <= cos_thresh + 1.0e-12
+    back_dir_lin = float(ff_antipode.directivity_linear[0])
+    if bool(np.any(rear_mask)):
+        back_dir_lin = max(back_dir_lin, float(np.max(all_lin[rear_mask])))
     fb_db = float(10.0 * np.log10(max(peak_dir_lin, 1e-30) / max(back_dir_lin, 1e-30)))
 
     p_rad = float(ff_e.radiated_power_w)
@@ -452,6 +505,8 @@ def compute_antenna_farfield_metrics(
         "rad_efficiency": rad_eff,
         "front_to_back_db": fb_db,
         "axial_ratio_db": peak_ar_db,
+        "sphere_grid_shape": [int(nth_s), int(nph_s)],
+        "rear_cone_min_angle_deg": float(rear_cone_min_angle_deg),
         "e_plane_peak_deg": float(np.degrees(th_cut[idx_e])),
         "h_plane_peak_deg": float(np.degrees(th_cut[idx_h])),
         "radiated_power_w": p_rad,

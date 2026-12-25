@@ -70,7 +70,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.rust_ext
 def test_v220_q1_lumped_port_grouping_streaming_certifier_and_direct_bypass() -> None:
     """Verify Q <= 11 with 66 lumped R/L/C SMDs, ~0 MB streaming certifier, and <=5f bypass."""
-    assert __version__ == "2.2.0"
+    assert __version__ == "2.3.0"
     base = build_prism_microstrip_50ohm(board_width_m=0.006, length_m=0.008)
     assert base.kx_layers == [], "Non-PML board model must not retain 24 directional PML matrices"
 
@@ -151,19 +151,19 @@ def test_v220_q1_lumped_port_grouping_streaming_certifier_and_direct_bypass() ->
     )
     assert rel_asm_diff < 1.0e-12, f"Grouped affine block mismatch: {rel_asm_diff:.3e}"
 
-    # Verify streaming AffineGramResidualCertifier allocates 0 eager gram_blocks/w_blocks
+    # Verify streaming AffineGramResidualCertifier exposes zero 5.58 GB gram_blocks/w_blocks
     v_rand, _ = np.linalg.qr(rng.standard_normal((n_free, 6)))
     cert = AffineGramResidualCertifier(
         model4.affine_blocks, v_rand, port_mode_vecs=model4.port_mode_mat
     )
-    assert cert._lazy_gram_blocks is None
-    assert cert._lazy_w_blocks is None
+    assert not hasattr(cert, "gram_blocks")
+    assert not hasattr(cert, "w_blocks")
     c_mat = np.array([model4.eval_affine_coeffs(f)[0] for f in (1.5e9, 3.0e9, 4.5e9)])
     amps_mat = np.array([model4.port_amp_at(f) for f in (1.5e9, 3.0e9, 4.5e9)])
     b_list = [model4.port_rhs_at(f) for f in (1.5e9, 3.0e9, 4.5e9)]
     xh_b = rng.standard_normal((3, 6, 4)) + 1j * rng.standard_normal((3, 6, 4))
     res_stream = cert.eval_rel_residual_batch(c_mat, xh_b, amps_mat)
-    assert cert._lazy_gram_blocks is None, "Streaming batch must not materialize 4D Gram!"
+    assert not hasattr(cert, "gram_blocks"), "Streaming batch must not expose 4D Gram!"
     for idx_f, f_v in enumerate((1.5e9, 3.0e9, 4.5e9)):
         a_f, _ = model4.assemble_at(f_v)
         xf = v_rand @ xh_b[idx_f]
@@ -641,7 +641,7 @@ def test_v220_q2_passive_spice_rom_direct_feedthrough_d_nonzero() -> None:
     assert rom_proper.fit_rel_err < 0.05 * rom_strict.fit_rel_err
 
     netlist = export_passive_spice_subckt(rom_proper, subckt_name="ROM_D_NONZERO")
-    assert "*V(WA1,GND)" in netlist and "*V(WA2,GND)" in netlist
+    assert "VALUE=" not in netlist and "RPORT1 " in netlist and "CX1 " in netlist
     tr = simulate_spice_rom_nonlinear_transient(rom_proper, n_steps=200, dt_s=3.0e-12)
     assert tr["stable"] is True and tr["converged_all_steps"] is True
 

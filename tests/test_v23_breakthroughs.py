@@ -130,7 +130,7 @@ def test_t40e_gdsii_kicad_importers_and_hotspot_html(tmp_path: Path) -> None:
     pcb_file = tmp_path / "demo.kicad_pcb"
     pcb_file.write_text(pcb_txt, encoding="utf-8")
     ir_pcb = import_kicad_pcb_to_layout_ir(pcb_file, {"F.Cu": 0.0005}, layers)
-    assert len(ir_pcb.traces) == 1 and len(ir_pcb.vias) == 1
+    assert len(ir_pcb.traces) == 0 and len(ir_pcb.trace_polys) == 1 and len(ir_pcb.vias) == 1
 
     # Zero-CDN 3D hotspot Canvas explorer
     freqs = np.array([10.0e9, 12.0e9])

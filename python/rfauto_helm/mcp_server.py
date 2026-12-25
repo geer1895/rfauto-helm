@@ -1,6 +1,6 @@
 """Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
 
-All 9 tools are direct-callable deterministic Python functions returning JSON-serializable
+All 12 tools are direct-callable deterministic Python functions returning JSON-serializable
 dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
 package unless :func:`run_stdio_server` is invoked.
 """
@@ -159,10 +159,13 @@ def helm_solve_board(
     f_stop_hz: float = 20.0e9,
     n_freqs: int = 51,
     *,
+    spec: str | Mapping[str, Any] | None = None,
     layout_file: str | None = None,
     smd_bindings: str | Mapping[str, Any] | None = None,
     smd_tune: bool = False,
     emit_layout_patch: str | None = None,
+    etch_corners_um: float | None = None,
+    etch_out_dir: str | None = None,
     deterministic: bool = False,
     compute_adjoint: bool = False,
     compute_sensitivity_map: bool = False,
@@ -186,9 +189,22 @@ def helm_solve_board(
         raise ValueError("n_freqs must be >= 2")
     if f_start_hz < 0.0 or f_stop_hz <= f_start_hz:
         raise ValueError("Require 0.0 <= f_start_hz < f_stop_hz")
+
+    spec_overrides: dict[str, Any] = {}
+    eff_case = str(case)
+    if isinstance(spec, Mapping):
+        spec_overrides = dict(spec)
+    elif isinstance(spec, str) and spec.strip():
+        loaded_sp = json.loads(Path(spec).read_text(encoding="utf-8"))
+        if not isinstance(loaded_sp, dict):
+            raise ValueError("spec JSON must be an object")
+        spec_overrides = dict(loaded_sp)
+    if "case" in spec_overrides and isinstance(spec_overrides["case"], str):
+        eff_case = str(spec_overrides["case"])
+
     freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
     res = run_board_case(
-        str(case),
+        eff_case,
         freqs,
         layout_file=layout_file,
         smd_bindings=smd_bindings,
@@ -198,9 +214,12 @@ def helm_solve_board(
         compute_adjoint=bool(compute_adjoint),
         compute_sensitivity_map=bool(compute_sensitivity_map),
         export_spice_subckt_path=out_spice,
+        spec_overrides=spec_overrides,
         use_voronoi_lfs=bool(use_voronoi_lfs),
         solver_hints=solver_hints,
         contract_mask=contract_mask,
+        etch_corners_um=None if etch_corners_um is None else float(etch_corners_um),
+        etch_out_dir=etch_out_dir,
     )
     model = res["model"]
     sw = res["sweep"]
@@ -208,10 +227,13 @@ def helm_solve_board(
     poy_dict = poy.to_dict()
 
     n_out_ports = int(sw.s_matrices.shape[1]) if sw.s_matrices.ndim == 3 else int(model.n_ports)
+    port_z_arr = np.asarray(model.port_z0_ohms[:n_out_ports], dtype=np.float64)
+    if port_z_arr.size < n_out_ports:
+        port_z_arr = np.full(n_out_ports, float(model.z0_ohms), dtype=np.float64)
     sparam = SParamData(
         freqs_hz=sw.freqs_hz,
         s_matrix=sw.s_matrices,
-        port_z=np.full(n_out_ports, model.z0_ohms, dtype=np.float64),
+        port_z=port_z_arr,
         source=f"rfauto-helm:{__version__}:solve_board:{model.name}",
     )
     ts_written: str | None = None
@@ -310,9 +332,11 @@ def helm_solve_board(
     out: dict[str, Any] = {
         "ok": bool(poy.passed),
         "engine_version": __version__,
-        "case": str(case),
+        "case": eff_case,
         "n_freqs": int(sw.freqs_hz.size),
         "n_ports": n_out_ports,
+        "port_z0_ohms": [float(z) for z in port_z_arr],
+        "port_modal_z0_ohms": [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]],
         "n_free_dofs": int(model.n_free),
         "n_factorizations": int(sw.n_factorizations),
         "has_dc_anchor": bool(sw.has_dc_anchor),
@@ -328,6 +352,7 @@ def helm_solve_board(
         "symmetry_folding": res.get("symmetry_folding"),
         "smd_schur": res.get("smd_schur"),
         "layout_patch": res.get("layout_patch"),
+        "etch_corners": res.get("etch_corners"),
         "fsi_early_kill": res.get("fsi_early_kill"),
         "touchstone_path": ts_written,
         "poynting_path": poy_written,
@@ -683,6 +708,111 @@ def helm_extract_poles_q(
     return out
 
 
+def helm_mesh_gen(
+    archetype: str | None = None,
+    *,
+    spec: str | Mapping[str, Any] | None = None,
+    layout_file: str | None = None,
+    f_max_hz: float | None = None,
+    copper_thickness_um: float = 17.0,
+    use_voronoi_lfs: bool = False,
+    out_msh: str | None = None,
+    out_quality_json: str | None = None,
+    out_spec_json: str | None = None,
+) -> dict[str, Any]:
+    """Generate & audit a clean-room 3D RF tetrahedral mesh (archetype, CAD, or CAM layout)."""
+    from rfauto_helm.cli import _execute_mesh_gen
+
+    return _execute_mesh_gen(
+        archetype=archetype,
+        spec=spec,
+        layout_file=layout_file,
+        f_max_hz=f_max_hz,
+        copper_thickness_um=float(copper_thickness_um),
+        use_voronoi_lfs=bool(use_voronoi_lfs),
+        out_msh=out_msh,
+        out_quality_json=out_quality_json,
+        out_spec_json=out_spec_json,
+    )
+
+
+def helm_solve_geom(
+    archetype: str | None = None,
+    *,
+    spec: str | Mapping[str, Any] | None = None,
+    layout_file: str | None = None,
+    f_start_hz: float | None = None,
+    f_stop_hz: float | None = None,
+    n_freqs: int = 21,
+    copper_thickness_um: float = 17.0,
+    use_voronoi_lfs: bool = False,
+    cascadic_dwr: bool = False,
+    compute_adjoint: bool = False,
+    compute_farfield: bool = False,
+    deterministic: bool = False,
+    out_touchstone: str | None = None,
+    out_farfield: str | None = None,
+    out_gradients: str | None = None,
+    out_report_html: str | None = None,
+    out_manifest: str | None = None,
+    out_rfpack: str | None = None,
+) -> dict[str, Any]:
+    """Run autonomous 3D RF geometry/layout p=2 sweep, optional DWR, far-field & ALE adjoint."""
+    from rfauto_helm.cli import _execute_solve_geom
+
+    return _execute_solve_geom(
+        archetype=archetype,
+        spec=spec,
+        layout_file=layout_file,
+        f_start_hz=f_start_hz,
+        f_stop_hz=f_stop_hz,
+        n_freqs=int(n_freqs),
+        copper_thickness_um=float(copper_thickness_um),
+        use_voronoi_lfs=bool(use_voronoi_lfs),
+        cascadic_dwr=bool(cascadic_dwr),
+        compute_adjoint=bool(compute_adjoint),
+        compute_farfield=bool(compute_farfield),
+        deterministic=bool(deterministic),
+        out_touchstone=out_touchstone,
+        out_farfield=out_farfield,
+        out_gradients=out_gradients,
+        out_report_html=out_report_html,
+        out_manifest=out_manifest,
+        out_rfpack=out_rfpack,
+    )
+
+
+def helm_verify_cam_equiv(
+    ref_layout: str,
+    cand_cam: str,
+    *,
+    stackup_spec: str | Mapping[str, Any] | None = None,
+    tol_hausdorff_um: float = 5.0,
+    tol_xor_ratio: float = 1.0e-3,
+    align_origin: str = "auto",
+    out_json: str | None = None,
+) -> dict[str, Any]:
+    """Verify exact CAD-vs-CAM polygon XOR, Hausdorff (um), scale/chirality & plated-via LVS."""
+    import json
+
+    from rfauto_helm.io.layout_importers import verify_cam_layout_equivalence
+
+    res = verify_cam_layout_equivalence(
+        ref_layout,
+        cand_cam,
+        stackup_spec=stackup_spec,
+        tol_hausdorff_um=float(tol_hausdorff_um),
+        tol_xor_ratio=float(tol_xor_ratio),
+        align_origin=str(align_origin),
+    )
+    if out_json is not None:
+        op = Path(out_json)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(res, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        res["out_path"] = str(op)
+    return res
+
+
 def run_stdio_server() -> None:
     """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
     try:
@@ -703,6 +833,9 @@ def run_stdio_server() -> None:
     server.tool()(helm_load_pull)
     server.tool()(helm_extract_poles_q)
     server.tool()(helm_export_rfpack)
+    server.tool()(helm_mesh_gen)
+    server.tool()(helm_solve_geom)
+    server.tool()(helm_verify_cam_equiv)
     server.run(transport="stdio")
 
 
@@ -712,9 +845,12 @@ __all__ = [
     "helm_extract_poles_q",
     "helm_info",
     "helm_load_pull",
+    "helm_mesh_gen",
     "helm_recommend_plugins",
     "helm_solve_board",
     "helm_solve_case",
+    "helm_solve_geom",
     "helm_solve_hb",
+    "helm_verify_cam_equiv",
     "run_stdio_server",
 ]

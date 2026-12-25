@@ -290,6 +290,34 @@ def _build_edge_graded_microstrip_x(
     return np.asarray(xs, dtype=np.float64)
 
 
+def _resolve_port_z0_array(
+    n_ports: int,
+    z0_ohms: float,
+    port_z0_ohm: float | Sequence[float] | np.ndarray | None = None,
+) -> np.ndarray:
+    """Resolve scalar or per-port target reference impedances `(n_ports,)` (`> 0` Ohms)."""
+    if n_ports <= 0:
+        return np.empty(0, dtype=np.float64)
+    if port_z0_ohm is None:
+        val = float(z0_ohms)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"z0_ohms must be finite and positive, got {z0_ohms}")
+        return np.full(n_ports, val, dtype=np.float64)
+    arr = np.asarray(port_z0_ohm, dtype=np.float64).ravel()
+    if arr.size == 1:
+        v0 = float(arr[0])
+        if not math.isfinite(v0) or v0 <= 0.0:
+            raise ValueError(f"port_z0_ohm must be finite and positive, got {port_z0_ohm}")
+        return np.full(n_ports, v0, dtype=np.float64)
+    if arr.size != n_ports:
+        raise ValueError(
+            f"port_z0_ohm length {arr.size} must equal 1 or n_ports={n_ports}"
+        )
+    if not bool(np.all(np.isfinite(arr))) or bool(np.any(arr <= 0.0)):
+        raise ValueError(f"All port_z0_ohm entries must be finite and > 0, got {arr.tolist()}")
+    return arr.copy()
+
+
 class PrismBoardModel:
     """Conforming 2.5D triangular prism EM model with affine CSC blocks & exact ports.
 
@@ -318,6 +346,8 @@ class PrismBoardModel:
         pml_outer_wall_dofs: Sequence[int] = (),
         lumped_elements: Sequence[LumpedBoardElement] = (),
         z0_ohms: float = 50.0,
+        port_z0_ohms: float | Sequence[float] | np.ndarray | None = None,
+        port_modal_z0_ohms: float | Sequence[float] | np.ndarray | None = None,
         reference_eps_eff: float = 1.0,
         length_m: float = 0.01,
         snap_meta: dict[str, Any] | None = None,
@@ -329,6 +359,16 @@ class PrismBoardModel:
         self.layers = list(layers)
         self.copper_planes = list(copper_planes)
         self.z0_ohms = float(z0_ohms)
+        n_p_in = len(port_mode_vectors)
+        self.port_z0_ohms = _resolve_port_z0_array(n_p_in, self.z0_ohms, port_z0_ohms)
+        if self.port_z0_ohms.size > 0 and np.allclose(self.port_z0_ohms, self.port_z0_ohms[0]):
+            self.z0_ohms = float(self.port_z0_ohms[0])
+        self.port_modal_z0_ohms = (
+            _resolve_port_z0_array(n_p_in, self.z0_ohms, port_modal_z0_ohms)
+            if port_modal_z0_ohms is not None
+            else self.port_z0_ohms.copy()
+        )
+        self._stamped_port_z0_ohms = self.port_z0_ohms.copy()
         self.reference_eps_eff = float(reference_eps_eff)
         self.length_m = float(length_m)
         self.snap_meta = dict(snap_meta) if snap_meta is not None else {}
@@ -510,10 +550,18 @@ class PrismBoardModel:
 
         self.port_vecs: list[np.ndarray] = []
         self.port_blocks: list[sparse.csr_matrix] = []
-        for v_full in port_mode_vectors:
+        for p_idx, v_full in enumerate(port_mode_vectors):
             v_f = np.asarray(v_full, dtype=np.float64)
             if v_f.size == self.n_total_dofs:
                 v_f = v_f[self.free_dofs]
+            z_mod = float(self.port_modal_z0_ohms[p_idx])
+            z_ref = float(self._stamped_port_z0_ohms[p_idx])
+            if abs(z_mod - z_ref) > 1.0e-12 * max(z_ref, 1.0):
+                # Exact Kurokawa power-wave termination scaling in FEM space: terminating port p
+                # in Z_ref via v_tilde = sqrt(Z_modal / Z_ref) * v_modal yields S(f) algebraically
+                # identical to renormalize_s_matrix_kurokawa(S_modal, Z_modal, Z_ref) while keeping
+                # Complex Poynting balance `I - S^H S == X^H R_diss X` & reciprocal adjoints exact!
+                v_f = v_f * math.sqrt(z_mod / z_ref)
             self.port_vecs.append(v_f)
             nz = np.flatnonzero(np.abs(v_f) > 0.0)
             if nz.size == 0:
@@ -997,8 +1045,10 @@ class PrismBoardModel:
         return len(connected_planes) > 0, connected_planes
 
     def dc_s_matrix(self) -> np.ndarray:
-        """Exact `0 Hz` DC limit scattering matrix based on actual conductor topology."""
+        """Exact `0 Hz` DC limit scattering matrix in the `self.port_z0_ohms` Kurokawa basis."""
         if self.n_ports == 2 and self.copper_planes:
+            z1 = float(self.port_z0_ohms[0])
+            z2 = float(self.port_z0_ohms[1])
             is_conn, conn_planes = self._copper_port_connectivity()
             if not is_conn:
                 # Disconnected copper traces (e.g., coupled-line filter): DC open S = +I
@@ -1011,21 +1061,34 @@ class PrismBoardModel:
                 r_dc_plane = r_sheet * (self.length_m / max(w_eff, 1.0e-6))
                 g_dc_total += 1.0 / max(r_dc_plane, 1.0e-18)
             r_dc = 1.0 / max(g_dc_total, 1.0e-18)
-            denom = 2.0 * self.z0_ohms + r_dc
-            s11 = r_dc / denom
-            s21 = (2.0 * self.z0_ohms) / denom
-            return np.array([[s11, s21], [s21, s11]], dtype=np.complex128)
+            denom = z1 + z2 + r_dc
+            s11 = (r_dc + z2 - z1) / denom
+            s22 = (r_dc + z1 - z2) / denom
+            s21 = (2.0 * math.sqrt(z1 * z2)) / denom
+            return np.array([[s11, s21], [s21, s22]], dtype=np.complex128)
         if self.n_ports == 2:
             # Enclosed hollow waveguide is below cutoff at DC -> S = -I (PEC short).
             # Open-sidewall TEM parallel-plate/stripline conducts DC -> ideal through.
             pec_set = set(self.pec_walls)
             if {"x_min", "x_max", "z_bot", "z_top"}.issubset(pec_set):
                 return -np.eye(2, dtype=np.complex128)
-            return np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.complex128)
+            z1 = float(self.port_z0_ohms[0])
+            z2 = float(self.port_z0_ohms[1])
+            denom = z1 + z2
+            s11_0 = (z2 - z1) / denom
+            s22_0 = (z1 - z2) / denom
+            s21_0 = (2.0 * math.sqrt(z1 * z2)) / denom
+            return np.array([[s11_0, s21_0], [s21_0, s22_0]], dtype=np.complex128)
         return np.eye(self.n_ports, dtype=np.complex128)
 
-    def postprocess_s(self, freq_hz: float, x_sol: np.ndarray) -> np.ndarray:
-        """Extract exact scattering matrix `S_{qp} = sqrt(alpha_q) * (v_q^T x_p) - delta_{qp}`."""
+    def postprocess_s(
+        self,
+        freq_hz: float,
+        x_sol: np.ndarray,
+        *,
+        target_port_z0_ohms: float | Sequence[float] | np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Extract exact scattering matrix in `port_z0_ohms` (or `target_port_z0_ohms`)."""
         alphas = self.port_alpha_fn(freq_hz)
         s = np.zeros((self.n_ports, self.n_ports), dtype=np.complex128)
         for q in range(self.n_ports):
@@ -1035,6 +1098,21 @@ class PrismBoardModel:
                 # Strictly unconjugated transpose v_q^T x_p (real v_q, complex x_p)
                 s[q, p] = sq_a * complex(np.sum(vq * x_sol[:, p]))
             s[q, q] -= 1.0
+        z_tgt = (
+            _resolve_port_z0_array(self.n_ports, self.z0_ohms, target_port_z0_ohms)
+            if target_port_z0_ohms is not None
+            else self.port_z0_ohms
+        )
+        if z_tgt.size > 0 and not np.allclose(
+            z_tgt, self._stamped_port_z0_ohms, rtol=1.0e-12, atol=1.0e-12
+        ):
+            from rfauto_helm.fem.mesh_solver_3d import renormalize_s_matrix_kurokawa
+
+            s = renormalize_s_matrix_kurokawa(
+                s,
+                self._stamped_port_z0_ohms.astype(np.complex128),
+                z_tgt.astype(np.complex128),
+            )
         return s
 
     def solve_direct_ruiz(
@@ -3532,10 +3610,13 @@ def build_prism_stripline_50ohm(
     *,
     width_m: float = 0.0020,
     height_m: float = 0.000508,
+    b_ground_spacing_m: float | None = None,
+    board_width_m: float | None = None,
+    trace_width_m: float | None = None,
     length_m: float = 0.015,
     eps_r: float = 3.48,
     tan_delta: float = 0.0037,
-    nx: int = 4,
+    nx: int = 3,
     ny: int = 8,
     copper_thickness_m: float = 18.0e-6,
     sigma_s_per_m: float = 5.8e7,
@@ -3543,41 +3624,129 @@ def build_prism_stripline_50ohm(
     dispersive: DjordjevicSarkarModel | None = None,
     rough_top_area_ratio: float = 0.0,
     rough_bot_area_ratio: float = 0.0,
+    z0_ohms: float = 50.0,
+    port_z0_ohm: float | Sequence[float] | None = None,
 ) -> PrismBoardModel:
-    """Build 50-Ohm homogeneous TEM stripline (`(p_xy=2, p_z=1)` thin layers + GSTC copper).
+    """Build homogeneous TEM stripline (`(p_xy=2, p_z=1)` thin layers + finite-strip GSTC copper).
 
-    Uses symmetric PMC sidewalls (`x = 0`, `x = width_m`) so the fundamental TEM mode has
-    exact analytical phase constant `beta(omega) = k_0(omega) * sqrt(eps_r)` (`< 0.05%` error!).
+    Models a finite center strip `[x0, x1]` surrounded by lateral dielectric margins on both
+    sides (`0 < x0 < x1 < board_width_m`, resolving true 2D QTEM fringing capacitance and modal
+    impedance `z0_mesh` renormalized to `z0_ohms`), and accepts `b_ground_spacing_m` (`= 2 * h`)
+    alongside half-spacing `height_m`.
     """
-    x_coords = np.linspace(0.0, width_m, nx + 1)
-    y_coords = np.linspace(0.0, length_m, ny + 1)
-    verts_2d, tris = _build_symmetric_2d_grid(x_coords, y_coords)
+    b_m = float(b_ground_spacing_m) if b_ground_spacing_m is not None else 2.0 * float(height_m)
+    if not math.isfinite(b_m) or b_m <= 0.0:
+        raise ValueError(f"Stripline ground spacing must be finite and > 0, got {b_m}")
+    h_half = 0.5 * b_m
+
+    if trace_width_m is not None:
+        w_strip = float(trace_width_m)
+        w_board = (
+            float(board_width_m)
+            if board_width_m is not None
+            else max(float(width_m), w_strip + 3.0 * b_m, 3.0 * w_strip)
+        )
+    elif board_width_m is not None:
+        w_board = float(board_width_m)
+        if abs(float(width_m) - 0.0020) > 1.0e-12 and float(width_m) < 0.85 * w_board:
+            w_strip = float(width_m)
+        else:
+            w_strip = min(0.45 * b_m, 0.5 * w_board)
+    elif abs(float(width_m) - 0.0020) > 1.0e-12:
+        w_strip = float(width_m)
+        w_board = max(w_strip + 3.0 * b_m, 3.5 * w_strip)
+    else:
+        # Fixed geometric 50-Ohm strip width for (b = 1.016 mm, eps_r = 3.48) with lateral margin
+        # (independent of eps_r so material-update prefix_v_real sweeps keep fixed mesh DOFs!)
+        w_strip = 0.45 * b_m
+        w_board = max(float(width_m), w_strip + 3.0 * b_m)
+
+    if w_strip <= 0.0 or w_strip >= w_board - 2.0e-5:
+        raise ValueError(
+            f"Stripline trace width {w_strip} must satisfy "
+            f"0 < trace_width_m < board_width_m ({w_board})"
+        )
+
+    x0 = 0.5 * (w_board - w_strip)
+    x1 = 0.5 * (w_board + w_strip)
+    ny_min = max(int(ny), int(math.ceil(length_m / 0.00125))) if use_gstc_copper else int(ny)
+    ny_even = max(2, ny_min + (ny_min % 2))
+    y_coords = np.linspace(0.0, length_m, ny_even + 1, dtype=np.float64)
+
     layers = [
         PrismLayerSpec(
             z_bot_m=0.0,
-            z_top_m=height_m,
+            z_top_m=h_half,
             p_z=1,
             eps_r=eps_r,
             tan_delta=tan_delta,
             dispersive=dispersive,
         ),
         PrismLayerSpec(
-            z_bot_m=height_m,
-            z_top_m=2.0 * height_m,
+            z_bot_m=h_half,
+            z_top_m=b_m,
             p_z=1,
             eps_r=eps_r,
             tan_delta=tan_delta,
             dispersive=dispersive,
         ),
     ]
-    z_planes = np.array([0.0, height_m, 2.0 * height_m], dtype=np.float64)
+    z_planes = np.array([0.0, h_half, b_m], dtype=np.float64)
     layer_pz = np.array([1, 1], dtype=np.int64)
 
-    copper_planes: list[CopperPlaneSpec] = []
-    if use_gstc_copper:
-        # Thin copper sheet at mid-plane z = height_m covering the stripline center strip
-        mask = np.ones(tris.shape[0], dtype=bool)
-        copper_planes.append(
+    if not use_gstc_copper:
+        # Un-metallized homogeneous parallel-plate TEM slab fallback (`use_gstc_copper=False`)
+        x_coords = np.linspace(0.0, w_board, max(int(nx), 2) + 1, dtype=np.float64)
+        verts_2d, tris = _build_symmetric_2d_grid(x_coords, y_coords)
+        raw = _helm_core.assemble_prism_2p5d_rs(
+            verts_2d, tris, z_planes, layer_pz, None, None, [False, False]
+        )
+        v1_lo = _build_port_vertical_mode_vector(
+            raw, verts_2d, 0.0, lambda _x: 1.0, [0], z_planes, layer_pz
+        )
+        v1_hi = _build_port_vertical_mode_vector(
+            raw, verts_2d, 0.0, lambda _x: -1.0, [1], z_planes, layer_pz
+        )
+        v2_lo = _build_port_vertical_mode_vector(
+            raw, verts_2d, length_m, lambda _x: 1.0, [0], z_planes, layer_pz
+        )
+        v2_hi = _build_port_vertical_mode_vector(
+            raw, verts_2d, length_m, lambda _x: -1.0, [1], z_planes, layer_pz
+        )
+        v1 = (v1_lo + v1_hi) / math.sqrt(2.0)
+        v2 = (v2_lo + v2_hi) / math.sqrt(2.0)
+        z0_mesh = float(z0_ohms)
+        eps_eff_mesh = float(eps_r)
+        pec_walls: tuple[str, ...] = ("z_bot", "z_top")
+        copper_planes: list[CopperPlaneSpec] = []
+    else:
+        if int(nx) <= 3:
+            m_r = w_board - x1
+            x_coords = np.array(
+                [
+                    0.0,
+                    0.5 * x0,
+                    0.85 * x0,
+                    x0,
+                    0.5 * (x0 + x1),
+                    x1,
+                    x1 + 0.15 * m_r,
+                    x1 + 0.5 * m_r,
+                    w_board,
+                ],
+                dtype=np.float64,
+            )
+        else:
+            x_coords = _build_edge_graded_microstrip_x(
+                w_board,
+                w_strip,
+                h_edge_m=max(45.0e-6, 0.08 * w_strip),
+                grade_ratio=1.85,
+            )
+        verts_2d, tris = _build_symmetric_2d_grid(x_coords, y_coords)
+        cx = np.mean(verts_2d[tris, 0], axis=1)
+        mask = (cx > x0 + 1.0e-12) & (cx < x1 - 1.0e-12)
+        copper_planes = [
             CopperPlaneSpec(
                 plane_index=1,
                 tri_mask=mask,
@@ -3586,35 +3755,43 @@ def build_prism_stripline_50ohm(
                 rough_top_area_ratio=rough_top_area_ratio,
                 rough_bot_area_ratio=rough_bot_area_ratio,
             )
+        ]
+        raw = _helm_core.assemble_prism_2p5d_rs(
+            verts_2d,
+            tris,
+            z_planes,
+            layer_pz,
+            [1],
+            [mask.astype(bool).tolist()],
+            [False, False],
         )
-
-    cu_idx = [cp.plane_index for cp in copper_planes]
-    cu_masks = [cp.tri_mask.astype(bool).tolist() for cp in copper_planes]
-    raw = _helm_core.assemble_prism_2p5d_rs(
-        verts_2d,
-        tris,
-        z_planes,
-        layer_pz,
-        cu_idx if cu_idx else None,
-        cu_masks if cu_masks else None,
-        [False, False],
-    )
-
-    # Symmetric TEM mode: E_z = +1 in lower substrate (layer 0), -1 in upper substrate (layer 1)
-    v1_lo = _build_port_vertical_mode_vector(
-        raw, verts_2d, 0.0, lambda _x: 1.0, [0], z_planes, layer_pz
-    )
-    v1_hi = _build_port_vertical_mode_vector(
-        raw, verts_2d, 0.0, lambda _x: -1.0, [1], z_planes, layer_pz
-    )
-    v2_lo = _build_port_vertical_mode_vector(
-        raw, verts_2d, length_m, lambda _x: 1.0, [0], z_planes, layer_pz
-    )
-    v2_hi = _build_port_vertical_mode_vector(
-        raw, verts_2d, length_m, lambda _x: -1.0, [1], z_planes, layer_pz
-    )
-    v1 = (v1_lo + v1_hi) / math.sqrt(2.0)
-    v2 = (v2_lo + v2_hi) / math.sqrt(2.0)
+        pec_walls = ("z_bot", "z_top", "x_min", "x_max")
+        v1, eps_eff_mesh, z0_mesh = _build_port_qtem_mode_vector(
+            raw,
+            verts_2d,
+            tris,
+            layers,
+            z_planes,
+            layer_pz,
+            pec_walls,
+            0.0,
+            (x0, x1),
+            1,
+            compute_dielectric=True,
+        )
+        v2, _, _ = _build_port_qtem_mode_vector(
+            raw,
+            verts_2d,
+            tris,
+            layers,
+            z_planes,
+            layer_pz,
+            pec_walls,
+            length_m,
+            (x0, x1),
+            1,
+            compute_dielectric=False,
+        )
 
     def _alpha_fn(f_hz: float) -> list[complex]:
         omega = 2.0 * math.pi * f_hz
@@ -3632,19 +3809,31 @@ def build_prism_stripline_50ohm(
         dbeta = dk0_dw * math.sqrt(er) + k0_hat * deps_dw.real / (2.0 * math.sqrt(er))
         return [complex(dbeta), complex(dbeta)]
 
+    snap_meta = {
+        "mesher": "symmetric_stripline_finite_strip_2p5d",
+        "trace_width_m": float(w_strip),
+        "board_width_m": float(w_board),
+        "b_ground_spacing_m": float(b_m),
+        "port_qtem_eps_eff": float(eps_eff_mesh),
+        "port_qtem_z0_ohms": float(z0_mesh),
+    }
+
     return PrismBoardModel(
         name="stripline_50ohm",
         verts_2d_m=verts_2d,
         tris=tris,
         layers=layers,
         copper_planes=copper_planes,
-        pec_walls=("z_bot", "z_top"),
+        pec_walls=pec_walls,
         port_mode_vectors=[v1, v2],
         port_alpha_fn=_alpha_fn,
         port_dalpha_domega_fn=_dalpha_fn,
-        z0_ohms=50.0,
+        z0_ohms=z0_ohms,
+        port_z0_ohms=port_z0_ohm,
+        port_modal_z0_ohms=[z0_mesh, z0_mesh],
         reference_eps_eff=eps_r,
         length_m=length_m,
+        snap_meta=snap_meta,
         raw_assembly=raw,
     )
 
@@ -3672,6 +3861,8 @@ def build_prism_microstrip_50ohm(
     use_edge_grading: bool = True,
     edge_h_m: float = 50.0e-6,
     ny_edge_graded: int = 8,
+    z0_ohms: float = 50.0,
+    port_z0_ohm: float | Sequence[float] | None = None,
 ) -> PrismBoardModel:
     """Build 50-Ohm microstrip board with trace-edge singularity grading (`IDEA-21`/`IDEA-77`)
     and 4-layer graded Z stackup, or Snap-Rounding CDT + Voronoi LFS / PML when enabled."""
@@ -3901,7 +4092,9 @@ def build_prism_microstrip_50ohm(
         port_alpha_fn=_alpha_fn,
         port_dalpha_domega_fn=_dalpha_fn,
         pml_outer_wall_dofs=pml_outer,
-        z0_ohms=50.0,
+        z0_ohms=z0_ohms,
+        port_z0_ohms=port_z0_ohm,
+        port_modal_z0_ohms=[z0_mesh, z0_mesh],
         reference_eps_eff=eps_eff_mesh,
         length_m=length_m,
         snap_meta=snap_meta,
@@ -3958,6 +4151,8 @@ def build_prism_cpwg_50ohm(
     sigma_s_per_m: float = 5.8e7,
     edge_h_m: float = 55.0e-6,
     ny_edge_graded: int = 8,
+    z0_ohms: float = 50.0,
+    port_z0_ohm: float | Sequence[float] | None = None,
 ) -> PrismBoardModel:
     """Build 50-Ohm Coplanar Waveguide with Ground (`cpwg_50ohm`) with multi-conductor 2D QTEM."""
     xc = 0.5 * float(board_width_m)
@@ -4098,7 +4293,9 @@ def build_prism_cpwg_50ohm(
         port_alpha_fn=_alpha_fn,
         port_dalpha_domega_fn=_dalpha_fn,
         extra_pec_dofs=sorted(cpwg_via_pec),
-        z0_ohms=50.0,
+        z0_ohms=z0_ohms,
+        port_z0_ohms=port_z0_ohm,
+        port_modal_z0_ohms=[z0_mesh, z0_mesh],
         reference_eps_eff=eps_eff_mesh,
         length_m=length_m,
         snap_meta=snap_meta,
@@ -4120,6 +4317,8 @@ def build_prism_diff_microstrip_100ohm(
     sigma_s_per_m: float = 5.8e7,
     edge_h_m: float = 55.0e-6,
     ny_edge_graded: int = 8,
+    z0_ohms: float = 100.0,
+    port_z0_ohm: float | Sequence[float] | None = None,
 ) -> PrismBoardModel:
     """Build 100-Ohm edge-coupled differential microstrip (`diff_microstrip_100ohm`, odd QTEM)."""
     xc = 0.5 * float(board_width_m)
@@ -4236,7 +4435,9 @@ def build_prism_diff_microstrip_100ohm(
         port_mode_vectors=[v1, v2],
         port_alpha_fn=_alpha_fn,
         port_dalpha_domega_fn=_dalpha_fn,
-        z0_ohms=100.0,
+        z0_ohms=z0_ohms,
+        port_z0_ohms=port_z0_ohm,
+        port_modal_z0_ohms=[z_diff_mesh, z_diff_mesh],
         reference_eps_eff=eps_eff_odd,
         length_m=length_m,
         snap_meta=snap_meta,
@@ -5004,6 +5205,8 @@ def build_prism_board_from_layout_ir(
     snap_meta["n_smd_internal_ports"] = int_cursor
     snap_meta["smd_schur_slots"] = smd_schur_slots
 
+    port_z_list = [float(z0_p) for _pk, z0_p in port_kinds]
+    ext_z0 = float(port_z_list[0]) if port_z_list else 50.0
     model = PrismBoardModel(
         name=str(ir.name),
         verts_2d_m=verts_2d,
@@ -5016,7 +5219,8 @@ def build_prism_board_from_layout_ir(
         port_dalpha_domega_fn=_dalpha_fn,
         extra_pec_dofs=sorted(via_pec_dofs),
         lumped_elements=lumped_board_elems,
-        z0_ohms=50.0,
+        z0_ohms=ext_z0,
+        port_z0_ohms=port_z_list if port_z_list else None,
         reference_eps_eff=eps_eff,
         length_m=max(dom_z1 - dom_z0, 1.0e-4),
         snap_meta=snap_meta,
@@ -5280,69 +5484,36 @@ def run_board_case(
     eff_smd_bindings = smd_bindings if smd_bindings is not None else ov.get("smd_bindings")
 
     if eff_layout is not None:
-        from rfauto_helm.io.layout_importers import (
-            import_gdsii_to_layout_ir,
-            import_ipc2581_to_layout_ir,
-            import_kicad_pcb_to_layout_ir,
-            import_oasis_to_layout_ir,
-        )
+        from rfauto_helm.io.layout_importers import load_any_layout_or_cam_to_ir
         from rfauto_helm.io.layout_ir import StackupLayer
 
         lp = Path(eff_layout)
-        suf = lp.suffix.lower()
         ly_objs = (
             [StackupLayer(**d) for d in ov["layers"]]
             if isinstance(ov.get("layers"), list) and ov["layers"]
             else None
         )
         ly_map = ov.get("layer_y_map") if isinstance(ov.get("layer_y_map"), dict) else None
-        if suf == ".kicad_pcb":
-            ir_obj = import_kicad_pcb_to_layout_ir(
-                lp,
-                layer_y_map=ly_map,
-                layers=ly_objs,
-                name=lp.stem,
-                margin_x_m=float(ov.get("margin_x_m", 0.0)),
-                clean_boolean=bool(ov.get("clean_boolean", True)),
-                simplify_tol_m=float(ov.get("simplify_tol_m", 0.0)),
-            )
-        elif suf in (".gds", ".gdsii"):
-            default_layers = ly_objs or [
-                StackupLayer("substrate", 0.0, 0.8e-3, eps_r=4.4, tan_delta=0.02, tag=1),
-                StackupLayer("air", 0.8e-3, 3.2e-3, eps_r=1.0, tan_delta=0.0, tag=2),
-            ]
-            ir_obj = import_gdsii_to_layout_ir(
-                lp,
-                layer_y_map={int(k): float(v) for k, v in (ly_map or {1: 0.8e-3}).items()},
-                layers=default_layers,
-                name=lp.stem,
-            )
-        elif suf == ".oas":
-            default_layers = ly_objs or [
-                StackupLayer("substrate", 0.0, 0.8e-3, eps_r=4.4, tan_delta=0.02, tag=1),
-                StackupLayer("air", 0.8e-3, 3.2e-3, eps_r=1.0, tan_delta=0.0, tag=2),
-            ]
-            ir_obj = import_oasis_to_layout_ir(
-                lp,
-                layer_y_map={int(k): float(v) for k, v in (ly_map or {1: 0.8e-3}).items()},
-                layers=default_layers,
-                name=lp.stem,
-            )
-        elif suf in (".xml", ".cvg", ".ipc2581"):
-            ir_obj = import_ipc2581_to_layout_ir(
-                lp,
-                layer_y_map={str(k): float(v) for k, v in ly_map.items()} if ly_map else None,
-                layers=ly_objs,
-                name=lp.stem,
-                margin_x_m=float(ov.get("margin_x_m", 0.5e-3)),
-                clean_boolean=bool(ov.get("clean_boolean", True)),
-                simplify_tol_m=float(ov.get("simplify_tol_m", 2.0e-6)),
-            )
-        else:
-            raise ValueError(
-                f"Unsupported --layout-file extension {suf!r}; "
-                "expected .kicad_pcb, .xml/.cvg/.ipc2581, .gds, or .oas"
-            )
+        ir_obj = load_any_layout_or_cam_to_ir(
+            lp,
+            layer_y_map=ly_map,
+            layers=ly_objs,
+            stackup_spec=ov if (ly_objs or ly_map or "stackup" in ov) else None,
+            name=lp.stem,
+            margin_x_m=float(
+                ov.get(
+                    "margin_x_m",
+                    0.5e-3 if lp.suffix.lower() in (".xml", ".cvg", ".ipc2581") else 0.0,
+                )
+            ),
+            clean_boolean=bool(ov.get("clean_boolean", True)),
+            simplify_tol_m=float(
+                ov.get(
+                    "simplify_tol_m",
+                    2.0e-6 if lp.suffix.lower() in (".xml", ".cvg", ".ipc2581") else 0.0,
+                )
+            ),
+        )
         model, layout_ports_out = build_prism_board_from_layout_ir(
             ir_obj,
             copper_thickness_m=float(ov.get("copper_thickness_m", 18.0e-6)),
@@ -5351,6 +5522,16 @@ def run_board_case(
             use_voronoi_lfs=bool(ov.get("use_voronoi_lfs", False)),
             smd_bindings=eff_smd_bindings,
         )
+        if ov.get("port_z0_ohm") is not None or ov.get("z0_ohms") is not None:
+            model.port_z0_ohms = _resolve_port_z0_array(
+                model.n_ports,
+                float(ov.get("z0_ohms", model.z0_ohms)),
+                ov.get("port_z0_ohm"),
+            )
+            if model.port_z0_ohms.size > 0 and np.allclose(
+                model.port_z0_ohms, model.port_z0_ohms[0]
+            ):
+                model.z0_ohms = float(model.port_z0_ohms[0])
     elif case in ("microstrip_50ohm", "prism_microstrip_50ohm"):
         allowed = {
             "board_width_m",
@@ -5373,12 +5554,17 @@ def run_board_case(
             "use_edge_grading",
             "edge_h_m",
             "ny_edge_graded",
+            "z0_ohms",
+            "port_z0_ohm",
         }
         model = build_prism_microstrip_50ohm(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("stripline_50ohm", "prism_stripline_50ohm"):
         allowed = {
             "width_m",
             "height_m",
+            "b_ground_spacing_m",
+            "board_width_m",
+            "trace_width_m",
             "length_m",
             "eps_r",
             "tan_delta",
@@ -5389,6 +5575,8 @@ def run_board_case(
             "use_gstc_copper",
             "rough_top_area_ratio",
             "rough_bot_area_ratio",
+            "z0_ohms",
+            "port_z0_ohm",
         }
         model = build_prism_stripline_50ohm(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("coupled_filter", "prism_coupled_filter"):
@@ -5404,6 +5592,9 @@ def run_board_case(
         }
         model, vel = build_prism_coupled_filter(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("cpwg_50ohm", "prism_cpwg_50ohm"):
+        cpwg_ov = dict(ov)
+        if "gap_m" not in cpwg_ov and "signal_ground_gap_m" in cpwg_ov:
+            cpwg_ov["gap_m"] = cpwg_ov["signal_ground_gap_m"]
         allowed = {
             "board_width_m",
             "trace_width_m",
@@ -5417,9 +5608,14 @@ def run_board_case(
             "sigma_s_per_m",
             "edge_h_m",
             "ny_edge_graded",
+            "z0_ohms",
+            "port_z0_ohm",
         }
-        model = build_prism_cpwg_50ohm(**{k: v for k, v in ov.items() if k in allowed})
+        model = build_prism_cpwg_50ohm(**{k: v for k, v in cpwg_ov.items() if k in allowed})
     elif case in ("diff_microstrip_100ohm", "prism_diff_microstrip_100ohm"):
+        diff_ov = dict(ov)
+        if "gap_m" not in diff_ov and "coupling_gap_m" in diff_ov:
+            diff_ov["gap_m"] = diff_ov["coupling_gap_m"]
         allowed = {
             "board_width_m",
             "trace_width_m",
@@ -5433,8 +5629,12 @@ def run_board_case(
             "sigma_s_per_m",
             "edge_h_m",
             "ny_edge_graded",
+            "z0_ohms",
+            "port_z0_ohm",
         }
-        model = build_prism_diff_microstrip_100ohm(**{k: v for k, v in ov.items() if k in allowed})
+        model = build_prism_diff_microstrip_100ohm(
+            **{k: v for k, v in diff_ov.items() if k in allowed}
+        )
     elif case in ("waveguide_prism", "prism_waveguide_cavity"):
         allowed = {"a_m", "b_m", "length_m", "eps_r", "tan_delta", "nx", "ny", "p_z"}
         model = build_prism_waveguide_cavity(**{k: v for k, v in ov.items() if k in allowed})
@@ -5640,7 +5840,8 @@ def run_board_case(
             "path": str(export_spice_subckt_path),
             "n_states": int(rom.A.shape[0]),
             "fit_rel_err": float(rom.fit_rel_err),
-            "n_half_hamiltonian_violations": int(rom.n_half_hamiltonian_violations),
+            "n_hamiltonian_violations": int(rom.n_hamiltonian_violations),
+            "n_half_hamiltonian_violations": int(rom.n_hamiltonian_violations),
             "max_sv_over_axis": float(rom.max_sv_over_axis),
         }
 

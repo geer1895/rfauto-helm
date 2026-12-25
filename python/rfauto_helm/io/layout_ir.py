@@ -318,6 +318,7 @@ class LayoutDesignIR:
     ports: list[AutoPortSpec] = field(default_factory=list)
     trace_segments: list[TraceSegmentRef] = field(default_factory=list)
     component_pads: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    source_meta: dict[str, Any] = field(default_factory=dict)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -448,6 +449,8 @@ class LayoutDesignIR:
             for rk, plist in comp_pads_raw.items():
                 if isinstance(plist, list):
                     comp_pads[str(rk)] = [dict(p) for p in plist if isinstance(p, dict)]
+        src_meta_raw = raw.get("source_meta", {})
+        src_meta = dict(src_meta_raw) if isinstance(src_meta_raw, dict) else {}
         return cls(
             name=str(raw["name"]),
             x_span_m=float(raw["x_span_m"]),
@@ -462,6 +465,7 @@ class LayoutDesignIR:
             ports=ports,
             trace_segments=trace_segments,
             component_pads=comp_pads,
+            source_meta=src_meta,
         )
 
 

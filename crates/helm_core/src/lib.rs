@@ -177,9 +177,11 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_adjoint_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_load_pull_rs, m)?)?;
 
-    // v2.0 Wave C: i_overlay integer layout boolean, parallel 3D Delaunay/CDT-3D, STRUMPACK ROCm
+    // v2.0 Wave C + v2.3 CAM equivalence: i_overlay integer layout boolean, XOR/Hausdorff, LVS, 3D CDT, ROCm
     m.add_function(wrap_pyfunction!(layout_boolean::clean_layout_polygons_rs, m)?)?;
     m.add_function(wrap_pyfunction!(layout_boolean::expand_round_cap_path_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout_boolean::polygon_xor_and_hausdorff_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(layout_boolean::extract_dc_net_connectivity_rs, m)?)?;
     m.add_function(wrap_pyfunction!(delaunay_3d::tetrahedralize_3d_delaunay_rs, m)?)?;
     m.add_function(wrap_pyfunction!(strumpack_bridge::probe_strumpack_rocm_rs, m)?)?;
     m.add_function(wrap_pyfunction!(strumpack_bridge::solve_strumpack_rocm_csc_rs, m)?)?;
