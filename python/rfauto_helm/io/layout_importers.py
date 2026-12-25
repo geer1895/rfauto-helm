@@ -913,13 +913,50 @@ def _write_oasis_real(val: float) -> bytes:
     return bytes([7]) + struct.pack("<d", float(val))
 
 
+# SEMI P39 / ISO/IEC 25434 §7.4 8-direction table: E, N, W, S, NE, NW, SW, SE
+_OASIS_DIR8: tuple[tuple[int, int], ...] = (
+    (1, 0),
+    (0, 1),
+    (-1, 0),
+    (0, -1),
+    (1, 1),
+    (-1, 1),
+    (-1, -1),
+    (1, -1),
+)
+
+
+def _write_oasis_gdelta(dx: int, dy: int) -> bytes:
+    """Encode a single `(dx, dy)` step as ISO/IEC 25434 §7.4 `g-delta` (Form 1 or Form 2)."""
+    ix, iy = int(dx), int(dy)
+    if iy == 0:
+        dir3, mag = (0, ix) if ix >= 0 else (2, -ix)
+        return _write_oasis_uint((mag << 4) | (dir3 << 1))
+    if ix == 0:
+        dir3, mag = (1, iy) if iy > 0 else (3, -iy)
+        return _write_oasis_uint((mag << 4) | (dir3 << 1))
+    if abs(ix) == abs(iy):
+        mag = abs(ix)
+        if ix > 0 and iy > 0:
+            dir3 = 4
+        elif ix < 0 and iy > 0:
+            dir3 = 5
+        elif ix < 0 and iy < 0:
+            dir3 = 6
+        else:
+            dir3 = 7
+        return _write_oasis_uint((mag << 4) | (dir3 << 1))
+    # Form 2 (`bit 0 = 1`): first uint packs `(|dx| << 2) | (sign_x << 1) | 1`, second is sint(dy)
+    u1 = (abs(ix) << 2) | (0x02 if ix < 0 else 0x00) | 0x01
+    return _write_oasis_uint(u1) + _write_oasis_sint(iy)
+
+
 def _write_oasis_point_list(deltas: Sequence[tuple[int, int]]) -> bytes:
-    # Type 4: general signed (dx, dy) pairs
+    # Type 4: ISO/IEC 25434 §7.6 `g-delta` point-list
     out = bytearray([4])
     out.extend(_write_oasis_uint(len(deltas)))
     for dx, dy in deltas:
-        out.extend(_write_oasis_sint(dx))
-        out.extend(_write_oasis_sint(dy))
+        out.extend(_write_oasis_gdelta(dx, dy))
     return bytes(out)
 
 
@@ -994,12 +1031,25 @@ class _OasisReader:
             return float(val_d)
         raise ValueError(f"Unsupported OASIS real type {rtype}")
 
+    def read_gdelta(self) -> tuple[int, int]:
+        """Decode an ISO/IEC 25434 §7.4 `g-delta` displacement `(dx, dy)`."""
+        u = self.read_uint()
+        if (u & 1) == 0:
+            dir3 = (u >> 1) & 0x07
+            mag = u >> 4
+            ux, uy = _OASIS_DIR8[dir3]
+            return ux * mag, uy * mag
+        mag_x = u >> 2
+        dx = -mag_x if (u & 2) else mag_x
+        dy = self.read_sint()
+        return dx, dy
+
     def read_point_list(self) -> list[tuple[int, int]]:
         ptype = self.read_u8()
         count = self.read_uint()
         pts: list[tuple[int, int]] = [(0, 0)]
         cx, cy = 0, 0
-        if ptype == 0:  # Manhattan horizontal-first
+        if ptype == 0:  # 1-delta Manhattan horizontal-first
             for i in range(count):
                 d = self.read_sint()
                 if i % 2 == 0:
@@ -1007,7 +1057,7 @@ class _OasisReader:
                 else:
                     cy += d
                 pts.append((cx, cy))
-        elif ptype == 1:  # Manhattan vertical-first
+        elif ptype == 1:  # 1-delta Manhattan vertical-first
             for i in range(count):
                 d = self.read_sint()
                 if i % 2 == 0:
@@ -1015,12 +1065,36 @@ class _OasisReader:
                 else:
                     cx += d
                 pts.append((cx, cy))
-        elif ptype == 4:  # General (dx, dy) signed deltas
+        elif ptype == 2:  # 2-delta 4-direction Manhattan
             for _ in range(count):
-                dx = self.read_sint()
-                dy = self.read_sint()
+                u = self.read_uint()
+                ux, uy = _OASIS_DIR8[u & 0x03]
+                mag = u >> 2
+                cx += ux * mag
+                cy += uy * mag
+                pts.append((cx, cy))
+        elif ptype == 3:  # 3-delta 8-direction octilinear
+            for _ in range(count):
+                u = self.read_uint()
+                ux, uy = _OASIS_DIR8[u & 0x07]
+                mag = u >> 3
+                cx += ux * mag
+                cy += uy * mag
+                pts.append((cx, cy))
+        elif ptype == 4:  # ISO/IEC 25434 g-delta first-difference
+            for _ in range(count):
+                dx, dy = self.read_gdelta()
                 cx += dx
                 cy += dy
+                pts.append((cx, cy))
+        elif ptype == 5:  # ISO/IEC 25434 g-delta second-difference (double-delta)
+            vx, vy = 0, 0
+            for _ in range(count):
+                ddx, ddy = self.read_gdelta()
+                vx += ddx
+                vy += ddy
+                cx += vx
+                cy += vy
                 pts.append((cx, cy))
         else:
             raise ValueError(f"Unsupported OASIS point-list type {ptype}")
@@ -1215,9 +1289,11 @@ def import_oasis_to_layout_ir(
     m_place_cell = ""
     m_place_x = 0
     m_place_y = 0
+    xy_relative = False
 
     def _reset_modal() -> None:
         nonlocal m_layer, m_x, m_y, m_w, m_h, m_hw, m_pts, m_place_cell, m_place_x, m_place_y
+        nonlocal xy_relative
         m_layer = 0
         m_x = 0
         m_y = 0
@@ -1228,6 +1304,7 @@ def import_oasis_to_layout_ir(
         m_place_cell = ""
         m_place_x = 0
         m_place_y = 0
+        xy_relative = False
 
     while not rd.eof():
         rec_id = rd.read_u8()
@@ -1261,6 +1338,10 @@ def import_oasis_to_layout_ir(
             cname = rd.read_str()
             cur_cell = cells.setdefault(cname, _CellDef(name=cname))
             _reset_modal()
+        elif rec_id == 15:  # XYABSOLUTE
+            xy_relative = False
+        elif rec_id == 16:  # XYRELATIVE
+            xy_relative = True
         elif rec_id == 20 and cur_cell is not None:  # RECTANGLE
             info = rd.read_u8()
             if info & 0x01:
@@ -1274,9 +1355,11 @@ def import_oasis_to_layout_ir(
             elif info & 0x80:
                 m_h = m_w
             if info & 0x10:
-                m_x = rd.read_sint()
+                sx = rd.read_sint()
+                m_x = (m_x + sx) if xy_relative else sx
             if info & 0x08:
-                m_y = rd.read_sint()
+                sy = rd.read_sint()
+                m_y = (m_y + sy) if xy_relative else sy
             reps = rd.read_repetition() if (info & 0x04) else [(0, 0)]
             for rdx, rdy in reps:
                 x0 = (m_x + rdx) * dbu_m
@@ -1295,9 +1378,11 @@ def import_oasis_to_layout_ir(
             if info & 0x20:
                 m_pts = rd.read_point_list()
             if info & 0x10:
-                m_x = rd.read_sint()
+                sx = rd.read_sint()
+                m_x = (m_x + sx) if xy_relative else sx
             if info & 0x08:
-                m_y = rd.read_sint()
+                sy = rd.read_sint()
+                m_y = (m_y + sy) if xy_relative else sy
             reps = rd.read_repetition() if (info & 0x04) else [(0, 0)]
             for rdx, rdy in reps:
                 pts_m = [((m_x + rdx + dx) * dbu_m, (m_y + rdy + dy) * dbu_m) for dx, dy in m_pts]
@@ -1332,9 +1417,11 @@ def import_oasis_to_layout_ir(
             if info & 0x20:
                 m_pts = rd.read_point_list()
             if info & 0x10:
-                m_x = rd.read_sint()
+                sx = rd.read_sint()
+                m_x = (m_x + sx) if xy_relative else sx
             if info & 0x08:
-                m_y = rd.read_sint()
+                sy = rd.read_sint()
+                m_y = (m_y + sy) if xy_relative else sy
             reps = rd.read_repetition() if (info & 0x04) else [(0, 0)]
             for rdx, rdy in reps:
                 pts_m = [((m_x + rdx + dx) * dbu_m, (m_y + rdy + dy) * dbu_m) for dx, dy in m_pts]
@@ -1363,9 +1450,11 @@ def import_oasis_to_layout_ir(
                 angle_deg = 90.0 * rot_idx
                 refl = bool(info & 0x01)
                 if info & 0x20:
-                    m_place_x = rd.read_sint()
+                    spx = rd.read_sint()
+                    m_place_x = (m_place_x + spx) if xy_relative else spx
                 if info & 0x10:
-                    m_place_y = rd.read_sint()
+                    spy = rd.read_sint()
+                    m_place_y = (m_place_y + spy) if xy_relative else spy
                 reps = rd.read_repetition() if (info & 0x08) else [(0, 0)]
             else:
                 if info & 0x04:
@@ -1374,9 +1463,11 @@ def import_oasis_to_layout_ir(
                     angle_deg = rd.read_real()
                 refl = bool(info & 0x01)
                 if info & 0x20:
-                    m_place_x = rd.read_sint()
+                    spx = rd.read_sint()
+                    m_place_x = (m_place_x + spx) if xy_relative else spx
                 if info & 0x10:
-                    m_place_y = rd.read_sint()
+                    spy = rd.read_sint()
+                    m_place_y = (m_place_y + spy) if xy_relative else spy
                 reps = rd.read_repetition() if (info & 0x08) else [(0, 0)]
             for rdx, rdy in reps:
                 tf = _make_affine(

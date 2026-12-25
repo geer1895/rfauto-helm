@@ -776,3 +776,112 @@ def test_v230_12_mcp_tools_parity_and_pyo3_exports(tmp_path: Path) -> None:
     ce_res = helm_verify_cam_equiv(str(pcb_1), str(pcb_1), out_json=str(ce_out))
     assert ce_res["passed"] is True and ce_out.is_file()
     json.dumps(ce_res, allow_nan=False)
+
+
+def test_v230_oasis_iso25434_gdelta_form1_form2_and_xy_modes(tmp_path: Path) -> None:
+    """Verify ISO/IEC 25434 §7.4/§7.6 OASIS Type-4 g-delta (Form 1 & Form 2) & Record 15/16."""
+    import importlib.util
+
+    from rfauto_helm.io.layout_importers import (
+        _OasisReader,
+        _write_oasis_gdelta,
+        _write_oasis_point_list,
+        _write_oasis_sint,
+        _write_oasis_uint,
+        import_oasis_to_layout_ir,
+        write_oasis_subset,
+    )
+    from rfauto_helm.io.layout_ir import StackupLayer
+
+    # 1. Verify Form-1 1-delta (bit 0 == 0) across all 8 octilinear directions (E,N,W,S,NE,NW,SW,SE)
+    oct_steps = [
+        (5, 0),
+        (0, 5),
+        (-5, 0),
+        (0, -5),
+        (5, 5),
+        (-5, 5),
+        (-5, -5),
+        (5, -5),
+    ]
+    for dir_idx, (dx, dy) in enumerate(oct_steps):
+        raw_g = _write_oasis_gdelta(dx, dy)
+        rd_g = _OasisReader(raw_g)
+        u_val = rd_g.read_uint()
+        assert (u_val & 1) == 0, f"Form-1 bit 0 must be 0 for {(dx, dy)}"
+        assert ((u_val >> 1) & 0x07) == dir_idx
+        assert (u_val >> 4) == 5
+        assert _OasisReader(raw_g).read_gdelta() == (dx, dy)
+
+    # 2. Verify Form-2 2-delta (bit 0 == 1) exact bit layout, including (+1000, +15) -> u1=4001
+    raw_1000_15 = _write_oasis_gdelta(1000, 15)
+    rd_f2 = _OasisReader(raw_1000_15)
+    assert rd_f2.read_uint() == 4001
+    assert rd_f2.read_uint() == 30
+    for dx2, dy2 in [(1000, 15), (-210, 465), (-600, -10), (333, -777)]:
+        b2 = _write_oasis_gdelta(dx2, dy2)
+        assert (_OasisReader(b2).read_uint() & 1) == 1
+        assert _OasisReader(b2).read_gdelta() == (dx2, dy2)
+
+    # 3. Full Type-4 point-list + Record 15/16 XYABSOLUTE/XYRELATIVE & cam-equiv round-trip
+    poly_um = [
+        (10.0e-6, 20.0e-6),
+        (1010.0e-6, 35.0e-6),
+        (1010.0e-6, 335.0e-6),  # Form-1 North
+        (800.0e-6, 500.0e-6),   # Form-2 (-210, +165)
+        (650.0e-6, 350.0e-6),   # Form-1 SW (-150, -150)
+        (200.0e-6, 490.0e-6),   # Form-2 (-450, +140)
+        (10.0e-6, 490.0e-6),    # Form-1 West (-190, 0)
+    ]
+    oas_file = tmp_path / "iso_gdelta.oas"
+    write_oasis_subset(
+        oas_file,
+        {"TOP": {"polygons": [(1, poly_um)]}},
+        dbu_per_um=1.0,
+    )
+    layers = [
+        StackupLayer("sub", 0.0, 0.000508, eps_r=3.48, tan_delta=0.0037, tag=2),
+        StackupLayer("air", 0.000508, 0.002508, eps_r=1.0, tan_delta=0.0, tag=1),
+    ]
+    ir_loaded = import_oasis_to_layout_ir(oas_file, {1: 0.000508}, layers)
+    assert len(ir_loaded.trace_polys) == 1
+    loaded_pts = ir_loaded.trace_polys[0].vertices_xz_m
+    assert len(loaded_pts) == len(poly_um)
+    x_off = float(ir_loaded.source_meta.get("x_offset_m", 0.0))
+    z_off = float(ir_loaded.source_meta.get("z_offset_m", 0.0))
+    for (ex, ez), (gx, gz) in zip(poly_um, loaded_pts, strict=True):
+        assert math.isclose(gx + x_off, ex, abs_tol=1.0e-11)
+        assert math.isclose(gz + z_off, ez, abs_tol=1.0e-11)
+
+    # Also test Record 15 (XYABSOLUTE) + Record 16 (XYRELATIVE) inside raw stream
+    pl_bytes = _write_oasis_point_list([(100, 0), (0, 50), (-100, 0)])
+    assert _OasisReader(pl_bytes).read_point_list() == [(0, 0), (100, 0), (100, 50), (0, 50)]
+    raw_oas = bytearray(oas_file.read_bytes())
+    # Inject Record 15 (XYABSOLUTE) right before Record 21 (POLYGON) inside CELL
+    idx_poly = raw_oas.index(bytes([21, 0x3B]))
+    raw_with_r15 = bytes(raw_oas[:idx_poly]) + bytes([15, 16]) + bytes(
+        [20, 0x7B]
+        + list(_write_oasis_uint(1))
+        + list(_write_oasis_uint(0))
+        + list(_write_oasis_uint(50))
+        + list(_write_oasis_uint(20))
+        + list(_write_oasis_sint(5))
+        + list(_write_oasis_sint(5))
+        + [15]
+    ) + bytes(raw_oas[idx_poly:])
+    oas_r15 = tmp_path / "iso_r15_r16.oas"
+    oas_r15.write_bytes(raw_with_r15)
+    ir_r15 = import_oasis_to_layout_ir(oas_r15, {1: 0.000508}, layers)
+    assert len(ir_r15.traces) == 1 and len(ir_r15.trace_polys) == 1
+
+    # Cross-check against gdstk.read_oas() if gdstk is installed in the active environment
+    if importlib.util.find_spec("gdstk") is not None:
+        import gdstk  # type: ignore[import-not-found]
+
+        glib = gdstk.read_oas(str(oas_file))
+        gpolys = glib.top_level()[0].polygons
+        assert len(gpolys) == 1
+        assert gpolys[0].points.shape == (len(poly_um), 2)
+
+    equiv = verify_cam_layout_equivalence(oas_file, oas_file)
+    assert equiv["passed"] is True and float(equiv["max_hausdorff_um"]) < 1.0e-9
