@@ -239,6 +239,9 @@ pub struct AngelovHemtDevice {
     pub beta_gd: f64,
     pub v_gdp: f64,
     pub c_ds0: f64,
+    pub thermal_enabled: bool,
+    pub alpha_t: f64,
+    pub v_pk_t: f64,
 }
 
 impl AngelovHemtDevice {
@@ -267,17 +270,20 @@ impl AngelovHemtDevice {
             beta_gd: get("beta_gd", 1.2),
             v_gdp: get("v_gdp", -2.0),
             c_ds0: get("c_ds0", 0.08e-12).max(0.0),
+            thermal_enabled: get("thermal_enabled", 0.0) > 0.5,
+            alpha_t: get("alpha_t", 0.0025).max(0.0),
+            v_pk_t: get("v_pk_t", 0.0),
         }
     }
 }
 
 impl HbDeviceEvaluator for AngelovHemtDevice {
     fn n_ext_ports(&self) -> usize {
-        2
+        if self.thermal_enabled { 3 } else { 2 }
     }
 
     fn n_total_nodes(&self) -> usize {
-        2
+        if self.thermal_enabled { 3 } else { 2 }
     }
 
     fn eval_batch_time_domain(
@@ -290,9 +296,15 @@ impl HbDeviceEvaluator for AngelovHemtDevice {
         mut g_time: Option<&mut [f64]>,
         mut c_time: Option<&mut [f64]>,
     ) -> Result<f64, String> {
+        let np = self.n_ext_ports();
         for n in 0..n_t {
             let vgs = v_time[n];
             let vds = v_time[n_t + n];
+            let dt_k = if self.thermal_enabled {
+                v_time[2 * n_t + n]
+            } else {
+                0.0
+            };
             let vgd = vgs - vds;
 
             let (igs, g_gs) = shockley_current_and_deriv(
@@ -304,7 +316,8 @@ impl HbDeviceEvaluator for AngelovHemtDevice {
                 self.g_gs_min,
             );
 
-            let u = vgs - self.v_pk;
+            let v_pk_eff = self.v_pk + self.v_pk_t * dt_k;
+            let u = vgs - v_pk_eff;
             let psi = self.p1 * u + self.p2 * u * u + self.p3 * u * u * u;
             let dpsi = self.p1 + 2.0 * self.p2 * u + 3.0 * self.p3 * u * u;
             let sg = psi.tanh();
@@ -316,9 +329,33 @@ impl HbDeviceEvaluator for AngelovHemtDevice {
             let fd = lin_d * sd;
             let dfd = self.lambda_ch * sd + lin_d * self.alpha * (1.0 - sd * sd);
 
-            let ids = self.i_pk * fg * fd + self.g_ds0 * vds;
-            let gm = self.i_pk * dfg * fd;
-            let gds = self.i_pk * fg * dfd + self.g_ds0;
+            // Smooth thermal mobility/current derating: scale_t(dt) = 1 / (1 + alpha_t * dt)
+            // with smooth softplus-like lower floor at u_t = 0.1 for unphysical negative dt.
+            let (scale_t, dscale_ddt) = if self.thermal_enabled && self.alpha_t > 0.0 {
+                let u_t = 1.0 + self.alpha_t * dt_k;
+                if u_t >= 0.1 {
+                    let s = 1.0 / u_t;
+                    (s, -self.alpha_t * s * s)
+                } else {
+                    let e = ((u_t - 0.1) * 10.0).exp();
+                    let denom = 0.05 + 0.05 * e;
+                    let s = 1.0 / denom;
+                    let d_denom_ddt = 0.5 * self.alpha_t * e;
+                    (s, -d_denom_ddt * s * s)
+                }
+            } else {
+                (1.0, 0.0)
+            };
+
+            let ids_chan = self.i_pk * scale_t * fg * fd;
+            let ids = ids_chan + self.g_ds0 * vds;
+            let gm = self.i_pk * scale_t * dfg * fd;
+            let gds = self.i_pk * scale_t * fg * dfd + self.g_ds0;
+            let d_ids_ddt = if self.thermal_enabled {
+                self.i_pk * (dscale_ddt * fg - scale_t * dfg * self.v_pk_t) * fd
+            } else {
+                0.0
+            };
 
             let (qgs, cgs) = tanh_charge_and_cap(vgs, self.c_gs0, self.c_gs1, self.beta_gs, self.v_gsp);
             let (qgd, cgd) = tanh_charge_and_cap(vgd, self.c_gd0, self.c_gd1, self.beta_gd, self.v_gdp);
@@ -327,19 +364,39 @@ impl HbDeviceEvaluator for AngelovHemtDevice {
             i_time[n_t + n] = ids;
             q_time[n] = qgs + qgd;
             q_time[n_t + n] = -qgd + self.c_ds0 * vds;
+            if self.thermal_enabled {
+                // Self-heating power injection into thermal port `dt`:
+                // KCL `Y_th * dt + i_th = 0` => `Delta T = Z_th * P_diss` (same sign as OSDI/Verilog-A).
+                i_time[2 * n_t + n] = -(vds * ids + vgs * igs);
+                q_time[2 * n_t + n] = 0.0;
+            }
 
             if need_jacobian {
                 if let Some(gt) = g_time.as_deref_mut() {
                     gt[n] = g_gs;
                     gt[n_t + n] = 0.0;
-                    gt[2 * n_t + n] = gm;
-                    gt[3 * n_t + n] = gds;
+                    gt[np * n_t + n] = gm;
+                    gt[(np + 1) * n_t + n] = gds;
+                    if self.thermal_enabled {
+                        gt[2 * n_t + n] = 0.0;
+                        gt[(np + 2) * n_t + n] = d_ids_ddt;
+                        gt[(2 * np) * n_t + n] = -(igs + vgs * g_gs + vds * gm);
+                        gt[(2 * np + 1) * n_t + n] = -(ids + vds * gds);
+                        gt[(2 * np + 2) * n_t + n] = -vds * d_ids_ddt;
+                    }
                 }
                 if let Some(ct) = c_time.as_deref_mut() {
                     ct[n] = cgs + cgd;
                     ct[n_t + n] = -cgd;
-                    ct[2 * n_t + n] = -cgd;
-                    ct[3 * n_t + n] = cgd + self.c_ds0;
+                    ct[np * n_t + n] = -cgd;
+                    ct[(np + 1) * n_t + n] = cgd + self.c_ds0;
+                    if self.thermal_enabled {
+                        ct[2 * n_t + n] = 0.0;
+                        ct[(np + 2) * n_t + n] = 0.0;
+                        ct[(2 * np) * n_t + n] = 0.0;
+                        ct[(2 * np + 1) * n_t + n] = 0.0;
+                        ct[(2 * np + 2) * n_t + n] = 0.0;
+                    }
                 }
             }
         }
@@ -2601,5 +2658,88 @@ mod tests {
         assert_eq!(parents[1], -1);
         assert_eq!(parents[0], 2); // 0.85 connects to 0.45
         assert_eq!(parents[4], 3); // -0.85 connects to -0.45
+    }
+
+    #[test]
+    fn test_hb_electro_thermal_hemt_jacobian_and_convergence() {
+        let (freqs, phase, n_t) = make_1tone_grid(3.5e9, 3);
+        let k = freqs.len();
+        let mut y_re = vec![0.0_f64; k * 9];
+        let mut y_im = vec![0.0_f64; k * 9];
+        let r_th = 35.0_f64;
+        let c_th = 1.0e-7_f64;
+        y_re[0] = 0.02;
+        y_re[4] = 0.5;
+        y_re[8] = 1.0 / r_th;
+        for idx in 1..k {
+            y_re[idx * 9] = 0.02;
+            y_re[idx * 9 + 4] = 0.02;
+            y_re[idx * 9 + 8] = 1.0 / r_th;
+            y_im[idx * 9 + 8] = 2.0 * PI * freqs[idx] * c_th;
+        }
+        let mut s_re = vec![0.0_f64; k * 3];
+        let s_im = vec![0.0_f64; k * 3];
+        s_re[0] = -0.3 * 0.02;
+        s_re[1] = 5.0 * 0.5;
+        s_re[3] = 0.025; // fundamental RF gate drive
+        let mut params = HashMap::new();
+        params.insert("thermal_enabled".to_string(), 1.0);
+        params.insert("alpha_t".to_string(), 0.003);
+        params.insert("v_pk_t".to_string(), -0.001);
+        let dev: Box<dyn HbDeviceEvaluator> = Box::new(AngelovHemtDevice::from_params(&params));
+        let prob = HbProblem::new(
+            &freqs,
+            &phase,
+            n_t,
+            &y_re,
+            &y_im,
+            &s_re,
+            &s_im,
+            &[1.0, 0.5, 0.0],
+            dev,
+        )
+        .unwrap();
+
+        let mut x_test = vec![0.0_f64; prob.n_tot];
+        x_test[0] = -0.25;
+        x_test[prob.n_u] = 4.6;
+        x_test[2 * prob.n_u] = 20.0; // Delta T = 20 K
+        for (i, slot) in x_test.iter_mut().enumerate().take(prob.n_tot) {
+            if i % prob.n_u != 0 {
+                *slot = 0.05 * ((i as f64) * 0.9 + 0.2).sin();
+            }
+        }
+        let (_, _, j_opt, _, _) = prob
+            .eval_residual_and_jacobian(&x_test, &prob.i_src_full, true)
+            .unwrap();
+        let j_ana = j_opt.unwrap();
+        let eps = 1.0e-6;
+        let mut max_err = 0.0_f64;
+        let mut max_norm = 0.0_f64;
+        for c in 0..prob.n_tot {
+            let mut xp = x_test.clone();
+            let mut xm = x_test.clone();
+            xp[c] += eps;
+            xm[c] -= eps;
+            let (fp, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xp, &prob.i_src_full, false)
+                .unwrap();
+            let (fm, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xm, &prob.i_src_full, false)
+                .unwrap();
+            for r in 0..prob.n_tot {
+                let fd = (fp[r] - fm[r]) / (2.0 * eps);
+                let an = j_ana[r * prob.n_tot + c];
+                max_err = max_err.max((an - fd).abs());
+                max_norm = max_norm.max(fd.abs());
+            }
+        }
+        let rel = max_err / max_norm.max(1.0);
+        assert!(rel < 1.0e-8, "Electro-thermal HEMT Jacobian FD rel err={rel:.3e}");
+
+        let sol = solve_piecewise_hb_core(&prob, None, 1.0e-11, 80, true, true, 5, 0).unwrap();
+        assert!(sol.converged && sol.rel_residual <= 1.0e-11);
+        let dt_dc = sol.v_ext[2 * prob.n_u];
+        assert!(dt_dc > 5.0 && dt_dc < 100.0, "unexpected self-heating dt_dc={dt_dc}");
     }
 }

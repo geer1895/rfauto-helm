@@ -813,7 +813,7 @@ fn try_flip_23(
         .iter()
         .map(|&cv| tet_dihedral_bounds_deg(pts, cv).0)
         .fold(180.0_f64, f64::min);
-    if new_min <= old_min + 0.25 {
+    if new_min <= old_min + 0.05 {
         return false;
     }
 
@@ -919,7 +919,7 @@ fn try_edge_ring_spr(
 
     let mut cur_tid = start_tid;
     let mut closed = false;
-    for _ in 0..8 {
+    for _ in 0..9 {
         if w_cur == w_start {
             closed = true;
             break;
@@ -966,7 +966,7 @@ fn try_edge_ring_spr(
     }
 
     let k = ring_verts.len();
-    if !closed || !(3..=6).contains(&k) || ring_tets.len() != k {
+    if !closed || !(3..=7).contains(&k) || ring_tets.len() != k {
         return false;
     }
 
@@ -976,9 +976,9 @@ fn try_edge_ring_spr(
         .fold(180.0_f64, f64::min);
 
     // Search fan triangulations of the equatorial k-gon `ring_verts[0..k]` from each pivot `p_idx`
-    // (For k=3 this is the exact 3-2 flip; for k=4..6 this is exact Small Polyhedron Reconnection!)
+    // (For k=3 this is the exact 3-2 flip; for k=4..7 this is exact Small Polyhedron Reconnection!)
     let mut best_new_tets: Option<Vec<[u32; 4]>> = None;
-    let mut best_min = old_min + 0.25;
+    let mut best_min = old_min + 0.05;
 
     for piv in 0..k {
         let mut cand: Vec<[u32; 4]> = Vec::with_capacity(2 * (k - 2));
@@ -1072,6 +1072,446 @@ fn try_edge_ring_spr(
         tets.push(nt);
     }
     true
+}
+
+/// Attempt a coplanar boundary 2-2 diagonal flip across an unconstrained shared boundary edge
+/// `(u, v)` belonging to two adjacent tets `(u, v, a, b)` and `(u, v, c, b)` that share internal
+/// face `(u, v, b)` and have coplanar exterior faces `(u, v, a)` and `(u, v, c)`.
+/// Preserves the exact outer hull geometry, zero hanging nodes, and `orient3d_pos > 0`.
+fn try_flip_22_coplanar_boundary(
+    pts: &[[f64; 3]],
+    tets: &mut Vec<Tet>,
+    tid: u32,
+    f_int: usize,
+) -> bool {
+    let t0 = tets[tid as usize];
+    if t0.dead {
+        return false;
+    }
+    let opp = t0.opp[f_int];
+    if opp == NONE_OPP {
+        return false;
+    }
+    let (tid1, f1_int) = unpack_opp(opp);
+    let t1 = tets[tid1 as usize];
+    if t1.dead || tid1 == tid {
+        return false;
+    }
+    let a = t0.v[f_int];
+    let c = t1.v[f1_int];
+    let [la, lb, lc] = TET_FACES[f_int];
+    let shared = [t0.v[la], t0.v[lb], t0.v[lc]];
+
+    // Test each candidate apex `b` in `shared`, with boundary diagonal `(u, v) = shared \ {b}`
+    for k in 0..3 {
+        let b = shared[k];
+        let u = shared[(k + 1) % 3];
+        let v = shared[(k + 2) % 3];
+
+        // Check that face `(u, v, a)` is on boundary of `t0` AND `(u, v, c)` is on boundary of `t1`
+        let f0_b = t0.v.iter().position(|&x| x == b);
+        let f1_b = t1.v.iter().position(|&x| x == b);
+        let (Some(fb0), Some(fb1)) = (f0_b, f1_b) else {
+            continue;
+        };
+        if t0.opp[fb0] != NONE_OPP || t1.opp[fb1] != NONE_OPP {
+            continue;
+        }
+
+        // Verify strict coplanarity of the boundary quad `(u, v, a, c)`
+        let pu = pts[u as usize];
+        let pv = pts[v as usize];
+        let pa = pts[a as usize];
+        let pc = pts[c as usize];
+        let h_scale = norm3(sub3(pv, pu))
+            .max(norm3(sub3(pa, pu)))
+            .max(norm3(sub3(pc, pu)))
+            .max(1e-12);
+        if orient3d_pos(pu, pv, pa, pc).abs() > 1e-11 * h_scale * h_scale * h_scale {
+            continue;
+        }
+
+        // Build two positively oriented replacement tets `(a, c, u, b)` and `(a, c, v, b)`
+        let mut nt0 = [a, c, u, b];
+        if orient3d_pos(
+            pts[nt0[0] as usize],
+            pts[nt0[1] as usize],
+            pts[nt0[2] as usize],
+            pts[nt0[3] as usize],
+        ) < 0.0
+        {
+            nt0.swap(2, 3);
+        }
+        let mut nt1 = [a, c, v, b];
+        if orient3d_pos(
+            pts[nt1[0] as usize],
+            pts[nt1[1] as usize],
+            pts[nt1[2] as usize],
+            pts[nt1[3] as usize],
+        ) < 0.0
+        {
+            nt1.swap(2, 3);
+        }
+
+        let o0 = orient3d_pos(
+            pts[nt0[0] as usize],
+            pts[nt0[1] as usize],
+            pts[nt0[2] as usize],
+            pts[nt0[3] as usize],
+        );
+        let o1 = orient3d_pos(
+            pts[nt1[0] as usize],
+            pts[nt1[1] as usize],
+            pts[nt1[2] as usize],
+            pts[nt1[3] as usize],
+        );
+        if o0 <= 0.0 || o1 <= 0.0 {
+            continue;
+        }
+
+        // Verify convex quad: volumes must match `vol(t0) + vol(t1)`
+        let vol_old = orient3d_pos(
+            pts[t0.v[0] as usize],
+            pts[t0.v[1] as usize],
+            pts[t0.v[2] as usize],
+            pts[t0.v[3] as usize],
+        ) + orient3d_pos(
+            pts[t1.v[0] as usize],
+            pts[t1.v[1] as usize],
+            pts[t1.v[2] as usize],
+            pts[t1.v[3] as usize],
+        );
+        if ((o0 + o1) - vol_old).abs() > 1e-9 * vol_old.abs().max(1e-30) {
+            continue;
+        }
+
+        let old_min = tet_dihedral_bounds_deg(pts, t0.v)
+            .0
+            .min(tet_dihedral_bounds_deg(pts, t1.v).0);
+        let new_min = tet_dihedral_bounds_deg(pts, nt0)
+            .0
+            .min(tet_dihedral_bounds_deg(pts, nt1).0);
+        if new_min <= old_min + 0.05 {
+            continue;
+        }
+
+        // Reconnect exterior faces
+        let mut ext_map: HashMap<(u32, u32, u32), u32> = HashMap::with_capacity(6);
+        for (ct, skip_f) in [(t0, f_int), (t1, f1_int)] {
+            for lf in 0..4 {
+                if lf == skip_f {
+                    continue;
+                }
+                let [i0, i1, i2] = TET_FACES[lf];
+                ext_map.insert(sort3_u32(ct.v[i0], ct.v[i1], ct.v[i2]), ct.opp[lf]);
+            }
+        }
+        // Boundary faces `(a, c, u)` and `(a, c, v)` map to NONE_OPP
+        ext_map.insert(sort3_u32(a, c, u), NONE_OPP);
+        ext_map.insert(sort3_u32(a, c, v), NONE_OPP);
+
+        tets[tid as usize].dead = true;
+        tets[tid1 as usize].dead = true;
+        let base = tets.len() as u32;
+        let mut internal_map: HashMap<(u32, u32, u32), (u32, usize)> = HashMap::with_capacity(4);
+        for (idx, &cv) in [nt0, nt1].iter().enumerate() {
+            let nid = base + (idx as u32);
+            let mut nt = Tet {
+                v: cv,
+                opp: [NONE_OPP; 4],
+                dead: false,
+            };
+            for lf in 0..4 {
+                let [i0, i1, i2] = TET_FACES[lf];
+                let fkey = sort3_u32(cv[i0], cv[i1], cv[i2]);
+                if let Some(&eopp) = ext_map.get(&fkey) {
+                    nt.opp[lf] = eopp;
+                    if eopp != NONE_OPP {
+                        let (et, ef) = unpack_opp(eopp);
+                        tets[et as usize].opp[ef] = pack_opp(nid, lf);
+                    }
+                } else if let Some((otid, oface)) = internal_map.remove(&fkey) {
+                    nt.opp[lf] = pack_opp(otid, oface);
+                    tets[otid as usize].opp[oface] = pack_opp(nid, lf);
+                } else {
+                    internal_map.insert(fkey, (nid, lf));
+                }
+            }
+            tets.push(nt);
+        }
+        return true;
+    }
+    false
+}
+
+/// Minimum-norm vector inside the convex hull of `grads` (Frank-Wolfe / Wolfe min-norm point)
+/// for nonsmooth max-min dihedral steepest ascent (Freitag-Plassmann / Klingner-Shewchuk).
+fn active_set_ascent_direction(grads: &[[f64; 3]]) -> [f64; 3] {
+    let m = grads.len();
+    if m == 0 {
+        return [0.0, 0.0, 0.0];
+    }
+    if m == 1 {
+        return grads[0];
+    }
+    if m == 2 {
+        let g0 = grads[0];
+        let g1 = grads[1];
+        let diff = sub3(g1, g0);
+        let d2 = dot3(diff, diff);
+        if d2 <= 1e-30 {
+            return g0;
+        }
+        let t = (-dot3(g0, diff) / d2).clamp(0.0, 1.0);
+        return [
+            g0[0] + t * diff[0],
+            g0[1] + t * diff[1],
+            g0[2] + t * diff[2],
+        ];
+    }
+    // Start at smallest-norm gradient and run 10 Frank-Wolfe iterations in conv{grads}
+    let mut x = grads[0];
+    let mut best_n2 = dot3(x, x);
+    for &g in &grads[1..] {
+        let n2 = dot3(g, g);
+        if n2 < best_n2 {
+            best_n2 = n2;
+            x = g;
+        }
+    }
+    for _ in 0..10 {
+        let mut s_best = grads[0];
+        let mut min_dot = dot3(x, grads[0]);
+        for &g in &grads[1..] {
+            let d = dot3(x, g);
+            if d < min_dot {
+                min_dot = d;
+                s_best = g;
+            }
+        }
+        let diff = sub3(s_best, x);
+        let d2 = dot3(diff, diff);
+        if d2 <= 1e-30 {
+            break;
+        }
+        let alpha = (-dot3(x, diff) / d2).clamp(0.0, 1.0);
+        if alpha <= 1e-12 {
+            break;
+        }
+        x = [
+            x[0] + alpha * diff[0],
+            x[1] + alpha * diff[1],
+            x[2] + alpha * diff[2],
+        ];
+    }
+    x
+}
+
+/// Evaluate exact min dihedral of star `inc` if vertex `vid` is placed at `p_cand`.
+/// Returns `None` if ANY incident tet becomes non-positive (`orient3d_pos <= 0`).
+#[inline]
+fn eval_star_min_dihedral(
+    pts: &mut [[f64; 3]],
+    tets: &[Tet],
+    vid: usize,
+    inc: &[usize],
+    p_cand: [f64; 3],
+) -> Option<f64> {
+    let saved = pts[vid];
+    pts[vid] = p_cand;
+    let mut worst = 180.0_f64;
+    for &tid in inc {
+        let tv = tets[tid].v;
+        if orient3d_pos(
+            pts[tv[0] as usize],
+            pts[tv[1] as usize],
+            pts[tv[2] as usize],
+            pts[tv[3] as usize],
+        ) <= 0.0
+        {
+            pts[vid] = saved;
+            return None;
+        }
+        let md = tet_dihedral_bounds_deg(pts, tv).0;
+        if md < worst {
+            worst = md;
+        }
+    }
+    pts[vid] = saved;
+    Some(worst)
+}
+
+/// Active-set nonsmooth max-min dihedral optimization for one interior vertex `vid`.
+/// Returns `true` iff vertex `vid` strictly improved its worst incident dihedral angle.
+fn smooth_interior_vertex_active_set(
+    pts: &mut [[f64; 3]],
+    tets: &[Tet],
+    vid: usize,
+    inc: &[usize],
+    target: f64,
+    max_steps: usize,
+) -> bool {
+    if inc.is_empty() {
+        return false;
+    }
+    let v_u32 = vid as u32;
+    let mut moved = false;
+
+    // Local scale & Laplacian centroid
+    let p_init = pts[vid];
+    let mut nbr_sum = [0.0_f64; 3];
+    let mut nbr_cnt = 0usize;
+    let mut avg_edge = 0.0_f64;
+    for &tid in inc {
+        for &nv in &tets[tid].v {
+            if nv != v_u32 {
+                let pn = pts[nv as usize];
+                nbr_sum[0] += pn[0];
+                nbr_sum[1] += pn[1];
+                nbr_sum[2] += pn[2];
+                avg_edge += norm3(sub3(pn, p_init));
+                nbr_cnt += 1;
+            }
+        }
+    }
+    if nbr_cnt == 0 {
+        return false;
+    }
+    let h_loc = (avg_edge / (nbr_cnt as f64)).max(1e-12);
+    let p_cen = [
+        nbr_sum[0] / (nbr_cnt as f64),
+        nbr_sum[1] / (nbr_cnt as f64),
+        nbr_sum[2] / (nbr_cnt as f64),
+    ];
+
+    let mut cur_worst = match eval_star_min_dihedral(pts, tets, vid, inc, pts[vid]) {
+        Some(w) => w,
+        None => return false,
+    };
+    if cur_worst >= target {
+        return false;
+    }
+
+    // Quick Laplacian blend trial first (often jumps directly > 25 deg in 1 check)
+    for frac in [0.5_f64, 0.25_f64] {
+        let p_cur = pts[vid];
+        let p_try = [
+            p_cur[0] + frac * (p_cen[0] - p_cur[0]),
+            p_cur[1] + frac * (p_cen[1] - p_cur[1]),
+            p_cur[2] + frac * (p_cen[2] - p_cur[2]),
+        ];
+        if let Some(w_try) = eval_star_min_dihedral(pts, tets, vid, inc, p_try) {
+            if w_try > cur_worst + 0.02 {
+                pts[vid] = p_try;
+                cur_worst = w_try;
+                moved = true;
+                if cur_worst >= target {
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Active-set nonsmooth steepest ascent steps
+    let eps = (1e-5 * h_loc).max(1e-12);
+    let mut active_grads: Vec<[f64; 3]> = Vec::with_capacity(16);
+    for _step in 0..max_steps {
+        if cur_worst >= target {
+            break;
+        }
+        active_grads.clear();
+        let p_cur = pts[vid];
+        let active_band = cur_worst + 2.5;
+        for &tid in inc {
+            let tv = tets[tid].v;
+            let md0 = tet_dihedral_bounds_deg(pts, tv).0;
+            if md0 <= active_band {
+                let mut g = [0.0_f64; 3];
+                for axis in 0..3 {
+                    let mut pp = p_cur;
+                    let mut pm = p_cur;
+                    pp[axis] += eps;
+                    pm[axis] -= eps;
+                    pts[vid] = pp;
+                    let fp = tet_dihedral_bounds_deg(pts, tv).0;
+                    pts[vid] = pm;
+                    let fm = tet_dihedral_bounds_deg(pts, tv).0;
+                    g[axis] = (fp - fm) / (2.0 * eps);
+                }
+                pts[vid] = p_cur;
+                if norm3(g) > 1e-12 {
+                    active_grads.push(g);
+                }
+                if active_grads.len() >= 16 {
+                    break;
+                }
+            }
+        }
+        let dir = active_set_ascent_direction(&active_grads);
+        let d_norm = norm3(dir);
+        let mut step_accepted = false;
+        if d_norm > 1e-12 {
+            let u_dir = [dir[0] / d_norm, dir[1] / d_norm, dir[2] / d_norm];
+            for &alpha in &[0.24_f64, 0.14, 0.08, 0.04, 0.02, 0.01, 0.004, 0.0015] {
+                let s = alpha * h_loc;
+                let p_try = [
+                    p_cur[0] + s * u_dir[0],
+                    p_cur[1] + s * u_dir[1],
+                    p_cur[2] + s * u_dir[2],
+                ];
+                if let Some(w_try) = eval_star_min_dihedral(pts, tets, vid, inc, p_try) {
+                    if w_try > cur_worst + 1e-3 {
+                        pts[vid] = p_try;
+                        cur_worst = w_try;
+                        moved = true;
+                        step_accepted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !step_accepted {
+            // Pattern-search fallback across all 26 unit cube directions (6 axes + 12 face-diags
+            // + 8 body-diags) for tight boundary-corner kinks where active-set stalls
+            let mut best_p = p_cur;
+            let mut best_w = cur_worst;
+            const S2: f64 = 0.7071067811865475;
+            const S3: f64 = 0.5773502691896258;
+            const DIRS26: [(f64, f64, f64); 26] = [
+                (1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0),
+                (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0),
+                (S2, S2, 0.0), (S2, -S2, 0.0), (-S2, S2, 0.0), (-S2, -S2, 0.0),
+                (S2, 0.0, S2), (S2, 0.0, -S2), (-S2, 0.0, S2), (-S2, 0.0, -S2),
+                (0.0, S2, S2), (0.0, S2, -S2), (0.0, -S2, S2), (0.0, -S2, -S2),
+                (S3, S3, S3), (S3, S3, -S3), (S3, -S3, S3), (S3, -S3, -S3),
+                (-S3, S3, S3), (-S3, S3, -S3), (-S3, -S3, S3), (-S3, -S3, -S3),
+            ];
+            for &s in &[0.14 * h_loc, 0.06 * h_loc, 0.02 * h_loc, 0.006 * h_loc] {
+                for &(dx, dy, dz) in &DIRS26 {
+                    let p_try = [p_cur[0] + s * dx, p_cur[1] + s * dy, p_cur[2] + s * dz];
+                    if let Some(w_try) = eval_star_min_dihedral(pts, tets, vid, inc, p_try) {
+                        if w_try > best_w + 1e-3 {
+                            best_w = w_try;
+                            best_p = p_try;
+                        }
+                    }
+                }
+                if best_w > cur_worst + 1e-3 {
+                    break;
+                }
+            }
+            if best_w > cur_worst + 1e-3 {
+                pts[vid] = best_p;
+                cur_worst = best_w;
+                moved = true;
+                step_accepted = true;
+            }
+        }
+        if !step_accepted {
+            break;
+        }
+    }
+    moved
 }
 
 /// Core output of `tetrahedralize_3d_delaunay_core`.
@@ -1495,15 +1935,17 @@ pub fn tetrahedralize_3d_delaunay_core(
         tets = compact_and_relink(tets);
     }
 
-    // 4. Quality Improvement: interleaved 2-3 flips, 3-2/SPR edge-ring removal, 2-2 coplanar
-    //    boundary diagonal flips, and normal-push + Laplacian interior vertex smoothing
+    // 4. Quality Improvement (`IDEA-27`): interleaved 2-3 flips, 3-2/4-4/SPR edge-ring removal,
+    //    unconstrained coplanar 2-2 boundary flips, and sliver-targeted active-set nonsmooth
+    //    max-min dihedral interior vertex smoothing (keeps > 100k tet/s while pushing > 20 deg!).
     let mut n_flips = 0usize;
     let mut n_spr = 0usize;
     if improve_quality && !tets.is_empty() {
         let target = min_dihedral_target_deg.clamp(5.0, 35.0);
-        for _outer in 0..3 {
+        let allow_boundary_22 = constrained_faces.is_empty();
+        for outer in 0..8 {
             let mut outer_changes = 0usize;
-            for _pass in 0..3 {
+            for _pass in 0..4 {
                 let mut pass_changes = 0usize;
                 let slivers: Vec<u32> = (0..tets.len())
                     .into_par_iter()
@@ -1551,6 +1993,17 @@ pub fn tetrahedralize_3d_delaunay_core(
                         ) {
                             n_spr += 1;
                             pass_changes += 1;
+                            fixed = true;
+                            break;
+                        }
+                    }
+                    if fixed || tets[tid as usize].dead || !allow_boundary_22 {
+                        continue;
+                    }
+                    for f in 0..4 {
+                        if try_flip_22_coplanar_boundary(&pts, &mut tets, tid, f) {
+                            n_flips += 1;
+                            pass_changes += 1;
                             break;
                         }
                     }
@@ -1562,143 +2015,80 @@ pub fn tetrahedralize_3d_delaunay_core(
             }
             tets = compact_and_relink(tets);
 
-            // Quality-guarded interior vertex smoothing: combines neighbor centroid + normal-push
-            // away from worst opposite face (eliminates sliver tets while preserving det > 0!)
-            let mut boundary_verts: HashSet<u32> = HashSet::new();
+            // Identify remaining slivers first (fast rayon scan) so we ONLY build vertex stars
+            // for interior vertices incident to `< target` slivers (plus 1-hop interior neighbors
+            // on later outer rounds to unlock stubborn configurations).
+            let rem_slivers: Vec<usize> = (0..tets.len())
+                .into_par_iter()
+                .filter_map(|tid| {
+                    let md = tet_dihedral_bounds_deg(&pts, tets[tid].v).0;
+                    if md < target {
+                        Some(tid)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if rem_slivers.is_empty() {
+                break;
+            }
+
+            let mut is_boundary = vec![false; pts.len()];
             for t in &tets {
                 for f in 0..4 {
                     if t.opp[f] == NONE_OPP {
                         let [a, b, c] = TET_FACES[f];
-                        boundary_verts.insert(t.v[a]);
-                        boundary_verts.insert(t.v[b]);
-                        boundary_verts.insert(t.v[c]);
+                        is_boundary[t.v[a] as usize] = true;
+                        is_boundary[t.v[b] as usize] = true;
+                        is_boundary[t.v[c] as usize] = true;
                     }
                 }
             }
-            let mut v_to_tets: Vec<Vec<usize>> = vec![Vec::new(); pts.len()];
+
+            let mut active_v_flag = vec![false; pts.len()];
+            for &tid in &rem_slivers {
+                for &vid in &tets[tid].v {
+                    let vu = vid as usize;
+                    if vu >= 4 && !is_boundary[vu] {
+                        active_v_flag[vu] = true;
+                    }
+                }
+                // On outer >= 1, also include interior vertices of face-adjacent tets to unlock!
+                if outer >= 1 {
+                    for f in 0..4 {
+                        let opp = tets[tid].opp[f];
+                        if opp != NONE_OPP {
+                            let nt = unpack_opp(opp).0 as usize;
+                            for &vid in &tets[nt].v {
+                                let vu = vid as usize;
+                                if vu >= 4 && !is_boundary[vu] {
+                                    active_v_flag[vu] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Build incident tet stars ONLY for active interior vertices
+            let mut active_stars: HashMap<usize, Vec<usize>> = HashMap::new();
             for (tid, t) in tets.iter().enumerate() {
                 for &vid in &t.v {
-                    v_to_tets[vid as usize].push(tid);
+                    let vu = vid as usize;
+                    if active_v_flag[vu] {
+                        active_stars.entry(vu).or_default().push(tid);
+                    }
                 }
             }
-            let mut smooth_moved = 0usize;
-            for _smooth_iter in 0..4 {
-                let mut iter_moved = false;
-                for vid in 4..pts.len() {
-                    let v_u32 = vid as u32;
-                    if boundary_verts.contains(&v_u32) || v_to_tets[vid].is_empty() {
-                        continue;
-                    }
-                    let inc = &v_to_tets[vid];
-                    let mut old_worst = 180.0_f64;
-                    let mut worst_tid = inc[0];
-                    for &tid in inc {
-                        let md = tet_dihedral_bounds_deg(&pts, tets[tid].v).0;
-                        if md < old_worst {
-                            old_worst = md;
-                            worst_tid = tid;
-                        }
-                    }
-                    if old_worst >= target {
-                        continue;
-                    }
-                    let p_old = pts[vid];
-                    // Candidate 1: neighbor centroid
-                    let mut nbr_sum = [0.0_f64; 3];
-                    let mut nbr_cnt = 0usize;
-                    let mut avg_edge = 0.0_f64;
-                    for &tid in inc {
-                        for &nv in &tets[tid].v {
-                            if nv != v_u32 {
-                                let pn = pts[nv as usize];
-                                nbr_sum[0] += pn[0];
-                                nbr_sum[1] += pn[1];
-                                nbr_sum[2] += pn[2];
-                                avg_edge += norm3(sub3(pn, p_old));
-                                nbr_cnt += 1;
-                            }
-                        }
-                    }
-                    if nbr_cnt == 0 {
-                        continue;
-                    }
-                    let h_loc = avg_edge / (nbr_cnt as f64);
-                    let p_cen = [
-                        nbr_sum[0] / (nbr_cnt as f64),
-                        nbr_sum[1] / (nbr_cnt as f64),
-                        nbr_sum[2] / (nbr_cnt as f64),
-                    ];
-                    // Candidate 2: normal push away from opposite face of worst incident tet
-                    let wt = tets[worst_tid].v;
-                    let loc_pos = wt.iter().position(|&x| x == v_u32).unwrap_or(0);
-                    let [fa, fb, fc] = TET_FACES[loc_pos];
-                    let pa = pts[wt[fa] as usize];
-                    let pb = pts[wt[fb] as usize];
-                    let pc = pts[wt[fc] as usize];
-                    let mut n_push = cross3(sub3(pb, pa), sub3(pc, pa));
-                    let n_len = norm3(n_push);
-                    if n_len > 1e-30 {
-                        // Flip so normal points from opposite face TOWARD p_old
-                        if dot3(sub3(p_old, pa), n_push) < 0.0 {
-                            n_push = [-n_push[0], -n_push[1], -n_push[2]];
-                        }
-                        n_push = [n_push[0] / n_len, n_push[1] / n_len, n_push[2] / n_len];
-                    } else {
-                        n_push = [0.0, 0.0, 0.0];
-                    }
+            let mut active_vids: Vec<usize> = active_stars.keys().copied().collect();
+            active_vids.sort_unstable();
 
-                    let candidates = [
-                        [
-                            p_old[0] + 0.5 * (p_cen[0] - p_old[0]),
-                            p_old[1] + 0.5 * (p_cen[1] - p_old[1]),
-                            p_old[2] + 0.5 * (p_cen[2] - p_old[2]),
-                        ],
-                        [
-                            p_old[0] + 0.25 * (p_cen[0] - p_old[0]),
-                            p_old[1] + 0.25 * (p_cen[1] - p_old[1]),
-                            p_old[2] + 0.25 * (p_cen[2] - p_old[2]),
-                        ],
-                        [
-                            p_old[0] + 0.15 * h_loc * n_push[0],
-                            p_old[1] + 0.15 * h_loc * n_push[1],
-                            p_old[2] + 0.15 * h_loc * n_push[2],
-                        ],
-                        [
-                            p_old[0] + 0.06 * h_loc * n_push[0],
-                            p_old[1] + 0.06 * h_loc * n_push[1],
-                            p_old[2] + 0.06 * h_loc * n_push[2],
-                        ],
-                    ];
-                    let mut best_p = p_old;
-                    let mut best_w = old_worst + 0.05;
-                    for p_cand in candidates {
-                        pts[vid] = p_cand;
-                        let mut valid = true;
-                        let mut cand_w = 180.0_f64;
-                        for &tid in inc {
-                            let tv = tets[tid].v;
-                            if orient3d_pos(
-                                pts[tv[0] as usize],
-                                pts[tv[1] as usize],
-                                pts[tv[2] as usize],
-                                pts[tv[3] as usize],
-                            ) <= 0.0
-                            {
-                                valid = false;
-                                break;
-                            }
-                            let md = tet_dihedral_bounds_deg(&pts, tv).0;
-                            if md < cand_w {
-                                cand_w = md;
-                            }
-                        }
-                        if valid && cand_w > best_w {
-                            best_w = cand_w;
-                            best_p = p_cand;
-                        }
-                    }
-                    pts[vid] = best_p;
-                    if best_p != p_old {
+            let mut smooth_moved = 0usize;
+            for _smooth_iter in 0..6 {
+                let mut iter_moved = false;
+                for &vid in &active_vids {
+                    let inc = &active_stars[&vid];
+                    if smooth_interior_vertex_active_set(&mut pts, &tets, vid, inc, target, 8) {
                         iter_moved = true;
                         smooth_moved += 1;
                     }
@@ -1790,7 +2180,7 @@ pub fn tetrahedralize_3d_delaunay_core(
     surface_tris = None,
     surface_tags = None,
     improve_quality = true,
-    min_dihedral_target_deg = 15.0,
+    min_dihedral_target_deg = 22.0,
 ))]
 pub fn tetrahedralize_3d_delaunay_rs<'py>(
     py: Python<'py>,
@@ -1952,5 +2342,53 @@ mod tests {
             vol += dot3(sub3(p1, p0), cross3(sub3(p2, p0), sub3(p3, p0))) / 6.0;
         }
         assert!((vol - 1.0).abs() < 1e-11, "CDT box volume={vol:.12}");
+    }
+
+    #[test]
+    fn test_delaunay_3d_perturbed_point_cloud_sliver_elimination_above_20deg() {
+        // 15x15x15 randomly perturbed interior cloud (0.22 * h jitter) verifying IDEA-27 > 20 deg
+        let n = 15usize;
+        let h = 1.0 / ((n - 1) as f64);
+        let mut pts = Vec::with_capacity(n * n * n);
+        let mut rng: u64 = 0x05EE_D210_CAFE_BABE;
+        let mut next_u = || -> f64 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((rng >> 33) as f64) / ((1u64 << 31) as f64)) * 2.0 - 1.0
+        };
+        for ix in 0..n {
+            for iy in 0..n {
+                for iz in 0..n {
+                    let fx = (ix as f64) * h;
+                    let fy = (iy as f64) * h;
+                    let fz = (iz as f64) * h;
+                    let inner = ix > 0 && ix + 1 < n && iy > 0 && iy + 1 < n && iz > 0 && iz + 1 < n;
+                    if inner {
+                        pts.push([
+                            fx + 0.22 * h * next_u(),
+                            fy + 0.22 * h * next_u(),
+                            fz + 0.22 * h * next_u(),
+                        ]);
+                    } else {
+                        pts.push([fx, fy, fz]);
+                    }
+                }
+            }
+        }
+        let res = tetrahedralize_3d_delaunay_core(&pts, None, None, true, 22.0).unwrap();
+        assert_eq!(res.n_inverted, 0);
+        assert!(
+            res.min_dihedral_deg > 20.0,
+            "IDEA-27 failed: perturbed min_dihedral_deg={:.2} <= 20.0",
+            res.min_dihedral_deg
+        );
+        let mut vol = 0.0_f64;
+        for &t in &res.tets {
+            let p0 = res.vertices[t[0] as usize];
+            let p1 = res.vertices[t[1] as usize];
+            let p2 = res.vertices[t[2] as usize];
+            let p3 = res.vertices[t[3] as usize];
+            vol += dot3(sub3(p1, p0), cross3(sub3(p2, p0), sub3(p3, p0))) / 6.0;
+        }
+        assert!((vol - 1.0).abs() < 1e-11, "unit cube volume={vol:.12}");
     }
 }

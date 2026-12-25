@@ -36,6 +36,8 @@ class FDFD2p5DSystem:
     kc_h_sq: float  # Exact discrete transverse TE10 eigenvalue
     sym_perm_z: np.ndarray | None = None
     sym_sign_z: np.ndarray | None = None
+    sym_perm_x: np.ndarray | None = None
+    sym_sign_x: np.ndarray | None = None
 
     def coeff_fn(self, freq_hz: float) -> tuple[complex, complex]:
         k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
@@ -79,9 +81,17 @@ class FDFD2p5DSystem:
 
     @property
     def symmetry_pair(self) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
-        if self.sym_perm_z is None or self.sym_sign_z is None:
+        perms: list[np.ndarray] = []
+        signs: list[np.ndarray] = []
+        if self.sym_perm_z is not None and self.sym_sign_z is not None:
+            perms.append(self.sym_perm_z)
+            signs.append(self.sym_sign_z)
+        if self.sym_perm_x is not None and self.sym_sign_x is not None:
+            perms.append(self.sym_perm_x)
+            signs.append(self.sym_sign_x)
+        if not perms:
             return None
-        return ([self.sym_perm_z], [self.sym_sign_z])
+        return (perms, signs)
 
 
 def _assemble_2p5d_system(
@@ -164,11 +174,21 @@ def _assemble_2p5d_system(
 
     sym_perm_z: np.ndarray | None = None
     sym_sign_z: np.ndarray | None = None
+    sym_perm_x: np.ndarray | None = None
+    sym_sign_x: np.ndarray | None = None
+    idx_2d = np.arange(n_tot, dtype=np.int64).reshape(nz, nx)
     if symmetric_z and (nz % 2 == 0):
         # Mirror z -> nz - 1 - z (exact signed permutation with +1 sign for Ey)
-        idx_2d = np.arange(n_tot, dtype=np.int64).reshape(nz, nx)
         sym_perm_z = np.ascontiguousarray(idx_2d[::-1, :].ravel())
         sym_sign_z = np.ones(n_tot, dtype=np.float64)
+    if (
+        (nx >= 4)
+        and (nx % 2 == 0)
+        and bool(np.allclose(eps_grid, eps_grid[:, ::-1], rtol=0.0, atol=1e-13))
+    ):
+        # Mirror x -> nx - 1 - x (TE10 sin(pi*x/a) is strictly X-even -> halves DOFs & RAM!)
+        sym_perm_x = np.ascontiguousarray(idx_2d[:, ::-1].ravel())
+        sym_sign_x = np.ones(n_tot, dtype=np.float64)
 
     return FDFD2p5DSystem(
         nz=nz,
@@ -185,17 +205,19 @@ def _assemble_2p5d_system(
         kc_h_sq=kc_h_sq,
         sym_perm_z=sym_perm_z,
         sym_sign_z=sym_sign_z,
+        sym_perm_x=sym_perm_x,
+        sym_sign_x=sym_sign_x,
     )
 
 
 def build_wr90_waveguide_2p5d(
     *,
-    nz: int = 696,
+    nz: int = 360,
     nx: int = 64,
     a_m: float = 0.02286,
     port_sep_m: float = 0.044625,
-    pml_cells: int = 240,
-    pml_strength: float = 6.0,
+    pml_cells: int = 72,
+    pml_strength: float = 10.0,
 ) -> FDFD2p5DSystem:
     """Build an empty WR-90 TE10 waveguide 2.5D PML FDFD system (`E_max < -55 dB` vs analytic)."""
     eps_grid = np.ones((nz, nx), dtype=np.complex128)
@@ -284,6 +306,8 @@ class ParametricFDFD2p5DSystem:
     iris_dofs: np.ndarray
     sym_perm_z: np.ndarray | None = None
     sym_sign_z: np.ndarray | None = None
+    sym_perm_x: np.ndarray | None = None
+    sym_sign_x: np.ndarray | None = None
 
     def make_coeff_fn(
         self,
@@ -346,9 +370,17 @@ class ParametricFDFD2p5DSystem:
 
     @property
     def symmetry_pair(self) -> tuple[list[np.ndarray], list[np.ndarray]] | None:
-        if self.sym_perm_z is None or self.sym_sign_z is None:
+        perms: list[np.ndarray] = []
+        signs: list[np.ndarray] = []
+        if self.sym_perm_z is not None and self.sym_sign_z is not None:
+            perms.append(self.sym_perm_z)
+            signs.append(self.sym_sign_z)
+        if self.sym_perm_x is not None and self.sym_sign_x is not None:
+            perms.append(self.sym_perm_x)
+            signs.append(self.sym_sign_x)
+        if not perms:
             return None
-        return ([self.sym_perm_z], [self.sym_sign_z])
+        return (perms, signs)
 
 
 def build_parametric_iris_cavity_2p5d(

@@ -431,6 +431,10 @@ pub struct Prism2p5DAssembly {
     /// Per-plane horizontal DOF maps (`top`/`bot` sides on each `z_plane`).
     pub plane_bot_edge_dofs: Vec<Vec<[usize; 2]>>,
     pub plane_top_edge_dofs: Vec<Vec<[usize; 2]>>,
+    pub plane_bot_tri_dofs: Vec<Vec<[usize; 2]>>,
+    pub plane_top_tri_dofs: Vec<Vec<[usize; 2]>>,
+    pub layer_h_mid_edge_dofs: Vec<Option<Vec<[usize; 2]>>>,
+    pub layer_h_mid_tri_dofs: Vec<Option<Vec<[usize; 2]>>>,
     /// Per-layer vertical DOF maps (`layer_vert_dofs[ell][l][0..n_v]` = vertex z-DOFs,
     /// `[n_v..n_v+n_e]` = edge-midpoint z-DOFs) for 2.5D via-barrel & lumped port enforcement.
     pub layer_vert_dofs: Vec<Vec<Vec<usize>>>,
@@ -1065,6 +1069,10 @@ pub fn assemble_prism_2p5d_core(
         plane_maps.iter().map(|m| m.bot_edge.clone()).collect();
     let plane_top_edge_dofs: Vec<Vec<[usize; 2]>> =
         plane_maps.iter().map(|m| m.top_edge.clone()).collect();
+    let plane_bot_tri_dofs: Vec<Vec<[usize; 2]>> =
+        plane_maps.iter().map(|m| m.bot_tri.clone()).collect();
+    let plane_top_tri_dofs: Vec<Vec<[usize; 2]>> =
+        plane_maps.iter().map(|m| m.top_tri.clone()).collect();
 
     Ok(Prism2p5DAssembly {
         n_vec_dofs,
@@ -1100,6 +1108,10 @@ pub fn assemble_prism_2p5d_core(
         y_max_dofs: to_sorted(y_max_set),
         plane_bot_edge_dofs,
         plane_top_edge_dofs,
+        plane_bot_tri_dofs,
+        plane_top_tri_dofs,
+        layer_h_mid_edge_dofs: layer_h_mid_edge,
+        layer_h_mid_tri_dofs: layer_h_mid_tri,
         layer_vert_dofs,
     })
 }
@@ -1553,6 +1565,59 @@ pub fn assemble_prism_2p5d_rs<'py>(
     }
     out.set_item("plane_bot_edge_dofs", pb_list)?;
     out.set_item("plane_top_edge_dofs", pt_list)?;
+
+    let pbt_list = PyList::empty(py);
+    let ptt_list = PyList::empty(py);
+    for (pbt, ptt) in asm
+        .plane_bot_tri_dofs
+        .into_iter()
+        .zip(asm.plane_top_tri_dofs)
+    {
+        let mut fb = Vec::with_capacity(asm.n_2d_tris * 2);
+        let mut ft = Vec::with_capacity(asm.n_2d_tris * 2);
+        for d in pbt {
+            fb.push(d[0] as i64);
+            fb.push(d[1] as i64);
+        }
+        for d in ptt {
+            ft.push(d[0] as i64);
+            ft.push(d[1] as i64);
+        }
+        pbt_list.append(PyArray1::from_vec(py, fb).reshape([asm.n_2d_tris, 2])?)?;
+        ptt_list.append(PyArray1::from_vec(py, ft).reshape([asm.n_2d_tris, 2])?)?;
+    }
+    out.set_item("plane_bot_tri_dofs", pbt_list)?;
+    out.set_item("plane_top_tri_dofs", ptt_list)?;
+
+    let lme_list = PyList::empty(py);
+    for opt in asm.layer_h_mid_edge_dofs {
+        if let Some(me) = opt {
+            let mut flat = Vec::with_capacity(asm.n_2d_edges * 2);
+            for d in me {
+                flat.push(d[0] as i64);
+                flat.push(d[1] as i64);
+            }
+            lme_list.append(PyArray1::from_vec(py, flat).reshape([asm.n_2d_edges, 2])?)?;
+        } else {
+            lme_list.append(py.None())?;
+        }
+    }
+    out.set_item("layer_h_mid_edge_dofs", lme_list)?;
+
+    let lmt_list = PyList::empty(py);
+    for opt in asm.layer_h_mid_tri_dofs {
+        if let Some(mt) = opt {
+            let mut flat = Vec::with_capacity(asm.n_2d_tris * 2);
+            for d in mt {
+                flat.push(d[0] as i64);
+                flat.push(d[1] as i64);
+            }
+            lmt_list.append(PyArray1::from_vec(py, flat).reshape([asm.n_2d_tris, 2])?)?;
+        } else {
+            lmt_list.append(py.None())?;
+        }
+    }
+    out.set_item("layer_h_mid_tri_dofs", lmt_list)?;
 
     // Per-layer vertical DOF lists for 2.5D via-barrel PEC & lumped SMD excitation
     let lv_list = PyList::empty(py);

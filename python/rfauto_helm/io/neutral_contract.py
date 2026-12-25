@@ -5,6 +5,7 @@ Strictly preserves solved values without silent passivity enforcement or symmetr
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,19 @@ from scipy import io as sio
 from scipy import sparse
 
 from rfauto_helm.spi import SParamData
+
+_SNP_SUFFIX_RE = re.compile(r"^\.s\d+p$", re.IGNORECASE)
+
+
+def resolve_touchstone_path(path: str | Path, n_ports: int) -> Path:
+    """Normalize mismatched `.s<M>p` suffix to `.s<n_ports>p` (`IDEA-52`), preserving non-sNp."""
+    p = Path(path)
+    n_p = int(n_ports)
+    if n_p >= 1 and _SNP_SUFFIX_RE.match(p.suffix):
+        expected = f".s{n_p}p"
+        if p.suffix.lower() != expected:
+            return p.with_suffix(expected)
+    return p
 
 _FREQ_SCALE: dict[str, float] = {
     "HZ": 1.0,
@@ -38,7 +52,7 @@ def write_touchstone(
         raise ValueError(f"Unsupported frequency unit {freq_unit!r}")
 
     n_freq, n_ports, _ = s_params.s_matrix.shape
-    target = Path(path)
+    target = resolve_touchstone_path(path, n_ports)
     target.parent.mkdir(parents=True, exist_ok=True)
     r_ref = float(np.real(s_params.port_z[0]))
     scale = _FREQ_SCALE[unit_u]
@@ -243,6 +257,7 @@ __all__ = [
     "read_matrix_market",
     "read_sparse_hdf5",
     "read_touchstone",
+    "resolve_touchstone_path",
     "write_matrix_market",
     "write_sparse_hdf5",
     "write_touchstone",

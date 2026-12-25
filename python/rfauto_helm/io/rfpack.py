@@ -216,9 +216,14 @@ def export_rfpack(
 
     n_ports = int(receipt.s_params.s_matrix.shape[1]) if receipt.s_params.s_matrix.ndim == 3 else 2
     if touchstone_path is not None:
-        ts_src = Path(touchstone_path)
+        from rfauto_helm.io.neutral_contract import resolve_touchstone_path
+
+        ts_src = resolve_touchstone_path(touchstone_path, n_ports)
+        if not ts_src.is_file():
+            ts_src = Path(touchstone_path)
         ts_bytes = ts_src.read_bytes()
-        ts_member = _validate_rel_member(f"nominal{ts_src.suffix.lower()}")
+        norm_suffix = resolve_touchstone_path(f"nominal{ts_src.suffix.lower()}", n_ports).suffix
+        ts_member = _validate_rel_member(f"nominal{norm_suffix}")
     else:
         import tempfile
 

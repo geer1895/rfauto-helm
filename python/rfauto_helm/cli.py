@@ -288,7 +288,10 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         return 2
 
     freqs = np.linspace(8.2e9, 12.4e9, int(args.n_freqs), dtype=np.float64)
-    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
+    cfg = SolverConfig(
+        gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
+        deterministic=bool(getattr(args, "deterministic", False)),
+    )
 
     loaded_mask: dict[str, Any] | None = None
     tau_abs_per_freq: np.ndarray | None = None
@@ -553,7 +556,10 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         print(f"Error building 3D FEM system from mesh: {exc}", file=sys.stderr)
         return 2
     freqs = np.linspace(f_start, f_stop, int(args.n_freqs), dtype=np.float64)
-    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
+    cfg = SolverConfig(
+        gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
+        deterministic=bool(getattr(args, "deterministic", False)),
+    )
     rec, acc = run_frequency_sweep(
         freqs,
         sys_em.assemble,
@@ -1020,8 +1026,9 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
     from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
     from rfauto_helm.io.layout_ir import LayoutDesignIR, build_layout_3d_system
     from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
+    from rfauto_helm.radiation.huygens_ntff_3d import MU0 as _FF_MU0
     from rfauto_helm.radiation.huygens_ntff_3d import (
-        evaluate_huygens_farfield,
+        compute_antenna_farfield_metrics,
         extract_huygens_currents_p2,
     )
     from rfauto_helm.spi import SolveReceipt
@@ -1043,7 +1050,10 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
 
     mode_freq = 0.5 * (f_start + f_stop)
     freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
-    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
+    cfg = SolverConfig(
+        gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
+        deterministic=bool(getattr(args, "deterministic", False)),
+    )
     use_cascadic_dwr = bool(getattr(args, "cascadic_dwr", False))
     use_voronoi_lfs = bool(getattr(args, "use_voronoi_lfs", False))
     cascadic_summary: dict[str, Any] | None = None
@@ -1250,33 +1260,32 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
             quadrature_order=7,
             outward_center=mesh.get("huygens_box_center"),
         )
-        th_cut = np.linspace(-0.5 * np.pi, 0.5 * np.pi, 91, dtype=np.float64)
-        th_abs = np.abs(th_cut)
-        ff_e = evaluate_huygens_farfield(
-            pos, nrm, wts, e_t, h_t, f_res, th_abs, np.where(th_cut >= 0.0, 0.0, np.pi)
-        )
-        ff_h = evaluate_huygens_farfield(
+        # Exact weak-form accepted power entering domain from Port 0 (invariant to port scaling)
+        omega_res = 2.0 * math.pi * f_res
+        k0_res = omega_res / 299792458.0
+        a_port_x = np.zeros_like(x_free)
+        if getattr(sys_em, "_has_lumped_ports", False) and sys_em.M_ports is not None:
+            a_port_x = a_port_x + (1j * k0_res) * (sys_em.M_ports @ x_free)
+        if getattr(sys_em, "P_groups", None) and not getattr(sys_em, "affine_pod_ports", False):
+            betas_res = sys_em._port_betas_at(f_res)
+            for grp, pmat in zip(sys_em.port_group_indices, sys_em.P_groups, strict=True):
+                a_port_x = a_port_x + (1j * complex(betas_res[grp[0]])) * (pmat @ x_free)
+        p_acc_raw = float(
+            np.imag(np.sum(np.conj(x_free) * (sys_em.B[:, 0] - a_port_x)))
+        ) / (2.0 * omega_res * _FF_MU0)
+        p_acc_w = p_acc_raw if p_acc_raw > 1e-30 else None
+
+        ff_payload = compute_antenna_farfield_metrics(
             pos,
             nrm,
             wts,
             e_t,
             h_t,
             f_res,
-            th_abs,
-            np.where(th_cut >= 0.0, 0.5 * np.pi, 1.5 * np.pi),
+            s11_complex=complex(s11[idx_res]),
+            accepted_power_w=p_acc_w,
+            n_theta_cut=91,
         )
-        ff_payload = {
-            "schema_version": "3.0",
-            "freq_hz": f_res,
-            "s11_min_db": float(20.0 * np.log10(max(abs(s11[idx_res]), 1e-15))),
-            "max_directivity_dbi": float(max(ff_e.max_directivity_dbi, ff_h.max_directivity_dbi)),
-            "e_plane_peak_deg": float(np.degrees(th_cut[int(np.argmax(ff_e.directivity_dbi))])),
-            "h_plane_peak_deg": float(np.degrees(th_cut[int(np.argmax(ff_h.directivity_dbi))])),
-            "radiated_power_w": float(ff_e.radiated_power_w),
-            "theta_deg": np.degrees(th_cut).tolist(),
-            "e_plane_directivity_dbi": ff_e.directivity_dbi.tolist(),
-            "h_plane_directivity_dbi": ff_h.directivity_dbi.tolist(),
-        }
         fp = Path(args.farfield)
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(json.dumps(ff_payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
@@ -1346,6 +1355,11 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                         {
                             "freq_hz": ff_payload["freq_hz"],
                             "max_directivity_dbi": ff_payload["max_directivity_dbi"],
+                            "gain_dbi": ff_payload["gain_dbi"],
+                            "realized_gain_dbi": ff_payload["realized_gain_dbi"],
+                            "rad_efficiency": ff_payload["rad_efficiency"],
+                            "front_to_back_db": ff_payload["front_to_back_db"],
+                            "axial_ratio_db": ff_payload["axial_ratio_db"],
                             "e_plane_peak_deg": ff_payload["e_plane_peak_deg"],
                             "h_plane_peak_deg": ff_payload["h_plane_peak_deg"],
                         }
@@ -1383,6 +1397,11 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
             "freq_hz": ff_payload["freq_hz"],
             "s11_min_db": ff_payload["s11_min_db"],
             "max_directivity_dbi": ff_payload["max_directivity_dbi"],
+            "gain_dbi": ff_payload["gain_dbi"],
+            "realized_gain_dbi": ff_payload["realized_gain_dbi"],
+            "rad_efficiency": ff_payload["rad_efficiency"],
+            "front_to_back_db": ff_payload["front_to_back_db"],
+            "axial_ratio_db": ff_payload["axial_ratio_db"],
             "e_plane_peak_deg": ff_payload["e_plane_peak_deg"],
             "h_plane_peak_deg": ff_payload["h_plane_peak_deg"],
         }
@@ -1440,6 +1459,13 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     etch_um_arg = getattr(args, "etch_corners_um", None)
     etch_um = float(etch_um_arg) if etch_um_arg is not None else None
     sens_map_path = getattr(args, "sensitivity_map", None)
+    emit_patch_path = getattr(args, "emit_layout_patch", None)
+    smd_bind_raw = getattr(args, "smd_bind", None)
+    smd_bind_arg: Any = None
+    if isinstance(smd_bind_raw, list) and smd_bind_raw:
+        smd_bind_arg = smd_bind_raw[0] if len(smd_bind_raw) == 1 else ",".join(smd_bind_raw)
+    elif isinstance(smd_bind_raw, str) and smd_bind_raw.strip():
+        smd_bind_arg = smd_bind_raw
 
     try:
         res = run_board_case(
@@ -1448,6 +1474,10 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             layout_file=getattr(args, "layout_file", None),
             compute_adjoint=bool(args.adjoint),
             compute_sensitivity_map=bool(sens_map_path is not None),
+            emit_layout_patch=emit_patch_path,
+            smd_bindings=smd_bind_arg,
+            smd_tune=bool(getattr(args, "smd_tune", False)),
+            deterministic=bool(getattr(args, "deterministic", False)),
             export_spice_subckt_path=args.spice_out,
             max_anchors=int(args.max_anchors),
             spec_overrides=spec_overrides,
@@ -1477,10 +1507,11 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         )
         sens_out_str = str(sp_path)
 
+    n_out_ports = int(sw.s_matrices.shape[1]) if sw.s_matrices.ndim == 3 else int(model.n_ports)
     sparam = SParamData(
         freqs_hz=sw.freqs_hz,
         s_matrix=sw.s_matrices,
-        port_z=np.full(model.n_ports, model.z0_ohms, dtype=np.float64),
+        port_z=np.full(n_out_ports, model.z0_ohms, dtype=np.float64),
         source=f"rfauto-helm:{__version__}:solve_board:{model.name}",
     )
     out_ts_str: str | None = None
@@ -1590,7 +1621,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "engine_version": __version__,
         "case": case_name,
         "n_free_dofs": int(model.n_free),
-        "n_ports": int(model.n_ports),
+        "n_ports": n_out_ports,
         "n_freqs": int(sw.freqs_hz.size),
         "n_factorizations": int(sw.n_factorizations),
         "has_dc_anchor": bool(sw.has_dc_anchor),
@@ -1605,14 +1636,20 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "ports_out": ports_out_str,
         "gradients_out": grad_out_str,
         "sensitivity_map_out": sens_out_str,
+        "layout_patch_out": (
+            str(emit_patch_path) if (emit_patch_path and res.get("layout_patch")) else None
+        ),
         "rfpack": rfpack_str,
         "poynting_audit": poy_dict,
         "layout_ports": layout_ports_dict,
         "dc_topology": sw.dc_topology,
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
+        "symmetry_folding": res.get("symmetry_folding"),
+        "smd_schur": res.get("smd_schur"),
         "spice_rom": res["spice_rom"],
         "adjoint": adj_summary,
         "sensitivity_map": res.get("sensitivity_map"),
+        "layout_patch": res.get("layout_patch"),
         "homotopy_optimization": res.get("homotopy_optimization"),
         "etch_corners": res.get("etch_corners"),
         "fsi_early_kill": res.get("fsi_early_kill"),
@@ -1645,6 +1682,16 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     df_hz = None if args.two_tone_df_mhz is None else float(args.two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if args.f0_ghz is None else float(args.f0_ghz) * 1.0e9
     n_harm_arg = None if args.n_harmonics is None else int(args.n_harmonics)
+    rth_arg = getattr(args, "rth_k_per_w", None)
+    t_amb_arg = getattr(args, "t_amb_c", None)
+    cth_arg = getattr(args, "cth", None)
+    thermal_topo_arg = str(getattr(args, "thermal_topology", "foster"))
+    if rth_arg is not None and (not math.isfinite(float(rth_arg)) or float(rth_arg) < 0.0):
+        print("Require finite --rth-k-per-w >= 0", file=sys.stderr)
+        return 2
+    if cth_arg is not None and (not math.isfinite(float(cth_arg)) or float(cth_arg) < 0.0):
+        print("Require finite --cth >= 0", file=sys.stderr)
+        return 2
 
     if getattr(args, "load_pull", False):
         try:
@@ -1663,6 +1710,10 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
                 osdi_model=args.osdi_model,
                 osdi_params=args.osdi_params,
                 em_snp=args.em_snp,
+                rth_k_per_w=rth_arg,
+                t_amb_c=t_amb_arg,
+                cth_j_per_k=cth_arg,
+                thermal_topology=thermal_topo_arg,
             )
         except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
             print(f"solve-hb --load-pull invalid input: {exc}", file=sys.stderr)
@@ -1735,6 +1786,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             "wall_time_ms": float(lp["wall_time_ms"]),
             "opt_pae": lp["opt_pae"],
             "opt_pout": lp["opt_pout"],
+            "thermal_summary": lp.get("thermal_summary"),
             "load_pull_receipt": lp["load_pull_receipt"],
             "report": report_str,
             "rfpack": lp_rfpack_str,
@@ -1766,6 +1818,10 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             osdi_model=args.osdi_model,
             osdi_params=args.osdi_params,
             em_snp=args.em_snp,
+            rth_k_per_w=rth_arg,
+            t_amb_c=t_amb_arg,
+            cth_j_per_k=cth_arg,
+            thermal_topology=thermal_topo_arg,
         )
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"solve-hb invalid input: {exc}", file=sys.stderr)
@@ -1960,6 +2016,14 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "max_2d_tris": {"type": "integer", "minimum": 64, "default": 2400},
             "clean_boolean": {"type": "boolean", "default": True},
             "simplify_tol_m": {"type": "number", "minimum": 0.0, "default": 0.0},
+            "use_edge_grading": {"type": "boolean", "default": True},
+            "smd_bindings": {
+                "type": "object",
+                "description": (
+                    "Optional map of SMD refdes -> vendor .s2p path or tunable R/L/C spec "
+                    "for millisecond N-port Schur complement cascading."
+                ),
+            },
         },
         "x-allowed-keys-by-case": {
             "microstrip_50ohm": [
@@ -2075,6 +2139,39 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             },
             "osdi_temp_k": {"type": "number", "exclusiveMinimum": 0.0, "default": 300.15},
             "osdi_self_heating": {"type": "boolean", "default": False},
+            "rth_k_per_w": {
+                "type": "number",
+                "minimum": 0.0,
+                "description": (
+                    "Compact electro-thermal resistance Rth (K/W) coupled to thermal node t."
+                ),
+            },
+            "t_amb_c": {
+                "type": "number",
+                "default": 27.0,
+                "description": "Ambient heatsink temperature T_amb (deg C).",
+            },
+            "cth_j_per_k": {
+                "type": "number",
+                "minimum": 0.0,
+                "default": 1.0e-7,
+                "description": "Compact thermal capacitance Cth (J/K).",
+            },
+            "thermal_topology": {
+                "type": "string",
+                "enum": ["foster", "cauer"],
+                "default": "foster",
+            },
+            "foster_stages": {
+                "type": "array",
+                "items": {
+                    "type": "array",
+                    "items": {"type": "number"},
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+                "description": "Optional multi-stage [(Rth_i, Cth_i), ...] thermal network stages.",
+            },
             "em_snp": {
                 "type": "string",
                 "description": "Optional external Touchstone .sNp linear EM network path.",
@@ -2385,6 +2482,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--rfpack", type=str, default=None)
     p_bm.add_argument("--contract-mask", type=str, default=None)
     p_bm.add_argument("--solver-hints", type=str, default=None)
+    p_bm.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
+    )
     p_bm.add_argument("--json", action="store_true")
 
     p_sm = sub.add_parser(
@@ -2399,6 +2501,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sm.add_argument("--manifest", type=str, default=None)
     p_sm.add_argument("--report", type=str, default=None)
     p_sm.add_argument("--rfpack", type=str, default=None)
+    p_sm.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
+    )
     p_sm.add_argument("--json", action="store_true")
 
     p_cn = sub.add_parser("corners", help="Generate nominal + Gaussian corner .s2p & manifest")
@@ -2509,6 +2616,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--adjoint", action="store_true")
     p_sg.add_argument("--gradients-out", type=str, default=None)
     p_sg.add_argument("--farfield", type=str, default=None)
+    p_sg.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
+    )
     p_sg.add_argument("--json", action="store_true")
 
     p_sb = sub.add_parser(
@@ -2561,6 +2673,37 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional output JSON for zero-extra-solve reciprocal adjoint sensitivity ranking",
+    )
+    p_sb.add_argument(
+        "--emit-layout-patch",
+        type=str,
+        default=None,
+        help=(
+            "Optional output JSON path for DRC-bounded KiCad trace-segment edge-shift patch "
+            "(when --layout-file is provided)"
+        ),
+    )
+    p_sb.add_argument(
+        "--smd-bind",
+        action="append",
+        default=None,
+        help=(
+            "Bind KiCad 2-terminal SMD refdes to real vendor .s2p or tunable R/L/C via N-port "
+            "Schur cascade (e.g. 'C1=cap.s2p', 'L1=2.2nH', or JSON mapping/file; repeatable)"
+        ),
+    )
+    p_sb.add_argument(
+        "--smd-tune",
+        action="store_true",
+        help=(
+            "Run millisecond analytical-gradient Schur matching optimization on tunable "
+            "SMD bindings"
+        ),
+    )
+    p_sb.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
     )
     p_sb.add_argument(
         "--optimize",
@@ -2697,7 +2840,36 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional zero-CDN interactive Smith-chart HTML report path (for --load-pull)",
     )
+    p_hb.add_argument(
+        "--rth-k-per-w",
+        type=float,
+        default=None,
+        help="Enable electro-thermal self-heating with compact thermal resistance Rth (K/W)",
+    )
+    p_hb.add_argument(
+        "--t-amb-c",
+        type=float,
+        default=None,
+        help="Ambient temperature T_amb in deg C for electro-thermal HB/Load-Pull (default: 27.0)",
+    )
+    p_hb.add_argument(
+        "--cth",
+        type=float,
+        default=None,
+        help="Compact thermal capacitance Cth (J/K) for electro-thermal Foster/Cauer network",
+    )
+    p_hb.add_argument(
+        "--thermal-topology",
+        choices=("foster", "cauer"),
+        default="foster",
+        help="Compact thermal ladder topology (foster or cauer; default: foster)",
+    )
     p_hb.add_argument("--adjoint", action="store_true")
+    p_hb.add_argument(
+        "--deterministic",
+        action="store_true",
+        help="Enforce deterministic sequential reductions for bit-reproducible hashes",
+    )
     p_hb.add_argument("--rfpack", type=str, default=None)
     p_hb.add_argument("--json", action="store_true")
 

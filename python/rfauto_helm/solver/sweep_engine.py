@@ -520,6 +520,11 @@ def _solve_single_space(
                 or not isinstance(pools[-1], MKLPardisoSymbolicPool)
                 or not pools[-1].has_capacity()
             ):
+                eff_maxfct = (
+                    min(32, max(6, int(config.max_anchors) + 2))
+                    if config.max_anchors is not None
+                    else 8
+                )
                 pools.append(
                     MKLPardisoSymbolicPool(
                         sa_template.n,
@@ -527,7 +532,7 @@ def _solve_single_space(
                         sa_template.ja_u,
                         is_complex_symmetric=is_sym,
                         precision=use_p,
-                        maxfct=32,
+                        maxfct=eff_maxfct,
                         a_init=u_eq,
                     )
                 )
@@ -740,7 +745,10 @@ def _solve_single_space(
         else:
             A_f = assemble_at(float(freqs_hz[fi])).tocsr()
         accounting.t_assemble_s += time.perf_counter() - t_a
-        if n_freqs <= 401 and n_dof <= 50000:
+        # Skip retaining full A_f copies when fast semi-affine template exists on large systems
+        if n_freqs <= 401 and (
+            (sa_template is None and n_dof <= 50000) or (sa_template is not None and n_dof <= 10000)
+        ):
             A_cache[fi] = A_f
         return A_f
 
@@ -1351,7 +1359,8 @@ def run_frequency_sweep(
             subs_meta = _helm_core.fold_symmetric_csr_batch(
                 ip_list, ix_list, vr_list, vi_list, perms_arr, signs_arr
             )
-            accounting.n_subspaces = len(subs_meta)
+            b_ref_norm = max(float(np.linalg.norm(B_all)), 1.0e-30)
+            c_ref_norm = max(float(np.linalg.norm(obs_all)), 1.0e-30)
             for sub_idx, meta in enumerate(subs_meta):
                 n_red = int(meta["n_red"])
                 if n_red == 0:
@@ -1365,6 +1374,9 @@ def run_frequency_sweep(
                     fs,
                     n_red,
                 )
+                b_sub = br + 1j * bi
+                if float(np.linalg.norm(b_sub)) <= 1.0e-13 * b_ref_norm:
+                    continue
                 cr, ci = _helm_core.fold_rhs(
                     np.ascontiguousarray(obs_all.real),
                     np.ascontiguousarray(obs_all.imag),
@@ -1372,6 +1384,9 @@ def run_frequency_sweep(
                     fs,
                     n_red,
                 )
+                c_sub = cr + 1j * ci
+                if float(np.linalg.norm(c_sub)) <= 1.0e-13 * c_ref_norm:
+                    continue
                 sub_comps = [
                     sparse.csr_matrix(
                         (mc["val_re"] + 1j * mc["val_im"], mc["indices"], mc["indptr"]),
@@ -1390,7 +1405,8 @@ def run_frequency_sweep(
                         out_mat = out_mat + complex(c_val) * m_val
                     return out_mat.tocsr()
 
-                sub_tasks.append((sub_idx, _sub_asm_sa, br + 1j * bi, cr + 1j * ci, sub_comps))
+                sub_tasks.append((sub_idx, _sub_asm_sa, b_sub, c_sub, sub_comps))
+            accounting.n_subspaces = max(len(sub_tasks), 1)
         else:
             A_ref = assemble_fn(float(freqs[len(freqs) // 2])).tocsr()
             subs_meta = _helm_core.fold_symmetric_csr(
@@ -1476,7 +1492,12 @@ def run_frequency_sweep(
             )
             return s_idx, S_sub, local_acc
 
-        use_par = cfg.enable_parallel_subspaces and len(sub_tasks) >= 2 and B_all.shape[0] >= 12_000
+        use_par = (
+            cfg.enable_parallel_subspaces
+            and not cfg.deterministic
+            and len(sub_tasks) >= 2
+            and B_all.shape[0] >= 32_000
+        )
         if use_par:
             import os as _os
 
@@ -1501,6 +1522,11 @@ def run_frequency_sweep(
 
             with ThreadPoolExecutor(max_workers=n_w) as ex:
                 results = list(ex.map(_exec_sub_q, sub_tasks))
+        elif cfg.deterministic:
+            from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+
+            with mkl_local_threads(1):
+                results = [_exec_sub(t) for t in sub_tasks]
         else:
             results = [_exec_sub(t) for t in sub_tasks]
 
@@ -1510,21 +1536,41 @@ def run_frequency_sweep(
             S_total += S_sub
             _merge_accounting(accounting, loc_acc)
     else:
-        S_total, _ = _solve_single_space(
-            freqs,
-            assemble_fn,
-            B_all,
-            obs_all,
-            excited_cols,
-            config=cfg,
-            accounting=accounting,
-            semi_affine_components=semi_affine_components,
-            coeff_fn=coeff_fn,
-            tau_abs_per_freq=eff_tau_per_freq,
-            progress_cb=progress_cb,
-            cancel_token=cancel_token,
-            seed_anchor_indices=seed_anchor_indices,
-        )
+        if cfg.deterministic:
+            from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+
+            with mkl_local_threads(1):
+                S_total, _ = _solve_single_space(
+                    freqs,
+                    assemble_fn,
+                    B_all,
+                    obs_all,
+                    excited_cols,
+                    config=cfg,
+                    accounting=accounting,
+                    semi_affine_components=semi_affine_components,
+                    coeff_fn=coeff_fn,
+                    tau_abs_per_freq=eff_tau_per_freq,
+                    progress_cb=progress_cb,
+                    cancel_token=cancel_token,
+                    seed_anchor_indices=seed_anchor_indices,
+                )
+        else:
+            S_total, _ = _solve_single_space(
+                freqs,
+                assemble_fn,
+                B_all,
+                obs_all,
+                excited_cols,
+                config=cfg,
+                accounting=accounting,
+                semi_affine_components=semi_affine_components,
+                coeff_fn=coeff_fn,
+                tau_abs_per_freq=eff_tau_per_freq,
+                progress_cb=progress_cb,
+                cancel_token=cancel_token,
+                seed_anchor_indices=seed_anchor_indices,
+            )
 
     if s_postprocess_fn is not None:
         S_phys = np.empty_like(S_total)

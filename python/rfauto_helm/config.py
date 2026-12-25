@@ -81,6 +81,7 @@ class SolverConfig:
     speculative_k: int = 1
     max_reduced_basis: int = 48
     max_anchors: int | None = None
+    deterministic: bool = False
     gate: GateConfig = field(default_factory=GateConfig)
     roofline: RooflineConfig = field(default_factory=RooflineConfig)
     plugins: AccelerationFlags = field(default_factory=AccelerationFlags)

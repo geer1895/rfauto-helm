@@ -606,6 +606,20 @@ def resolve_osdi_terminal_mapping(
     elif n_terms >= 3 and n_ext_ports == 2 and "g" in tnames and "d" in tnames:
         # Common-source RF convention: HB port 0 = gate, HB port 1 = drain
         p_list = [tnames.index("g"), tnames.index("d")]
+    elif n_terms >= 4 and n_ext_ports == 3 and "g" in tnames and "d" in tnames:
+        # Electro-thermal common-source convention: port 0 = gate, port 1 = drain, port 2 = thermal
+        th_idx = chosen.get("thermal_terminal_index")
+        if th_idx is None:
+            for idx_t, tn in enumerate(tnames):
+                if tn in thermal_names:
+                    th_idx = idx_t
+                    break
+        if th_idx is None:
+            raise ValueError(
+                f"OSDI model {chosen['name']!r} has no recognizable thermal terminal "
+                f"(terminals={chosen['terminal_names']}); pass explicit osdi_port_terminals"
+            )
+        p_list = [tnames.index("g"), tnames.index("d"), int(th_idx)]
     else:
         p_list = list(range(min(n_ext_ports, n_terms)))
 
@@ -627,6 +641,170 @@ def resolve_osdi_terminal_mapping(
                 continue
             g_list.append(idx)
     return p_list, g_list, chosen
+
+
+def eval_compact_thermal_admittance(
+    freqs_hz: np.ndarray,
+    rth_k_per_w: float,
+    *,
+    cth_j_per_k: float = 1.0e-7,
+    foster_stages: Sequence[tuple[float, float]] | None = None,
+    topology: str = "foster",
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate compact Foster/Cauer thermal network admittance `Y_th(j*omega)` & `dY_th/dR_th`.
+
+    At DC (`omega = 0`), `Y_th(0) = 1 / R_th_total` (`Delta T = R_th * P_diss`).
+    At RF harmonics (`omega > 0`), thermal capacitance `C_th` shunts fast thermal ripple
+    cleanly to ambient ground (`T_amb`).
+    """
+    f = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    w = 2.0 * math.pi * f
+    rth = float(rth_k_per_w)
+    if not math.isfinite(rth) or rth <= 0.0:
+        raise ValueError(f"rth_k_per_w must be finite and > 0, got {rth_k_per_w!r}")
+    cth = max(float(cth_j_per_k), 0.0)
+    topo = str(topology).strip().lower()
+    if topo not in ("foster", "cauer"):
+        raise ValueError(
+            f"Unsupported thermal network topology {topology!r}; use 'foster' or 'cauer'"
+        )
+
+    if not foster_stages:
+        # Single-pole RC thermal network: Y_th(jw) = 1/R_th + j*w*C_th
+        y_th_1 = ((1.0 / rth) + 1j * w * cth).astype(np.complex128)
+        dy_drth_1 = np.full(f.size, -1.0 / (rth * rth), dtype=np.complex128)
+        return y_th_1, dy_drth_1
+
+    stages = [(float(r_i), max(float(c_i), 0.0)) for r_i, c_i in foster_stages]
+    r_sum = sum(r_i for r_i, _ in stages)
+    if r_sum <= 0.0:
+        raise ValueError("Sum of thermal stage resistances must be > 0")
+
+    if topo == "foster":
+        z_th = np.zeros(f.size, dtype=np.complex128)
+        dz_drth = np.zeros(f.size, dtype=np.complex128)
+        for r_orig, c_i in stages:
+            frac = r_orig / r_sum
+            r_eff = frac * rth
+            denom = 1.0 + 1j * w * r_eff * c_i
+            z_th += r_eff / denom
+            dz_drth += frac / (denom * denom)
+        y_th_f = (1.0 / z_th).astype(np.complex128)
+        dy_drth_f = (-dz_drth / (z_th * z_th)).astype(np.complex128)
+        return y_th_f, dy_drth_f
+
+    # Cauer continued-fraction ladder: junction -> C_1 || (R_1 + (C_2 || (R_2 + ...))) -> ambient
+    def _eval_cauer(r_val: float) -> np.ndarray:
+        sc = r_val / r_sum
+        y_cur = np.full(f.size, 1.0 / max(stages[-1][0] * sc, 1e-30), dtype=np.complex128)
+        y_cur = y_cur + 1j * w * stages[-1][1]
+        for r_orig, c_i in reversed(stages[:-1]):
+            r_eff = max(r_orig * sc, 1e-30)
+            y_cur = (1j * w * c_i) + 1.0 / (r_eff + 1.0 / y_cur)
+        return y_cur
+
+    y_th_c = _eval_cauer(rth)
+    eps_r = max(1.0e-6 * rth, 1.0e-9)
+    dy_drth_c = (_eval_cauer(rth + eps_r) - _eval_cauer(rth - eps_r)) / (2.0 * eps_r)
+    return y_th_c, dy_drth_c
+
+
+def _prepare_osdi_thermal_params(
+    meta: Mapping[str, Any],
+    params: dict[str, float],
+) -> dict[str, float]:
+    """Set high internal OSDI rth0 so external Foster/Cauer network cleanly governs `dt`."""
+    out = dict(params)
+    pnames_low = {str(p).lower(): str(p) for p in meta.get("param_names", ())}
+    existing_low = {k.lower() for k in out}
+    if "shmod" in pnames_low and "shmod" not in existing_low:
+        out[pnames_low["shmod"]] = 1.0
+    if "rth0" in pnames_low and "rth0" not in existing_low:
+        # Large internal rth0 prevents node-collapse of `dt` while contributing <= 1e-12 S!
+        out[pnames_low["rth0"]] = 1.0e12
+    if "cth0" in pnames_low and "cth0" not in existing_low:
+        out[pnames_low["cth0"]] = 0.0
+    return out
+
+
+def _augment_embed_with_thermal_port(
+    embed: Mapping[str, Any],
+    freqs_hz: np.ndarray,
+    rth_k_per_w: float,
+    *,
+    t_amb_c: float = 27.0,
+    cth_j_per_k: float = 1.0e-7,
+    foster_stages: Sequence[tuple[float, float]] | None = None,
+    thermal_topology: str = "foster",
+) -> dict[str, Any]:
+    """Pad a P-port electrical HB embedding with trailing thermal port `P` (`Y_th(j*omega)`)."""
+    out = dict(embed)
+    y_old = np.asarray(embed["y_em"], dtype=np.complex128)
+    i_old = np.asarray(embed["i_src"], dtype=np.complex128)
+    k_freqs, n_elec, _ = y_old.shape
+    n_new = n_elec + 1
+    th_port = n_elec
+
+    y_th, dy_th_drth = eval_compact_thermal_admittance(
+        freqs_hz,
+        rth_k_per_w,
+        cth_j_per_k=cth_j_per_k,
+        foster_stages=foster_stages,
+        topology=thermal_topology,
+    )
+    y_new = np.zeros((k_freqs, n_new, n_new), dtype=np.complex128)
+    y_new[:, :n_elec, :n_elec] = y_old
+    y_new[:, th_port, th_port] = y_th
+
+    i_new = np.zeros((k_freqs, n_new), dtype=np.complex128)
+    i_new[:, :n_elec] = i_old
+
+    d_y_new: dict[str, np.ndarray] = {}
+    d_i_new: dict[str, np.ndarray] = {}
+    d_h_new: dict[str, np.ndarray] = {
+        str(k): np.asarray(v, dtype=np.complex128) for k, v in embed.get("d_h_load", {}).items()
+    }
+    d_g_new: dict[str, np.ndarray] = {
+        str(k): np.asarray(v, dtype=np.float64) for k, v in embed.get("d_g_load", {}).items()
+    }
+    dp_const_new: dict[str, float] = {
+        str(k): float(v) for k, v in embed.get("dp_dc_const_dp", {}).items()
+    }
+    dp_coeff_new: dict[str, float] = {
+        str(k): float(v) for k, v in embed.get("dp_dc_v_coeff_dp", {}).items()
+    }
+    for pname, dym in embed.get("d_y_em", {}).items():
+        dy_pad = np.zeros((k_freqs, n_new, n_new), dtype=np.complex128)
+        dy_pad[:, :n_elec, :n_elec] = np.asarray(dym, dtype=np.complex128)
+        d_y_new[str(pname)] = dy_pad
+    for pname, dim in embed.get("d_i_src", {}).items():
+        di_pad = np.zeros((k_freqs, n_new), dtype=np.complex128)
+        di_pad[:, :n_elec] = np.asarray(dim, dtype=np.complex128)
+        d_i_new[str(pname)] = di_pad
+
+    # Register analytical sensitivity w.r.t. thermal resistance `rth_k_per_w`!
+    dy_rth = np.zeros((k_freqs, n_new, n_new), dtype=np.complex128)
+    dy_rth[:, th_port, th_port] = dy_th_drth
+    d_y_new["rth_k_per_w"] = dy_rth
+    d_i_new["rth_k_per_w"] = np.zeros((k_freqs, n_new), dtype=np.complex128)
+    d_h_new["rth_k_per_w"] = np.zeros(k_freqs, dtype=np.complex128)
+    d_g_new["rth_k_per_w"] = np.zeros(k_freqs, dtype=np.float64)
+    dp_const_new["rth_k_per_w"] = 0.0
+    dp_coeff_new["rth_k_per_w"] = 0.0
+
+    out["y_em"] = y_new
+    out["i_src"] = i_new
+    out["d_y_em"] = d_y_new
+    out["d_i_src"] = d_i_new
+    out["d_h_load"] = d_h_new
+    out["d_g_load"] = d_g_new
+    out["dp_dc_const_dp"] = dp_const_new
+    out["dp_dc_v_coeff_dp"] = dp_coeff_new
+    out["thermal_port"] = th_port
+    out["rth_k_per_w"] = float(rth_k_per_w)
+    out["t_amb_c"] = float(t_amb_c)
+    out["cth_j_per_k"] = float(cth_j_per_k)
+    return out
 
 
 def load_em_network_from_touchstone(
@@ -994,11 +1172,26 @@ def compute_single_tone_metrics_and_adjoint(
         "i_dc_a": [float(res.i_nl[0, p].real) for p in range(n_ports)],
     }
 
+    th_port_raw = embed.get("thermal_port")
+    th_port: int | None = int(th_port_raw) if th_port_raw is not None else None
+    dg_tj_dv = np.zeros(n_tot, dtype=np.float64)
+    if th_port is not None and 0 <= th_port < n_ports:
+        delta_t_k = float(res.v_ext[0, th_port].real)
+        t_amb_c = float(embed.get("t_amb_c", 27.0))
+        metrics["delta_t_k"] = delta_t_k
+        metrics["t_amb_c"] = t_amb_c
+        metrics["t_j_c"] = float(t_amb_c + delta_t_k)
+        metrics["rth_k_per_w"] = float(embed.get("rth_k_per_w", 0.0))
+        metrics["p_diss_th_w"] = float(-res.i_nl[0, th_port].real)
+        dg_tj_dv[th_port * n_u] = 1.0
+
     grads: dict[str, dict[str, float]] = {
         "d_pout_dbm_dp": {},
         "d_gain_db_dp": {},
         "d_pae_dp": {},
     }
+    if th_port is not None:
+        grads["d_tj_c_dp"] = {}
     lam_p1: np.ndarray | None = None
     d_y_em: Mapping[str, np.ndarray] = embed.get("d_y_em", {})
     d_i_src: Mapping[str, np.ndarray] = embed.get("d_i_src", {})
@@ -1008,9 +1201,12 @@ def compute_single_tone_metrics_and_adjoint(
                 f"OSDI limiting residual non-zero ({res.max_abs_lim_rhs:.3e}) at convergence; "
                 "refusing to compute inconsistent adjoint."
             )
-        dg_cols_dv = np.column_stack([dg_p1_dv, dg_pdc_dv])
+        cols_list = [dg_p1_dv, dg_pdc_dv]
+        if th_port is not None:
+            cols_list.append(dg_tj_dv)
+        dg_cols_dv = np.column_stack(cols_list)
         dg_cols_dx = _map_dg_dvext_to_dg_dx(dg_cols_dv, res.j_nl, res.r_series, k_freqs)
-        # Single faer LU factorization of J_HB^T for ALL single-tone metrics simultaneously!
+        # Single faer LU factorization of J_HB^T for ALL single-tone & electro-thermal metrics!
         lam_cols = np.asarray(
             _helm_core.solve_hb_adjoint_rs(
                 np.ascontiguousarray(res.j_hb, dtype=np.float64),
@@ -1020,6 +1216,7 @@ def compute_single_tone_metrics_and_adjoint(
         )
         lam_p1 = lam_cols[:, 0]
         lam_pdc = lam_cols[:, 1]
+        lam_tj = lam_cols[:, 2] if th_port is not None else None
         dp_dc_const: Mapping[str, float] = embed.get("dp_dc_const_dp", {})
         dp_dc_coeff: Mapping[str, float] = embed.get("dp_dc_v_coeff_dp", {})
 
@@ -1042,6 +1239,8 @@ def compute_single_tone_metrics_and_adjoint(
                 grads["d_pae_dp"][pname] = float(dpae)
             else:
                 grads["d_pae_dp"][pname] = 0.0
+            if lam_tj is not None:
+                grads["d_tj_c_dp"][pname] = float(-np.sum(lam_tj * df_dp))
     return metrics, grads, lam_p1
 
 
@@ -1404,12 +1603,27 @@ def build_hb_receipt(run_out: Mapping[str, Any]) -> dict[str, Any]:
             "p1db_dbm": m.get("p1db_dbm"),
             "p_in_1db_dbm": m.get("p_in_1db_dbm"),
             "imd3_dbc": m.get("imd3_dbc"),
+            **(
+                {
+                    "t_j_c": float(m["t_j_c"]),
+                    "delta_t_k": float(m["delta_t_k"]),
+                    "rth_k_per_w": float(m["rth_k_per_w"]),
+                    "t_amb_c": float(m["t_amb_c"]),
+                }
+                if m.get("t_j_c") is not None
+                else {}
+            ),
         },
         "layout_adjoint_gradients": {
             "d_pae_dp": dict(adj.get("d_pae_dp", {})),
             "d_pout_dbm_dp": dict(adj.get("d_pout_dbm_dp", {})),
             "d_p1db_dp": dict(adj.get("d_p1db_dp", {})),
             "d_imd3_dp": dict(adj.get("d_imd3_dp", {})),
+            **(
+                {"d_tj_c_dp": dict(adj["d_tj_c_dp"])}
+                if isinstance(adj.get("d_tj_c_dp"), Mapping) and adj["d_tj_c_dp"]
+                else {}
+            ),
         },
         "derived": True,
         "is_health_verdict": False,
@@ -1771,6 +1985,11 @@ def run_hb_case(
     osdi_temp_k: float = 300.15,
     osdi_self_heating: bool = False,
     em_snp: str | Path | None = None,
+    rth_k_per_w: float | None = None,
+    t_amb_c: float | None = None,
+    cth_j_per_k: float | None = None,
+    foster_stages: Sequence[tuple[float, float]] | None = None,
+    thermal_topology: str = "foster",
 ) -> dict[str, Any]:
     """Run an end-to-end EM-coupled Piecewise Harmonic Balance case (built-in, `.sNp`, or OSDI)."""
     spec_dict: dict[str, Any] | None = None
@@ -1800,13 +2019,60 @@ def run_hb_case(
         if osdi_grounded_terminals is not None
         else (spec_dict.get("osdi_grounded_terminals") if spec_dict else None)
     )
-    eff_temp_k = (
-        float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
+    eff_rth = (
+        float(rth_k_per_w)
+        if rth_k_per_w is not None
+        else (
+            float(spec_dict["rth_k_per_w"])
+            if (spec_dict and spec_dict.get("rth_k_per_w") is not None)
+            else None
+        )
     )
-    eff_sh = (
-        bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
-        if spec_dict
-        else bool(osdi_self_heating)
+    eff_t_amb_c = (
+        float(t_amb_c)
+        if t_amb_c is not None
+        else (
+            float(spec_dict["t_amb_c"])
+            if (spec_dict and spec_dict.get("t_amb_c") is not None)
+            else (float(osdi_temp_k) - 273.15)
+        )
+    )
+    eff_cth = (
+        float(cth_j_per_k)
+        if cth_j_per_k is not None
+        else (
+            float(spec_dict["cth_j_per_k"])
+            if (spec_dict and spec_dict.get("cth_j_per_k") is not None)
+            else 1.0e-7
+        )
+    )
+    eff_foster = (
+        [(float(a), float(b)) for a, b in foster_stages]
+        if foster_stages is not None
+        else (
+            [(float(a), float(b)) for a, b in spec_dict["foster_stages"]]
+            if (spec_dict and spec_dict.get("foster_stages"))
+            else None
+        )
+    )
+    eff_topo = str(
+        spec_dict.get("thermal_topology", thermal_topology) if spec_dict else thermal_topology
+    )
+    thermal_active = eff_rth is not None and eff_rth > 0.0
+    eff_temp_k = (
+        (eff_t_amb_c + 273.15)
+        if (t_amb_c is not None or thermal_active)
+        else (
+            float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
+        )
+    )
+    eff_sh = bool(
+        thermal_active
+        or (
+            bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
+            if spec_dict
+            else bool(osdi_self_heating)
+        )
     )
 
     if spec_dict is not None and ("y_em_re" in spec_dict or "s_em_re" in spec_dict):
@@ -2071,8 +2337,8 @@ def run_hb_case(
         out_d["hb_receipt"] = build_hb_receipt(out_d)
         return out_d
 
-    # Case 2: hemt_pa_match (Angelov HEMT or 2-port OSDI transistor with input & output EM)
-    n_ext = 2
+    # Case 2: hemt_pa_match (Angelov HEMT or 2/3-port electro-thermal OSDI transistor)
+    n_ext = 3 if thermal_active else 2
     if eff_osdi_lib:
         _pt, _gt, meta = resolve_osdi_terminal_mapping(
             eff_osdi_lib,
@@ -2083,20 +2349,28 @@ def run_hb_case(
             self_heating=eff_sh,
         )
         device_kind = f"osdi:{meta['name']}"
-        device_params = dict(dev_overrides)
-        r_series = (
+        device_params = (
+            _prepare_osdi_thermal_params(meta, dict(dev_overrides))
+            if thermal_active
+            else dict(dev_overrides)
+        )
+        base_rs = (
             [float(x) for x in spec_dict["r_series"]]
             if spec_dict and "r_series" in spec_dict
             else [0.0, 0.0]
         )
+        r_series = base_rs + ([0.0] if thermal_active and len(base_rs) == 2 else [])
     else:
         device_kind = "angelov_hemt"
         device_params = {**DEFAULT_ANGELOV_HEMT_PARAMS, **dev_overrides}
-        r_series = (
+        if thermal_active:
+            device_params["thermal_enabled"] = 1.0
+        base_rs = (
             [float(x) for x in spec_dict["r_series"]]
             if spec_dict and "r_series" in spec_dict
             else [1.0, 0.5]
         )
+        r_series = base_rs + ([0.0] if thermal_active and len(base_rs) == 2 else [])
     v_gg = float(spec_dict.get("v_gg_dc", -0.30)) if spec_dict else -0.30
     v_dd = float(spec_dict.get("v_dd_dc", 5.00)) if spec_dict else 5.00
     r_dc_feed = float(spec_dict.get("r_dc_feed", 2.0)) if spec_dict else 2.0
@@ -2107,7 +2381,7 @@ def run_hb_case(
         raise ValueError(f"hemt_pa_match requires a 2-port EM network, got {y_cf.shape[1]}-port")
 
     def _embed_hemt(p_val: float) -> dict[str, Any]:
-        return embed_2port_em_networks_for_hemt(
+        e_base = embed_2port_em_networks_for_hemt(
             freqs_hz,
             y_in,
             y_cf,
@@ -2119,6 +2393,17 @@ def run_hb_case(
             r_dc_feed=r_dc_feed,
             dy_out_dp=dy_cf if (compute_adjoint and dy_cf) else None,
         )
+        if thermal_active and eff_rth is not None:
+            return _augment_embed_with_thermal_port(
+                e_base,
+                freqs_hz,
+                eff_rth,
+                t_amb_c=eff_t_amb_c,
+                cth_j_per_k=eff_cth,
+                foster_stages=eff_foster,
+                thermal_topology=eff_topo,
+            )
+        return e_base
 
     emb_nom = _embed_hemt(eff_pin)
     res_nom = solve_piecewise_hb(
@@ -2186,6 +2471,16 @@ def run_hb_case(
             r_dc_feed=r_dc_feed,
             dy_out_dp=dy_cf2 if (compute_adjoint and dy_cf2) else None,
         )
+        if thermal_active and eff_rth is not None:
+            emb2 = _augment_embed_with_thermal_port(
+                emb2,
+                f2,
+                eff_rth,
+                t_amb_c=eff_t_amb_c,
+                cth_j_per_k=eff_cth,
+                foster_stages=eff_foster,
+                thermal_topology=eff_topo,
+            )
         res2 = solve_piecewise_hb(
             f2,
             ph2,
@@ -2498,7 +2793,7 @@ def embed_load_pull_point(
 
 def build_load_pull_receipt(lp_out: Mapping[str, Any]) -> dict[str, Any]:
     """Format a `.rfpack.zip`-compatible `load_pull_receipt.json` (`schema_version = "1.0"`)."""
-    return {
+    rec: dict[str, Any] = {
         "schema_version": "1.0",
         "source_method": "piecewise_hb_load_pull_tangent_adjoint",
         "case": str(lp_out["case"]),
@@ -2519,6 +2814,9 @@ def build_load_pull_receipt(lp_out: Mapping[str, Any]) -> dict[str, Any]:
         "derived": True,
         "is_health_verdict": False,
     }
+    if lp_out.get("thermal_summary") is not None:
+        rec["thermal_summary"] = dict(lp_out["thermal_summary"])
+    return rec
 
 
 def run_hb_load_pull(
@@ -2544,6 +2842,11 @@ def run_hb_load_pull(
     osdi_self_heating: bool = False,
     em_snp: str | Path | None = None,
     use_output_network: bool = True,
+    rth_k_per_w: float | None = None,
+    t_amb_c: float | None = None,
+    cth_j_per_k: float | None = None,
+    foster_stages: Sequence[tuple[float, float]] | None = None,
+    thermal_topology: str = "foster",
 ) -> dict[str, Any]:
     """Run Smith-chart Load-Pull / Source-Pull via outward radial-MST tangent continuation."""
     if pull_mode not in ("load", "source"):
@@ -2575,13 +2878,60 @@ def run_hb_load_pull(
         if osdi_grounded_terminals is not None
         else (spec_dict.get("osdi_grounded_terminals") if spec_dict else None)
     )
-    eff_temp_k = (
-        float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
+    eff_rth = (
+        float(rth_k_per_w)
+        if rth_k_per_w is not None
+        else (
+            float(spec_dict["rth_k_per_w"])
+            if (spec_dict and spec_dict.get("rth_k_per_w") is not None)
+            else None
+        )
     )
-    eff_sh = (
-        bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
-        if spec_dict
-        else bool(osdi_self_heating)
+    eff_t_amb_c = (
+        float(t_amb_c)
+        if t_amb_c is not None
+        else (
+            float(spec_dict["t_amb_c"])
+            if (spec_dict and spec_dict.get("t_amb_c") is not None)
+            else (float(osdi_temp_k) - 273.15)
+        )
+    )
+    eff_cth = (
+        float(cth_j_per_k)
+        if cth_j_per_k is not None
+        else (
+            float(spec_dict["cth_j_per_k"])
+            if (spec_dict and spec_dict.get("cth_j_per_k") is not None)
+            else 1.0e-7
+        )
+    )
+    eff_foster = (
+        [(float(a), float(b)) for a, b in foster_stages]
+        if foster_stages is not None
+        else (
+            [(float(a), float(b)) for a, b in spec_dict["foster_stages"]]
+            if (spec_dict and spec_dict.get("foster_stages"))
+            else None
+        )
+    )
+    eff_topo = str(
+        spec_dict.get("thermal_topology", thermal_topology) if spec_dict else thermal_topology
+    )
+    thermal_active = eff_rth is not None and eff_rth > 0.0
+    eff_temp_k = (
+        (eff_t_amb_c + 273.15)
+        if (t_amb_c is not None or thermal_active)
+        else (
+            float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
+        )
+    )
+    eff_sh = bool(
+        thermal_active
+        or (
+            bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
+            if spec_dict
+            else bool(osdi_self_heating)
+        )
     )
 
     eff_case = str(spec_dict.get("case", case)) if spec_dict else str(case)
@@ -2617,7 +2967,10 @@ def run_hb_load_pull(
     if n_pts == 0:
         raise ValueError("Load-pull gamma grid must be non-empty")
 
-    n_ports = 1 if eff_case == "diode_mixer_match" else 2
+    n_elec_ports = 1 if eff_case == "diode_mixer_match" else 2
+    n_ports = n_elec_ports
+    et_active = bool(thermal_active and n_elec_ports == 2)
+    n_hb_ports = 3 if et_active else n_elec_ports
     s_em_nom: np.ndarray | None = None
     y_in: np.ndarray | None = None
     y_out: np.ndarray | None = None
@@ -2646,7 +2999,7 @@ def run_hb_load_pull(
     if osdi_lib_str:
         p_terms, g_terms, meta = resolve_osdi_terminal_mapping(
             osdi_lib_str,
-            n_ports,
+            n_hb_ports,
             model_name=eff_osdi_model,
             port_terminals=eff_p_terms,
             grounded_terminals=eff_g_terms,
@@ -2654,12 +3007,17 @@ def run_hb_load_pull(
         )
         device_kind_disp = f"osdi:{meta['name']}"
         rs_device_kind = "osdi"
-        device_params = dict(dev_overrides)
-        r_series = (
+        device_params = (
+            _prepare_osdi_thermal_params(meta, dict(dev_overrides))
+            if et_active
+            else dict(dev_overrides)
+        )
+        base_rs = (
             [float(x) for x in spec_dict["r_series"]]
             if spec_dict and "r_series" in spec_dict
-            else [0.0] * n_ports
+            else [0.0] * n_elec_ports
         )
+        r_series = base_rs + ([0.0] if et_active and len(base_rs) == 2 else [])
     elif n_ports == 1:
         device_kind_disp = "shockley_diode"
         rs_device_kind = "shockley_diode"
@@ -2669,11 +3027,14 @@ def run_hb_load_pull(
         device_kind_disp = "angelov_hemt"
         rs_device_kind = "angelov_hemt"
         device_params = {**DEFAULT_ANGELOV_HEMT_PARAMS, **dev_overrides}
-        r_series = (
+        if et_active:
+            device_params["thermal_enabled"] = 1.0
+        base_rs = (
             [float(x) for x in spec_dict["r_series"]]
             if spec_dict and "r_series" in spec_dict
             else [1.0, 0.5]
         )
+        r_series = base_rs + ([0.0] if et_active and len(base_rs) == 2 else [])
 
     target_port = 0 if (pull_mode == "source" or n_ports == 1) else 1
     harmonic_bins = [1]
@@ -2696,6 +3057,16 @@ def run_hb_load_pull(
         n_ports=n_ports,
         v_bias_dc=v_bias,
     )
+    if et_active and eff_rth is not None:
+        emb0 = _augment_embed_with_thermal_port(
+            emb0,
+            freqs_hz,
+            eff_rth,
+            t_amb_c=eff_t_amb_c,
+            cth_j_per_k=eff_cth,
+            foster_stages=eff_foster,
+            thermal_topology=eff_topo,
+        )
 
     yd_re = np.zeros((n_pts, n_bins), dtype=np.float64)
     yd_im = np.zeros((n_pts, n_bins), dtype=np.float64)
@@ -2847,6 +3218,16 @@ def run_hb_load_pull(
             n_ports=n_ports,
             v_bias_dc=v_bias,
         )
+        if et_active and eff_rth is not None:
+            emb2_0 = _augment_embed_with_thermal_port(
+                emb2_0,
+                f2,
+                eff_rth,
+                t_amb_c=eff_t_amb_c,
+                cth_j_per_k=eff_cth,
+                foster_stages=eff_foster,
+                thermal_topology=eff_topo,
+            )
         yd2_r = np.zeros((n_pts, nb2), dtype=np.float64)
         yd2_i = np.zeros((n_pts, nb2), dtype=np.float64)
         dyd2r_r = np.zeros((n_pts, nb2), dtype=np.float64)
@@ -3033,36 +3414,81 @@ def run_hb_load_pull(
             dpae_dre = 0.0
             dpae_dim = 0.0
 
-        points.append(
-            {
-                "index": idx,
-                "gamma_re": float(g_val.real),
-                "gamma_im": float(g_val.imag),
-                "gamma_mag": float(abs(g_val)),
-                "gamma_deg": float(math.degrees(math.atan2(g_val.imag, g_val.real))),
-                "z_re_ohm": float(z_val.real),
-                "z_im_ohm": float(z_val.imag),
-                "p_out_dbm": float(p_out_dbm),
-                "gain_db": float(gain_db),
-                "pae_pct": float(pae_pct),
-                "p_dc_w": float(p_dc_w),
-                "d_pout_dbm_dre": float(dpout_dre),
-                "d_pout_dbm_dim": float(dpout_dim),
-                "d_pae_dre": float(dpae_dre),
-                "d_pae_dim": float(dpae_dim),
-                "imd3_dbc": imd3_vals[idx],
-                "d_imd3_dre": dimd3_dre_vals[idx],
-                "d_imd3_dim": dimd3_dim_vals[idx],
-                "converged": bool(conv_all[idx]),
-                "rel_residual": float(rres_all[idx]),
-                "newton_iters": int(iters_all[idx]),
-            }
-        )
+        pt_rec: dict[str, Any] = {
+            "index": idx,
+            "gamma_re": float(g_val.real),
+            "gamma_im": float(g_val.imag),
+            "gamma_mag": float(abs(g_val)),
+            "gamma_deg": float(math.degrees(math.atan2(g_val.imag, g_val.real))),
+            "z_re_ohm": float(z_val.real),
+            "z_im_ohm": float(z_val.imag),
+            "p_out_dbm": float(p_out_dbm),
+            "gain_db": float(gain_db),
+            "pae_pct": float(pae_pct),
+            "p_dc_w": float(p_dc_w),
+            "d_pout_dbm_dre": float(dpout_dre),
+            "d_pout_dbm_dim": float(dpout_dim),
+            "d_pae_dre": float(dpae_dre),
+            "d_pae_dim": float(dpae_dim),
+            "imd3_dbc": imd3_vals[idx],
+            "d_imd3_dre": dimd3_dre_vals[idx],
+            "d_imd3_dim": dimd3_dim_vals[idx],
+            "converged": bool(conv_all[idx]),
+            "rel_residual": float(rres_all[idx]),
+            "newton_iters": int(iters_all[idx]),
+        }
+        if et_active:
+            dt_k = float(v_ext_all[idx, 0, 2].real)
+            pt_rec["delta_t_k"] = dt_k
+            pt_rec["t_j_c"] = float(eff_t_amb_c + dt_k)
+            pt_rec["d_tj_dre"] = float(dv_dre_all[idx, 0, 2].real)
+            pt_rec["d_tj_dim"] = float(dv_dim_all[idx, 0, 2].real)
+        points.append(pt_rec)
 
     conv_pts = [pt for pt in points if pt["converged"]]
     pool = conv_pts if conv_pts else points
     best_pae = max(pool, key=lambda pt: float(pt["pae_pct"]))
     best_pout = max(pool, key=lambda pt: float(pt["p_out_dbm"]))
+
+    thermal_summary: dict[str, Any] | None = None
+    if et_active and eff_rth is not None:
+        tjs = [float(pt["t_j_c"]) for pt in pool]
+        dts = [float(pt["delta_t_k"]) for pt in pool]
+        thermal_summary = {
+            "rth_k_per_w": float(eff_rth),
+            "t_amb_c": float(eff_t_amb_c),
+            "cth_j_per_k": float(eff_cth),
+            "thermal_topology": eff_topo,
+            "max_t_j_c": float(max(tjs)),
+            "min_t_j_c": float(min(tjs)),
+            "max_delta_t_k": float(max(dts)),
+            "t_j_at_opt_pae_c": float(best_pae["t_j_c"]),
+            "t_j_at_opt_pout_c": float(best_pout["t_j_c"]),
+        }
+
+    opt_pae_d: dict[str, Any] = {
+        "gamma_re": best_pae["gamma_re"],
+        "gamma_im": best_pae["gamma_im"],
+        "z_re_ohm": best_pae["z_re_ohm"],
+        "z_im_ohm": best_pae["z_im_ohm"],
+        "pae_pct": best_pae["pae_pct"],
+        "p_out_dbm": best_pae["p_out_dbm"],
+        "gain_db": best_pae["gain_db"],
+    }
+    opt_pout_d: dict[str, Any] = {
+        "gamma_re": best_pout["gamma_re"],
+        "gamma_im": best_pout["gamma_im"],
+        "z_re_ohm": best_pout["z_re_ohm"],
+        "z_im_ohm": best_pout["z_im_ohm"],
+        "p_out_dbm": best_pout["p_out_dbm"],
+        "pae_pct": best_pout["pae_pct"],
+        "gain_db": best_pout["gain_db"],
+    }
+    if et_active:
+        opt_pae_d["t_j_c"] = best_pae["t_j_c"]
+        opt_pae_d["delta_t_k"] = best_pae["delta_t_k"]
+        opt_pout_d["t_j_c"] = best_pout["t_j_c"]
+        opt_pout_d["delta_t_k"] = best_pout["delta_t_k"]
 
     out_lp: dict[str, Any] = {
         "case": eff_case,
@@ -3084,24 +3510,9 @@ def run_hb_load_pull(
         "wall_time_ms": float(raw["wall_time_ms"]),
         "freqs_hz": freqs_hz,
         "s_em_nominal": s_em_nom,
-        "opt_pae": {
-            "gamma_re": best_pae["gamma_re"],
-            "gamma_im": best_pae["gamma_im"],
-            "z_re_ohm": best_pae["z_re_ohm"],
-            "z_im_ohm": best_pae["z_im_ohm"],
-            "pae_pct": best_pae["pae_pct"],
-            "p_out_dbm": best_pae["p_out_dbm"],
-            "gain_db": best_pae["gain_db"],
-        },
-        "opt_pout": {
-            "gamma_re": best_pout["gamma_re"],
-            "gamma_im": best_pout["gamma_im"],
-            "z_re_ohm": best_pout["z_re_ohm"],
-            "z_im_ohm": best_pout["z_im_ohm"],
-            "p_out_dbm": best_pout["p_out_dbm"],
-            "pae_pct": best_pout["pae_pct"],
-            "gain_db": best_pout["gain_db"],
-        },
+        "thermal_summary": thermal_summary,
+        "opt_pae": opt_pae_d,
+        "opt_pout": opt_pout_d,
         "points": points,
     }
     out_lp["load_pull_receipt"] = build_load_pull_receipt(out_lp)
@@ -3123,6 +3534,7 @@ __all__ = [
     "embed_2port_em_for_1port_diode",
     "embed_2port_em_networks_for_hemt",
     "embed_load_pull_point",
+    "eval_compact_thermal_admittance",
     "eval_hb_residual_and_jacobian",
     "gamma_to_admittance",
     "gamma_to_impedance",

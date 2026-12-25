@@ -1,6 +1,6 @@
 """Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
 
-All 7 tools are direct-callable deterministic Python functions returning JSON-serializable
+All 8 tools are direct-callable deterministic Python functions returning JSON-serializable
 dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
 package unless :func:`run_stdio_server` is invoked.
 """
@@ -69,6 +69,7 @@ def helm_solve_case(
     n_freqs: int = 21,
     *,
     compute_adjoint: bool = False,
+    deterministic: bool = False,
     out_touchstone: str | None = None,
 ) -> dict[str, Any]:
     """Run a deterministic built-in case sweep and return accounting & summary metrics."""
@@ -78,7 +79,7 @@ def helm_solve_case(
         raise ValueError("f_stop_hz must be > f_start_hz")
     freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
     rec = rfauto_helm_solver.solve(
-        {"case": str(case), "freqs_hz": freqs},
+        {"case": str(case), "freqs_hz": freqs, "deterministic": bool(deterministic)},
         compute_adjoint=bool(compute_adjoint),
     )
     ts_written: str | None = None
@@ -158,6 +159,11 @@ def helm_solve_board(
     f_stop_hz: float = 20.0e9,
     n_freqs: int = 51,
     *,
+    layout_file: str | None = None,
+    smd_bindings: str | Mapping[str, Any] | None = None,
+    smd_tune: bool = False,
+    emit_layout_patch: str | None = None,
+    deterministic: bool = False,
     compute_adjoint: bool = False,
     compute_sensitivity_map: bool = False,
     use_voronoi_lfs: bool = False,
@@ -182,6 +188,11 @@ def helm_solve_board(
     res = run_board_case(
         str(case),
         freqs,
+        layout_file=layout_file,
+        smd_bindings=smd_bindings,
+        smd_tune=bool(smd_tune),
+        emit_layout_patch=emit_layout_patch,
+        deterministic=bool(deterministic),
         compute_adjoint=bool(compute_adjoint),
         compute_sensitivity_map=bool(compute_sensitivity_map),
         export_spice_subckt_path=out_spice,
@@ -194,10 +205,11 @@ def helm_solve_board(
     poy = res["poynting_audit"]
     poy_dict = poy.to_dict()
 
+    n_out_ports = int(sw.s_matrices.shape[1]) if sw.s_matrices.ndim == 3 else int(model.n_ports)
     sparam = SParamData(
         freqs_hz=sw.freqs_hz,
         s_matrix=sw.s_matrices,
-        port_z=np.full(model.n_ports, model.z0_ohms, dtype=np.float64),
+        port_z=np.full(n_out_ports, model.z0_ohms, dtype=np.float64),
         source=f"rfauto-helm:{__version__}:solve_board:{model.name}",
     )
     ts_written: str | None = None
@@ -247,7 +259,7 @@ def helm_solve_board(
         "engine_version": __version__,
         "case": str(case),
         "n_freqs": int(sw.freqs_hz.size),
-        "n_ports": int(model.n_ports),
+        "n_ports": n_out_ports,
         "n_free_dofs": int(model.n_free),
         "n_factorizations": int(sw.n_factorizations),
         "has_dc_anchor": bool(sw.has_dc_anchor),
@@ -259,6 +271,9 @@ def helm_solve_board(
         "poynting_audit": poy_dict,
         "dc_topology": sw.dc_topology,
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),
+        "symmetry_folding": res.get("symmetry_folding"),
+        "smd_schur": res.get("smd_schur"),
+        "layout_patch": res.get("layout_patch"),
         "fsi_early_kill": res.get("fsi_early_kill"),
         "touchstone_path": ts_written,
         "poynting_path": poy_written,
@@ -299,6 +314,10 @@ def helm_solve_hb(
     osdi_model: str | None = None,
     osdi_params: str | Mapping[str, float] | None = None,
     em_snp: str | None = None,
+    rth_k_per_w: float | None = None,
+    t_amb_c: float | None = None,
+    cth_j_per_k: float | None = None,
+    thermal_topology: str = "foster",
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
     """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI)."""
@@ -326,6 +345,10 @@ def helm_solve_hb(
         osdi_model=osdi_model,
         osdi_params=osdi_params,
         em_snp=em_snp,
+        rth_k_per_w=rth_k_per_w,
+        t_amb_c=t_amb_c,
+        cth_j_per_k=cth_j_per_k,
+        thermal_topology=str(thermal_topology),
     )
     hb_receipt = res["hb_receipt"]
 
@@ -407,6 +430,10 @@ def helm_load_pull(
     osdi_model: str | None = None,
     osdi_params: str | Mapping[str, float] | None = None,
     em_snp: str | None = None,
+    rth_k_per_w: float | None = None,
+    t_amb_c: float | None = None,
+    cth_j_per_k: float | None = None,
+    thermal_topology: str = "foster",
     out_report_html: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
@@ -433,6 +460,10 @@ def helm_load_pull(
         osdi_model=osdi_model,
         osdi_params=osdi_params,
         em_snp=em_snp,
+        rth_k_per_w=rth_k_per_w,
+        t_amb_c=t_amb_c,
+        cth_j_per_k=cth_j_per_k,
+        thermal_topology=str(thermal_topology),
     )
     report_written: str | None = None
     if out_report_html is not None:
@@ -494,6 +525,7 @@ def helm_load_pull(
         "wall_time_ms": float(lp["wall_time_ms"]),
         "opt_pae": lp["opt_pae"],
         "opt_pout": lp["opt_pout"],
+        "thermal_summary": lp.get("thermal_summary"),
         "load_pull_receipt": lp["load_pull_receipt"],
         "report_html_path": report_written,
         "rfpack_path": rfp_written,

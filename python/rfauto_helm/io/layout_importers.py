@@ -31,6 +31,7 @@ from rfauto_helm.io.layout_ir import (
     StackupLayer,
     TracePoly,
     TraceRect,
+    TraceSegmentRef,
     ViaCyl,
 )
 
@@ -1816,6 +1817,8 @@ def import_kicad_pcb_to_layout_ir(
     keepouts_by_layer: dict[str, list[list[tuple[float, float]]]] = {}
     vias: list[ViaCyl] = []
     lumped_elements: list[LumpedElement] = []
+    trace_segments: list[TraceSegmentRef] = []
+    seg_file_counter = 0
     # Track connector & signal pads for automatic net-aware port placement
     connector_pads: list[dict[str, Any]] = []
     all_pads_meta: list[dict[str, Any]] = []
@@ -1840,6 +1843,8 @@ def import_kicad_pcb_to_layout_ir(
         head = item[0]
 
         if head == "segment":
+            cur_seg_idx = seg_file_counter
+            seg_file_counter += 1
             st = _sexpr_find(item, "start")
             en = _sexpr_find(item, "end")
             wd = _sexpr_find(item, "width")
@@ -1856,9 +1861,25 @@ def import_kicad_pcb_to_layout_ir(
             if layer_nm not in layer_y_map:
                 continue
             net_nm = _resolve_net(item)
-            x0, z0 = float(st[1]) * 1e-3, float(st[2]) * 1e-3
-            x1, z1 = float(en[1]) * 1e-3, float(en[2]) * 1e-3
-            width = float(wd[1]) * 1e-3
+            sx_mm, sz_mm = float(st[1]), float(st[2])
+            ex_mm, ez_mm = float(en[1]), float(en[2])
+            w_mm = float(wd[1])
+            x0, z0 = sx_mm * 1e-3, sz_mm * 1e-3
+            x1, z1 = ex_mm * 1e-3, ez_mm * 1e-3
+            width = w_mm * 1e-3
+            trace_segments.append(
+                TraceSegmentRef(
+                    seg_id=f"seg_{cur_seg_idx}_{layer_nm}",
+                    index_in_file=cur_seg_idx,
+                    start_mm=(sx_mm, sz_mm),
+                    end_mm=(ex_mm, ez_mm),
+                    width_mm=w_mm,
+                    layer_name=layer_nm,
+                    net=net_nm,
+                    local_start_xz_m=(x0, z0),
+                    local_end_xz_m=(x1, z1),
+                )
+            )
             if use_clean_boolean:
                 cap_poly = _build_round_cap_segment_poly(x0, z0, x1, z1, width, n_cap=5)
                 _add_poly(layer_nm, net_nm, cap_poly)
@@ -2366,6 +2387,9 @@ def import_kicad_pcb_to_layout_ir(
     for le in lumped_elements:
         le.pad1_xz_m = (le.pad1_xz_m[0] - x_off, le.pad1_xz_m[1] - z_off)
         le.pad2_xz_m = (le.pad2_xz_m[0] - x_off, le.pad2_xz_m[1] - z_off)
+    for ts in trace_segments:
+        ts.local_start_xz_m = (ts.local_start_xz_m[0] - x_off, ts.local_start_xz_m[1] - z_off)
+        ts.local_end_xz_m = (ts.local_end_xz_m[0] - x_off, ts.local_end_xz_m[1] - z_off)
     for pr in all_pads_meta:
         pr["xz"] = (pr["xz"][0] - x_off, pr["xz"][1] - z_off)
 
@@ -2636,10 +2660,168 @@ def import_kicad_pcb_to_layout_ir(
         keepouts=keepouts_out,
         lumped_elements=lumped_elements,
         ports=ports,
+        trace_segments=trace_segments,
     )
 
 
+def apply_kicad_layout_patch(
+    src_pcb: str | Path,
+    patch: Mapping[str, Any] | str | Path,
+    dst_pcb: str | Path,
+) -> dict[str, Any]:
+    """Apply a structured DRC-bounded edge-sensitivity patch onto a COPY of a `.kicad_pcb`.
+
+    Never mutates `src_pcb`. Updates matching `(segment ...)` blocks `(width ...)`, `(start ...)`,
+    and `(end ...)` cleanly in-place inside the output text, then verifies S-expression syntax
+    validity via :func:`parse_kicad_sexpr`.
+    """
+    import json
+    import re
+
+    src_path = Path(src_pcb).resolve()
+    dst_path = Path(dst_pcb).resolve()
+    if src_path == dst_path:
+        raise ValueError("apply_kicad_layout_patch refuses to overwrite src_pcb in-place")
+    if not src_path.is_file():
+        raise FileNotFoundError(f"Source KiCad PCB not found: {src_path}")
+
+    if isinstance(patch, (str, Path)):
+        patch_obj = json.loads(Path(patch).read_text(encoding="utf-8"))
+    else:
+        patch_obj = dict(patch)
+    edits_list = list(patch_obj.get("segment_patches", []))
+    by_idx: dict[int, Mapping[str, Any]] = {
+        int(e["index_in_file"]): e for e in edits_list if "index_in_file" in e
+    }
+    min_w_mm = float(patch_obj.get("min_trace_width_mm", 0.1))
+
+    text = src_path.read_text(encoding="utf-8", errors="replace")
+    # Locate top-level `(segment ...)` spans with exact parenthesis balance
+    spans: list[tuple[int, int]] = []
+    n = len(text)
+    i = 0
+    depth = 0
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == ";":
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch == "(":
+            depth += 1
+            if depth == 2 and text.startswith("(segment", i):
+                end_tok = i + 8
+                if end_tok < n and text[end_tok] in " \t\r\n(":
+                    start_pos = i
+                    d_loc = 1
+                    j = i + 1
+                    in_s2 = False
+                    while j < n and d_loc > 0:
+                        c2 = text[j]
+                        if in_s2:
+                            if c2 == "\\" and j + 1 < n:
+                                j += 2
+                                continue
+                            if c2 == '"':
+                                in_s2 = False
+                            j += 1
+                            continue
+                        if c2 == '"':
+                            in_s2 = True
+                        elif c2 == "(":
+                            d_loc += 1
+                        elif c2 == ")":
+                            d_loc -= 1
+                        j += 1
+                    spans.append((start_pos, j))
+                    depth -= 1
+                    i = j
+                    continue
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        i += 1
+
+    # Rewrite patched spans from right to left so character offsets remain exact
+    out_text = text
+    n_applied = 0
+    applied_ids: list[str] = []
+    for seg_idx in sorted(by_idx.keys(), reverse=True):
+        if not (0 <= seg_idx < len(spans)):
+            continue
+        ep = by_idx[seg_idx]
+        s0, s1 = spans[seg_idx]
+        blk = out_text[s0:s1]
+        changed = False
+
+        if ep.get("new_width_mm") is not None:
+            new_w = max(float(ep["new_width_mm"]), min_w_mm)
+            blk_new, cnt = re.subn(
+                r"\(width\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\)",
+                f"(width {new_w:.6f})",
+                blk,
+                count=1,
+            )
+            if cnt > 0:
+                blk = blk_new
+                changed = True
+        if ep.get("new_start_mm") is not None:
+            nx0, nz0 = float(ep["new_start_mm"][0]), float(ep["new_start_mm"][1])
+            blk_new, cnt = re.subn(
+                r"\(start\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\)",
+                f"(start {nx0:.6f} {nz0:.6f})",
+                blk,
+                count=1,
+            )
+            if cnt > 0:
+                blk = blk_new
+                changed = True
+        if ep.get("new_end_mm") is not None:
+            nx1, nz1 = float(ep["new_end_mm"][0]), float(ep["new_end_mm"][1])
+            blk_new, cnt = re.subn(
+                r"\(end\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\s+[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\)",
+                f"(end {nx1:.6f} {nz1:.6f})",
+                blk,
+                count=1,
+            )
+            if cnt > 0:
+                blk = blk_new
+                changed = True
+
+        if changed:
+            out_text = out_text[:s0] + blk + out_text[s1:]
+            n_applied += 1
+            applied_ids.append(str(ep.get("seg_id", f"seg_{seg_idx}")))
+
+    # Strict validation: verify patched file still parses cleanly as KiCad S-expression!
+    parse_kicad_sexpr(out_text)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    dst_path.write_text(out_text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+    return {
+        "ok": True,
+        "src_pcb": str(src_path),
+        "dst_pcb": str(dst_path),
+        "n_segments_in_file": len(spans),
+        "n_patches_requested": len(by_idx),
+        "n_patches_applied": n_applied,
+        "applied_seg_ids": sorted(applied_ids),
+    }
+
+
 __all__ = [
+    "apply_kicad_layout_patch",
     "import_gdsii_to_layout_ir",
     "import_kicad_pcb_to_layout_ir",
     "import_oasis_to_layout_ir",

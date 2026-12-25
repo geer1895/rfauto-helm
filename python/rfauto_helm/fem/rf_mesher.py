@@ -152,7 +152,7 @@ def generate_delaunay_3d_mesh(
     surface_tris: np.ndarray | None = None,
     surface_tags: np.ndarray | None = None,
     improve_quality: bool = True,
-    min_dihedral_target_deg: float = 15.0,
+    min_dihedral_target_deg: float = 22.0,
     volume_names: dict[int, str] | None = None,
     surface_names: dict[int, str] | None = None,
 ) -> dict[str, Any]:

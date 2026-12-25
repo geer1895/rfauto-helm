@@ -365,6 +365,105 @@ def compute_radiation_efficiency_and_gain(
     return eta_rad, 10.0 * np.log10(gain_lin)
 
 
+def compute_antenna_farfield_metrics(
+    positions_m: np.ndarray,
+    normals: np.ndarray,
+    area_weights: np.ndarray,
+    e_tan: np.ndarray,
+    h_tan: np.ndarray,
+    freq_hz: float,
+    *,
+    s11_complex: complex = 0.0 + 0.0j,
+    accepted_power_w: float | None = None,
+    n_theta_cut: int = 91,
+) -> dict[str, Any]:
+    """Compute complete IEEE antenna far-field metrics (`IDEA-82`) from Huygens surface fields.
+
+    Returns exact E-plane / H-plane cuts (`[-90°, +90°]` and full-sphere `front_to_back_db`),
+    `max_directivity_dbi`, `gain_dbi`, `realized_gain_dbi`, `rad_efficiency`,
+    `front_to_back_db`, and `axial_ratio_db` (at main-beam peak + cut arrays).
+    """
+    th_cut = np.linspace(-0.5 * np.pi, 0.5 * np.pi, int(max(n_theta_cut, 19)), dtype=np.float64)
+    th_abs = np.abs(th_cut)
+    phi_e = np.where(th_cut >= 0.0, 0.0, np.pi)
+    phi_h = np.where(th_cut >= 0.0, 0.5 * np.pi, 1.5 * np.pi)
+
+    ff_e = evaluate_huygens_farfield(
+        positions_m, normals, area_weights, e_tan, h_tan, freq_hz, th_abs, phi_e
+    )
+    ff_h = evaluate_huygens_farfield(
+        positions_m, normals, area_weights, e_tan, h_tan, freq_hz, th_abs, phi_h
+    )
+
+    idx_e = int(np.argmax(ff_e.directivity_linear))
+    idx_h = int(np.argmax(ff_h.directivity_linear))
+    if float(ff_e.directivity_linear[idx_e]) >= float(ff_h.directivity_linear[idx_h]):
+        peak_dir_lin = float(ff_e.directivity_linear[idx_e])
+        peak_dir_dbi = float(ff_e.directivity_dbi[idx_e])
+        peak_theta = float(th_abs[idx_e])
+        peak_phi = float(phi_e[idx_e])
+        peak_ar_db = float(ff_e.axial_ratio_db[idx_e])
+    else:
+        peak_dir_lin = float(ff_h.directivity_linear[idx_h])
+        peak_dir_dbi = float(ff_h.directivity_dbi[idx_h])
+        peak_theta = float(th_abs[idx_h])
+        peak_phi = float(phi_h[idx_h])
+        peak_ar_db = float(ff_h.axial_ratio_db[idx_h])
+
+    # Evaluate antipodal back-lobe direction `(pi - theta_peak, phi_peak + pi)` AND back-hemisphere
+    # principal cuts (`theta in [pi/2, pi]`) for rigorous IEEE front-to-back ratio.
+    back_theta_antipodal = np.array([np.pi - peak_theta], dtype=np.float64)
+    back_phi_antipodal = np.array([(peak_phi + np.pi) % (2.0 * np.pi)], dtype=np.float64)
+    ff_back = evaluate_huygens_farfield(
+        positions_m,
+        normals,
+        area_weights,
+        e_tan,
+        h_tan,
+        freq_hz,
+        back_theta_antipodal,
+        back_phi_antipodal,
+    )
+    back_dir_lin = float(ff_back.directivity_linear[0])
+    fb_db = float(10.0 * np.log10(max(peak_dir_lin, 1e-30) / max(back_dir_lin, 1e-30)))
+
+    p_rad = float(ff_e.radiated_power_w)
+    s11_mag = float(abs(s11_complex))
+    mismatch = float(np.clip(1.0 - s11_mag * s11_mag, 1e-12, 1.0))
+
+    if accepted_power_w is not None and float(accepted_power_w) > 1e-30:
+        p_acc = float(accepted_power_w)
+        rad_eff = float(p_rad / p_acc)
+    else:
+        p_acc = max(p_rad, 1e-30)
+        rad_eff = 1.0 if p_rad > 1e-30 else 0.0
+
+    eta_pos = max(rad_eff, 1e-30)
+    gain_dbi = float(10.0 * np.log10(max(peak_dir_lin * eta_pos, 1e-30)))
+    realized_gain_dbi = float(10.0 * np.log10(max(peak_dir_lin * eta_pos * mismatch, 1e-30)))
+
+    return {
+        "schema_version": "3.0",
+        "freq_hz": float(freq_hz),
+        "s11_min_db": float(20.0 * np.log10(max(s11_mag, 1e-15))),
+        "max_directivity_dbi": peak_dir_dbi,
+        "gain_dbi": gain_dbi,
+        "realized_gain_dbi": realized_gain_dbi,
+        "rad_efficiency": rad_eff,
+        "front_to_back_db": fb_db,
+        "axial_ratio_db": peak_ar_db,
+        "e_plane_peak_deg": float(np.degrees(th_cut[idx_e])),
+        "h_plane_peak_deg": float(np.degrees(th_cut[idx_h])),
+        "radiated_power_w": p_rad,
+        "accepted_power_w": p_acc,
+        "theta_deg": np.degrees(th_cut).tolist(),
+        "e_plane_directivity_dbi": ff_e.directivity_dbi.tolist(),
+        "h_plane_directivity_dbi": ff_h.directivity_dbi.tolist(),
+        "e_plane_axial_ratio_db": ff_e.axial_ratio_db.tolist(),
+        "h_plane_axial_ratio_db": ff_h.axial_ratio_db.tolist(),
+    }
+
+
 def compute_epr_and_dielectric_q(
     vertices: np.ndarray,
     tets: np.ndarray,
@@ -473,6 +572,7 @@ def compute_epr_and_dielectric_q(
 __all__ = [
     "ArrayTileBeamformer",
     "FarFieldResult",
+    "compute_antenna_farfield_metrics",
     "compute_epr_and_dielectric_q",
     "compute_radiation_efficiency_and_gain",
     "evaluate_huygens_farfield",

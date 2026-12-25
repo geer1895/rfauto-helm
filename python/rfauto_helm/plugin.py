@@ -235,7 +235,9 @@ class RfAutoHelmSolverPlugin:
                 if _is_cancelled(cancel_token):
                     raise SweepCancelledError("Prism Krylov sweep cancelled before launch.")
                 freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
-                cfg = spec.get("config") or SolverConfig()
+                cfg = spec.get("config") or SolverConfig(
+                    deterministic=bool(spec.get("deterministic", False))
+                )
                 t0_board = time.perf_counter()
                 res_b = run_board_case(
                     case_name,
@@ -244,6 +246,7 @@ class RfAutoHelmSolverPlugin:
                     export_spice_subckt_path=spec.get("export_spice_subckt_path"),
                     max_anchors=int(spec.get("max_anchors", 8)),
                     spec_overrides=spec.get("spec_overrides"),
+                    deterministic=bool(cfg.deterministic),
                 )
                 elapsed_board = time.perf_counter() - t0_board
                 receipt, _ = run_unified_frequency_sweep(
@@ -358,7 +361,9 @@ class RfAutoHelmSolverPlugin:
                 raise ValueError(f"Unknown built-in case {case_name!r}")
 
             freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
-            cfg = spec.get("config") or SolverConfig()
+            cfg = spec.get("config") or SolverConfig(
+                deterministic=bool(spec.get("deterministic", False))
+            )
             tau_abs_per_freq: np.ndarray | None = None
             loaded_mask: dict[str, Any] | None = None
             hints_meta: dict[str, Any] | None = None
@@ -499,7 +504,9 @@ class RfAutoHelmSolverPlugin:
             from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
             freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
-            cfg = spec.get("config") or SolverConfig()
+            cfg = spec.get("config") or SolverConfig(
+                deterministic=bool(spec.get("deterministic", False))
+            )
             tau_abs_op: np.ndarray | None = None
             loaded_mask_op: dict[str, Any] | None = None
             hints_meta_op: dict[str, Any] | None = None

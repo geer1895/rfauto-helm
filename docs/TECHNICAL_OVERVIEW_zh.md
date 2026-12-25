@@ -8,7 +8,7 @@
   </picture>
 </p>
 
-本文用清晰简洁的方式，介绍 **`rfauto-helm`（`v2.0.0`）如何在保持全波物理精度的前提下实现高速频域扫频与非线性谐波平衡**的整体架构与关键技术细节。完整公式推导见 [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md)，跨求解器对标与已知边界见 [`FIDELITY.md`](FIDELITY.md)。
+本文用清晰简洁的方式，介绍 **`rfauto-helm`（`v2.1.0`）如何在保持全波物理精度的前提下实现高速频域扫频与非线性电-热谐波平衡**的整体架构与关键技术细节。完整公式推导见 [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md)，跨求解器对标与已知边界见 [`FIDELITY.md`](FIDELITY.md)。
 
 ---
 
@@ -37,8 +37,8 @@
 
 核心算力模块采用净室 Rust（`PyO3` + `rayon` + `faer`，33 个 `.rs` 源码模块、72 项 PyO3 导出，零冗余 Python 导出）编写，**严禁 C/C++ OpenMP**（杜绝 Windows 上 `libiomp5md.dll` 冲突），也**不绑定 `-C target-cpu=native`**（兼容 Intel、AMD、ARM64 与 Apple Silicon）：
 
-- **净室 OSDI v0.3/v0.4 动态紧凑模型加载、多端口分块谐波平衡与史密斯圆图 Load-Pull（`osdi_ffi.rs`、`hb_kernel.rs`）**：基于 `libloading` 的 Apache-2.0 `#[repr(C)]` 动态 ABI 加载器（支持 `v0.3/240B`、`v0.4/312B`、`v0.4/328B` 描述符、`OSDI_LOG` 日志汇接、可折叠内部节点、可选自热端与收敛点 `lim_rhs == 0` 精确雅可比守卫），通过 `HbDeviceEvaluator` 特征统一驱动内置模型与外部 `.osdi`；配套向外 BFS + 切线延拓 Load-Pull（稳定收敛至 `|Gamma_L| = 0.90`）与单次 LU 伴随（`dPAE`、`dPout`、`dP1dB`、`dIMD3` 与含 `dG_L` 项的 `grad_{Gamma_L}`）。
-- **脏版图 `i_overlay` 整数精确布尔清洗、并行 3D Delaunay/CDT-3D 与 FAER 有界 LRU 淘汰（`layout_boolean.rs`、`delaunay_3d.rs`、`sparse_lu_faer.rs`、`strumpack_bridge.rs`）**：纯 Rust `i_overlay = "9.5"` `i64` 纳米网格精确并集/差集/孔洞分解与圆帽路径展开直连 2.5D 板级 FEM（`--layout-file`、SMD 集总 `R`/`L`/`C`、自动端口与精确非均匀 2D QTEM 端口模）；零 `unsafe` `rayon` + `robust 1.2` 3D Hilbert 分桶并行 Delaunay/CDT-3D（2-3/3-2/SPR 翻转 + 法向光顺，`min_dihedral > 15°`，配套 `O(N)` 体素悬挂点审计）；`FaerSparseSymbolicPool` 有界 LRU 槽淘汰（`max_live_slots = 2`，多锚点扫频 RSS 降 `>= 4×`）；以及动态 `libloading` STRUMPACK/ROCm C API 桥接（目标 `gfx1201`，缺库时诚实报告 `available: false, interface_only: true`）。
+- **净室 OSDI v0.3/v0.4 动态紧凑模型加载、第 5 自热节点 `t`、多端口分块谐波平衡与电-热史密斯圆图 Load-Pull（`osdi_ffi.rs`、`hb_kernel.rs`）**：基于 `libloading` 的 Apache-2.0 `#[repr(C)]` 动态 ABI 加载器（支持 `v0.3/240B`、`v0.4/312B`、`v0.4/328B` 描述符、`OSDI_LOG` 日志汇接、可折叠内部节点、第 5 自热节点 `t` 耦合紧凑 Foster/Cauer `Rth`/`Cth` 热网络——`asmhemt.osdi` 与 `ngspice-46` 盲测 DC `|ddT| = 2.71e-7 K`、1 GHz RF `|ddT| = 1.89e-3 K`——与收敛点 `lim_rhs == 0` 精确雅可比守卫），通过 `HbDeviceEvaluator` 特征统一驱动内置模型与外部 `.osdi`；配套向外 BFS + 切线延拓电-热 Load-Pull（稳定收敛至 `|Gamma_L| = 0.90`）与单次 LU 伴随（`dPAE`、`dPout`、`dP1dB`、`dIMD3`、`dTj` 与含 `dG_L` 项的 `grad_{Gamma_L}`，5 点 FD `< 1e-5`）。
+- **脏版图 `i_overlay` 整数精确布尔清洗、并行 3D Delaunay/CDT-3D（`> 20°`）、SMD `.s2p`/RLC 毫秒 Schur 级联与 FAER 有界 LRU 淘汰（`layout_boolean.rs`、`delaunay_3d.rs`、`sparse_lu_faer.rs`、`strumpack_bridge.rs`、`smd_schur_cascade.py`）**：纯 Rust `i_overlay = "9.5"` `i64` 纳米网格精确并集/差集/孔洞分解与圆帽路径展开直连 2.5D 板级 FEM（`--layout-file`、真实厂商 `.s2p` / 可调 `R`/`L`/`C` 毫秒 N 端口 Schur 补级联零额外 EM 重算且解析梯度 `< 1e-7`、DRC 受限可微 KiCad 走线边缘补丁 `--emit-layout-patch`、自动端口、微带边奇异性加密 + 精确非均匀 2D QTEM 端口对标 `openEMS v0.37` 达 `E_max = -36.09 dB` / `FSV GDM = 0.5856`，以及板级 2 面 PEC/PMC 奇偶对称折叠）；零 `unsafe` `rayon` + `robust 1.2` 3D Hilbert 分桶并行 Delaunay/CDT-3D（共面 2-2/2-3/3-2/4-4/SPR 翻转 + 活动集非光滑最大-最小二面角光顺，扰动点云 `min_dihedral > 20°` 且保持 `144k–186k tet/s`，配套 `O(N)` 体素悬挂点审计）；`FaerSparseSymbolicPool` 有界 LRU 槽淘汰（`max_live_slots = 2`，RSS 降 `>= 4×`）+ WR-90 双面对称（峰值 RSS `129.2 MB`、`0.632 s`、`E_max = -57.07 dB`）；完整天线远场（`gain_dbi`、`rad_efficiency`、`front_to_back_db`、`axial_ratio_db`）；`--deterministic` 位级复现归约；`.s<N>p` 自动后缀一致化；以及动态 `libloading` STRUMPACK/ROCm C API 桥接（目标 `gfx1201`，缺库时诚实报告 `available: false, interface_only: true`）。
 
 - **板级 2.5D 三棱柱 FEM、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 Schur 热盒（`prism_2p5d.rs`、`gstc_thin_copper.rs`、`csc_ruiz.rs`、`schur_hotbox.rs`）**：支持跨层 2D Snap-Rounding（`2 µm` 容差、`q=1.8` 铜边几何加密、`spade 2.15` CDT 最小角 `>= 22°`）共形挤出 `(p_xy=2, p_z=1)`/`(p_xy=2, p_z=2)` 三棱柱与精确离散 de Rham 零空间（`2.19e-16`）；`1e-3 Hz..100 GHz` 零抵消奇偶解耦双面 GSTC 薄铜与非对称因果 Huray 粗糙度（切换点连续性 `1.99e-14`）；严格上三角复对称 CSC（`||A - A^T||_inf == 0.0`）+ 对称 `l_inf` Ruiz 均衡 + `c32`/`c64` GMRES-IR（`cond = 1.06e22` 仅 `1` 步达 `3.13e-25`）；Woodbury（`k <= 300`，`1.43e-14`）与 `mkl_pardiso_iparm35`/`faer_sparse_schur` 热盒（`<= 3.71e-14`）及零额外求解缓冲层精确复对称梯度（`3.65e-8` vs 5 点有限差分）。
 
@@ -62,5 +62,5 @@
 
 - 导出为**原始物理 S 参数**，绝不静默做无源强制或互易修正（无源 SPICE `.subckt` 导出仅显式按需执行，绝不改动 `.sNp`）。
 - 每次求解均附带冻结的 `AccuracyCertificate`（`schema_version: "3.0"`），并遵守 `#314` `measured_mask` 部分激励纪律；中性 `.rfpack.zip` 包保持 `manifest.schema_version = "1.0"`，包含 17 项真实有效载荷（名义 Touchstone + 16 项可选 JSON 键，含 `poynting_audit.json`、`hb_receipt.json`、`load_pull_receipt.json` 与 `layout_ports.json`）。
-- 发布版本严格对齐 Python（`2.0.0`）与 Cargo（`2.0.0`），并在 `rfauto-helm self-test --json` 中自动核验双端一致性。
+- 发布版本严格对齐 Python（`2.1.0`）与 Cargo（`2.1.0`），并在 `rfauto-helm self-test --json` 中自动核验双端一致性。
 - 始终保持**纯确定性全波物理求解器**定位（不退化为黑盒正向代理、零大模型运行期依赖、零 GPL/AGPL 代码、零死孤岛，`strumpack_rocm`/`cudss` 缺库时诚实返回 `available: false, interface_only: true`）。

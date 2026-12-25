@@ -209,7 +209,9 @@ pub struct OsdiModelMeta {
     pub num_nodes: usize,
     pub num_terminals: usize,
     pub node_names: Vec<String>,
+    pub node_units: Vec<String>,
     pub terminal_names: Vec<String>,
+    pub thermal_terminal_index: Option<usize>,
     pub num_jacobian_entries: usize,
     pub num_collapsible: usize,
     pub num_params: usize,
@@ -331,13 +333,28 @@ impl OsdiLibrary {
                 let n_nodes = d.num_nodes as usize;
                 let n_terms = (d.num_terminals as usize).min(n_nodes);
                 let mut node_names = Vec::with_capacity(n_nodes);
+                let mut node_units = Vec::with_capacity(n_nodes);
                 if !d.nodes.is_null() {
                     let nodes_sl = unsafe { std::slice::from_raw_parts(d.nodes, n_nodes) };
                     for nd in nodes_sl {
                         node_names.push(cstr_to_string(nd.name));
+                        node_units.push(cstr_to_string(nd.units));
                     }
                 }
-                let terminal_names = node_names.iter().take(n_terms).cloned().collect();
+                let terminal_names: Vec<String> = node_names.iter().take(n_terms).cloned().collect();
+                let mut thermal_terminal_index: Option<usize> = None;
+                for (t_idx, raw_tname) in terminal_names.iter().enumerate().take(n_terms) {
+                    let uname = node_units.get(t_idx).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+                    let tname = raw_tname.to_ascii_lowercase();
+                    if uname == "k"
+                        || uname.contains("kelvin")
+                        || uname.contains("temp")
+                        || matches!(tname.as_str(), "dt" | "t" | "temp" | "tj" | "t_j")
+                    {
+                        thermal_terminal_index = Some(t_idx);
+                        break;
+                    }
+                }
                 let n_params = d.num_params as usize;
                 let mut param_names = Vec::with_capacity(n_params);
                 if !d.param_opvar.is_null() {
@@ -354,7 +371,9 @@ impl OsdiLibrary {
                     num_nodes: n_nodes,
                     num_terminals: n_terms,
                     node_names,
+                    node_units,
                     terminal_names,
+                    thermal_terminal_index,
                     num_jacobian_entries: d.num_jacobian_entries as usize,
                     num_collapsible: d.num_collapsible as usize,
                     num_params: n_params,
@@ -1015,7 +1034,9 @@ pub fn inspect_osdi_library_rs<'py>(
         md.set_item("num_nodes", m.num_nodes)?;
         md.set_item("num_terminals", m.num_terminals)?;
         md.set_item("node_names", m.node_names)?;
+        md.set_item("node_units", m.node_units)?;
         md.set_item("terminal_names", m.terminal_names)?;
+        md.set_item("thermal_terminal_index", m.thermal_terminal_index)?;
         md.set_item("num_jacobian_entries", m.num_jacobian_entries)?;
         md.set_item("num_collapsible", m.num_collapsible)?;
         md.set_item("num_params", m.num_params)?;

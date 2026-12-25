@@ -287,6 +287,21 @@ class AutoPortSpec:
 
 
 @dataclass(slots=True)
+class TraceSegmentRef:
+    """Source KiCad `(segment ...)` metadata for differentiable layout edge-sensitivity patching."""
+
+    seg_id: str
+    index_in_file: int
+    start_mm: tuple[float, float]
+    end_mm: tuple[float, float]
+    width_mm: float
+    layer_name: str
+    net: str = ""
+    local_start_xz_m: tuple[float, float] = (0.0, 0.0)
+    local_end_xz_m: tuple[float, float] = (0.0, 0.0)
+
+
+@dataclass(slots=True)
 class LayoutDesignIR:
     """Neutral Apache-2.0 multi-layer RF/package layout representation."""
 
@@ -301,6 +316,7 @@ class LayoutDesignIR:
     keepouts: list[KeepoutPoly] = field(default_factory=list)
     lumped_elements: list[LumpedElement] = field(default_factory=list)
     ports: list[AutoPortSpec] = field(default_factory=list)
+    trace_segments: list[TraceSegmentRef] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -405,6 +421,26 @@ class LayoutDesignIR:
             )
             for d in raw.get("ports", [])
         ]
+        trace_segments = [
+            TraceSegmentRef(
+                seg_id=str(d["seg_id"]),
+                index_in_file=int(d["index_in_file"]),
+                start_mm=(float(d["start_mm"][0]), float(d["start_mm"][1])),
+                end_mm=(float(d["end_mm"][0]), float(d["end_mm"][1])),
+                width_mm=float(d["width_mm"]),
+                layer_name=str(d["layer_name"]),
+                net=str(d.get("net", "")),
+                local_start_xz_m=(
+                    float(d.get("local_start_xz_m", [0.0, 0.0])[0]),
+                    float(d.get("local_start_xz_m", [0.0, 0.0])[1]),
+                ),
+                local_end_xz_m=(
+                    float(d.get("local_end_xz_m", [0.0, 0.0])[0]),
+                    float(d.get("local_end_xz_m", [0.0, 0.0])[1]),
+                ),
+            )
+            for d in raw.get("trace_segments", [])
+        ]
         return cls(
             name=str(raw["name"]),
             x_span_m=float(raw["x_span_m"]),
@@ -417,6 +453,7 @@ class LayoutDesignIR:
             keepouts=keepouts,
             lumped_elements=lumped,
             ports=ports,
+            trace_segments=trace_segments,
         )
 
 
