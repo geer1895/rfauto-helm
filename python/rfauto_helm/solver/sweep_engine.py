@@ -556,7 +556,7 @@ def _solve_single_space(
                     entry,
                     tol=config.outer_tol,
                     transpose=transpose,
-                    max_steps=2,
+                    max_steps=4,
                 )[0]
             return solve_fn(rhs_normed)
 
@@ -1003,22 +1003,24 @@ def _solve_single_space(
                         d_min = np.min(np.abs(f_fail[:, np.newaxis] - poles[np.newaxis, :]), axis=1)
                         scores = scores * np.where(d_min / freq_span < 0.05, 1.25, 1.0)
                     best_fi = int(fail_ids[int(np.argmax(scores))])
-                    # Speculative-K: if multiple well-separated high-error peaks exist, anchor them
-                    # together in one batch round to cut sequential greedy passes!
+                    # Speculative-K & Hermite symbolic-pool anchoring: anchor well-separated peaks
+                    # (including single stragglers!) deterministically without wall-clock Roofline
+                    # races whenever anchor budget remains.
                     if (
-                        config.speculative_k > 1
+                        (config.speculative_k > 1 or config.hermite_order >= 1)
                         and (use_mkl_pool or use_faer_pool)
-                        and fail_ids.size > 1
+                        and fail_ids.size >= 1
                     ):
+                        eff_spec_k = max(1, int(config.speculative_k))
                         min_gap = max(5, n_freqs // 12)
                         picked: list[int] = []
                         for pos_ord in np.argsort(scores)[::-1]:
                             cand_fi = int(fail_ids[int(pos_ord)])
                             if all(abs(cand_fi - p_fi) >= min_gap for p_fi in picked):
                                 picked.append(cand_fi)
-                                if len(picked) >= config.speculative_k:
+                                if len(picked) >= eff_spec_k:
                                     break
-                        if len(picked) > 1:
+                        if len(picked) >= 1:
                             allow_k = (
                                 len(picked)
                                 if config.max_anchors is None

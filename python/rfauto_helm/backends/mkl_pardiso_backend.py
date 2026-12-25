@@ -96,18 +96,27 @@ def get_mkl_rt_path() -> str | None:
 def mkl_local_threads(n_threads: int) -> Any:
     """Thread-local Intel oneMKL thread quota guard (prevents ThreadPoolExecutor oversubscription).
 
-    Sets `MKL_Set_Dynamic(0)` and `MKL_Set_Num_Threads_Local(n_threads)` on entry, restoring
-    default threading (`0`) on exit. Strictly no-op when MKL is unavailable.
+    Saves and restores process-global `MKL_Get_Dynamic()` alongside thread-local
+    `MKL_Set_Num_Threads_Local(n_threads)` on exit so `MKL_Set_Dynamic(0)` never leaks into
+    subsequent sweeps or OpenMP/Rayon phases. Strictly no-op when MKL is unavailable.
     """
     lib = _load_mkl_rt()
     if lib is None:
         yield False
         return
     applied = False
-    set_dyn = getattr(lib, "MKL_Set_Dynamic", None)
+    prev_dyn: int | None = None
+    prev_loc: int = 0
+    get_dyn = getattr(lib, "MKL_Get_Dynamic", None) or getattr(lib, "mkl_get_dynamic", None)
+    set_dyn = getattr(lib, "MKL_Set_Dynamic", None) or getattr(lib, "mkl_set_dynamic", None)
     set_loc = getattr(lib, "MKL_Set_Num_Threads_Local", None) or getattr(
         lib, "mkl_set_num_threads_local", None
     )
+    if get_dyn is not None:
+        with contextlib.suppress(Exception):
+            get_dyn.argtypes = []
+            get_dyn.restype = ctypes.c_int32
+            prev_dyn = int(get_dyn())
     if set_dyn is not None:
         with contextlib.suppress(Exception):
             set_dyn.argtypes = [ctypes.c_int32]
@@ -117,14 +126,17 @@ def mkl_local_threads(n_threads: int) -> Any:
         with contextlib.suppress(Exception):
             set_loc.argtypes = [ctypes.c_int32]
             set_loc.restype = ctypes.c_int32
-            set_loc(int(max(1, n_threads)))
+            prev_loc = int(set_loc(int(max(1, n_threads))))
             applied = True
     try:
         yield applied
     finally:
         if applied and set_loc is not None:
             with contextlib.suppress(Exception):
-                set_loc(0)
+                set_loc(int(prev_loc))
+        if prev_dyn is not None and set_dyn is not None:
+            with contextlib.suppress(Exception):
+                set_dyn(int(prev_dyn))
 
 
 def _setup_signatures(lib: Any) -> None:

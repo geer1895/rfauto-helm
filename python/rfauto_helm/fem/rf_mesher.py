@@ -904,9 +904,13 @@ def mesh_rect_patch_antenna(
     # Vectorized extraction of tagged triangles (outer walls, ground, patch, probe port, Huygens)
     tri_parts: list[np.ndarray] = []
     tag_parts: list[np.ndarray] = []
+    opp_local = np.array(
+        [[v for v in range(4) if v not in lf][0] for lf in LOCAL_FACES], dtype=np.int64
+    )
 
     if t_cu > 0.0 and all_tets.shape[0] > 0:
-        af = all_tets[:, LOCAL_FACES].reshape(-1, 3)
+        af = all_tets[:, LOCAL_FACES].reshape(-1, 3).copy()
+        af_opp = all_tets[:, opp_local].reshape(-1)
         af_owner = np.repeat(np.arange(all_tets.shape[0], dtype=np.int64), 4)
         af_s = np.sort(af, axis=1)
         ord_i = np.lexsort((af_s[:, 2], af_s[:, 1], af_s[:, 0]))
@@ -915,12 +919,34 @@ def mesh_rect_patch_antenna(
         cu_diff = is_cu[af_owner[ord_i[:-1]]] != is_cu[af_owner[ord_i[1:]]]
         pair_pos = np.flatnonzero(same_pair & cu_diff)
         if pair_pos.size > 0:
-            cu_tris = af[ord_i[pair_pos]]
+            i0 = ord_i[pair_pos]
+            i1 = ord_i[pair_pos + 1]
+            keep_face_idx = np.where(~is_cu[af_owner[i0]], i0, i1)
+            cu_tris = af[keep_face_idx].copy()
+            cu_pts = verts[cu_tris]
+            cu_nrm = np.cross(cu_pts[:, 1] - cu_pts[:, 0], cu_pts[:, 2] - cu_pts[:, 0])
+            cu_inw = (
+                np.einsum("ij,ij->i", cu_nrm, cu_pts[:, 0] - verts[af_opp[keep_face_idx]]) < 0.0
+            )
+            if bool(np.any(cu_inw)):
+                cu_tris[cu_inw, 1], cu_tris[cu_inw, 2] = (
+                    cu_tris[cu_inw, 2].copy(),
+                    cu_tris[cu_inw, 1].copy(),
+                )
             tri_parts.append(cu_tris)
             tag_parts.append(np.full(cu_tris.shape[0], 13, dtype=np.int64))
 
-    faces = tets[:, LOCAL_FACES].reshape(-1, 3)
+    faces = tets[:, LOCAL_FACES].reshape(-1, 3).copy()
+    opp_v = tets[:, opp_local].reshape(-1)
     pts = verts[faces]
+    f_nrm = np.cross(pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0])
+    f_inw = np.einsum("ij,ij->i", f_nrm, pts[:, 0] - verts[opp_v]) < 0.0
+    if bool(np.any(f_inw)):
+        faces[f_inw, 1], faces[f_inw, 2] = (
+            faces[f_inw, 2].copy(),
+            faces[f_inw, 1].copy(),
+        )
+        pts = verts[faces]
     px = pts[:, :, 0]
     py = pts[:, :, 1]
     pz = pts[:, :, 2]
@@ -1003,6 +1029,20 @@ def mesh_rect_patch_antenna(
             | np.all(np.abs(pz - z_h1) <= tol, axis=1)
         ) & in_hx & in_hy
         huygens_arr = _unique_masked_faces(on_hx | on_hy | on_hz)
+        if huygens_arr.shape[0] > 0:
+            hbox_c = np.array(
+                [0.5 * (x_h0 + x_h1), 0.5 * (y_h0 + y_h1), 0.5 * (z_h0 + z_h1)],
+                dtype=np.float64,
+            )
+            h_pts = verts[huygens_arr]
+            h_nrm = np.cross(h_pts[:, 1] - h_pts[:, 0], h_pts[:, 2] - h_pts[:, 0])
+            h_inw = np.einsum("ij,ij->i", h_nrm, h_pts[:, 0] - hbox_c[np.newaxis, :]) < 0.0
+            if bool(np.any(h_inw)):
+                huygens_arr = huygens_arr.copy()
+                huygens_arr[h_inw, 1], huygens_arr[h_inw, 2] = (
+                    huygens_arr[h_inw, 2].copy(),
+                    huygens_arr[h_inw, 1].copy(),
+                )
     else:
         huygens_arr = np.zeros((0, 3), dtype=np.int64)
 

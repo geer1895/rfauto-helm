@@ -891,3 +891,46 @@ def test_v220_q2_cleanroom_ipc2581_rev_bc_importer_and_xxe_guard(
     j_ipc = json.loads(capsys.readouterr().out)
     assert j_ipc["ok"] is True and j_ipc["n_ports"] == 2
     assert ports_out.is_file() and out_s2p.is_file()
+
+
+def test_v220_q1_mkl_dynamic_restore_hermite_determinism_and_febi_outward_normals() -> None:
+    """Referee guard: MKL_Set_Dynamic restored on exit, deterministic Hermite, & 0 inward FE-BI."""
+    import ctypes
+
+    from tests.test_v03_metal_and_hermite import test_t22_incremental_qr_and_hermite_sweeps
+
+    from rfauto_helm.backends.mkl_pardiso_backend import _load_mkl_rt, mkl_local_threads
+    from rfauto_helm.fem.rf_geometry import RectPatchAntennaSpec
+    from rfauto_helm.fem.rf_mesher import mesh_rect_patch_antenna
+
+    lib = _load_mkl_rt()
+    if lib is not None:
+        get_dyn = getattr(lib, "MKL_Get_Dynamic", None) or getattr(lib, "mkl_get_dynamic", None)
+        if get_dyn is not None:
+            get_dyn.argtypes = []
+            get_dyn.restype = ctypes.c_int32
+            before_dyn = int(get_dyn())
+            with mkl_local_threads(1):
+                inside_dyn = int(get_dyn())
+                assert inside_dyn == 0
+            after_dyn = int(get_dyn())
+            assert after_dyn == before_dyn
+
+    # Must deterministically satisfy acc.n_iter_converged == 0 even right after mkl_local_threads!
+    with mkl_local_threads(1):
+        pass
+    test_t22_incremental_qr_and_hermite_sweeps()
+
+    # FE-BI patch outer radiation triangles (tag=14) must be 100% outward-oriented (0 inward!)
+    spec_febi = RectPatchAntennaSpec(enclosure_kind="febi")
+    mesh_fb, _, _ = mesh_rect_patch_antenna(spec_febi, hilbert_order=False)
+    verts = np.asarray(mesh_fb["vertices"], dtype=np.float64)
+    tris = np.asarray(mesh_fb["tris"], dtype=np.int64)
+    tags = np.asarray(mesh_fb["tri_tags"], dtype=np.int64)
+    outer_tris = tris[tags == 14]
+    assert outer_tris.shape[0] > 0
+    center = verts.mean(axis=0)
+    pts = verts[outer_tris]
+    nrm = np.cross(pts[:, 1] - pts[:, 0], pts[:, 2] - pts[:, 0])
+    inward_count = int(np.sum(np.einsum("ij,ij->i", nrm, pts[:, 0] - center[np.newaxis, :]) < 0.0))
+    assert inward_count == 0
