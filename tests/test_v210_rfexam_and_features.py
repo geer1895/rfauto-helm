@@ -141,6 +141,35 @@ def test_v210_idea21_77_microstrip_edge_grading_and_idea83_board_symmetry() -> N
     assert sl.snap_meta["symmetry_folding"]["n_planes"] >= 1
 
 
+def test_v210_microstrip_sensitivity_map_symmetric_breathing_mode(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Symmetric microstrip sensitivity map uses width-breathing mode with zero cancellation."""
+    sens_path = tmp_path / "ms_sens.json"
+    rc = cli_main(
+        [
+            "solve-board",
+            "--case",
+            "microstrip_50ohm",
+            "--f-start",
+            "0",
+            "--f-stop",
+            "10e9",
+            "--n-freqs",
+            "7",
+            "--sensitivity-map",
+            str(sens_path),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    _ = json.loads(capsys.readouterr().out)
+    sens = json.loads(sens_path.read_text(encoding="utf-8"))
+    assert float(sens["dS_dp_total_norm"]) > 1e-2
+    assert float(sens["sum_consistency_err"]) < 1e-10
+    assert all(float(r["relative_share"]) < 10.0 for r in sens["ranked_regions"])
+
+
 def test_v210_idea29_wr90_waveguide_2plane_symmetry_and_te10_accuracy() -> None:
     """IDEA-29: WR-90 2.5D waveguide uses 2-plane symmetry and achieves E_max <= -55 dB."""
     sys_em = build_wr90_waveguide_2p5d()

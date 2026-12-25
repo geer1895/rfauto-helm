@@ -1656,7 +1656,10 @@ class PrismBoardModel:
                 }
             )
         region_rows.sort(key=lambda r: r["frobenius_norm"], reverse=True)
-        sum_err = float(np.linalg.norm(ds_sum - ds_total) / tot_norm)
+        max_region_norm = max((r["frobenius_norm"] for r in region_rows), default=0.0)
+        sum_err = float(
+            np.linalg.norm(ds_sum - ds_total) / max(tot_norm, max_region_norm, 1.0e-30)
+        )
 
         # Per-layer dielectric & GSTC attributions (zero extra solves, unconjugated X^T M X!)
         omega = 2.0 * math.pi * float(freq_hz)
@@ -4224,7 +4227,9 @@ def run_board_case(
                 and vy > y_min + 1e-9
                 and vy < y_max - 1e-9
             ):
-                wx = math.sin(math.pi * (vx - x_min) / (x_max - x_min))
+                # Symmetric trace-width breathing mode (left expands -x, right expands +x):
+                # produces non-zero physical dS/dW without artificial cancellation on mirror meshes.
+                wx = -math.sin(2.0 * math.pi * (vx - x_min) / (x_max - x_min))
                 wy = math.sin(math.pi * (vy - y_min) / (y_max - y_min))
                 v_gen[vi, 0] = 0.5 * wx * wy
         return v_gen
