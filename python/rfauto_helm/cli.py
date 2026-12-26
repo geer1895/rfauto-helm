@@ -19,12 +19,90 @@ from scipy.sparse import linalg as spla
 from rfauto_helm import __version__
 from rfauto_helm.config import GateConfig, SolverConfig
 from rfauto_helm.fem.fdfd_2p5d import build_high_q_iris_cavity_2p5d, build_wr90_waveguide_2p5d
-from rfauto_helm.io.neutral_contract import write_touchstone
+from rfauto_helm.io.neutral_contract import resolve_touchstone_path, write_touchstone
+from rfauto_helm.io.text_io import get_peak_rss_mb, read_text_bom_safe
 from rfauto_helm.plugin import _probe_backends
 from rfauto_helm.report_html import write_sweep_report_html
 from rfauto_helm.solver.bilin import bilin_batch_dot
 from rfauto_helm.solver.ortho import adaptive_cholesky_qr
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
+
+
+def _write_touchstone_cli(
+    requested_out: str | Path,
+    s_params: Any,
+) -> tuple[Path, dict[str, Any]]:
+    """Write Touchstone via `resolve_touchstone_path` and report suffix adjustments."""
+    n_ports = int(s_params.s_matrix.shape[1]) if s_params.s_matrix.ndim == 3 else 0
+    req_path = Path(requested_out)
+    resolved = resolve_touchstone_path(req_path, n_ports)
+    out_path = write_touchstone(req_path, s_params)
+    meta: dict[str, Any] = {}
+    if resolved != req_path:
+        print(
+            f"Warning: adjusted Touchstone output suffix from {req_path} to {out_path} "
+            f"for {n_ports}-port network.",
+            file=sys.stderr,
+        )
+        meta["requested_out"] = str(req_path)
+        meta["out_suffix_adjusted"] = True
+    return out_path, meta
+
+
+def _extract_port_impedance_telemetry(sys_em: Any) -> dict[str, Any]:
+    """Return honest `port_z0_ohms`, `port_modal_z0_ohms`, and `port_normalization`."""
+    pz_refs = [float(z) for z in np.asarray(sys_em.port_z_refs, dtype=np.float64).ravel()]
+    disp_list = list(getattr(sys_em, "port_dispersion", ()) or ())
+    renorm_flags = list(getattr(sys_em, "port_renorm_enabled", ()) or ())
+    lumped_flags = list(getattr(sys_em, "port_is_lumped", ()) or ())
+    modal_z0: list[float | None] = []
+    for p_idx in range(len(pz_refs)):
+        val: float | None = None
+        if p_idx < len(disp_list):
+            samples = [
+                float(z)
+                for z in getattr(disp_list[p_idx], "z0_sample_ohm", ())
+                if math.isfinite(float(z)) and float(z) > 0.0
+            ]
+            if samples:
+                val = float(np.median(samples))
+        modal_z0.append(val)
+    n_p = len(pz_refs)
+    if n_p > 0 and len(renorm_flags) == n_p and all(renorm_flags):
+        norm_mode = "kurokawa_renorm"
+    elif n_p > 0 and len(lumped_flags) == n_p and all(lumped_flags):
+        norm_mode = "lumped"
+    elif any(renorm_flags):
+        norm_mode = "mixed"
+    else:
+        norm_mode = "modal"
+    return {
+        "port_z0_ohms": pz_refs,
+        "port_modal_z0_ohms": modal_z0,
+        "port_normalization": norm_mode,
+    }
+
+
+def _parse_renorm_ohm(raw: str | float | None) -> float | str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        if s.lower() == "modal":
+            return "modal"
+        try:
+            val = float(s)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid --renorm-ohm {raw!r}; expected positive float or 'modal'"
+            ) from exc
+    else:
+        val = float(raw)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"--renorm-ohm must be finite and positive (or 'modal'), got {raw!r}")
+    return val
 
 
 def _cmd_info(args: argparse.Namespace) -> int:
@@ -321,6 +399,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         freqs,
         sys_em.assemble,
         sys_em.B,
+        port_z=getattr(sys_em, "port_z_refs", 50.0),
         config=cfg,
         semi_affine_components=sa_comps,
         coeff_fn=sys_em.coeff_fn,
@@ -397,9 +476,12 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         grad_written = export_gradients_json(rec, args.gradients_out, case=args.case)
         acc.t_io_s += time.perf_counter() - t_io
 
+    ts_meta: dict[str, Any] = {}
+    out_ts_str: str | None = None
     if args.out:
         t_io = time.perf_counter()
-        write_touchstone(args.out, rec.s_params)
+        out_ts_path, ts_meta = _write_touchstone_cli(args.out, rec.s_params)
+        out_ts_str = str(out_ts_path)
         acc.t_io_s += time.perf_counter() - t_io
     if args.report:
         t_io = time.perf_counter()
@@ -416,7 +498,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             export_rfpack(
                 args.rfpack,
                 rec,
-                touchstone_path=args.out if args.out else None,
+                touchstone_path=out_ts_str,
                 gradients_path=gp,
                 contract_mask_path=args.contract_mask
                 if getattr(args, "contract_mask", None)
@@ -424,12 +506,16 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             )
         acc.t_io_s += time.perf_counter() - t_io
 
+    acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": True,
         "case": args.case,
         "accounting": acc.to_dict(),
     }
+    if out_ts_str is not None:
+        payload["out"] = out_ts_str
+    payload.update(ts_meta)
     if "adjoint" in new_conv:
         payload["adjoint"] = new_conv["adjoint"]
     if "gradients" in new_artifacts:
@@ -487,7 +573,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         return 2
     try:
         mesh = read_tagged_gmsh_msh(args.mesh)
-        ports_cfg = json.loads(Path(args.ports).read_text(encoding="utf-8"))
+        ports_cfg = json.loads(read_text_bom_safe(args.ports))
         if not isinstance(ports_cfg, dict):
             raise ValueError("ports.json root must be a JSON object")
     except Exception as exc:  # noqa: BLE001
@@ -567,6 +653,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         freqs,
         sys_em.assemble,
         sys_em.B,
+        port_z=sys_em.port_z_refs,
         config=cfg,
         semi_affine_components=sys_em.semi_affine_components,
         coeff_fn=sys_em.coeff_fn,
@@ -574,13 +661,17 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         s_error_scale_fn=sys_em.s_error_scale,
         source=f"rfauto-helm:{__version__}:solve-mesh:{Path(args.mesh).name}",
     )
-    out_ts = write_touchstone(args.out, rec.s_params)
+    t_io = time.perf_counter()
+    out_ts, ts_meta = _write_touchstone_cli(args.out, rec.s_params)
     if args.report:
         write_sweep_report_html(
             args.report, rec, acc, title=f"rfauto-helm solve-mesh: {Path(args.mesh).name}"
         )
     if args.rfpack:
         export_rfpack(args.rfpack, rec, touchstone_path=out_ts)
+    acc.t_io_s += time.perf_counter() - t_io
+    acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
+    port_tel = _extract_port_impedance_telemetry(sys_em)
     if args.manifest:
         mp = Path(args.manifest)
         mp.parent.mkdir(parents=True, exist_ok=True)
@@ -595,6 +686,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
                     "n_ports": int(sys_em.n_ports),
                     "n_freqs": int(freqs.size),
                     "touchstone_path": str(out_ts),
+                    **port_tel,
                     "accounting": acc.to_dict(),
                     "accuracy_certificate": rec.convergence.get("accuracy_certificate", {}),
                 },
@@ -612,6 +704,8 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         "n_free_dofs": int(sys_em.n_free_dofs),
         "n_ports": int(sys_em.n_ports),
         "out": str(out_ts),
+        **ts_meta,
+        **port_tel,
         "accounting": acc.to_dict(),
     }
     if args.json:
@@ -760,13 +854,14 @@ def _cmd_deembed(args: argparse.Namespace) -> int:
         port_z=sp.port_z,
         source=f"rfauto-helm:{__version__}:deembed:{Path(args.input).name}",
     )
-    out_path = write_touchstone(args.out, sp_out)
+    out_path, ts_meta = _write_touchstone_cli(args.out, sp_out)
     max_sv = float(np.max(np.linalg.svd(s_new, compute_uv=False))) if s_new.size > 0 else 0.0
-    payload = {
+    payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": True,
         "input": str(args.input),
         "out": str(out_path),
+        **ts_meta,
         "delay_ps": [float(d * 1e12) for d in delays_s],
         "passivity_max_sv": max_sv,
         "zero_silent_passivity_enforcement": True,
@@ -805,7 +900,7 @@ def _load_geometry_target(
     if isinstance(spec_path, Mapping):
         raw_cfg = dict(spec_path)
     elif spec_path is not None:
-        raw_obj = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+        raw_obj = json.loads(read_text_bom_safe(spec_path))
         if not isinstance(raw_obj, dict):
             raise ValueError("--spec JSON root must be an object")
         raw_cfg = dict(raw_obj)
@@ -815,7 +910,10 @@ def _load_geometry_target(
         if not lp.exists():
             raise FileNotFoundError(f"--layout-file not found: {lp}")
         if raw_cfg.get("layers"):
-            layers = [StackupLayer(**ly) for ly in raw_cfg["layers"]]
+            try:
+                layers = [StackupLayer(**ly) for ly in raw_cfg["layers"]]
+            except TypeError as exc:
+                raise ValueError(f"Invalid StackupLayer specification in layers: {exc}") from exc
         else:
             layers = [
                 StackupLayer("substrate", 0.0, 0.000508, eps_r=3.66, tan_delta=0.0037, tag=2),
@@ -890,20 +988,34 @@ def _load_geometry_target(
             clean_cfg["iris_positions_z_m"] = tuple(
                 float(z) for z in clean_cfg["iris_positions_z_m"]
             )
-        sp_wg = RectWaveguideIrisSpec(**clean_cfg)
+        try:
+            sp_wg = RectWaveguideIrisSpec(**clean_cfg)
+        except TypeError as exc:
+            raise ValueError(f"Invalid rect_waveguide_iris spec field(s): {exc}") from exc
         return arch, sp_wg, (8.2e9, 12.4e9), float(sp_wg.eps_r)
 
     if arch == "multilayer_microstrip":
         if "extra_sub_layers" in clean_cfg and isinstance(clean_cfg["extra_sub_layers"], list):
-            clean_cfg["extra_sub_layers"] = tuple(
-                DielectricLayerSpec(**d) for d in clean_cfg["extra_sub_layers"]
-            )
-        sp_ms = MultilayerMicrostripSpec(**clean_cfg)
+            try:
+                clean_cfg["extra_sub_layers"] = tuple(
+                    DielectricLayerSpec(**d) for d in clean_cfg["extra_sub_layers"]
+                )
+            except TypeError as exc:
+                raise ValueError(
+                    f"Invalid extra_sub_layers field(s) in multilayer_microstrip spec: {exc}"
+                ) from exc
+        try:
+            sp_ms = MultilayerMicrostripSpec(**clean_cfg)
+        except TypeError as exc:
+            raise ValueError(f"Invalid multilayer_microstrip spec field(s): {exc}") from exc
         max_er = max([sp_ms.eps_r_sub] + [ly.eps_r for ly in sp_ms.extra_sub_layers])
         return arch, sp_ms, (2.0e9, 8.0e9), float(max_er)
 
     if arch == "coax_ogrid":
-        sp_cx = CoaxOGridSpec(**clean_cfg)
+        try:
+            sp_cx = CoaxOGridSpec(**clean_cfg)
+        except TypeError as exc:
+            raise ValueError(f"Invalid coax_ogrid spec field(s): {exc}") from exc
         return arch, sp_cx, (5.0e9, 15.0e9), float(sp_cx.eps_r)
 
     if arch in ("patch_antenna", "rect_patch_antenna"):
@@ -925,7 +1037,10 @@ def _load_geometry_target(
                 feed_width_m=0.0008,
             )
         else:
-            sp_pa = RectPatchAntennaSpec(**clean_cfg)
+            try:
+                sp_pa = RectPatchAntennaSpec(**clean_cfg)
+            except TypeError as exc:
+                raise ValueError(f"Invalid patch_antenna spec field(s): {exc}") from exc
         return "patch_antenna", sp_pa, (8.8e9, 10.8e9), float(sp_pa.eps_r)
 
     if arch == "layout_ir":
@@ -941,10 +1056,19 @@ def _load_geometry_target(
                     "vias",
                     "trace_polys",
                     "antipads",
+                    "keepouts",
+                    "lumped_elements",
+                    "ports",
+                    "trace_segments",
+                    "component_pads",
+                    "source_meta",
                 )
                 if k in raw_cfg
             }
-            ir = LayoutDesignIR.from_json(json.dumps(ir_clean))
+            try:
+                ir = LayoutDesignIR.from_json(json.dumps(ir_clean))
+            except (TypeError, KeyError) as exc:
+                raise ValueError(f"Invalid layout_ir spec field(s): {exc}") from exc
         else:
             ir = LayoutDesignIR(
                 name="default_microstrip_ir",
@@ -1081,6 +1205,7 @@ def _execute_solve_geom(
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
     cascadic_dwr: bool = False,
+    renorm_ohm: float | str | None = None,
     compute_adjoint: bool = False,
     compute_farfield: bool = False,
     deterministic: bool = False,
@@ -1105,6 +1230,16 @@ def _execute_solve_geom(
     from rfauto_helm.spi import SolveReceipt
 
     arch, target, def_range, max_er = _load_geometry_target(archetype, spec, layout_file)
+    eff_renorm = _parse_renorm_ohm(renorm_ohm)
+    if eff_renorm is not None:
+        if arch in ("multilayer_microstrip", "coax_ogrid"):
+            target.z_ref_ohm = None if eff_renorm == "modal" else float(eff_renorm)
+        elif arch == "patch_antenna":
+            if eff_renorm == "modal":
+                raise ValueError(
+                    "--renorm-ohm modal is not applicable to lumped-port patch_antenna"
+                )
+            target.z_ref_ohm = float(eff_renorm)
     f_start = float(f_start_hz) if f_start_hz is not None else float(def_range[0])
     f_stop = float(f_stop_hz) if f_stop_hz is not None else float(def_range[1])
     n_f = int(n_freqs)
@@ -1142,6 +1277,13 @@ def _execute_solve_geom(
             mesh_c, mats_c, bcs_c = mesh_rect_patch_antenna(target)
         else:
             assert isinstance(target, LayoutDesignIR)
+            if len(target.ports) not in (0, 2):
+                raise ValueError(
+                    f"3D layout_ir solver (cascadic_dwr) supports only 0 or 2 ports, got "
+                    f"{len(target.ports)} ports on {target.name!r}. Refusing to silently "
+                    "downgrade to a 2-port waveguide box; use "
+                    "`rfauto-helm solve-board --layout-file <path>` for N-port layouts."
+                )
             mesh_c = extrude_layout_ir_to_3d_tagged_mesh(
                 target,
                 copper_thickness_um=float(copper_thickness_um),
@@ -1151,10 +1293,25 @@ def _execute_solve_geom(
                 int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))
                 for ly in target.layers
             }
+            z_p0: float | None = None
+            z_p1: float | None = None
+            if eff_renorm == "modal":
+                z_p0 = z_p1 = None
+            elif eff_renorm is not None:
+                z_p0 = z_p1 = float(eff_renorm)
+            elif len(target.ports) == 2:
+                z0_a = float(target.ports[0].z0_ohm)
+                z0_b = float(target.ports[1].z0_ohm)
+                z_p0 = z0_a if math.isfinite(z0_a) and z0_a > 0.0 else None
+                z_p1 = z0_b if math.isfinite(z0_b) and z0_b > 0.0 else None
             bcs_c = {
                 10: BoundarySpec(kind="pec"),
-                11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-                12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+                11: BoundarySpec(
+                    kind="waveport", port_index=0, z_ref_ohm=z_p0, port_axis_dir=(0.0, 1.0, 0.0)
+                ),
+                12: BoundarySpec(
+                    kind="waveport", port_index=1, z_ref_ohm=z_p1, port_axis_dir=(0.0, 1.0, 0.0)
+                ),
                 13: BoundarySpec(kind="pec"),
             }
             if bool(np.any(np.asarray(mesh_c["tri_tags"], dtype=np.int64) == 15)):
@@ -1182,6 +1339,7 @@ def _execute_solve_geom(
                 copper_thickness_um=float(copper_thickness_um),
                 mode_freq_hz=mode_freq,
                 port_freq_range_hz=(f_start, f_stop),
+                z_ref_ohm=eff_renorm,
                 use_voronoi_lfs=bool(use_voronoi_lfs),
             )
         else:
@@ -1199,6 +1357,7 @@ def _execute_solve_geom(
             freqs,
             sys_em.assemble,
             sys_em.B,
+            port_z=sys_em.port_z_refs,
             config=cfg,
             semi_affine_components=sys_em.semi_affine_components,
             coeff_fn=sys_em.coeff_fn,
@@ -1352,27 +1511,38 @@ def _execute_solve_geom(
             n_theta_cut=91,
         )
         if out_farfield:
+            t_io = time.perf_counter()
             fp = Path(out_farfield)
             fp.parent.mkdir(parents=True, exist_ok=True)
             fp.write_text(
                 json.dumps(ff_payload, allow_nan=False, indent=2) + "\n", encoding="utf-8"
             )
+            acc.t_io_s += time.perf_counter() - t_io
 
     out_ts_str: str | None = None
+    ts_meta: dict[str, Any] = {}
     if out_touchstone:
-        out_ts_str = str(write_touchstone(out_touchstone, rec_final.s_params))
+        t_io = time.perf_counter()
+        out_ts_path, ts_meta = _write_touchstone_cli(out_touchstone, rec_final.s_params)
+        out_ts_str = str(out_ts_path)
+        acc.t_io_s += time.perf_counter() - t_io
 
     grad_out_str: str | None = None
     if out_gradients and "adjoint_dS_dp" in rec_final.artifacts:
+        t_io = time.perf_counter()
         grad_out_str = str(export_gradients_json(rec_final, out_gradients, case=arch))
+        acc.t_io_s += time.perf_counter() - t_io
 
     if out_report_html:
+        t_io = time.perf_counter()
         write_sweep_report_html(
             out_report_html, rec_final, acc, title=f"rfauto-helm solve-geom: {arch}"
         )
+        acc.t_io_s += time.perf_counter() - t_io
 
     rfpack_str: str | None = None
     if out_rfpack:
+        t_io = time.perf_counter()
         tmp_grad: Path | None = None
         if grad_out_str is not None:
             grad_src: str | Path | None = grad_out_str
@@ -1398,6 +1568,10 @@ def _execute_solve_geom(
         finally:
             if tmp_grad is not None:
                 td_obj.cleanup()
+        acc.t_io_s += time.perf_counter() - t_io
+
+    acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
+    port_tel = _extract_port_impedance_telemetry(sys_em)
 
     if out_manifest:
         mp = Path(out_manifest)
@@ -1412,6 +1586,7 @@ def _execute_solve_geom(
                     "n_free_dofs": int(sys_em.n_free_dofs),
                     "n_ports": int(sys_em.n_ports),
                     "n_freqs": int(freqs.size),
+                    **port_tel,
                     "touchstone_path": out_ts_str,
                     "rfpack_path": rfpack_str,
                     "mesh_quality": qa,
@@ -1451,7 +1626,9 @@ def _execute_solve_geom(
         "n_free_dofs": int(sys_em.n_free_dofs),
         "n_ports": int(sys_em.n_ports),
         "n_freqs": int(freqs.size),
+        **port_tel,
         "out": out_ts_str,
+        **ts_meta,
         "rfpack": rfpack_str,
         "gradients_out": grad_out_str,
         "mesh_quality_passed": bool(qa.get("passed", False)),
@@ -1489,6 +1666,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
             copper_thickness_um=float(args.copper_thickness_um),
             use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
             cascadic_dwr=bool(getattr(args, "cascadic_dwr", False)),
+            renorm_ohm=getattr(args, "renorm_ohm", None),
             compute_adjoint=bool(args.adjoint),
             compute_farfield=bool(args.farfield),
             deterministic=bool(getattr(args, "deterministic", False)),
@@ -1538,7 +1716,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     case_name = str(args.case)
     if args.spec:
         try:
-            raw_spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+            raw_spec = json.loads(read_text_bom_safe(args.spec))
         except Exception as exc:  # noqa: BLE001
             print(f"Error reading board spec {args.spec!r}: {exc}", file=sys.stderr)
             return 2
@@ -1598,8 +1776,10 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     poy = res["poynting_audit"]
     poy_dict = poy.to_dict()
 
+    t_io_s = 0.0
     sens_out_str: str | None = None
     if sens_map_path is not None and res.get("sensitivity_map") is not None:
+        t_io = time.perf_counter()
         sp_path = Path(sens_map_path)
         sp_path.parent.mkdir(parents=True, exist_ok=True)
         sp_path.write_text(
@@ -1607,6 +1787,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             encoding="utf-8",
         )
         sens_out_str = str(sp_path)
+        t_io_s += time.perf_counter() - t_io
 
     n_out_ports = int(sw.s_matrices.shape[1]) if sw.s_matrices.ndim == 3 else int(model.n_ports)
     port_z_arr = np.asarray(model.port_z0_ohms[:n_out_ports], dtype=np.float64)
@@ -1619,26 +1800,34 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         source=f"rfauto-helm:{__version__}:solve_board:{model.name}",
     )
     out_ts_str: str | None = None
+    ts_meta: dict[str, Any] = {}
     if args.out:
-        out_ts_str = str(write_touchstone(args.out, sparam))
+        t_io = time.perf_counter()
+        out_ts_path, ts_meta = _write_touchstone_cli(args.out, sparam)
+        out_ts_str = str(out_ts_path)
+        t_io_s += time.perf_counter() - t_io
 
     poy_out_str: str | None = None
     if args.poynting_out:
+        t_io = time.perf_counter()
         pp = Path(args.poynting_out)
         pp.parent.mkdir(parents=True, exist_ok=True)
         pp.write_text(json.dumps(poy_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8")
         poy_out_str = str(pp)
+        t_io_s += time.perf_counter() - t_io
 
     ports_out_str: str | None = None
     layout_ports_dict = res.get("layout_ports")
     ports_out_arg = getattr(args, "ports_out", None)
     if ports_out_arg and layout_ports_dict is not None:
+        t_io = time.perf_counter()
         lpp = Path(ports_out_arg)
         lpp.parent.mkdir(parents=True, exist_ok=True)
         lpp.write_text(
             json.dumps(layout_ports_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8"
         )
         ports_out_str = str(lpp)
+        t_io_s += time.perf_counter() - t_io
 
     artifacts: dict[str, Any] = {
         "sparams": out_ts_str or "memory:SParamData",
@@ -1693,10 +1882,13 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
 
     grad_out_str: str | None = None
     if args.gradients_out and "adjoint_dS_dp" in rec.artifacts:
+        t_io = time.perf_counter()
         grad_out_str = str(export_gradients_json(rec, args.gradients_out, case=case_name))
+        t_io_s += time.perf_counter() - t_io
 
     rfpack_str: str | None = None
     if args.rfpack:
+        t_io = time.perf_counter()
         tmp_td: tempfile.TemporaryDirectory[str] | None = None
         grad_src: str | Path | None = grad_out_str
         if grad_src is None and "adjoint_dS_dp" in rec.artifacts:
@@ -1718,6 +1910,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         finally:
             if tmp_td is not None:
                 tmp_td.cleanup()
+        t_io_s += time.perf_counter() - t_io
 
     payload: dict[str, Any] = {
         "schema_version": "3.0",
@@ -1733,11 +1926,14 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "has_dc_anchor": bool(sw.has_dc_anchor),
         "subspace_dim": int(sw.subspace_dim),
         "online_sweep_ms": float(sw.online_sweep_ms),
+        "t_io_s": float(t_io_s),
+        "peak_rss_mb": get_peak_rss_mb(),
         "gram_residual_max": float(sw.gram_residual_max),
         "prefix_hit_rate": float(sw.prefix_hit_rate),
         "saved_factorizations": int(sw.saved_factorizations),
         "loewner_anchor_picks": int(sw.loewner_anchor_picks),
         "out": out_ts_str,
+        **ts_meta,
         "poynting_out": poy_out_str,
         "ports_out": ports_out_str,
         "gradients_out": grad_out_str,
@@ -1803,36 +1999,47 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         print("Require finite --z-bb-ohm > 0", file=sys.stderr)
         return 2
 
+    from contextlib import nullcontext
+
+    from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+
+    det_flag = bool(getattr(args, "deterministic", False))
+    det_ctx: Any = mkl_local_threads(1) if det_flag else nullcontext()
+    t_io_s = 0.0
+
     if getattr(args, "load_pull", False):
         try:
-            lp = run_hb_load_pull(
-                case=str(args.case),
-                spec=args.spec,
-                f0_hz=f0_hz_arg,
-                n_harmonics=n_harm_arg,
-                pin_dbm=args.pin_dbm,
-                pull_mode=str(args.pull_mode),
-                gamma_max=float(args.gamma_max),
-                n_rings=int(args.lp_rings),
-                n_angles=int(args.lp_angles),
-                two_tone_df_hz=df_hz,
-                z_bb_ohm=z_bb_arg,
-                osdi_lib=args.osdi_lib,
-                osdi_model=args.osdi_model,
-                osdi_params=args.osdi_params,
-                em_snp=args.em_snp,
-                rth_k_per_w=rth_arg,
-                t_amb_c=t_amb_arg,
-                cth_j_per_k=cth_arg,
-                thermal_topology=thermal_topo_arg,
-            )
+            with det_ctx:
+                lp = run_hb_load_pull(
+                    case=str(args.case),
+                    spec=args.spec,
+                    f0_hz=f0_hz_arg,
+                    n_harmonics=n_harm_arg,
+                    pin_dbm=args.pin_dbm,
+                    pull_mode=str(args.pull_mode),
+                    gamma_max=float(args.gamma_max),
+                    n_rings=int(args.lp_rings),
+                    n_angles=int(args.lp_angles),
+                    two_tone_df_hz=df_hz,
+                    z_bb_ohm=z_bb_arg,
+                    osdi_lib=args.osdi_lib,
+                    osdi_model=args.osdi_model,
+                    osdi_params=args.osdi_params,
+                    em_snp=args.em_snp,
+                    rth_k_per_w=rth_arg,
+                    t_amb_c=t_amb_arg,
+                    cth_j_per_k=cth_arg,
+                    thermal_topology=thermal_topo_arg,
+                )
         except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
             print(f"solve-hb --load-pull invalid input: {exc}", file=sys.stderr)
             return 2
 
         report_str: str | None = None
         if args.report:
+            t_io = time.perf_counter()
             report_str = str(write_load_pull_report_html(args.report, lp))
+            t_io_s += time.perf_counter() - t_io
 
         lp_rfpack_str: str | None = None
         if args.rfpack:
@@ -1895,6 +2102,9 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             "n_converged": int(lp["n_converged"]),
             "max_rel_residual": float(lp["max_rel_residual"]),
             "wall_time_ms": float(lp["wall_time_ms"]),
+            "t_io_s": float(t_io_s),
+            "peak_rss_mb": get_peak_rss_mb(),
+            "deterministic": det_flag,
             "opt_pae": lp["opt_pae"],
             "opt_pout": lp["opt_pout"],
             "opt_imd3": lp.get("opt_imd3"),
@@ -1918,25 +2128,26 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         return 0 if lp["all_converged"] else 1
 
     try:
-        res = run_hb_case(
-            case=str(args.case),
-            spec=args.spec,
-            f0_hz=f0_hz_arg,
-            n_harmonics=n_harm_arg,
-            pin_dbm=args.pin_dbm,
-            pin_sweep=args.pin_sweep,
-            two_tone_df_hz=df_hz,
-            z_bb_ohm=z_bb_arg,
-            compute_adjoint=bool(args.adjoint),
-            osdi_lib=args.osdi_lib,
-            osdi_model=args.osdi_model,
-            osdi_params=args.osdi_params,
-            em_snp=args.em_snp,
-            rth_k_per_w=rth_arg,
-            t_amb_c=t_amb_arg,
-            cth_j_per_k=cth_arg,
-            thermal_topology=thermal_topo_arg,
-        )
+        with det_ctx:
+            res = run_hb_case(
+                case=str(args.case),
+                spec=args.spec,
+                f0_hz=f0_hz_arg,
+                n_harmonics=n_harm_arg,
+                pin_dbm=args.pin_dbm,
+                pin_sweep=args.pin_sweep,
+                two_tone_df_hz=df_hz,
+                z_bb_ohm=z_bb_arg,
+                compute_adjoint=bool(args.adjoint),
+                osdi_lib=args.osdi_lib,
+                osdi_model=args.osdi_model,
+                osdi_params=args.osdi_params,
+                em_snp=args.em_snp,
+                rth_k_per_w=rth_arg,
+                t_amb_c=t_amb_arg,
+                cth_j_per_k=cth_arg,
+                thermal_topology=thermal_topo_arg,
+            )
     except (ValueError, FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"solve-hb invalid input: {exc}", file=sys.stderr)
         return 2
@@ -1999,6 +2210,9 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         "anderson_accepts": int(res["anderson_accepts"]),
         "source_steps_taken": int(res["source_steps_taken"]),
         "wall_time_ms": float(res["wall_time_ms"]),
+        "t_io_s": float(t_io_s),
+        "peak_rss_mb": get_peak_rss_mb(),
+        "deterministic": det_flag,
         "continuation_strategy": str(res["continuation_strategy"]),
         "metrics": hb_receipt["metrics"],
         "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
@@ -2718,7 +2932,36 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     "nz": {"type": "integer", "minimum": 2},
                     "side_top_bc": {"type": "string", "enum": ["pec", "abc"]},
                     "sibc_sigma": {"type": ["number", "null"]},
-                    "extra_sub_layers": {"type": "array", "items": {"type": "object"}},
+                    "z_ref_ohm": {
+                        "type": ["number", "null"],
+                        "exclusiveMinimum": 0.0,
+                        "default": None,
+                        "description": (
+                            "Target Kurokawa renormalization impedance (Ohm); null (default) "
+                            "keeps modal waveport normalization (CLI: --renorm-ohm 50|modal)."
+                        ),
+                    },
+                    "extra_sub_layers": {
+                        "type": "array",
+                        "description": "Additional dielectric layers (DielectricLayerSpec).",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "thickness_m"],
+                            "additionalProperties": False,
+                            "properties": {
+                                "name": {"type": "string"},
+                                "thickness_m": {"type": "number", "exclusiveMinimum": 0.0},
+                                "eps_r": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0.0,
+                                    "default": 1.0,
+                                },
+                                "tan_delta": {"type": "number", "minimum": 0.0, "default": 0.0},
+                                "n_sublayers": {"type": "integer", "minimum": 1, "default": 2},
+                                "tag": {"type": "integer", "default": 2},
+                            },
+                        },
+                    },
                 },
             },
             "coax_ogrid": {
@@ -2739,6 +2982,15 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     "include_center_post": {"type": "boolean"},
                     "r_core_frac": {"type": "number", "exclusiveMinimum": 0.0},
                     "sibc_sigma": {"type": ["number", "null"]},
+                    "z_ref_ohm": {
+                        "type": ["number", "null"],
+                        "exclusiveMinimum": 0.0,
+                        "default": None,
+                        "description": (
+                            "Target Kurokawa renormalization impedance (Ohm); null (default) "
+                            "keeps modal waveport normalization (CLI: --renorm-ohm 50|modal)."
+                        ),
+                    },
                 },
             },
             "patch_antenna": {
@@ -2772,17 +3024,170 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             },
             "layout_ir": {
                 "type": "object",
+                "description": (
+                    "Neutral multi-layer LayoutDesignIR JSON. Note: 3D `solve-geom` supports "
+                    "only 0 or 2 ports; for N-port layouts use "
+                    "`rfauto-helm solve-board --layout-file <path>`."
+                ),
                 "required": ["name", "x_span_m", "z_span_m", "layers"],
                 "properties": {
                     "archetype": {"const": "layout_ir"},
                     "name": {"type": "string"},
                     "x_span_m": {"type": "number", "exclusiveMinimum": 0.0},
                     "z_span_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "layers": {"type": "array", "items": {"type": "object"}},
-                    "traces": {"type": "array", "items": {"type": "object"}},
-                    "vias": {"type": "array", "items": {"type": "object"}},
-                    "trace_polys": {"type": "array", "items": {"type": "object"}},
-                    "antipads": {"type": "array", "items": {"type": "object"}},
+                    "layers": {
+                        "type": "array",
+                        "description": "StackupLayer items spanning [y_bot_m, y_top_m].",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "y_bot_m", "y_top_m"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "y_bot_m": {"type": "number"},
+                                "y_top_m": {"type": "number"},
+                                "eps_r": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0.0,
+                                    "default": 1.0,
+                                },
+                                "tan_delta": {"type": "number", "minimum": 0.0, "default": 0.0},
+                                "tag": {"type": "integer", "default": 1},
+                            },
+                        },
+                    },
+                    "traces": {
+                        "type": "array",
+                        "description": "TraceRect items on horizontal plane y = y_m.",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "x_min_m", "x_max_m", "z_min_m", "z_max_m", "y_m"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "x_min_m": {"type": "number"},
+                                "x_max_m": {"type": "number"},
+                                "z_min_m": {"type": "number"},
+                                "z_max_m": {"type": "number"},
+                                "y_m": {"type": "number"},
+                                "net": {"type": "string"},
+                                "layer_name": {"type": "string"},
+                            },
+                        },
+                    },
+                    "vias": {
+                        "type": "array",
+                        "description": "ViaCyl items spanning [y_bot_m, y_top_m].",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "x_m", "z_m", "y_bot_m", "y_top_m", "radius_m"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "x_m": {"type": "number"},
+                                "z_m": {"type": "number"},
+                                "y_bot_m": {"type": "number"},
+                                "y_top_m": {"type": "number"},
+                                "radius_m": {"type": "number", "exclusiveMinimum": 0.0},
+                                "n_sides": {"type": "integer", "minimum": 12, "default": 16},
+                                "net": {"type": "string"},
+                            },
+                        },
+                    },
+                    "trace_polys": {
+                        "type": "array",
+                        "description": "TracePoly items (2D polygons with optional cutouts).",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "vertices_xz_m", "y_m"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "vertices_xz_m": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "array",
+                                        "items": {"type": "number"},
+                                        "minItems": 2,
+                                        "maxItems": 2,
+                                    },
+                                },
+                                "y_m": {"type": "number"},
+                                "cutouts_xz_m": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "array",
+                                        "items": {
+                                            "type": "array",
+                                            "items": {"type": "number"},
+                                            "minItems": 2,
+                                            "maxItems": 2,
+                                        },
+                                    },
+                                },
+                                "net": {"type": "string"},
+                                "layer_name": {"type": "string"},
+                            },
+                        },
+                    },
+                    "antipads": {
+                        "type": "array",
+                        "description": "CircularAntipad clearance cutouts.",
+                        "items": {
+                            "type": "object",
+                            "required": ["name", "x_m", "z_m", "y_m", "radius_m"],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "x_m": {"type": "number"},
+                                "z_m": {"type": "number"},
+                                "y_m": {"type": "number"},
+                                "radius_m": {"type": "number", "exclusiveMinimum": 0.0},
+                                "n_sides": {"type": "integer", "minimum": 12, "default": 16},
+                            },
+                        },
+                    },
+                    "ports": {
+                        "type": "array",
+                        "maxItems": 2,
+                        "description": (
+                            "AutoPortSpec list (3D layout_ir supports 0 or 2 ports; "
+                            "use `solve-board --layout-file` for N-port layouts)."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "required": [
+                                "port_id",
+                                "name",
+                                "signal_net",
+                                "ref_gnd_net",
+                                "signal_xz_m",
+                                "ref_gnd_xz_m",
+                                "y_m",
+                            ],
+                            "properties": {
+                                "port_id": {"type": "integer", "minimum": 1},
+                                "name": {"type": "string"},
+                                "signal_net": {"type": "string"},
+                                "ref_gnd_net": {"type": "string"},
+                                "signal_xz_m": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                },
+                                "ref_gnd_xz_m": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                },
+                                "y_m": {"type": "number"},
+                                "z0_ohm": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0.0,
+                                    "default": 50.0,
+                                },
+                                "source": {"type": "string", "default": "auto_connector"},
+                                "layer_name": {"type": "string"},
+                            },
+                        },
+                    },
                 },
             },
         },
@@ -3042,6 +3447,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--cascadic-dwr",
         action="store_true",
         help="Run p=1 coarse screening -> Reciprocal DWR -> Rust NVB -> p=2 signoff",
+    )
+    p_sg.add_argument(
+        "--renorm-ohm",
+        type=str,
+        default=None,
+        help=(
+            "Target port renormalization Z0 in Ohms (positive float) or 'modal' to keep "
+            "modal waveport normalization (defaults to spec z_ref_ohm=None / modal)"
+        ),
     )
     p_sg.add_argument("--out", type=str, default=None)
     p_sg.add_argument("--report", type=str, default=None)

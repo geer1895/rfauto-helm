@@ -1018,10 +1018,10 @@ def compute_port_modal_impedance(
         z_vi = complex(np.sqrt(z_pi * z_pv))
 
     z_rec: float | None = None
-    if z_pi is not None and 1.0 <= z_pi.real <= 1000.0:
-        z_rec = float(z_pi.real)
-    elif z_pv is not None and 1.0 <= z_pv.real <= 1000.0:
+    if z_pv is not None and 1.0 <= z_pv.real <= 1000.0:
         z_rec = float(z_pv.real)
+    elif z_pi is not None and 1.0 <= z_pi.real <= 1000.0:
+        z_rec = float(z_pi.real)
     return PortImpedanceInfo(
         z_pi_ohm=z_pi,
         z_pv_ohm=z_pv,

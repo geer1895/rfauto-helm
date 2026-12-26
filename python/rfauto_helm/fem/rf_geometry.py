@@ -163,6 +163,7 @@ class MultilayerMicrostripSpec:
     side_top_bc: Literal["pec", "abc"] = "pec"
     sibc_sigma: float | None = None
     extra_sub_layers: tuple[DielectricLayerSpec, ...] = ()
+    z_ref_ohm: float | None = None
     name: str = "multilayer_microstrip"
 
     def to_dict(self) -> dict[str, Any]:
@@ -191,6 +192,7 @@ class CoaxOGridSpec:
     include_center_post: bool = False
     r_core_frac: float = 0.45
     sibc_sigma: float | None = None
+    z_ref_ohm: float | None = None
     name: str = "coax_ogrid"
 
     def analytic_z0_ohm(self) -> float:

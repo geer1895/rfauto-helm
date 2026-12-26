@@ -34,6 +34,7 @@ from rfauto_helm.fem.prism_board_solver import (
     build_prism_coupled_filter,
     build_prism_stripline_50ohm,
 )
+from rfauto_helm.io.text_io import read_text_bom_safe
 
 LN10 = math.log(10.0)
 
@@ -2073,7 +2074,7 @@ def run_hb_case(
     """Run an end-to-end EM-coupled Piecewise Harmonic Balance case (built-in, `.sNp`, or OSDI)."""
     spec_dict: dict[str, Any] | None = None
     if isinstance(spec, (str, Path)):
-        spec_dict = json.loads(Path(spec).read_text(encoding="utf-8"))
+        spec_dict = json.loads(read_text_bom_safe(spec))
     elif isinstance(spec, Mapping):
         spec_dict = dict(spec)
 
@@ -2973,7 +2974,7 @@ def run_hb_load_pull(
 
     spec_dict: dict[str, Any] | None = None
     if isinstance(spec, (str, Path)):
-        spec_dict = json.loads(Path(spec).read_text(encoding="utf-8"))
+        spec_dict = json.loads(read_text_bom_safe(spec))
     elif isinstance(spec, Mapping):
         spec_dict = dict(spec)
 

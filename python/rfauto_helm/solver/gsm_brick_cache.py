@@ -208,6 +208,7 @@ class GSMBrickCache:
             f_arr,
             sys_em.assemble,
             sys_em.B,
+            port_z=sys_em.port_z_refs,
             semi_affine_components=sys_em.semi_affine_components,
             coeff_fn=sys_em.coeff_fn,
             s_postprocess_fn=sys_em.s_postprocess,

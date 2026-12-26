@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from rfauto_helm.config import GateConfig, SolverConfig
+from rfauto_helm.io.text_io import read_text_bom_safe
 from rfauto_helm.plugins_registry import PLUGIN_REGISTRY
 
 
@@ -26,7 +27,7 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
         raw = dict(path_or_obj)
     else:
         p = Path(path_or_obj)
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(read_text_bom_safe(p))
         if not isinstance(raw, dict):
             raise ValueError(f"contract_mask at {p} must be a JSON object")
 
@@ -275,7 +276,7 @@ def load_solver_hints(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str, 
         raw = dict(path_or_obj)
     else:
         p = Path(path_or_obj)
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = json.loads(read_text_bom_safe(p))
         if not isinstance(raw, dict):
             raise ValueError(f"solver_hints at {p} must be a JSON object")
     merged_anchors: list[float] = []

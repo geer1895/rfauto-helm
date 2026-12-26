@@ -616,6 +616,7 @@ def run_cascadic_p1_to_p2_dwr(
         freqs,
         sys_p2_ref.assemble,
         sys_p2_ref.B,
+        port_z=sys_p2_ref.port_z_refs,
         config=cfg,
         semi_affine_components=sys_p2_ref.semi_affine_components,
         coeff_fn=sys_p2_ref.coeff_fn,

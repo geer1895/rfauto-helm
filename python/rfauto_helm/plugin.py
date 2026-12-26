@@ -396,6 +396,7 @@ class RfAutoHelmSolverPlugin:
                 sys_em.assemble,
                 sys_em.B,
                 excited_ports=excited,
+                port_z=getattr(sys_em, "port_z_refs", 50.0),
                 config=cfg,
                 semi_affine_components=sa_comps,
                 coeff_fn=sys_em.coeff_fn,
@@ -713,6 +714,7 @@ class RfAutoHelmSolverPlugin:
             sys_em.assemble,
             sys_em.B,
             excited_ports=spec.get("excited_ports"),
+            port_z=sys_em.port_z_refs,
             config=cfg,
             semi_affine_components=(
                 None if getattr(sys_em, "has_febi", False) else sys_em.semi_affine_components
@@ -813,6 +815,22 @@ def _get_si_m(
     return float(default)
 
 
+def _parse_optional_z_ref_ohm(
+    spec: Mapping[str, Any], default: float | None = None
+) -> float | None:
+    if "z_ref_ohm" not in spec:
+        return default
+    raw = spec["z_ref_ohm"]
+    if raw is None:
+        return None
+    if isinstance(raw, str) and raw.strip().lower() == "modal":
+        return None
+    val = float(raw)
+    if not np.isfinite(val) or val <= 0.0:
+        raise ValueError(f"z_ref_ohm must be finite and positive (or 'modal'/None), got {raw!r}")
+    return val
+
+
 def _build_archetype_spec_from_mapping(
     arch: str, spec: Mapping[str, Any], mode_freq_hz: float
 ) -> tuple[Any, float, str]:
@@ -842,6 +860,7 @@ def _build_archetype_spec_from_mapping(
             n_radial=int(spec.get("n_radial", 3)),
             n_theta_per_quad=int(spec.get("n_theta_per_quad", 4)),
             n_z=int(spec.get("n_z", 4)),
+            z_ref_ohm=_parse_optional_z_ref_ohm(spec),
             name=str(spec.get("name", "coax_ogrid")),
         )
         return sp_cx, er, "coax_ogrid"
@@ -890,6 +909,7 @@ def _build_archetype_spec_from_mapping(
             ny_sub=int(spec.get("ny_sub", 1)),
             ny_air_top=int(spec.get("ny_air_top", 2)),
             nz=int(spec.get("nz", 5)),
+            z_ref_ohm=_parse_optional_z_ref_ohm(spec),
             name=str(spec.get("name", "multilayer_microstrip")),
         )
         return sp_ms, er, "multilayer_microstrip"
@@ -939,11 +959,15 @@ def _build_archetype_spec_from_mapping(
 def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, float]:
     """Accept `LayoutDesignIR` or translate a neutral SI layout dict into `LayoutDesignIR`."""
     from rfauto_helm.io.layout_ir import (
+        AutoPortSpec,
         CircularAntipad,
+        KeepoutPoly,
         LayoutDesignIR,
+        LumpedElement,
         StackupLayer,
         TracePoly,
         TraceRect,
+        TraceSegmentRef,
         ViaCyl,
     )
 
@@ -1176,6 +1200,96 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
             )
         )
 
+    keepouts: list[KeepoutPoly] = []
+    for idx, ko in enumerate(raw.get("keepouts", [])):
+        if not isinstance(ko, Mapping):
+            continue
+        raw_verts = ko.get("vertices_xz_m", ko.get("vertices_m", ko.get("points_xz_m", [])))
+        verts_ko = [(float(p[0]) - x_off, float(p[1]) - z_off) for p in raw_verts]
+        if len(verts_ko) >= 3:
+            keepouts.append(
+                KeepoutPoly(
+                    name=str(ko.get("name", f"keepout_{idx}")),
+                    vertices_xz_m=verts_ko,
+                    y_m=float(ko.get("y_m", ko.get("y_bottom_m", default_sig_y))),
+                    layer_name=str(ko.get("layer_name", "")),
+                )
+            )
+
+    lumped_elements: list[LumpedElement] = []
+    for idx, le in enumerate(raw.get("lumped_elements", [])):
+        if not isinstance(le, Mapping):
+            continue
+        p1 = le.get("pad1_xz_m", [0.0, 0.0])
+        p2 = le.get("pad2_xz_m", [0.0, 0.0])
+        lumped_elements.append(
+            LumpedElement(
+                name=str(le.get("name", f"lumped_{idx}")),
+                kind=str(le["kind"]),
+                value_si=float(le["value_si"]),
+                pad1_xz_m=(float(p1[0]) - x_off, float(p1[1]) - z_off),
+                pad2_xz_m=(float(p2[0]) - x_off, float(p2[1]) - z_off),
+                y_m=float(le.get("y_m", default_sig_y)),
+                net1=str(le.get("net1", "")),
+                net2=str(le.get("net2", "")),
+                width_m=float(le.get("width_m", 0.5e-3)),
+                layer_name=str(le.get("layer_name", "")),
+            )
+        )
+
+    ports: list[AutoPortSpec] = []
+    for idx, pt in enumerate(raw.get("ports", []), start=1):
+        if not isinstance(pt, Mapping):
+            continue
+        s_pt = pt.get("signal_xz_m", [0.0, 0.0])
+        g_pt = pt.get("ref_gnd_xz_m", [0.0, 0.0])
+        ports.append(
+            AutoPortSpec(
+                port_id=int(pt.get("port_id", idx)),
+                name=str(pt.get("name", f"P{idx}")),
+                signal_net=str(pt.get("signal_net", "")),
+                ref_gnd_net=str(pt.get("ref_gnd_net", "")),
+                signal_xz_m=(float(s_pt[0]) - x_off, float(s_pt[1]) - z_off),
+                ref_gnd_xz_m=(float(g_pt[0]) - x_off, float(g_pt[1]) - z_off),
+                y_m=float(pt.get("y_m", default_sig_y)),
+                z0_ohm=float(pt.get("z0_ohm", 50.0)),
+                source=str(pt.get("source", "auto_connector")),
+                layer_name=str(pt.get("layer_name", "")),
+            )
+        )
+
+    trace_segments: list[TraceSegmentRef] = []
+    for idx, sg in enumerate(raw.get("trace_segments", [])):
+        if not isinstance(sg, Mapping):
+            continue
+        ls = sg.get("local_start_xz_m", [0.0, 0.0])
+        le_p = sg.get("local_end_xz_m", [0.0, 0.0])
+        sm = sg.get("start_mm", [0.0, 0.0])
+        em = sg.get("end_mm", [0.0, 0.0])
+        trace_segments.append(
+            TraceSegmentRef(
+                seg_id=str(sg.get("seg_id", f"seg_{idx}")),
+                index_in_file=int(sg.get("index_in_file", idx)),
+                start_mm=(float(sm[0]), float(sm[1])),
+                end_mm=(float(em[0]), float(em[1])),
+                width_mm=float(sg.get("width_mm", 0.0)),
+                layer_name=str(sg.get("layer_name", "")),
+                net=str(sg.get("net", "")),
+                local_start_xz_m=(float(ls[0]) - x_off, float(ls[1]) - z_off),
+                local_end_xz_m=(float(le_p[0]) - x_off, float(le_p[1]) - z_off),
+            )
+        )
+
+    comp_pads_raw = raw.get("component_pads", {})
+    comp_pads: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(comp_pads_raw, Mapping):
+        for rk, plist in comp_pads_raw.items():
+            if isinstance(plist, list):
+                comp_pads[str(rk)] = [dict(p) for p in plist if isinstance(p, Mapping)]
+
+    src_meta_raw = raw.get("source_meta", {})
+    src_meta = dict(src_meta_raw) if isinstance(src_meta_raw, Mapping) else {}
+
     ir = LayoutDesignIR(
         name=name,
         x_span_m=x_span,
@@ -1185,6 +1299,12 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
         vias=vias,
         trace_polys=trace_polys,
         antipads=antipads,
+        keepouts=keepouts,
+        lumped_elements=lumped_elements,
+        ports=ports,
+        trace_segments=trace_segments,
+        component_pads=comp_pads,
+        source_meta=src_meta,
     )
     max_er = max((float(ly.eps_r) for ly in stack_layers), default=1.0)
     return ir, max_er, cu_um

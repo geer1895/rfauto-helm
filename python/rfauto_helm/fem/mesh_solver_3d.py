@@ -305,8 +305,21 @@ def _fit_port_dispersion_from_assembly(
             kc_sq = (k0_ref**2) * eps_asym - (m_obj.beta**2)
             if abs(kc_sq) < 1e-6 * (k0_ref**2):
                 kc_sq = 0.0 + 0.0j
+            zinfo_h: PortImpedanceInfo = compute_port_modal_impedance(asm, m_obj)
+            if zinfo_h.z0_recommended_ohm is not None:
+                z0_h: tuple[float, ...] = (float(zinfo_h.z0_recommended_ohm),)
+                sf_h: tuple[float, ...] = (float(mode_freq_hz),)
+            else:
+                z0_h = ()
+                sf_h = ()
             specs_h.append(
-                PortDispersionSpec(kind="waveguide", eps_asym=eps_asym, kc_sq=complex(kc_sq))
+                PortDispersionSpec(
+                    kind="waveguide",
+                    eps_asym=eps_asym,
+                    kc_sq=complex(kc_sq),
+                    sample_freqs_hz=sf_h,
+                    z0_sample_ohm=z0_h,
+                )
             )
         return specs_h
 
@@ -1542,10 +1555,31 @@ def build_general_3d_fem_from_tagged_mesh(
                 s_modes_p = [modes]
                 disp_cache[fp_key] = (float(np.real(modes[0][0].eps_eff)), disp_specs)
             pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
-            z_ref_p = 50.0 if bspec.z_ref_ohm is None else float(bspec.z_ref_ohm)
             # Only renormalize multi-conductor ports when z_ref_ohm was explicitly requested (P2)
-            renorm_p = bspec.z_ref_ohm is not None and len(disp_specs[0].z0_sample_ohm) > 0
+            has_modal_z0 = any(len(ds.z0_sample_ohm) > 0 for ds in disp_specs)
+            renorm_p = bspec.z_ref_ohm is not None and has_modal_z0
+            all_modal_samples = [
+                float(z)
+                for ds in disp_specs
+                for z in ds.z0_sample_ohm
+                if np.isfinite(z) and float(z) > 0.0
+            ]
+            fallback_modal_z0 = float(np.median(all_modal_samples)) if all_modal_samples else None
             for mi, ((mode, l2g), dspec) in enumerate(zip(modes, disp_specs, strict=True)):
+                if bspec.z_ref_ohm is not None:
+                    z_ref_p = float(bspec.z_ref_ohm)
+                else:
+                    mode_samples = [
+                        float(z)
+                        for z in dspec.z0_sample_ohm
+                        if np.isfinite(z) and float(z) > 0.0
+                    ]
+                    if mode_samples:
+                        z_ref_p = float(np.median(mode_samples))
+                    elif fallback_modal_z0 is not None:
+                        z_ref_p = fallback_modal_z0
+                    else:
+                        z_ref_p = 50.0
                 _, bp = _assemble_surface_mass_on_tris(
                     verts,
                     tets,

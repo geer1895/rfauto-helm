@@ -16,7 +16,6 @@ All imported geometries populate the neutral Apache-2.0 `LayoutDesignIR`, ready 
 from __future__ import annotations
 
 import ast
-import io
 import json
 import math
 import re
@@ -39,6 +38,7 @@ from rfauto_helm.io.layout_ir import (
     TraceSegmentRef,
     ViaCyl,
 )
+from rfauto_helm.io.text_io import decode_text_bytes, read_text_bom_safe
 
 # ---------------------------------------------------------------------------
 # Shared 2D affine transforms & polyline-to-polygon expansion helpers
@@ -1875,7 +1875,7 @@ def import_kicad_pcb_to_layout_ir(
     - `ENH-01`: 2-terminal SMD `R`/`L`/`C` lumped impedance recognition;
     - Net-aware GND reference pairing & automatic port placement (`ir.ports` / `layout_ports.json`).
     """
-    text = Path(pcb_path).read_text(encoding="utf-8")
+    text = read_text_bom_safe(pcb_path)
     ast_roots = parse_kicad_sexpr(text, max_depth=max_sexpr_depth)
     if not ast_roots:
         return LayoutDesignIR(
@@ -2999,7 +2999,7 @@ def import_ipc2581_to_layout_ir(
     xp = Path(xml_path)
     if not xp.is_file():
         raise FileNotFoundError(f"IPC-2581 XML file not found: {xp}")
-    xml_text = xp.read_text(encoding="utf-8", errors="replace")
+    xml_text = read_text_bom_safe(xp, errors="replace")
     # Strict XXE / entity-expansion guard before stdlib ElementTree parse
     upper_head = xml_text[:16384].upper()
     if "<!ENTITY" in upper_head or "<!DOCTYPE" in upper_head:
@@ -3798,7 +3798,7 @@ def apply_kicad_layout_patch(
         raise FileNotFoundError(f"Source KiCad PCB not found: {src_path}")
 
     if isinstance(patch, (str, Path)):
-        patch_obj = json.loads(Path(patch).read_text(encoding="utf-8"))
+        patch_obj = json.loads(read_text_bom_safe(patch))
     else:
         patch_obj = dict(patch)
     edits_list = list(patch_obj.get("segment_patches", []))
@@ -3807,7 +3807,7 @@ def apply_kicad_layout_patch(
     }
     min_w_mm = float(patch_obj.get("min_trace_width_mm", 0.1))
 
-    text = src_path.read_text(encoding="utf-8", errors="replace")
+    text = read_text_bom_safe(src_path, errors="replace")
     # Locate top-level `(segment ...)` spans with exact parenthesis balance
     spans: list[tuple[int, int]] = []
     n = len(text)
@@ -5398,7 +5398,7 @@ def _resolve_cam_stackup_spec(
         sp_path = Path(stackup_spec)
         if not sp_path.is_file():
             raise FileNotFoundError(f"Stackup spec JSON not found: {sp_path}")
-        spec_d = json.loads(sp_path.read_text(encoding="utf-8"))
+        spec_d = json.loads(read_text_bom_safe(sp_path))
     elif isinstance(stackup_spec, Mapping):
         spec_d = dict(stackup_spec)
 
@@ -5841,7 +5841,7 @@ def import_gerber_cam_job_to_layout_ir(
     if target.is_dir():
         for fp in sorted(target.iterdir()):
             if fp.is_file() and fp.stat().st_size <= 64 * 1024 * 1024:
-                raw_files[fp.name] = fp.read_text(encoding="utf-8", errors="replace")
+                raw_files[fp.name] = read_text_bom_safe(fp, errors="replace")
     elif target.suffix.lower() == ".zip":
         total_uncomp = 0
         with zipfile.ZipFile(target, "r") as zf:
@@ -5858,11 +5858,9 @@ def import_gerber_cam_job_to_layout_ir(
                 if total_uncomp > 64 * 1024 * 1024:
                     raise ValueError("CAM .zip uncompressed payload exceeds 64 MB safety limit")
                 data = zf.read(zinfo)
-                raw_files[rel_p.name] = io.TextIOWrapper(
-                    io.BytesIO(data), encoding="utf-8", errors="replace"
-                ).read()
+                raw_files[rel_p.name] = decode_text_bytes(data, errors="replace")
     else:
-        raw_files[target.name] = target.read_text(encoding="utf-8", errors="replace")
+        raw_files[target.name] = read_text_bom_safe(target, errors="replace")
 
     # Optional `.gbrjob` JSON stackup & file mapping auto-discovery
     gbrjob_spec: dict[str, Any] = {}
@@ -5912,7 +5910,7 @@ def import_gerber_cam_job_to_layout_ir(
     ):
         user_file_map = {str(k): str(v) for k, v in stackup_spec["file_to_layer"].items()}
     elif isinstance(stackup_spec, (str, Path)) and Path(stackup_spec).is_file():
-        loaded_sp = json.loads(Path(stackup_spec).read_text(encoding="utf-8"))
+        loaded_sp = json.loads(read_text_bom_safe(stackup_spec))
         if isinstance(loaded_sp.get("file_to_layer"), Mapping):
             user_file_map = {str(k): str(v) for k, v in loaded_sp["file_to_layer"].items()}
 
@@ -6187,7 +6185,7 @@ def import_dxf_to_layout_ir(
     dp = Path(dxf_path)
     if not dp.is_file():
         raise FileNotFoundError(f"DXF file not found: {dp}")
-    lines = dp.read_text(encoding="utf-8", errors="replace").splitlines()
+    lines = read_text_bom_safe(dp, errors="replace").splitlines()
     pairs: list[tuple[int, str]] = []
     for k in range(0, len(lines) - 1, 2):
         try:
@@ -6728,7 +6726,7 @@ def load_any_layout_or_cam_to_ir(
             margin_x_m=0.0 if margin_x_m is None else float(margin_x_m),
         )
     if suf == ".json":
-        ir = LayoutDesignIR.from_json(lp.read_text(encoding="utf-8"))
+        ir = LayoutDesignIR.from_json(read_text_bom_safe(lp))
         if not ir.source_meta:
             ir.source_meta = {"format": "layout_ir_json", "x_offset_m": 0.0, "z_offset_m": 0.0}
         return ir

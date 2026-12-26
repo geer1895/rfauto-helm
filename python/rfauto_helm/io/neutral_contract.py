@@ -13,6 +13,7 @@ import numpy as np
 from scipy import io as sio
 from scipy import sparse
 
+from rfauto_helm.io.text_io import read_text_bom_safe
 from rfauto_helm.spi import SParamData
 
 _SNP_SUFFIX_RE = re.compile(r"^\.s\d+p$", re.IGNORECASE)
@@ -60,8 +61,14 @@ def write_touchstone(
     lines: list[str] = [
         f"! Exported by rfauto-helm (source={s_params.source})",
         f"! Zero silent passivity enforcement; {n_freq} frequencies, {n_ports} ports",
-        f"# {freq_unit} S {fmt_u} R {r_ref:.12g}",
     ]
+    if n_ports > 1 and s_params.port_z.size >= n_ports:
+        pz_vals = [float(np.real(s_params.port_z[i])) for i in range(n_ports)]
+        if not np.allclose(pz_vals, r_ref, rtol=1.0e-9, atol=1.0e-9):
+            lines.append(
+                "! Per-port Z0 (ohm): " + ", ".join(f"{v:.12g}" for v in pz_vals)
+            )
+    lines.append(f"# {freq_unit} S {fmt_u} R {r_ref:.12g}")
 
     for fi in range(n_freq):
         f_val = float(s_params.freqs_hz[fi]) / scale
@@ -121,7 +128,7 @@ def read_touchstone(path: str | Path) -> SParamData:
     stride = 1 + 2 * n_ports * n_ports
     prev_freq: float | None = None
 
-    for raw in p.read_text(encoding="utf-8").splitlines():
+    for raw in read_text_bom_safe(p).splitlines():
         line = raw.split("!", 1)[0].strip()
         if not line:
             continue

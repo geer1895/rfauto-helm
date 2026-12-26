@@ -3539,6 +3539,8 @@ def build_prism_waveguide_cavity(
     nx: int = 6,
     ny: int = 8,
     p_z: int = 2,
+    z0_ohms: float = 50.0,
+    port_z0_ohm: float | Sequence[float] | np.ndarray | None = None,
     dispersive: DjordjevicSarkarModel | None = None,
 ) -> PrismBoardModel:
     """Build WR-90 rectangular waveguide (`(p_xy=2, p_z=2)` thick cavity prisms) for `T06`/`T09`."""
@@ -3599,7 +3601,8 @@ def build_prism_waveguide_cavity(
         port_mode_vectors=[v1, v2],
         port_alpha_fn=_alpha_fn,
         port_dalpha_domega_fn=_dalpha_fn,
-        z0_ohms=50.0,
+        z0_ohms=z0_ohms,
+        port_z0_ohms=port_z0_ohm,
         reference_eps_eff=eps_r,
         length_m=length_m,
         raw_assembly=raw,
@@ -4455,6 +4458,8 @@ def build_prism_coupled_filter(
     length_m: float = 0.010,
     eps_r: float = 3.48,
     tan_delta: float = 0.0037,
+    z0_ohms: float = 50.0,
+    port_z0_ohm: float | Sequence[float] | np.ndarray | None = None,
 ) -> tuple[PrismBoardModel, np.ndarray]:
     """Build parameterized 2-trace coupled microstrip filter + smooth buffer-ring gap velocity.
 
@@ -4537,7 +4542,8 @@ def build_prism_coupled_filter(
         port_mode_vectors=[v1, v2],
         port_alpha_fn=_alpha_fn,
         port_dalpha_domega_fn=_dalpha_fn,
-        z0_ohms=50.0,
+        z0_ohms=z0_ohms,
+        port_z0_ohms=port_z0_ohm,
         reference_eps_eff=eps_eff,
         length_m=length_m,
         raw_assembly=raw,
@@ -5589,6 +5595,8 @@ def run_board_case(
             "length_m",
             "eps_r",
             "tan_delta",
+            "z0_ohms",
+            "port_z0_ohm",
         }
         model, vel = build_prism_coupled_filter(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("cpwg_50ohm", "prism_cpwg_50ohm"):
@@ -5636,7 +5644,18 @@ def run_board_case(
             **{k: v for k, v in diff_ov.items() if k in allowed}
         )
     elif case in ("waveguide_prism", "prism_waveguide_cavity"):
-        allowed = {"a_m", "b_m", "length_m", "eps_r", "tan_delta", "nx", "ny", "p_z"}
+        allowed = {
+            "a_m",
+            "b_m",
+            "length_m",
+            "eps_r",
+            "tan_delta",
+            "nx",
+            "ny",
+            "p_z",
+            "z0_ohms",
+            "port_z0_ohm",
+        }
         model = build_prism_waveguide_cavity(**{k: v for k, v in ov.items() if k in allowed})
     else:
         raise ValueError(

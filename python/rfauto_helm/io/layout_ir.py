@@ -942,6 +942,7 @@ def build_layout_3d_system(
     mode_freq_hz: float = 5.0e9,
     port_freq_range_hz: tuple[float, float] | None = None,
     sibc_sigma: float | None = None,
+    z_ref_ohm: float | str | None = None,
     mesher: str = "spade",
     use_voronoi_lfs: bool = False,
     lfs_scale: float = 1.0,
@@ -956,8 +957,32 @@ def build_layout_3d_system(
         build_general_3d_fem_from_tagged_mesh,
     )
 
+    if len(ir.ports) not in (0, 2):
+        raise ValueError(
+            f"3D layout_ir solver supports only 0 or 2 ports, got {len(ir.ports)} ports "
+            f"on {ir.name!r}. Refusing to silently downgrade to a 2-port waveguide box; "
+            "use `rfauto-helm solve-board --layout-file <path>` for N-port layouts."
+        )
     if mesher != "spade":
         raise ValueError(f"Unsupported mesher {mesher!r}; expected 'spade'")
+    z_ref_p0: float | None = None
+    z_ref_p1: float | None = None
+    if isinstance(z_ref_ohm, str):
+        if z_ref_ohm.strip().lower() != "modal":
+            raise ValueError(
+                f"Invalid z_ref_ohm {z_ref_ohm!r}; expected positive float, 'modal', or None"
+            )
+    elif z_ref_ohm is not None:
+        zr = float(z_ref_ohm)
+        if not np.isfinite(zr) or zr <= 0.0:
+            raise ValueError(f"z_ref_ohm must be finite and positive, got {z_ref_ohm!r}")
+        z_ref_p0 = zr
+        z_ref_p1 = zr
+    elif len(ir.ports) == 2:
+        p0_z = float(ir.ports[0].z0_ohm)
+        p1_z = float(ir.ports[1].z0_ohm)
+        z_ref_p0 = p0_z if np.isfinite(p0_z) and p0_z > 0.0 else None
+        z_ref_p1 = p1_z if np.isfinite(p1_z) and p1_z > 0.0 else None
     mesh = extrude_layout_ir_to_3d_tagged_mesh(
         ir,
         copper_thickness_um=copper_thickness_um,
@@ -978,8 +1003,12 @@ def build_layout_3d_system(
     )
     bcs: dict[int, BoundarySpec] = {
         10: BoundarySpec(kind="pec"),
-        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+        11: BoundarySpec(
+            kind="waveport", port_index=0, z_ref_ohm=z_ref_p0, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
+        12: BoundarySpec(
+            kind="waveport", port_index=1, z_ref_ohm=z_ref_p1, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
         13: metal_bc,
     }
     tri_tags = np.asarray(mesh["tri_tags"], dtype=np.int64)

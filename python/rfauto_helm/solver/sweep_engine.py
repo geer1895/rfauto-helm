@@ -1752,8 +1752,10 @@ def run_frequency_sweep(
     accounting.t_total_e2e_s = time.perf_counter() - t_e2e_start
 
     from rfauto_helm.hardware import detect_hardware_profile
+    from rfauto_helm.io.text_io import get_peak_rss_mb
     from rfauto_helm.spi import AccuracyCertificate
 
+    accounting.peak_rss_mb = max(accounting.peak_rss_mb, get_peak_rss_mb())
     hw = detect_hardware_profile()
     var_db = (
         float(20.0 * np.log10(max(accounting.max_var_correction, 1e-30)))
@@ -1852,8 +1854,10 @@ def _finalize_unified_receipt(
 ) -> tuple[SolveReceipt, SweepAccounting]:
     """Build unified `AccuracyCertificate (3.0)` + `SolveReceipt` (zero passivity clamping!)."""
     from rfauto_helm.hardware import detect_hardware_profile
+    from rfauto_helm.io.text_io import get_peak_rss_mb
     from rfauto_helm.spi import AccuracyCertificate
 
+    accounting.peak_rss_mb = max(accounting.peak_rss_mb, get_peak_rss_mb())
     hw = detect_hardware_profile()
     var_db = (
         float(20.0 * np.log10(max(accounting.max_var_correction, 1e-30)))

@@ -609,12 +609,17 @@ def mesh_multilayer_microstrip(
         if spec.sibc_sigma is not None
         else BoundarySpec(kind="pec")
     )
+    z_ref = float(spec.z_ref_ohm) if spec.z_ref_ohm is not None else None
     bcs = {
         10: BoundarySpec(kind="pec"),
         13: strip_bc,
         14: BoundarySpec(kind=spec.side_top_bc),
-        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+        11: BoundarySpec(
+            kind="waveport", port_index=0, z_ref_ohm=z_ref, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
+        12: BoundarySpec(
+            kind="waveport", port_index=1, z_ref_ohm=z_ref, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
     }
     return mesh, mats, bcs
 
@@ -687,11 +692,16 @@ def mesh_coax_ogrid(
     mats = {
         1: MaterialSpec(eps_r=float(spec.eps_r), tan_delta=float(spec.tan_delta)),
     }
+    z_ref = float(spec.z_ref_ohm) if spec.z_ref_ohm is not None else None
     bcs: dict[int, BoundarySpec] = {
         10: cond_bc,
         13: cond_bc,
-        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(1.0, 0.0, 0.0)),
-        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(1.0, 0.0, 0.0)),
+        11: BoundarySpec(
+            kind="waveport", port_index=0, z_ref_ohm=z_ref, port_axis_dir=(1.0, 0.0, 0.0)
+        ),
+        12: BoundarySpec(
+            kind="waveport", port_index=1, z_ref_ohm=z_ref, port_axis_dir=(1.0, 0.0, 0.0)
+        ),
     }
     return mesh, mats, bcs
 

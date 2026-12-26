@@ -64,14 +64,18 @@ def parse_smd_bindings_arg(
     if isinstance(raw, Mapping):
         data = dict(raw)
     elif isinstance(raw, Path):
-        data = json.loads(raw.read_text(encoding="utf-8"))
+        from rfauto_helm.io.text_io import read_text_bom_safe
+
+        data = json.loads(read_text_bom_safe(raw))
     else:
         s = str(raw).strip()
         if not s:
             return {}
         p = Path(s)
         if p.is_file() and p.suffix.lower() == ".json":
-            data = json.loads(p.read_text(encoding="utf-8"))
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            data = json.loads(read_text_bom_safe(p))
         elif s.startswith("{") or s.startswith("["):
             data = json.loads(s)
         else:

@@ -195,7 +195,9 @@ def helm_solve_board(
     if isinstance(spec, Mapping):
         spec_overrides = dict(spec)
     elif isinstance(spec, str) and spec.strip():
-        loaded_sp = json.loads(Path(spec).read_text(encoding="utf-8"))
+        from rfauto_helm.io.text_io import read_text_bom_safe
+
+        loaded_sp = json.loads(read_text_bom_safe(spec))
         if not isinstance(loaded_sp, dict):
             raise ValueError("spec JSON must be an object")
         spec_overrides = dict(loaded_sp)
