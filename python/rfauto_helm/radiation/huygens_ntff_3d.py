@@ -100,6 +100,25 @@ def evaluate_huygens_farfield(
     )
 
 
+def rotate_y_up_to_z_up(
+    pos: np.ndarray,
+    nrm: np.ndarray,
+    e_t: np.ndarray,
+    h_t: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Rotate ``(x, y, z) -> (x, -z, y)`` (``det = +1``) mapping board ``+y`` to zenith ``+z``."""
+
+    def _rot(arr: np.ndarray) -> np.ndarray:
+        a = np.asarray(arr)
+        out = np.empty_like(a)
+        out[..., 0] = a[..., 0]
+        out[..., 1] = -a[..., 2]
+        out[..., 2] = a[..., 1]
+        return out
+
+    return _rot(pos), _rot(nrm), _rot(e_t), _rot(h_t)
+
+
 def _lookup_huygens_tri_owners(tets_a: np.ndarray, ht: np.ndarray) -> np.ndarray:
     """Map Huygens surface triangles to owning tet indices via Rust `lookup_tri_owners_rs`."""
     n_h = int(ht.shape[0])
@@ -632,4 +651,5 @@ __all__ = [
     "compute_radiation_efficiency_and_gain",
     "evaluate_huygens_farfield",
     "extract_huygens_currents_p2",
+    "rotate_y_up_to_z_up",
 ]

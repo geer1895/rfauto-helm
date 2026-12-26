@@ -708,8 +708,11 @@ class RfAutoHelmSolverPlugin:
                 mode_freq_hz=mode_freq,
                 port_freq_range_hz=port_range,
                 sibc_sigma=spec.get("sibc_sigma"),
+                huray_radius_m=float(spec.get("huray_radius_m", 0.0)),
                 z_ref_ohm=spec.get("z_ref_ohm"),
                 edge_grading=bool(spec.get("edge_grading", True)),
+                auto_air_cushion=bool(spec.get("auto_air_cushion", True)),
+                hybrid_hp=bool(spec.get("hybrid_hp", False)),
             )
         t_load_s = _time.perf_counter() - t_load_0
 
@@ -737,6 +740,8 @@ class RfAutoHelmSolverPlugin:
                 spec["solver_hints"], freqs_hz, cfg
             )
 
+        want_ff = bool(spec.get("compute_farfield", False))
+        captured_fields: dict[str, np.ndarray] = {}
         if getattr(sys_em, "has_febi", False):
             receipt, acc_arch = run_unified_frequency_sweep(
                 "febi",
@@ -766,6 +771,8 @@ class RfAutoHelmSolverPlugin:
                 progress_cb=progress_cb,
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
+                capture_fields=want_ff,
+                captured_fields_out=captured_fields if want_ff else None,
             )
 
         new_artifacts = dict(receipt.artifacts)
@@ -774,12 +781,13 @@ class RfAutoHelmSolverPlugin:
         new_artifacts["mesh_quality"] = qa
         new_artifacts["geometry_spec"] = geom_spec
         new_conv["mesh_quality"] = qa
+        hybrid_stats = mesh.get("hybrid_hp_stats")
+        if hybrid_stats is not None:
+            new_conv["hybrid_hp"] = hybrid_stats
         new_conv["t_load_s"] = float(t_load_s)
         new_conv["t_sweep_only_s"] = float(acc_arch.t_total_e2e_s)
-        new_conv["t_total_e2e_s"] = max(
-            _time.perf_counter() - t_plugin_0,
-            float(t_load_s) + float(acc_arch.t_total_e2e_s),
-        )
+        t_adj_s = 0.0
+        t_ff_s = 0.0
         if loaded_mask is not None:
             from rfauto_helm.solver.contract_mask import evaluate_fsi_early_kill
 
@@ -790,15 +798,202 @@ class RfAutoHelmSolverPlugin:
         if hints_meta is not None:
             new_conv["solver_hints_applied"] = hints_meta
         if eff_compute_adjoint:
-            new_conv["adjoint"] = {
-                "mode": "use_harmonic_ale_session",
-                "supported": False,
-                "case": label,
-            }
-            new_warnings.append(
-                f"Direct compute_adjoint on plugin {label!r} requires HarmonicALEMorpher; "
-                "refusing to substitute dS/df frequency derivative."
-            )
+            if getattr(sys_em, "has_febi", False):
+                new_conv["adjoint"] = {
+                    "mode": "use_harmonic_ale_session",
+                    "supported": False,
+                    "case": label,
+                }
+                new_warnings.append(
+                    f"Direct compute_adjoint on FE-BI plugin {label!r} is not supported; "
+                    "use enclosure_kind='abc' or 'pec'."
+                )
+            else:
+                t_adj_0 = _time.perf_counter()
+                from rfauto_helm.fem.harmonic_ale import (
+                    HarmonicALEMorpher,
+                    ParametricMorphSession,
+                )
+
+                verts = sys_em.vertices
+                tets = sys_em.tets
+                tri_tags_arr = np.asarray(mesh.get("tri_tags", []), dtype=np.int64)
+                lp_tags = (
+                    sorted(
+                        {
+                            int(t)
+                            for t in tri_tags_arr[(tri_tags_arr >= 100) & (tri_tags_arr < 200)]
+                        }
+                    )
+                    if tri_tags_arr.size > 0
+                    else []
+                )
+                rigid_tags = [10, 11, 12, 14, 16, *lp_tags]
+                rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, rigid_tags)
+                z_mid = 0.5 * (float(np.min(verts[:, 2])) + float(np.max(verts[:, 2])))
+                z_span = max(float(np.max(verts[:, 2]) - np.min(verts[:, 2])), 1e-6)
+                driven_mask = (np.abs(verts[:, 2] - z_mid) <= 0.12 * z_span) & (~rigid_mask)
+                if not bool(np.any(driven_mask)):
+                    driven_mask = ~rigid_mask
+                if bool(np.any(driven_mask)):
+                    morpher = HarmonicALEMorpher(
+                        verts, tets, rigid_mask=rigid_mask, min_det_ratio=0.25
+                    )
+                    mode_name = "interior_z_shift"
+                    morpher.add_mode(
+                        mode_name, driven_mask, np.array([0.0, 0.0, 1.0], dtype=np.float64)
+                    )
+                    idx_adj = (
+                        np.arange(freqs_hz.size, dtype=np.int64)
+                        if freqs_hz.size <= 5
+                        else np.linspace(0, freqs_hz.size - 1, 5, dtype=np.int64)
+                    )
+                    f_adj = freqs_hz[idx_adj]
+                    with ParametricMorphSession(sys_em, morpher, backend="faer_sparse") as sess:
+                        ev = sess.evaluate(
+                            f_adj,
+                            {mode_name: 0.0},
+                            compute_gradients=True,
+                            objective_grad_s="s11_l2",
+                        )
+                    dS_full: dict[str, np.ndarray] = {}
+                    for pname, arr_sub in ev.dS_dtheta.items():
+                        if f_adj.size == freqs_hz.size:
+                            dS_full[pname] = arr_sub
+                        else:
+                            full_a = np.zeros(
+                                (freqs_hz.size, sys_em.n_ports, sys_em.n_ports),
+                                dtype=np.complex128,
+                            )
+                            for p_i in range(sys_em.n_ports):
+                                for p_j in range(sys_em.n_ports):
+                                    full_a[:, p_i, p_j] = np.interp(
+                                        freqs_hz, f_adj, arr_sub[:, p_i, p_j].real
+                                    ) + 1j * np.interp(
+                                        freqs_hz, f_adj, arr_sub[:, p_i, p_j].imag
+                                    )
+                            dS_full[pname] = full_a
+                    new_artifacts["gradients"] = ev.scalar_grads
+                    new_artifacts["adjoint_dS_dp"] = dS_full
+                    new_conv["adjoint"] = {
+                        "mode": "harmonic_ale_exact_p2_adjoint",
+                        "supported": True,
+                        "case": label,
+                        "params": [mode_name],
+                        "scalar_grads": ev.scalar_grads,
+                        "symbolic_reuses": int(ev.accounting.get("symbolic_reuses", 0)),
+                        "n_eval_freqs": int(f_adj.size),
+                    }
+                else:
+                    new_conv["adjoint"] = {
+                        "mode": "use_harmonic_ale_session",
+                        "supported": False,
+                        "case": label,
+                    }
+                    new_warnings.append(
+                        f"No movable interior vertices available for 3D adjoint on {label!r}."
+                    )
+                t_adj_s = float(_time.perf_counter() - t_adj_0)
+                new_conv["t_adjoint_s"] = t_adj_s
+
+        if want_ff:
+            h_tris = mesh.get("huygens_tris")
+            if h_tris is None or int(np.asarray(h_tris).shape[0]) == 0:
+                new_warnings.append(
+                    f"compute_farfield requested on {label!r} without open Huygens box surface."
+                )
+            else:
+                import math as _math
+
+                from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+                from rfauto_helm.radiation.huygens_ntff_3d import MU0 as _FF_MU0
+                from rfauto_helm.radiation.huygens_ntff_3d import (
+                    compute_antenna_farfield_metrics,
+                    extract_huygens_currents_p2,
+                    rotate_y_up_to_z_up,
+                )
+
+                t_ff_0 = _time.perf_counter()
+                s11 = receipt.s_params.s_matrix[:, 0, 0]
+                idx_res = int(np.argmin(np.abs(s11)))
+                f_res = float(freqs_hz[idx_res])
+                if "fields" in captured_fields:
+                    x_free = np.asarray(
+                        captured_fields["fields"][idx_res, :, 0], dtype=np.complex128
+                    )
+                elif getattr(sys_em, "has_febi", False):
+                    x_sol_fb, _, _ = sys_em.solve_febi_at_freq(f_res)
+                    x_free = np.asarray(x_sol_fb[:, 0], dtype=np.complex128)
+                else:
+                    bk_ff = FaerSparseBackend()
+                    bk_ff.factorize(
+                        sys_em.assemble(f_res),
+                        is_complex_symmetric=True,
+                        precision="complex128",
+                    )
+                    x_free = np.asarray(bk_ff.solve(sys_em.B[:, 0]), dtype=np.complex128)
+                    bk_ff.close()
+                sol_full = sys_em.expand_full_field(x_free)
+                pos, nrm, wts, e_t, h_t = extract_huygens_currents_p2(
+                    sys_em.vertices,
+                    sys_em.tets,
+                    sys_em.elem_dofs,
+                    sys_em.elem_signs,
+                    sys_em.inv_mu_diag,
+                    sol_full,
+                    np.asarray(h_tris, dtype=np.int64),
+                    f_res,
+                    quadrature_order=7,
+                    outward_center=mesh.get("huygens_box_center"),
+                )
+                if mesh.get("huygens_up_axis") == "y":
+                    pos, nrm, e_t, h_t = rotate_y_up_to_z_up(pos, nrm, e_t, h_t)
+                omega_res = 2.0 * _math.pi * f_res
+                k0_res = omega_res / 299792458.0
+                a_port_x = np.zeros_like(x_free)
+                if getattr(sys_em, "_has_lumped_ports", False) and sys_em.M_ports is not None:
+                    a_port_x = a_port_x + (1j * k0_res) * (sys_em.M_ports @ x_free)
+                if (
+                    getattr(sys_em, "P_groups", None)
+                    and not getattr(sys_em, "affine_pod_ports", False)
+                ):
+                    betas_res = sys_em._port_betas_at(f_res)
+                    for grp, pmat in zip(
+                        sys_em.port_group_indices, sys_em.P_groups, strict=True
+                    ):
+                        a_port_x = a_port_x + (1j * complex(betas_res[grp[0]])) * (pmat @ x_free)
+                p_acc_raw = float(
+                    np.imag(np.sum(np.conj(x_free) * (sys_em.B[:, 0] - a_port_x)))
+                ) / (2.0 * omega_res * _FF_MU0)
+                p_acc_w = p_acc_raw if p_acc_raw > 1e-30 else None
+                ff_payload = compute_antenna_farfield_metrics(
+                    pos,
+                    nrm,
+                    wts,
+                    e_t,
+                    h_t,
+                    f_res,
+                    s11_complex=complex(s11[idx_res]),
+                    accepted_power_w=p_acc_w,
+                    n_theta_cut=91,
+                )
+                new_artifacts["farfield"] = ff_payload
+                new_conv["farfield"] = {
+                    "freq_hz": ff_payload["freq_hz"],
+                    "s11_min_db": ff_payload["s11_min_db"],
+                    "max_directivity_dbi": ff_payload["max_directivity_dbi"],
+                    "gain_dbi": ff_payload["gain_dbi"],
+                    "realized_gain_dbi": ff_payload["realized_gain_dbi"],
+                    "rad_efficiency": ff_payload["rad_efficiency"],
+                    "front_to_back_db": ff_payload["front_to_back_db"],
+                }
+                t_ff_s = float(_time.perf_counter() - t_ff_0)
+                new_conv["t_farfield_s"] = t_ff_s
+
+        new_conv["t_total_e2e_s"] = max(
+            _time.perf_counter() - t_plugin_0,
+            float(t_load_s) + float(acc_arch.t_total_e2e_s) + t_adj_s + t_ff_s,
+        )
 
         return SolveReceipt(
             engine_identity=receipt.engine_identity,
@@ -1066,7 +1261,22 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
             next_diel_tag += 1
         used_tags.add(tag)
         stack_layers.append(
-            StackupLayer(name=lname, y_bot_m=yb, y_top_m=yt, eps_r=er, tan_delta=td, tag=tag)
+            StackupLayer(
+                name=lname,
+                y_bot_m=yb,
+                y_top_m=yt,
+                eps_r=er,
+                tan_delta=td,
+                tag=tag,
+                dispersion_kind=(
+                    str(ly["dispersion_kind"]) if ly.get("dispersion_kind") is not None else None
+                ),
+                dispersion_f_ref_hz=(
+                    float(ly["dispersion_f_ref_hz"])
+                    if ly.get("dispersion_f_ref_hz") is not None
+                    else None
+                ),
+            )
         )
 
     if not stack_layers:
@@ -1356,6 +1566,9 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
                 source=str(pt.get("source", "auto_connector")),
                 layer_name=str(pt.get("layer_name", "")),
                 width_m=(float(pt["width_m"]) if pt.get("width_m") is not None else None),
+                orientation_deg=(
+                    float(pt["orientation_deg"]) if pt.get("orientation_deg") is not None else None
+                ),
             )
         )
 

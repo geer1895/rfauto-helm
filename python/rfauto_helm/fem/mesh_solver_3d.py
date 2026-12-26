@@ -733,6 +733,26 @@ class General3DPortSystem:
                 self.anchor_is_c64: bool = False
                 self.n_anchors_built: int = 0
                 self.last_u_sol: np.ndarray | None = None
+                self.recycle_U: list[np.ndarray] = []
+                self.max_recycle: int = 8
+
+            def append_recycle(self, u_vec: np.ndarray) -> None:
+                """Append boundary solution vector via Hermitian MGS2 (no `.vdot(`!)."""
+                v = np.asarray(u_vec, dtype=np.complex128).ravel().copy()
+                vn0 = float(np.linalg.norm(v))
+                if not np.isfinite(vn0) or vn0 <= 1e-30:
+                    return
+                # Two-pass modified Gram-Schmidt (MGS2) for machine-precision Q^H Q = I
+                for _ in range(2):
+                    for q in self.recycle_U:
+                        coeff = complex(np.sum(np.conj(q) * v))
+                        v -= coeff * q
+                vn = float(np.linalg.norm(v))
+                if not np.isfinite(vn) or vn <= 1e-11 * vn0:
+                    return
+                self.recycle_U.append(v / vn)
+                while len(self.recycle_U) > self.max_recycle:
+                    self.recycle_U.pop(0)
 
             def factorize_abc(self, mat: sparse.spmatrix) -> None:
                 if MKLPardisoBackend.is_available():
@@ -828,6 +848,7 @@ class General3DPortSystem:
                 k_a[np.diag_indices(n1_loc)] += 1.0
                 self.lu_Ka = linalg.lu_factor(k_a, check_finite=False)
                 self.anchor_is_c64 = False
+                self.recycle_U.clear()
 
                 self.f_anchor_hz = float(f_a)
                 self.n_anchors_built += 1
@@ -858,6 +879,7 @@ class General3DPortSystem:
                 self.lu_Ka = None
                 self.f_anchor_hz = None
                 self.last_u_sol = None
+                self.recycle_U.clear()
 
         f = float(freq_hz)
         A_vol = self.assemble_volume_only(f)
@@ -932,12 +954,48 @@ class General3DPortSystem:
                 # Warm H-matrix operator before GMRES loop
                 _ = coupler.get_operator(f)
 
+                # Build exact rank-r cross-frequency boundary Krylov deflation operator
+                Q_rec: np.ndarray | None = None
+                W_rec: np.ndarray | None = None
+                lu_Gw: tuple[np.ndarray, np.ndarray] | None = None
+                r_rec = len(ctx.recycle_U)
+                if r_rec >= 1:
+                    Q_cand = np.column_stack(ctx.recycle_U)
+                    DY_Q = np.column_stack(
+                        [coupler.apply_delta_y11(f, Q_cand[:, j]) for j in range(r_rec)]
+                    )
+                    U_Q = np.asfortranarray(
+                        np.column_stack([coupler.apply_U(DY_Q[:, j]) for j in range(r_rec)])
+                    )
+                    X_Q = ctx.solve(U_Q)
+                    W_cand = Q_cand + coupler.apply_U_T(X_Q)
+                    G_w = W_cand.conj().T @ W_cand
+                    gw_ok = bool(np.all(np.isfinite(G_w)))
+                    if gw_ok:
+                        tr_gw = float(np.real(np.trace(G_w)))
+                        reg = max(tr_gw / max(r_rec, 1), 1.0) * 1.0e-15
+                        G_w_reg = G_w.copy()
+                        G_w_reg[np.diag_indices(r_rec)] += reg
+                        cond_gw = float(np.linalg.cond(G_w_reg))
+                        if np.isfinite(cond_gw) and cond_gw <= 1.0e12:
+                            Q_rec = Q_cand
+                            W_rec = W_cand
+                            lu_Gw = linalg.lu_factor(G_w_reg, check_finite=False)
+                        else:
+                            ctx.recycle_U.clear()
+                    else:
+                        ctx.recycle_U.clear()
+
                 def _K_matvec(u: np.ndarray) -> np.ndarray:
                     dy_u = coupler.apply_delta_y11(f, u)
                     return u + coupler.apply_U_T(ctx.solve(coupler.apply_U(dy_u)))
 
-                def _P_mv(u: np.ndarray) -> np.ndarray:
-                    return ctx.apply_Ka_inv(u)
+                def _P_mv(v: np.ndarray) -> np.ndarray:
+                    if Q_rec is not None and W_rec is not None and lu_Gw is not None:
+                        rhs_g = W_rec.conj().T @ v
+                        coeff_g = linalg.lu_solve(lu_Gw, rhs_g, check_finite=False)
+                        return Q_rec @ coeff_g + ctx.apply_Ka_inv(v - W_rec @ coeff_g)
+                    return ctx.apply_Ka_inv(v)
 
                 K_op = LinearOperator((n1, n1), matvec=_K_matvec, dtype=np.complex128)
                 P_op = LinearOperator((n1, n1), matvec=_P_mv, dtype=np.complex128)
@@ -950,7 +1008,10 @@ class General3DPortSystem:
                     rhs = np.asarray(self.B[:, p], dtype=np.complex128)
                     x0_abc = ctx.solve(rhs)
                     u0 = coupler.apply_U_T(x0_abc)
-                    if x0_guess is not None and x0_guess.shape == (n, self.n_ports):
+                    if Q_rec is not None and W_rec is not None and lu_Gw is not None:
+                        c0 = linalg.lu_solve(lu_Gw, W_rec.conj().T @ u0, check_finite=False)
+                        u_init = Q_rec @ c0
+                    elif x0_guess is not None and x0_guess.shape == (n, self.n_ports):
                         u_init = coupler.apply_U_T(np.asarray(x0_guess[:, p], dtype=np.complex128))
                     elif (
                         ctx.last_u_sol is not None
@@ -989,6 +1050,9 @@ class General3DPortSystem:
                     # Auto re-anchor & refine once if residual exceeds safety margin
                     if res_p > max(float(tol) * 10.0, 1e-9):
                         ctx.ensure_anchor(self, f, exact_c128=True, reuse_current_slot=True)
+                        Q_rec = None
+                        W_rec = None
+                        lu_Gw = None
                         u_p_ref, _ = gmres(
                             K_op,
                             u0,
@@ -1014,6 +1078,7 @@ class General3DPortSystem:
 
                     X_sol[:, p] = sol_p
                     U_sol[:, p] = u_p
+                    ctx.append_recycle(u_p)
                     iters_per_port.append(it_cnt[0])
                     rel_res_max = max(rel_res_max, res_p)
                 ctx.last_u_sol = U_sol

@@ -6,6 +6,20 @@ lightweight and portable across Windows, Linux, and macOS.
 
 from __future__ import annotations
 
+import os as _os
+import sys as _sys
+
+if "--deterministic" in _sys.argv[1:]:
+    for _det_env_key in (
+        "VECLIB_MAXIMUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "BLIS_NUM_THREADS",
+    ):
+        _os.environ[_det_env_key] = "1"
+    _os.environ.setdefault("MKL_CBWR", "COMPATIBLE")
+
 from typing import Any
 
 from rfauto_helm import protocols
@@ -16,7 +30,7 @@ from rfauto_helm.solver.roussopoulos_gate import (
     evaluate_roussopoulos_gate,
 )
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 
 def load_session_api() -> dict[str, Any]:

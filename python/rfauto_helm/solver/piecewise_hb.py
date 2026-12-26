@@ -4019,6 +4019,181 @@ def compute_hb_conversion_matrix(
     }
 
 
+@dataclass(slots=True)
+class PHDXParamsResult:
+    """Poly-Harmonic Distortion (PHD / X-parameter) model extracted from exact HB Jacobian."""
+
+    freqs_hz: np.ndarray
+    z0_ohm: float
+    phase_ref: complex
+    x_fb: np.ndarray  # complex128 (P, H_out)
+    x_s: np.ndarray  # complex128 (P, H_out, P, H_out)
+    x_t: np.ndarray  # complex128 (P, H_out, P, H_out)
+    a_large: np.ndarray  # complex128 (P, H_out)
+    b_large: np.ndarray  # complex128 (P, H_out)
+    a_jac_cond: float
+    reference_port: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize strictly finite JSON-compatible PHD / X-parameter payload."""
+        cond_safe = float(self.a_jac_cond) if math.isfinite(self.a_jac_cond) else 1.0e30
+        return {
+            "schema_version": "1.0",
+            "model_kind": "phd_x_parameters",
+            "n_ports": int(self.x_fb.shape[0]),
+            "n_freq_bins": int(self.x_fb.shape[1]),
+            "max_harmonic": int(self.x_fb.shape[1] - 1),
+            "freqs_hz": [float(f) for f in self.freqs_hz[: self.x_fb.shape[1]]],
+            "z0_ohm": float(self.z0_ohm),
+            "reference_port": int(self.reference_port),
+            "phase_ref_re": float(self.phase_ref.real),
+            "phase_ref_im": float(self.phase_ref.imag),
+            "phase_ref_deg": float(
+                math.degrees(math.atan2(self.phase_ref.imag, self.phase_ref.real))
+            ),
+            "a_jac_cond": cond_safe,
+            "a_large_re": self.a_large.real.tolist(),
+            "a_large_im": self.a_large.imag.tolist(),
+            "b_large_re": self.b_large.real.tolist(),
+            "b_large_im": self.b_large.imag.tolist(),
+            "x_fb_re": self.x_fb.real.tolist(),
+            "x_fb_im": self.x_fb.imag.tolist(),
+            "x_s_re": self.x_s.real.tolist(),
+            "x_s_im": self.x_s.imag.tolist(),
+            "x_t_re": self.x_t.real.tolist(),
+            "x_t_im": self.x_t.imag.tolist(),
+        }
+
+
+def extract_phd_x_parameters(
+    hb_res: HBResult,
+    *,
+    z0_ohm: float = 50.0,
+    max_harmonic: int | None = None,
+) -> PHDXParamsResult:
+    """Extract phase-referenced PHD / X-parameters ``(X_FB, X_S, X_T)`` from exact HB Jacobian.
+
+    Uses the phase reference ``P = exp(j * angle(a[0, 1]))`` (falling back to ``1.0`` when
+    ``|a[0, 1]| < 1e-18``) and computes the exact embedding-invariant terminal wave Jacobian
+    ``M_ba = B_jac @ A_jac^{-1}`` directly from ``hb_res.j_hb`` and ``hb_res.j_nl``.
+    Satisfies::
+
+        Delta b[p, k] = sum_{q, m} (
+            X_S[p, k, q, m] * P^(k - m) * Delta a[q, m]
+            + X_T[p, k, q, m] * P^(k + m) * conj(Delta a[q, m])
+        )
+    """
+    z0 = float(z0_ohm)
+    if not math.isfinite(z0) or z0 <= 0.0:
+        raise ValueError(f"z0_ohm must be finite and positive, got {z0_ohm!r}")
+    f_arr = np.asarray(hb_res.freqs_hz, dtype=np.float64).ravel()
+    v_ext = np.asarray(hb_res.v_ext, dtype=np.complex128)
+    i_nl = np.asarray(hb_res.i_nl, dtype=np.complex128)
+    n_k, n_ports = int(v_ext.shape[0]), int(v_ext.shape[1])
+    if n_k < 1 or n_ports < 1:
+        raise ValueError(f"Invalid HBResult v_ext shape: {v_ext.shape}")
+    n_u = 1 + 2 * (n_k - 1)
+    n_ext = n_ports * n_u
+    n_tot = int(hb_res.x_vec.size)
+    j_hb = np.asarray(hb_res.j_hb, dtype=np.float64)
+    j_nl = np.asarray(hb_res.j_nl, dtype=np.float64)
+    if j_hb.shape != (n_tot, n_tot) or j_nl.shape != (n_tot, n_tot):
+        raise ValueError(
+            f"HBResult Jacobian shape mismatch: j_hb={j_hb.shape}, j_nl={j_nl.shape}, N={n_tot}"
+        )
+
+    inv_2_sqrt_z0 = 1.0 / (2.0 * math.sqrt(z0))
+    v_pk = v_ext.T  # (P, K)
+    i_pk = i_nl.T  # (P, K)
+    a_full = (v_pk + z0 * i_pk) * inv_2_sqrt_z0
+    b_full = (v_pk - z0 * i_pk) * inv_2_sqrt_z0
+
+    if n_k >= 2 and abs(a_full[0, 1]) >= 1.0e-18:
+        phase_ref = complex(a_full[0, 1] / abs(a_full[0, 1]))
+    else:
+        phase_ref = 1.0 + 0.0j
+
+    e_ext = np.zeros((n_tot, n_ext), dtype=np.float64)
+    e_ext[:n_ext, :] = np.eye(n_ext, dtype=np.float64)
+    try:
+        dx_mat = np.linalg.solve(j_hb, e_ext)
+    except np.linalg.LinAlgError:
+        dx_mat = np.linalg.lstsq(j_hb, e_ext, rcond=None)[0]
+
+    di_all = j_nl @ dx_mat
+    dv_ext = dx_mat[:n_ext, :].copy()
+    r_ser = np.asarray(hb_res.r_series, dtype=np.float64).ravel()
+    for p in range(n_ports):
+        rp = float(r_ser[p]) if p < r_ser.size else 0.0
+        if rp != 0.0:
+            s0 = p * n_u
+            dv_ext[s0 : s0 + n_u, :] += rp * di_all[s0 : s0 + n_u, :]
+    di_ext = di_all[:n_ext, :]
+
+    a_jac = (dv_ext + z0 * di_ext) * inv_2_sqrt_z0
+    b_jac = (dv_ext - z0 * di_ext) * inv_2_sqrt_z0
+    cond_a = float(np.linalg.cond(a_jac))
+    try:
+        m_ba = np.linalg.solve(a_jac.T, b_jac.T).T
+    except np.linalg.LinAlgError:
+        m_ba = np.linalg.lstsq(a_jac.T, b_jac.T, rcond=None)[0].T
+
+    n_h = n_k if max_harmonic is None else max(1, min(n_k, int(max_harmonic) + 1))
+    p_pow = np.array([phase_ref**k for k in range(n_h)], dtype=np.complex128)
+    p_neg = np.conj(p_pow)
+
+    a_out = a_full[:, :n_h].copy()
+    b_out = b_full[:, :n_h].copy()
+    x_fb = b_out * p_neg[np.newaxis, :]
+    x_s = np.zeros((n_ports, n_h, n_ports, n_h), dtype=np.complex128)
+    x_t = np.zeros((n_ports, n_h, n_ports, n_h), dtype=np.complex128)
+
+    for p in range(n_ports):
+        pb = p * n_u
+        for k in range(n_h):
+            rk = pb if k == 0 else (pb + 2 * k - 1)
+            ik = pb + 2 * k
+            for q in range(n_ports):
+                qb = q * n_u
+                for m in range(n_h):
+                    cm = qb if m == 0 else (qb + 2 * m - 1)
+                    jm = qb + 2 * m
+                    if k == 0 and m == 0:
+                        x_s[p, 0, q, 0] = float(m_ba[rk, cm])
+                    elif k >= 1 and m == 0:
+                        alpha = complex(m_ba[rk, cm], m_ba[ik, cm])
+                        x_s[p, k, q, 0] = alpha * p_neg[k]
+                    elif k == 0 and m >= 1:
+                        j00 = float(m_ba[rk, cm])
+                        j01 = float(m_ba[rk, jm])
+                        alpha = 0.5 * complex(j00, -j01)
+                        beta = 0.5 * complex(j00, j01)
+                        x_s[p, 0, q, m] = alpha * p_pow[m]
+                        x_t[p, 0, q, m] = beta * p_neg[m]
+                    else:
+                        j00 = float(m_ba[rk, cm])
+                        j01 = float(m_ba[rk, jm])
+                        j10 = float(m_ba[ik, cm])
+                        j11 = float(m_ba[ik, jm])
+                        alpha = 0.5 * complex(j00 + j11, j10 - j01)
+                        beta = 0.5 * complex(j00 - j11, j10 + j01)
+                        x_s[p, k, q, m] = alpha * p_neg[k] * p_pow[m]
+                        x_t[p, k, q, m] = beta * p_neg[k] * p_neg[m]
+
+    return PHDXParamsResult(
+        freqs_hz=f_arr[:n_h].copy(),
+        z0_ohm=z0,
+        phase_ref=phase_ref,
+        x_fb=x_fb,
+        x_s=x_s,
+        x_t=x_t,
+        a_large=a_out,
+        b_large=b_out,
+        a_jac_cond=cond_a,
+        reference_port=0,
+    )
+
+
 def export_ndf_stability_json(
     freqs_hz: np.ndarray,
     ndf: np.ndarray,
@@ -4043,6 +4218,7 @@ __all__ = [
     "DEFAULT_ANGELOV_HEMT_PARAMS",
     "DEFAULT_SHOCKLEY_DIODE_PARAMS",
     "HBResult",
+    "PHDXParamsResult",
     "build_hb_receipt",
     "build_load_pull_receipt",
     "build_single_tone_grid",
@@ -4058,6 +4234,7 @@ __all__ = [
     "eval_compact_thermal_admittance",
     "eval_hb_residual_and_jacobian",
     "export_ndf_stability_json",
+    "extract_phd_x_parameters",
     "gamma_to_admittance",
     "gamma_to_impedance",
     "generate_smith_grid",

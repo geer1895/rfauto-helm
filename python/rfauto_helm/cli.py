@@ -1245,6 +1245,7 @@ def _execute_solve_geom(
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
     cascadic_dwr: bool = False,
+    hybrid_hp: bool = False,
     renorm_ohm: float | str | None = None,
     compute_adjoint: bool = False,
     compute_farfield: bool = False,
@@ -1267,6 +1268,7 @@ def _execute_solve_geom(
     from rfauto_helm.radiation.huygens_ntff_3d import (
         compute_antenna_farfield_metrics,
         extract_huygens_currents_p2,
+        rotate_y_up_to_z_up,
     )
     from rfauto_helm.spi import SolveReceipt
 
@@ -1399,6 +1401,7 @@ def _execute_solve_geom(
                 port_freq_range_hz=(f_start, f_stop),
                 z_ref_ohm=eff_renorm,
                 use_voronoi_lfs=bool(use_voronoi_lfs),
+                hybrid_hp=bool(hybrid_hp),
             )
         else:
             sys_em, mesh = build_rf_system_from_spec(
@@ -1450,6 +1453,9 @@ def _execute_solve_geom(
     new_conv["mesh_quality"] = qa
     if cascadic_summary is not None:
         new_conv["cascadic_dwr"] = cascadic_summary
+    hybrid_stats = mesh.get("hybrid_hp_stats")
+    if hybrid_stats is not None:
+        new_conv["hybrid_hp"] = hybrid_stats
 
     adj_summary: dict[str, Any] | None = None
     if compute_adjoint:
@@ -1562,6 +1568,8 @@ def _execute_solve_geom(
             quadrature_order=7,
             outward_center=mesh.get("huygens_box_center"),
         )
+        if mesh.get("huygens_up_axis") == "y":
+            pos, nrm, e_t, h_t = rotate_y_up_to_z_up(pos, nrm, e_t, h_t)
         omega_res = 2.0 * math.pi * f_res
         k0_res = omega_res / 299792458.0
         a_port_x = np.zeros_like(x_free)
@@ -1720,6 +1728,8 @@ def _execute_solve_geom(
         payload["adjoint"] = adj_summary
     if cascadic_summary is not None:
         payload["cascadic_dwr"] = cascadic_summary
+    if hybrid_stats is not None:
+        payload["hybrid_hp"] = hybrid_stats
     if ff_payload is not None:
         payload["farfield"] = {
             "freq_hz": ff_payload["freq_hz"],
@@ -1752,6 +1762,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 copper_thickness_um=float(args.copper_thickness_um),
                 use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
                 cascadic_dwr=bool(getattr(args, "cascadic_dwr", False)),
+                hybrid_hp=bool(getattr(args, "hybrid_hp", False)),
                 renorm_ohm=getattr(args, "renorm_ohm", None),
                 compute_adjoint=bool(args.adjoint),
                 compute_farfield=bool(args.farfield),
@@ -2401,6 +2412,33 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         )
         t_io_s += time.perf_counter() - t_io_n
 
+    xparam_out_str: str | None = None
+    xparam_summary: dict[str, Any] | None = None
+    if getattr(args, "xparam_out", None) and res.get("result") is not None:
+        from rfauto_helm.solver.piecewise_hb import extract_phd_x_parameters
+
+        xp_res = extract_phd_x_parameters(
+            res["result"],
+            z0_ohm=float(res.get("z0_ohm", 50.0)),
+        )
+        xp_dict = xp_res.to_dict()
+        t_io_x = time.perf_counter()
+        xp_path = Path(args.xparam_out)
+        xp_path.parent.mkdir(parents=True, exist_ok=True)
+        xp_path.write_text(
+            json.dumps(xp_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
+        t_io_s += time.perf_counter() - t_io_x
+        xparam_out_str = str(xp_path)
+        xparam_summary = {
+            "n_ports": xp_dict["n_ports"],
+            "max_harmonic": xp_dict["max_harmonic"],
+            "z0_ohm": xp_dict["z0_ohm"],
+            "phase_ref_deg": xp_dict["phase_ref_deg"],
+            "a_jac_cond": xp_dict["a_jac_cond"],
+            "xparam_out": xparam_out_str,
+        }
+
     hb_kernel_ms = float(res["wall_time_ms"])
     t_hb_e2e_s = max(time.perf_counter() - t_cmd_0, t_hb_call_s + t_io_s)
     payload: dict[str, Any] = {
@@ -2434,6 +2472,8 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         "hb_receipt": hb_receipt,
         "rfpack": rfpack_str,
         "ndf_out": ndf_out_str,
+        "xparam_out": xparam_out_str,
+        "xparam_summary": xparam_summary,
     }
     if args.json:
         print(json.dumps(payload, allow_nan=False, indent=2))
@@ -3703,6 +3743,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run p=1 coarse screening -> Reciprocal DWR -> Rust NVB -> p=2 signoff",
     )
     p_sg.add_argument(
+        "--hybrid-hp",
+        action="store_true",
+        help="Enable conformal hybrid p=1/p=2 H(curl) subspace for 3D layout_ir solves",
+    )
+    p_sg.add_argument(
         "--renorm-ohm",
         type=str,
         default=None,
@@ -3991,6 +4036,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional output path for Platzker NDF JSON (rfauto-contract ndf-stability schema)",
+    )
+    p_hb.add_argument(
+        "--xparam-out",
+        type=str,
+        default=None,
+        help="Optional output path for phase-referenced PHD / X-parameters JSON",
     )
     p_hb.add_argument(
         "--deterministic",

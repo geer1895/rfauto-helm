@@ -143,6 +143,7 @@ class SweepAccounting:
     n_iter_converged: int = 0
     n_fsm_fuses: int = 0
     n_passthroughs: int = 0
+    n_fp64_promotions: int = 0
     n_subspaces: int = 1
 
     max_rel_residual: float = 0.0
@@ -194,6 +195,7 @@ class SweepAccounting:
             "n_iter_converged": self.n_iter_converged,
             "n_fsm_fuses": self.n_fsm_fuses,
             "n_passthroughs": self.n_passthroughs,
+            "n_fp64_promotions": self.n_fp64_promotions,
             "n_subspaces": self.n_subspaces,
             "max_rel_residual": self.max_rel_residual,
             "max_var_correction": self.max_var_correction,

@@ -42,7 +42,10 @@ from rfauto_helm.config import GateConfig, SolverConfig, SweepAccounting
 from rfauto_helm.hardware import resolve_runtime_plan
 from rfauto_helm.solver.bilin import bilin_batch_dot, check_complex_symmetry
 from rfauto_helm.solver.block_gcro_dr import RecycleSubspace, block_gcro_dr_solve
-from rfauto_helm.solver.equilibration import symmetric_diagonal_equilibrate
+from rfauto_helm.solver.equilibration import (
+    csr_dynamic_range_ratio,
+    symmetric_ruiz_equilibrate,
+)
 from rfauto_helm.solver.pradovera_mri import PradoveraMRI
 from rfauto_helm.solver.reduced_basis import SemiAffineReducedBasis
 from rfauto_helm.solver.roussopoulos_gate import (
@@ -353,6 +356,7 @@ def _merge_accounting(dst: SweepAccounting, src: SweepAccounting) -> None:
     dst.n_iter_converged += src.n_iter_converged
     dst.n_fsm_fuses += src.n_fsm_fuses
     dst.n_passthroughs += src.n_passthroughs
+    dst.n_fp64_promotions += src.n_fp64_promotions
     dst.max_rel_residual = max(dst.max_rel_residual, src.max_rel_residual)
     dst.max_var_correction = max(dst.max_var_correction, src.max_var_correction)
     dst.is_complex_symmetric = dst.is_complex_symmetric and src.is_complex_symmetric
@@ -672,6 +676,11 @@ def _solve_single_space(
             t_eq = time.perf_counter()
             u_eq, d_scale, A_full = sa_template.assemble_equilibrated_values(all_coeffs[fi])
             u_eq_saved = u_eq
+            if eff_prec == "complex64" and config.anchor_precision == "auto":
+                dyn_ratio = csr_dynamic_range_ratio(A_full)
+                if dyn_ratio > 1.0e11:
+                    eff_prec = "complex128"
+                    accounting.n_fp64_promotions += 1
             accounting.t_equilibrate_s += time.perf_counter() - t_eq
             if not accounting.backend_name:
                 accounting.backend_name = "mkl_pardiso"
@@ -683,8 +692,15 @@ def _solve_single_space(
         elif use_faer_pool and sa_template is not None and all_coeffs is not None:
             t_eq = time.perf_counter()
             A_full = sa_template.assemble_full(all_coeffs[fi])
-            A_eq, d_scale = symmetric_diagonal_equilibrate(A_full)
+            A_eq, d_scale, dyn_ratio = symmetric_ruiz_equilibrate(A_full)
             u_eq_saved = A_eq.data
+            if (
+                eff_prec == "complex64"
+                and config.anchor_precision == "auto"
+                and dyn_ratio > 1.0e11
+            ):
+                eff_prec = "complex128"
+                accounting.n_fp64_promotions += 1
             accounting.t_equilibrate_s += time.perf_counter() - t_eq
             if not accounting.backend_name:
                 accounting.backend_name = "faer_sparse"
@@ -696,8 +712,15 @@ def _solve_single_space(
         else:
             assert A_mat is not None
             t_eq = time.perf_counter()
-            A_eq, d_scale = symmetric_diagonal_equilibrate(A_mat)
+            A_eq, d_scale, dyn_ratio = symmetric_ruiz_equilibrate(A_mat)
             u_eq_saved = A_eq.data
+            if (
+                eff_prec == "complex64"
+                and config.anchor_precision == "auto"
+                and dyn_ratio > 1.0e11
+            ):
+                eff_prec = "complex128"
+                accounting.n_fp64_promotions += 1
             accounting.t_equilibrate_s += time.perf_counter() - t_eq
             backend_inst: LinearBackend = select_backend(eff_backend)
             if not accounting.backend_name:
@@ -747,16 +770,18 @@ def _solve_single_space(
                 monotone_only_after=mono_after,
             )
         if max(rel_f, rel_a) > config.outer_tol and eff_prec == "complex64":
-            import warnings as _warnings
+            if config.anchor_precision == "complex64":
+                import warnings as _warnings
 
-            _warnings.warn(
-                f"complex64 anchor IR residual {max(rel_f, rel_a):.3e} exceeded "
-                f"outer_tol={config.outer_tol:.3e} at f={freqs_hz[fi] / 1e9:.4f} GHz; "
-                "promoting to complex128.",
-                RuntimeWarning,
-                stacklevel=2,
-            )
+                _warnings.warn(
+                    f"complex64 anchor IR residual {max(rel_f, rel_a):.3e} exceeded "
+                    f"outer_tol={config.outer_tol:.3e} at f={freqs_hz[fi] / 1e9:.4f} GHz; "
+                    "promoting to complex128.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             eff_prec = "complex128"
+            accounting.n_fp64_promotions += 1
             t_fac2 = time.perf_counter()
             if (
                 (use_mkl_pool or use_faer_pool)
@@ -765,7 +790,7 @@ def _solve_single_space(
             ):
                 backend_obj = _acquire_pool_slot(u_eq_saved, prec_override="complex128")
             else:
-                A_eq_fb, d_scale = symmetric_diagonal_equilibrate(A_use)
+                A_eq_fb, d_scale, _ = symmetric_ruiz_equilibrate(A_use)
                 backend_fb: LinearBackend = select_backend(eff_backend)
                 backend_fb.factorize(A_eq_fb, is_complex_symmetric=is_sym, precision="complex128")
                 standalone_backends.append(backend_fb)
@@ -2017,17 +2042,28 @@ class _FEBISweepPlugin:
 
         from rfauto_helm.backends.determinism import deterministic_execution
 
-        f_anchor = float(freqs[freqs.size // 2]) if freqs.size > 1 else float(freqs[0])
+        mid_i = int(freqs.size // 2) if freqs.size > 1 else 0
+        f_anchor = float(freqs[mid_i])
         exact_anchor_c128 = freqs.size == 1
+        if freqs.size > 1 and is_native_febi:
+            visit_order = list(range(mid_i, int(freqs.size))) + list(
+                range(mid_i - 1, -1, -1)
+            )
+        else:
+            visit_order = list(range(int(freqs.size)))
+        x_mid: np.ndarray | None = None
 
         try:
             with deterministic_execution(bool(cfg.deterministic)):
-                for fi, fh in enumerate(freqs):
+                for step_i, fi in enumerate(visit_order):
+                    fh = float(freqs[fi])
                     if _is_cancelled(cancel_token):
                         raise SweepCancelledError(f"FE-BI sweep cancelled at freq index {fi}.")
                     if is_native_febi:
+                        if freqs.size > 1 and fi == mid_i - 1 and x_mid is not None:
+                            x_prev = x_mid
                         X_sol, s_f, info_f = solve_fn(
-                            float(fh),
+                            fh,
                             tol=tol,
                             maxiter=maxiter,
                             x0_guess=x_prev,
@@ -2035,14 +2071,18 @@ class _FEBISweepPlugin:
                             anchor_freq_hz=f_anchor,
                             exact_anchor_c128=exact_anchor_c128,
                         )
+                        if fi == mid_i:
+                            x_mid = X_sol
                         x_prev = X_sol
                         # Reset anchor center only if current frequency exceeded 45 iters
                         wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
                         if wb_ctx is not None and max(info_f.get("gmres_iters", [0])) > 45:
                             wb_ctx.lu_Ka = None
-                            f_anchor = float(fh)
+                            if hasattr(wb_ctx, "recycle_U"):
+                                wb_ctx.recycle_U.clear()
+                            f_anchor = fh
                     else:
-                        X_sol, s_f, info_f = solve_fn(float(fh), tol=tol, maxiter=maxiter)
+                        X_sol, s_f, info_f = solve_fn(fh, tol=tol, maxiter=maxiter)
                     s_all[fi] = s_f
                     total_iters += int(sum(info_f.get("gmres_iters", [])))
                     res_f = float(info_f.get("max_rel_res", 0.0))
@@ -2056,9 +2096,9 @@ class _FEBISweepPlugin:
                     _emit_progress(
                         progress_cb,
                         "febi_solve",
-                        float(fi + 1) / float(freqs.size),
-                        f"FE-BI solved {fi + 1}/{freqs.size}",
-                        iteration=fi + 1,
+                        float(step_i + 1) / float(freqs.size),
+                        f"FE-BI solved {step_i + 1}/{freqs.size}",
+                        iteration=step_i + 1,
                         residual=res_f,
                     )
         finally:

@@ -783,22 +783,52 @@ def _solve_port_at_freq(
             adir = np.asarray(align_dir, dtype=np.float64)
             adir = adir / max(float(np.linalg.norm(adir)), 1e-30)
             proj_sum = 0.0 + 0.0j
-            mag_sum = 0.0
+            rad_sum = 0.0 + 0.0j
+            azi_sum = 0.0 + 0.0j
+            half_sum = 0.0 + 0.0j
+            area_mag_sum = 0.0
             best_e_mag = -1.0
+            best_uv_key = (-float("inf"), -float("inf"))
             best_e_vec = np.zeros(3, dtype=np.complex128)
             bary_c = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
             for ti in range(asm.local_tris.shape[0]):
+                uv_tri = asm.uv[asm.local_tris[ti]]
+                area_ti = 0.5 * abs(
+                    float(_cross2d(uv_tri[1] - uv_tri[0], uv_tri[2] - uv_tri[0]))
+                )
+                r_uv = uv_tri.mean(axis=0)
+                r_norm = float(np.hypot(r_uv[0], r_uv[1]))
                 et_c, _ = mode._eval_on_tri(ti, bary_c)
                 ev_t = et_c[0]
-                proj_sum += complex(ev_t @ adir)
                 em = float(np.linalg.norm(ev_t))
-                mag_sum += em
-                if em > best_e_mag:
+                proj_sum += area_ti * complex(ev_t @ adir)
+                area_mag_sum += area_ti * em
+                if r_norm > 1e-12:
+                    r_3d = r_uv[0] * mode.u_hat + r_uv[1] * mode.v_hat
+                    r_hat = r_3d / r_norm
+                    azi_hat = np.cross(mode.n_hat, r_hat)
+                    rad_sum += area_ti * complex(ev_t @ r_hat)
+                    azi_sum += area_ti * complex(ev_t @ azi_hat)
+                    if float(r_3d @ adir) > 1e-12:
+                        half_sum += area_ti * complex(ev_t @ adir)
+                uv_key = (round(float(r_uv[0]), 9), round(float(r_uv[1]), 9))
+                if em > best_e_mag * (1.0 + 1e-9) or (
+                    abs(em - best_e_mag) <= 1e-9 * max(best_e_mag, 1e-30) and uv_key > best_uv_key
+                ):
                     best_e_mag = em
+                    best_uv_key = uv_key
                     best_e_vec = ev_t
-            # If global integral cancels (coaxial / odd / TE20 mode, P4), align peak-energy tri
-            ref_proj = proj_sum
-            if abs(proj_sum) <= 1e-6 * max(mag_sum, 1e-30):
+            # Physical multipole priority avoids ULP tie-flips on symmetric modes
+            # (coax TEM / TE0n / TE20).
+            if abs(proj_sum) > 1e-5 * max(area_mag_sum, 1e-30):
+                ref_proj = proj_sum
+            elif abs(rad_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+                ref_proj = rad_sum
+            elif abs(azi_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+                ref_proj = azi_sum
+            elif abs(half_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+                ref_proj = half_sum
+            else:
                 p_loc = complex(best_e_vec @ adir)
                 if abs(p_loc) > 1e-12 * max(best_e_mag, 1e-30):
                     ref_proj = p_loc

@@ -445,6 +445,8 @@ class StackupLayer:
     eps_r: float = 1.0
     tan_delta: float = 0.0
     tag: int = 1
+    dispersion_kind: str | None = None
+    dispersion_f_ref_hz: float | None = None
 
 
 @dataclass(slots=True)
@@ -547,6 +549,7 @@ class AutoPortSpec:
     source: str = "auto_connector"
     layer_name: str = ""
     width_m: float | None = None
+    orientation_deg: float | None = None
 
 
 @dataclass(slots=True)
@@ -700,6 +703,9 @@ class LayoutDesignIR:
                 source=str(d.get("source", "auto_connector")),
                 layer_name=str(d.get("layer_name", "")),
                 width_m=(float(d["width_m"]) if d.get("width_m") is not None else None),
+                orientation_deg=(
+                    float(d["orientation_deg"]) if d.get("orientation_deg") is not None else None
+                ),
             )
             for d in raw.get("ports", [])
         ]
@@ -857,10 +863,22 @@ def _compute_lumped_port_sheets(ir: LayoutDesignIR) -> list[dict[str, Any]]:
             wall = "z_hi"
         else:
             # Interior vertical coaxial/probe lumped port sheet (centered at px, pz)
-            w_port = max(0.35 * h_sub_est, min(w_port, 1.0e-3))
+            if p.width_m is not None and float(p.width_m) > 1e-6:
+                w_port = float(p.width_m)
+            else:
+                w_port = max(0.35 * h_sub_est, min(w_port, 2.0e-3))
             hw = 0.5 * w_port
-            p0 = (px, max(0.0, pz - hw))
-            p1 = (px, min(z_span, pz + hw))
+            ori = getattr(p, "orientation_deg", None)
+            along_x = False
+            if ori is not None:
+                rad = float(np.deg2rad(float(ori)))
+                along_x = abs(float(np.sin(rad))) > abs(float(np.cos(rad)))
+            if along_x:
+                p0 = (max(0.0, px - hw), pz)
+                p1 = (min(x_span, px + hw), pz)
+            else:
+                p0 = (px, max(0.0, pz - hw))
+                p1 = (px, min(z_span, pz + hw))
             wall = "interior"
         eff_w = max(float(np.hypot(p1[0] - p0[0], p1[1] - p0[1])), 1e-6)
         out.append(
@@ -1000,7 +1018,7 @@ def _mesh_layout_ir_unified(
             and abs(ly_bot - y_top_tr) <= max(tol, 1e-9)
             and air_h > 2.0 * h_sub
         ):
-            n_air = max(int(ny_per_layer), 3 if air_h > 6.0 * h_sub else 2)
+            n_air = max(int(ny_per_layer), 2)
             y_graded = ly_bot + air_h * (np.linspace(0.0, 1.0, n_air + 1)[1:] ** 1.8)
             y_pts.add(ly_bot)
             y_pts.update(y_graded.tolist())
@@ -1455,12 +1473,14 @@ def _mesh_layout_ir_unified(
         geom_spec["lumped_rlc_strips"] = lumped_rlc_strips
     if cdt_stats is not None:
         geom_spec["cdt_stats"] = cdt_stats
+    tris_arr = np.asarray(tris_list, dtype=np.int64)
+    tri_tags_arr = np.asarray(tags_list, dtype=np.int64)
     mesh: dict[str, Any] = {
         "vertices": verts,
         "tets": tets,
         "tet_tags": tet_tags,
-        "tris": np.asarray(tris_list, dtype=np.int64),
-        "tri_tags": np.asarray(tags_list, dtype=np.int64),
+        "tris": tris_arr,
+        "tri_tags": tri_tags_arr,
         "volume_names": vol_names,
         "surface_names": surf_names,
         "geometry_spec": geom_spec,
@@ -1470,6 +1490,15 @@ def _mesh_layout_ir_unified(
         "n_trace_polys_meshed": len(ir.trace_polys),
         "n_antipads_meshed": len(antipad_polys),
     }
+    if enc_kind in ("abc", "febi") and tris_arr.shape[0] > 0:
+        h_mask = (tri_tags_arr == 14) | (tri_tags_arr == 16)
+        if bool(np.any(h_mask)):
+            mesh["huygens_tris"] = tris_arr[h_mask].copy()
+            mesh["huygens_box_center"] = np.array(
+                [0.5 * float(ir.x_span_m), 0.5 * (y_lo + y_hi), 0.5 * float(ir.z_span_m)],
+                dtype=np.float64,
+            )
+            mesh["huygens_up_axis"] = "y"
     if hilbert_order:
         mesh = apply_hilbert_tet_order(mesh)
     return mesh
@@ -1645,11 +1674,14 @@ def build_layout_3d_system(
     mode_freq_hz: float = 5.0e9,
     port_freq_range_hz: tuple[float, float] | None = None,
     sibc_sigma: float | None = None,
+    huray_radius_m: float = 0.0,
     z_ref_ohm: float | str | None = None,
     mesher: str = "spade",
     use_voronoi_lfs: bool = False,
     lfs_scale: float = 1.0,
     edge_grading: bool = True,
+    auto_air_cushion: bool = True,
+    hybrid_hp: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR`.
 
@@ -1658,7 +1690,9 @@ def build_layout_3d_system(
     (`>= 6 cells / lambda_g` along the propagation axis, capped at `32`).
     """
     import math as _math
+    from dataclasses import replace as _replace
 
+    from rfauto_helm.fem.materials import DjordjevicSarkarMaterial, MultiPoleDebyeMaterial
     from rfauto_helm.fem.mesh_solver_3d import (
         BoundarySpec,
         MaterialSpec,
@@ -1667,24 +1701,79 @@ def build_layout_3d_system(
 
     if mesher != "spade":
         raise ValueError(f"Unsupported mesher {mesher!r}; expected 'spade'")
-    port_axis, _, _ = _resolve_3d_port_axis(ir)
+
+    # Non-destructively ensure sufficient top air cushion under open boundaries (abc/febi)
+    ir_eff = ir
+    enc_kind = str(getattr(ir, "enclosure_kind", "pec") or "pec").strip().lower()
+    if auto_air_cushion and enc_kind in ("abc", "febi") and ir.layers:
+        sorted_lys = sorted(ir.layers, key=lambda ly: float(ly.y_bot_m))
+        y_lo_ir = float(sorted_lys[0].y_bot_m)
+        diel_tops = [float(ly.y_top_m) for ly in sorted_lys if float(ly.eps_r) > 1.05]
+        y_sub_top = max(diel_tops) if diel_tops else float(sorted_lys[0].y_top_m)
+        h_sub_ir = max(y_sub_top - y_lo_ir, 1.0e-4)
+        top_ly = sorted_lys[-1]
+        existing_air = (
+            max(float(top_ly.y_top_m) - float(top_ly.y_bot_m), 0.0)
+            if float(top_ly.eps_r) <= 1.05
+            else 0.0
+        )
+        if existing_air < 4.0 * h_sub_ir:
+            lam_0_mid = 299_792_458.0 / max(float(mode_freq_hz), 1.0e8)
+            target_air = max(existing_air, min(8.0 * h_sub_ir, 0.10 * lam_0_mid))
+            if h_sub_ir > 0.25e-3:
+                target_air = max(target_air, 0.002)
+            cloned_layers = [
+                StackupLayer(
+                    name=ly.name,
+                    y_bot_m=float(ly.y_bot_m),
+                    y_top_m=float(ly.y_top_m),
+                    eps_r=float(ly.eps_r),
+                    tan_delta=float(ly.tan_delta),
+                    tag=int(ly.tag),
+                    dispersion_kind=ly.dispersion_kind,
+                    dispersion_f_ref_hz=ly.dispersion_f_ref_hz,
+                )
+                for ly in sorted_lys
+            ]
+            if float(top_ly.eps_r) <= 1.05:
+                cloned_layers[-1].y_top_m = cloned_layers[-1].y_bot_m + target_air
+            else:
+                used_tags = {int(ly.tag) for ly in cloned_layers} | {99}
+                air_tag = 1 if 1 not in used_tags else (max(used_tags) + 1)
+                cloned_layers.append(
+                    StackupLayer(
+                        name="auto_air_cushion",
+                        y_bot_m=float(top_ly.y_top_m),
+                        y_top_m=float(top_ly.y_top_m) + target_air,
+                        eps_r=1.0,
+                        tan_delta=0.0,
+                        tag=air_tag,
+                    )
+                )
+            ir_eff = _replace(ir, layers=cloned_layers)
+
+    port_axis, _, _ = _resolve_3d_port_axis(ir_eff)
     f_max_res = (
         float(port_freq_range_hz[1])
         if port_freq_range_hz is not None and port_freq_range_hz[1] > 0.0
         else float(mode_freq_hz)
     )
-    max_er_res = max((float(ly.eps_r) for ly in ir.layers), default=1.0)
+    max_er_res = max((float(ly.eps_r) for ly in ir_eff.layers), default=1.0)
     lam_g = 299_792_458.0 / max(f_max_res * _math.sqrt(max(max_er_res, 1.0)), 1.0)
     if nx is None:
-        if port_axis in ("x", "lumped"):
-            eff_nx = max(4, min(32, int(_math.ceil(float(ir.x_span_m) / (lam_g / 6.0)))))
+        if port_axis == "x":
+            eff_nx = max(4, min(32, int(_math.ceil(float(ir_eff.x_span_m) / (lam_g / 6.0)))))
+        elif port_axis == "lumped":
+            eff_nx = max(4, min(12, int(_math.ceil(float(ir_eff.x_span_m) / (lam_g / 4.0)))))
         else:
             eff_nx = 4
     else:
         eff_nx = int(nx)
     if nz is None:
-        if port_axis in ("z", "lumped"):
-            eff_nz = max(6, min(32, int(_math.ceil(float(ir.z_span_m) / (lam_g / 6.0)))))
+        if port_axis == "z":
+            eff_nz = max(6, min(32, int(_math.ceil(float(ir_eff.z_span_m) / (lam_g / 6.0)))))
+        elif port_axis == "lumped":
+            eff_nz = max(4, min(12, int(_math.ceil(float(ir_eff.z_span_m) / (lam_g / 4.0)))))
         else:
             eff_nz = 6
     else:
@@ -1702,13 +1791,13 @@ def build_layout_3d_system(
             raise ValueError(f"z_ref_ohm must be finite and positive, got {z_ref_ohm!r}")
         z_ref_p0 = zr
         z_ref_p1 = zr
-    elif len(ir.ports) == 2:
-        p0_z = float(ir.ports[0].z0_ohm)
-        p1_z = float(ir.ports[1].z0_ohm)
+    elif len(ir_eff.ports) == 2:
+        p0_z = float(ir_eff.ports[0].z0_ohm)
+        p1_z = float(ir_eff.ports[1].z0_ohm)
         z_ref_p0 = p0_z if np.isfinite(p0_z) and p0_z > 0.0 else None
         z_ref_p1 = p1_z if np.isfinite(p1_z) and p1_z > 0.0 else None
     mesh = extrude_layout_ir_to_3d_tagged_mesh(
-        ir,
+        ir_eff,
         copper_thickness_um=copper_thickness_um,
         nx=eff_nx,
         nz=eff_nz,
@@ -1717,17 +1806,45 @@ def build_layout_3d_system(
         lfs_scale=lfs_scale,
         edge_grading=edge_grading,
     )
-    mats = {
-        int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))
-        for ly in ir.layers
-    }
+    mats: dict[int, MaterialSpec] = {}
+    for ly in ir_eff.layers:
+        dmod: Any | None = None
+        if ly.dispersion_kind is not None:
+            dk = str(ly.dispersion_kind).strip().lower()
+            f_ref = float(ly.dispersion_f_ref_hz or mode_freq_hz)
+            if dk in ("djordjevic_sarkar", "ds"):
+                dmod = DjordjevicSarkarMaterial(
+                    eps_r_ref=float(ly.eps_r),
+                    tan_delta_ref=float(ly.tan_delta),
+                    f_ref_hz=f_ref,
+                )
+            elif dk == "debye":
+                d_eps = 2.0 * float(ly.eps_r) * max(float(ly.tan_delta), 0.0)
+                eps_inf = max(1.0, float(ly.eps_r) - 0.5 * d_eps)
+                tau_s = 1.0 / max(2.0 * _math.pi * f_ref, 1.0)
+                dmod = MultiPoleDebyeMaterial(eps_inf=eps_inf, poles=((d_eps, tau_s),))
+            else:
+                raise ValueError(
+                    f"Unsupported dispersion_kind {ly.dispersion_kind!r}; "
+                    "expected 'djordjevic_sarkar' or 'debye'"
+                )
+        mats[int(ly.tag)] = MaterialSpec(
+            eps_r=float(ly.eps_r),
+            tan_delta=float(ly.tan_delta),
+            dispersive_model=dmod,
+        )
     if bool(np.any(np.asarray(mesh["tet_tags"], dtype=np.int64) == 99)):
         mats[99] = MaterialSpec(eps_r=1.0, tan_delta=0.0)
-    metal_bc = (
-        BoundarySpec(kind="sibc", sigma_s_per_m=float(sibc_sigma))
-        if sibc_sigma is not None
-        else BoundarySpec(kind="pec")
-    )
+    if float(huray_radius_m) > 0.0:
+        metal_bc = BoundarySpec(
+            kind="sibc",
+            sigma_s_per_m=float(sibc_sigma if sibc_sigma is not None else 5.8e7),
+            huray_radius_m=float(huray_radius_m),
+        )
+    elif sibc_sigma is not None:
+        metal_bc = BoundarySpec(kind="sibc", sigma_s_per_m=float(sibc_sigma))
+    else:
+        metal_bc = BoundarySpec(kind="pec")
     bcs: dict[int, BoundarySpec] = {
         10: BoundarySpec(kind="pec"),
         11: BoundarySpec(
@@ -1739,14 +1856,13 @@ def build_layout_3d_system(
         13: metal_bc,
     }
     tri_tags = np.asarray(mesh["tri_tags"], dtype=np.int64)
-    enc_kind = str(getattr(ir, "enclosure_kind", "pec") or "pec").strip().lower()
     if bool(np.any(tri_tags == 14)):
         bcs[14] = BoundarySpec(kind="febi" if enc_kind == "febi" else "abc")
     if bool(np.any(tri_tags == 15)):
         bcs[15] = metal_bc
     if bool(np.any(tri_tags == 16)):
         bcs[16] = BoundarySpec(kind="pmc")
-    for lp in _compute_lumped_port_sheets(ir):
+    for lp in _compute_lumped_port_sheets(ir_eff):
         lp_tag = int(lp["tag"])
         if bool(np.any(tri_tags == lp_tag)):
             bcs[lp_tag] = BoundarySpec(
@@ -1757,7 +1873,7 @@ def build_layout_3d_system(
                 lumped_height_m=float(lp["height_m"]),
                 port_axis_dir=(0.0, 1.0, 0.0),
             )
-    for rlc_idx, le in enumerate(ir.lumped_elements):
+    for rlc_idx, le in enumerate(ir_eff.lumped_elements):
         st = _compute_lumped_rlc_strip(le)
         if st is None:
             continue
@@ -1778,10 +1894,35 @@ def build_layout_3d_system(
         mesh,
         mats,
         bcs,
-        name=ir.name,
+        name=ir_eff.name,
         mode_freq_hz=float(mode_freq_hz),
         port_freq_range_hz=port_freq_range_hz,
     )
+    if hybrid_hp:
+        if getattr(sys_em, "has_febi", False):
+            raise ValueError(
+                "hybrid_hp=True is not yet compatible with enclosure_kind='febi'; "
+                "use enclosure_kind='abc' or 'pec'."
+            )
+        from rfauto_helm.fem.hybrid_p_fem import (
+            build_hybrid_p1_p2_subsystem,
+            select_layout_p2_upgrade_tets,
+        )
+
+        upg_tets = select_layout_p2_upgrade_tets(mesh, ir_eff.layers)
+        hyb = build_hybrid_p1_p2_subsystem(sys_em, upg_tets, keep_port_p2=True)
+        n_full = int(hyb.n_full_dofs)
+        n_hyb = int(hyb.system.n_free_dofs)
+        red_pct = (100.0 * float(n_full - n_hyb) / float(n_full)) if n_full > 0 else 0.0
+        mesh["hybrid_hp_stats"] = {
+            "enabled": True,
+            "n_full_dofs": n_full,
+            "n_hybrid_dofs": n_hyb,
+            "dof_reduction_pct": red_pct,
+            "n_order1_kept": int(hyb.n_order1_kept),
+            "n_order2_kept": int(hyb.n_order2_kept),
+        }
+        sys_em = hyb.system
     return sys_em, mesh
 
 
