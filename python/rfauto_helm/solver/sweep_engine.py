@@ -817,13 +817,18 @@ def _solve_single_space(
             X_cap[fi] = X_f
         solved_mask[fi] = True
 
-        if fsm is None:
+        if fsm is None and not config.deterministic:
             t_v0 = time.perf_counter()
             _ = A_use @ X_f[:, :1]
             dt_ver = time.perf_counter() - t_v0
             dt_iter = max(dt_ver * 2.0 + dt_fac * 0.01, 1e-6)
             fsm = _make_roofline_fsm(dt_fac, dt_iter, dt_ver, config)
-        elif use_mkl_pool and not p22_calibrated and accounting.n_anchors >= 2:
+        elif (
+            fsm is not None
+            and use_mkl_pool
+            and not p22_calibrated
+            and accounting.n_anchors >= 2
+        ):
             # Update Roofline cost model with true phase=22 incremental factorization time
             fsm.update_t_fact(max(dt_fac, 1e-6))
             p22_calibrated = True
@@ -1689,9 +1694,9 @@ def run_frequency_sweep(
             with ThreadPoolExecutor(max_workers=n_w) as ex:
                 results = list(ex.map(_exec_sub_q, sub_tasks))
         elif cfg.deterministic:
-            from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+            from rfauto_helm.backends.determinism import deterministic_execution
 
-            with mkl_local_threads(1):
+            with deterministic_execution(True):
                 results = [_exec_sub(t) for t in sub_tasks]
         else:
             results = [_exec_sub(t) for t in sub_tasks]
@@ -1704,9 +1709,9 @@ def run_frequency_sweep(
     else:
         full_cap_u: list[np.ndarray] | None = [] if capture_fields else None
         if cfg.deterministic:
-            from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+            from rfauto_helm.backends.determinism import deterministic_execution
 
-            with mkl_local_threads(1):
+            with deterministic_execution(True):
                 S_total, _ = _solve_single_space(
                     freqs,
                     assemble_fn,
@@ -1999,29 +2004,70 @@ class _FEBISweepPlugin:
         max_var_corr = 0.0
         last_aca: dict[str, Any] = {}
         solve_fn = target.solve_febi_at_freq if hasattr(target, "solve_febi_at_freq") else target
+        is_native_febi = hasattr(target, "solve_febi_at_freq")
+        shared_bk: Any | None = None
+        if is_native_febi:
+            from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+            from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
 
-        for fi, fh in enumerate(freqs):
-            if _is_cancelled(cancel_token):
-                raise SweepCancelledError(f"FE-BI sweep cancelled at freq index {fi}.")
-            X_sol, s_f, info_f = solve_fn(float(fh), tol=tol, maxiter=maxiter)
-            s_all[fi] = s_f
-            total_iters += int(sum(info_f.get("gmres_iters", [])))
-            res_f = float(info_f.get("max_rel_res", 0.0))
-            max_res = max(max_res, res_f)
-            # Conservative variational error bound consistent with Roussopoulos dual gate
-            if hasattr(target, "B"):
-                b_norm = float(np.linalg.norm(target.B))
-                max_var_corr = max(max_var_corr, res_f * max(b_norm, 1.0))
-            if info_f.get("aca_stats"):
-                last_aca = dict(info_f["aca_stats"])
-            _emit_progress(
-                progress_cb,
-                "febi_solve",
-                float(fi + 1) / float(freqs.size),
-                f"FE-BI solved {fi + 1}/{freqs.size}",
-                iteration=fi + 1,
-                residual=res_f,
+            shared_bk = (
+                MKLPardisoBackend() if MKLPardisoBackend.is_available() else FaerSparseBackend()
             )
+        x_prev: np.ndarray | None = None
+
+        from rfauto_helm.backends.determinism import deterministic_execution
+
+        f_anchor = float(freqs[freqs.size // 2]) if freqs.size > 1 else float(freqs[0])
+        exact_anchor_c128 = freqs.size == 1
+
+        try:
+            with deterministic_execution(bool(cfg.deterministic)):
+                for fi, fh in enumerate(freqs):
+                    if _is_cancelled(cancel_token):
+                        raise SweepCancelledError(f"FE-BI sweep cancelled at freq index {fi}.")
+                    if is_native_febi:
+                        X_sol, s_f, info_f = solve_fn(
+                            float(fh),
+                            tol=tol,
+                            maxiter=maxiter,
+                            x0_guess=x_prev,
+                            shared_backend=shared_bk,
+                            anchor_freq_hz=f_anchor,
+                            exact_anchor_c128=exact_anchor_c128,
+                        )
+                        x_prev = X_sol
+                        # Reset anchor center only if current frequency exceeded 45 iters
+                        wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
+                        if wb_ctx is not None and max(info_f.get("gmres_iters", [0])) > 45:
+                            wb_ctx.lu_Ka = None
+                            f_anchor = float(fh)
+                    else:
+                        X_sol, s_f, info_f = solve_fn(float(fh), tol=tol, maxiter=maxiter)
+                    s_all[fi] = s_f
+                    total_iters += int(sum(info_f.get("gmres_iters", [])))
+                    res_f = float(info_f.get("max_rel_res", 0.0))
+                    max_res = max(max_res, res_f)
+                    # Conservative variational error bound consistent with Roussopoulos dual gate
+                    if hasattr(target, "B"):
+                        b_norm = float(np.linalg.norm(target.B))
+                        max_var_corr = max(max_var_corr, res_f * max(b_norm, 1.0))
+                    if info_f.get("aca_stats"):
+                        last_aca = dict(info_f["aca_stats"])
+                    _emit_progress(
+                        progress_cb,
+                        "febi_solve",
+                        float(fi + 1) / float(freqs.size),
+                        f"FE-BI solved {fi + 1}/{freqs.size}",
+                        iteration=fi + 1,
+                        residual=res_f,
+                    )
+        finally:
+            if shared_bk is not None:
+                wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
+                if wb_ctx is not None and hasattr(wb_ctx, "close"):
+                    wb_ctx.close()
+                if hasattr(shared_bk, "close"):
+                    shared_bk.close()
 
         elapsed = time.perf_counter() - t0
         acc = SweepAccounting(

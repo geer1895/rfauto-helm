@@ -22,6 +22,7 @@ Integrates ALL 7 clean-room pillars organically into `rfauto-helm`:
 from __future__ import annotations
 
 import math
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,7 +33,8 @@ from scipy import sparse
 
 from rfauto_helm import _helm_core
 from rfauto_helm.backends.mkl_pardiso_backend import get_mkl_rt_path
-from rfauto_helm.fem.operators.dispersive import DjordjevicSarkarModel
+from rfauto_helm.fem.materials import resolve_dispersion_model
+from rfauto_helm.fem.operators.dispersive import DebyeModel, DjordjevicSarkarModel
 from rfauto_helm.signoff.poynting_audit import (
     PoyntingAuditCertificate,
     audit_subspace_poynting,
@@ -82,7 +84,7 @@ class PrismLayerSpec:
     p_z: int = 1
     eps_r: float = 1.0
     tan_delta: float = 0.0
-    dispersive: DjordjevicSarkarModel | None = None
+    dispersive: DjordjevicSarkarModel | DebyeModel | Any | None = None
     pml_sigma_z: float = 0.0
     pml_sigma_x: float = 0.0
 
@@ -158,10 +160,12 @@ def _build_frozen_upper_csc_bundle(
 def _eval_layer_eps_and_deriv(
     layer: PrismLayerSpec, freq_hz: float
 ) -> tuple[complex, complex]:
-    """Return `(eps_r(f), d(eps_r)/d(omega))` for constant or Djordjevic-Sarkar layer."""
+    """Return `(eps_r(f), d(eps_r)/d(omega))` for constant or causal dispersive layer."""
     if layer.dispersive is not None and freq_hz > 0.0:
-        eps_val, deps_df, _ = layer.dispersive.eval_with_derivs(freq_hz)
-        return complex(eps_val), complex(deps_df) / (2.0 * math.pi)
+        dmod = resolve_dispersion_model(layer.dispersive)
+        if dmod is not None:
+            eps_val, deps_df, _ = dmod.eval_with_derivs(freq_hz)
+            return complex(eps_val), complex(deps_df) / (2.0 * math.pi)
     eps_const = complex(layer.eps_r, -abs(layer.eps_r * layer.tan_delta))
     return eps_const, 0.0 + 0.0j
 
@@ -1438,15 +1442,8 @@ class PrismBoardModel:
             if hints.get("suggested_tol_rel") is not None:
                 eff_tol_res = min(eff_tol_res, max(float(hints["suggested_tol_rel"]), 1.0e-10))
 
-        f_all_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
-        n_rf_pos = int(np.count_nonzero(f_all_arr > 0.0))
-        n_seed_est = min(max(5, min_anchors), max(n_rf_pos, 1), max_anchors)
         if precision == "auto":
-            eff_precision = (
-                "c32_gmres_ir"
-                if (n_rf_pos <= n_seed_est and self.n_free > 40_000)
-                else "c64_direct"
-            )
+            eff_precision = "c32_gmres_ir" if self.n_free >= 20_000 else "c64_direct"
         else:
             eff_precision = precision
         if precision == "auto" and eff_precision == "c32_gmres_ir":
@@ -1759,8 +1756,41 @@ class PrismBoardModel:
                     vals_re = np.ascontiguousarray(cr @ u_s, dtype=np.float64)
                     vals_im = np.ascontiguousarray(ci @ u_s, dtype=np.float64)
                     pool_s.factorize_anchor(vals_re, vals_im)
+
+                    sub_state: dict[str, Any] = {"pool": pool_s, "fell_back": False}
+
+                    def _solve_sub_checked(
+                        br_in: np.ndarray,
+                        bi_in: np.ndarray,
+                        _st: dict[str, Any] = sub_state,
+                        _sub: dict[str, Any] = sub,
+                        _vr: np.ndarray = vals_re,
+                        _vi: np.ndarray = vals_im,
+                    ) -> dict[str, Any]:
+                        res_loc = _st["pool"].solve_rhs(br_in, bi_in)
+                        if (
+                            not _st["fell_back"]
+                            and eff_precision == "c32_gmres_ir"
+                            and float(res_loc.get("rel_backward_error_inf", 0.0)) > 1.0e-10
+                        ):
+                            _st["pool"].clear()
+                            fb_s = _helm_core.RuizFaerSymbolicPool(
+                                int(_sub["n_pool"]),
+                                _sub["cp"],
+                                _sub["ri"],
+                                "c64_direct",
+                                1,
+                                1.0e-12,
+                                12,
+                            )
+                            fb_s.factorize_anchor(_vr, _vi)
+                            _st["pool"] = fb_s
+                            _st["fell_back"] = True
+                            return dict(fb_s.solve_rhs(br_in, bi_in))
+                        return dict(res_loc)
+
                     if use_woodbury_ports and v_sub is not None:
-                        res_z = pool_s.solve_rhs(
+                        res_z = _solve_sub_checked(
                             np.ascontiguousarray(v_sub, dtype=np.float64),
                             np.zeros_like(v_sub, dtype=np.float64),
                         )
@@ -1784,7 +1814,7 @@ class PrismBoardModel:
                         else:
                             br_in = np.ascontiguousarray(br, dtype=np.float64)
                             bi_in = np.ascontiguousarray(bi, dtype=np.float64)
-                        res = pool_s.solve_rhs(br_in, bi_in)
+                        res = _solve_sub_checked(br_in, bi_in)
                         xs = (
                             np.asarray(res["x_re"], dtype=np.float64)
                             + 1j * np.asarray(res["x_im"], dtype=np.float64)
@@ -1818,7 +1848,7 @@ class PrismBoardModel:
                             vt_xs = (v_sub.T @ xs_re) + 1j * (v_sub.T @ xs_im)
                             rhs_ds -= v_sub @ (dd_p[:, np.newaxis] * vt_xs)
                         if use_woodbury_ports and v_sub is not None:
-                            res_yd = pool_s.solve_rhs(
+                            res_yd = _solve_sub_checked(
                                 np.ascontiguousarray(rhs_ds.real, dtype=np.float64),
                                 np.ascontiguousarray(rhs_ds.imag, dtype=np.float64),
                             )
@@ -1837,14 +1867,14 @@ class PrismBoardModel:
                             else:
                                 dr_in = np.ascontiguousarray(rhs_ds.real, dtype=np.float64)
                                 di_in = np.ascontiguousarray(rhs_ds.imag, dtype=np.float64)
-                            res_d = pool_s.solve_rhs(dr_in, di_in)
+                            res_d = _solve_sub_checked(dr_in, di_in)
                             dxs = (
                                 np.asarray(res_d["x_re"], dtype=np.float64)
                                 + 1j * np.asarray(res_d["x_im"], dtype=np.float64)
                             )[:n_red, :]
                         dx_full[vi, :] += vs * dxs[vr, :]
-                    pool_s.clear()
-                    if len(sym_subspaces) >= 2:
+                    sub_state["pool"].clear()
+                    if sub_state["fell_back"] or len(sym_subspaces) >= 2:
                         sub["pool"] = None
                         del pool_s
                 return x_full, dx_full
@@ -1855,8 +1885,30 @@ class PrismBoardModel:
             vals_im = np.ascontiguousarray(ci @ u_f, dtype=np.float64)
             ruiz_pool.factorize_anchor(vals_re, vals_im)
             z_pad_f = np.zeros((self.n_ports, self.n_ports), dtype=np.float64)
+
+            full_state: dict[str, Any] = {"pool": ruiz_pool, "fell_back": False}
+
+            def _solve_pool_checked(br_in: np.ndarray, bi_in: np.ndarray) -> dict[str, Any]:
+                res_loc = full_state["pool"].solve_rhs(br_in, bi_in)
+                if (
+                    not full_state["fell_back"]
+                    and eff_precision == "c32_gmres_ir"
+                    and float(res_loc.get("rel_backward_error_inf", 0.0)) > 1.0e-10
+                ):
+                    # Automatic lossless fallback to c64_direct when c32 GMRES-IR cannot meet 1e-10
+                    cp_f_loc, ri_f_loc, _ = full_bundle
+                    full_state["pool"].clear()
+                    fb_pool = _helm_core.RuizFaerSymbolicPool(
+                        int(br_in.shape[0]), cp_f_loc, ri_f_loc, "c64_direct", 1, 1.0e-12, 12
+                    )
+                    fb_pool.factorize_anchor(vals_re, vals_im)
+                    full_state["pool"] = fb_pool
+                    full_state["fell_back"] = True
+                    return dict(fb_pool.solve_rhs(br_in, bi_in))
+                return dict(res_loc)
+
             if use_woodbury_ports and v_port_full is not None:
-                res_zf = ruiz_pool.solve_rhs(
+                res_zf = _solve_pool_checked(
                     np.ascontiguousarray(v_port_full, dtype=np.float64),
                     np.zeros_like(v_port_full, dtype=np.float64),
                 )
@@ -1876,13 +1928,13 @@ class PrismBoardModel:
                 else:
                     br_f = np.ascontiguousarray(b_mat.real, dtype=np.float64)
                     bi_f = np.ascontiguousarray(b_mat.imag, dtype=np.float64)
-                res = ruiz_pool.solve_rhs(br_f, bi_f)
+                res = _solve_pool_checked(br_f, bi_f)
                 x = (
                     np.asarray(res["x_re"], dtype=np.float64)
                     + 1j * np.asarray(res["x_im"], dtype=np.float64)
                 )[: self.n_free, :]
             if not need_deriv:
-                ruiz_pool.clear()
+                full_state["pool"].clear()
                 return x, None
             rhs_d = np.zeros_like(x, dtype=np.complex128)
             x_re = np.ascontiguousarray(x.real, dtype=np.float64)
@@ -1898,7 +1950,7 @@ class PrismBoardModel:
                 vt_x = (v_port_full.T @ x_re) + 1j * (v_port_full.T @ x_im)
                 rhs_d -= v_port_full @ (dd_p[:, np.newaxis] * vt_x)
             if use_woodbury_ports and v_port_full is not None:
-                res_ydf = ruiz_pool.solve_rhs(
+                res_ydf = _solve_pool_checked(
                     np.ascontiguousarray(rhs_d.real, dtype=np.float64),
                     np.ascontiguousarray(rhs_d.imag, dtype=np.float64),
                 )
@@ -1917,12 +1969,12 @@ class PrismBoardModel:
                 else:
                     dr_f = np.ascontiguousarray(rhs_d.real, dtype=np.float64)
                     di_f = np.ascontiguousarray(rhs_d.imag, dtype=np.float64)
-                res_d = ruiz_pool.solve_rhs(dr_f, di_f)
+                res_d = _solve_pool_checked(dr_f, di_f)
                 dx = (
                     np.asarray(res_d["x_re"], dtype=np.float64)
                     + 1j * np.asarray(res_d["x_im"], dtype=np.float64)
                 )[: self.n_free, :]
-            ruiz_pool.clear()
+            full_state["pool"].clear()
             return x, dx
 
         def _solve_anchor(f_hz: float) -> tuple[np.ndarray, np.ndarray]:
@@ -5573,6 +5625,7 @@ def run_board_case(
     etch_out_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """High-level entry point executing a canonical or layout-imported 2.5D board prism sweep."""
+    t_rbc_start = time.perf_counter()
     ov = dict(spec_overrides) if spec_overrides is not None else {}
     if use_voronoi_lfs:
         ov["use_voronoi_lfs"] = True
@@ -5581,6 +5634,14 @@ def run_board_case(
     ir_obj: Any = None
     eff_layout = layout_file if layout_file is not None else ov.get("layout_file")
     eff_smd_bindings = smd_bindings if smd_bindings is not None else ov.get("smd_bindings")
+
+    # Also parse optional JSON `dispersive` dict into Debye/DjordjevicSarkar model
+    if isinstance(ov.get("dispersive"), Mapping):
+        ov["dispersive"] = resolve_dispersion_model(dict(ov["dispersive"]))
+    if ov.get("dispersive") is not None and not isinstance(
+        ov["dispersive"], (DjordjevicSarkarModel, DebyeModel)
+    ):
+        ov["dispersive"] = resolve_dispersion_model(ov["dispersive"])
 
     if eff_layout is not None:
         from rfauto_helm.io.layout_importers import load_any_layout_or_cam_to_ir
@@ -5757,6 +5818,8 @@ def run_board_case(
         )
 
     f_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    t_mesh_assemble_s = time.perf_counter() - t_rbc_start
+    t_sweep_start = time.perf_counter()
 
     def _default_interior_velocity(mod: PrismBoardModel) -> np.ndarray:
         v_gen = np.zeros_like(mod.verts_2d_m)
@@ -5797,9 +5860,9 @@ def run_board_case(
         sweep = homotopy_out["final_sweep"]
     else:
         if deterministic:
-            from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+            from rfauto_helm.backends.determinism import deterministic_execution
 
-            with mkl_local_threads(1):
+            with deterministic_execution(True):
                 sweep = model.sweep_affine_krylov(
                     f_arr,
                     max_anchors=max_anchors,
@@ -5813,6 +5876,9 @@ def run_board_case(
                 prefix_v_real=prefix_v_real,
                 solver_hints=solver_hints,
             )
+
+    t_sweep_s = time.perf_counter() - t_sweep_start
+    t_post_start = time.perf_counter()
 
     # IDEA-23 + IDEA-78: Millisecond multi-port SMD .s2p / tunable R-L-C Schur cascade
     smd_schur_out: dict[str, Any] | None = None
@@ -6016,6 +6082,10 @@ def run_board_case(
             "warnings": rom_warnings,
         }
 
+    t_post_s = time.perf_counter() - t_post_start
+    t_total_board_s = max(
+        time.perf_counter() - t_rbc_start, t_mesh_assemble_s + t_sweep_s + t_post_s
+    )
     return {
         "model": model,
         "sweep": sweep,
@@ -6041,6 +6111,14 @@ def run_board_case(
         "layout_ports": layout_ports_out,
         "reported_modal_z0_ohms": reported_modal_z0,
         "backends": list_sparse_direct_backends(),
+        "timing": {
+            "t_mesh_assemble_s": float(t_mesh_assemble_s),
+            "t_sweep_s": float(t_sweep_s),
+            "t_online_sweep_s": float(sweep.online_sweep_ms) * 1.0e-3,
+            "t_anchor_factor_s": max(0.0, float(t_sweep_s) - float(sweep.online_sweep_ms) * 1.0e-3),
+            "t_post_s": float(t_post_s),
+            "t_total_e2e_s": float(t_total_board_s),
+        },
     }
 
 

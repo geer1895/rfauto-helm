@@ -204,6 +204,9 @@ class RfAutoHelmSolverPlugin:
             )
 
         if "case" in spec:
+            import time as _time
+
+            t_plugin_0 = _time.perf_counter()
             from rfauto_helm.config import SolverConfig
             from rfauto_helm.fem.fdfd_2p5d import (
                 build_high_q_iris_cavity_2p5d,
@@ -289,6 +292,13 @@ class RfAutoHelmSolverPlugin:
                     }
                 if res_b.get("spice_rom") is not None:
                     board_conv["spice_rom"] = res_b["spice_rom"]
+                b_timing = dict(res_b.get("timing") or {})
+                board_conv["t_load_s"] = float(b_timing.get("t_mesh_assemble_s", 0.0))
+                board_conv["t_sweep_only_s"] = float(b_timing.get("t_sweep_s", elapsed_board))
+                board_conv["t_post_s"] = float(b_timing.get("t_post_s", 0.0))
+                board_conv["t_total_e2e_s"] = max(
+                    _time.perf_counter() - t_plugin_0, elapsed_board
+                )
                 return SolveReceipt(
                     engine_identity=receipt.engine_identity,
                     ir_hash=receipt.ir_hash,
@@ -391,7 +401,7 @@ class RfAutoHelmSolverPlugin:
             excited = spec.get("excited_ports")
             return_fields = bool(spec.get("return_fields", False))
             return_gradients = bool(spec.get("return_gradients", False))
-            receipt, _ = run_frequency_sweep(
+            receipt, acc_case = run_frequency_sweep(
                 freqs_hz,
                 sys_em.assemble,
                 sys_em.B,
@@ -410,29 +420,17 @@ class RfAutoHelmSolverPlugin:
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
             )
-            if (
-                return_fields
-                or return_gradients
-                or eff_compute_adjoint
-                or loaded_mask is not None
-                or hints_meta is not None
-            ):
+            t_load_case = max(
+                0.0, (_time.perf_counter() - t_plugin_0) - float(acc_case.t_total_e2e_s)
+            )
+            if True:
                 new_artifacts: dict[str, Any] = dict(receipt.artifacts)
                 new_conv: dict[str, Any] = dict(receipt.convergence)
                 new_warnings: list[str] = list(receipt.warnings)
-                if loaded_mask is not None:
-                    from rfauto_helm.solver.contract_mask import evaluate_fsi_early_kill
-
-                    new_conv["contract_mask_applied"] = True
-                    new_conv["fsi_early_kill"] = evaluate_fsi_early_kill(
-                        freqs_hz, receipt.s_params.s_matrix, loaded_mask
-                    )
-                if hints_meta is not None:
-                    new_conv["solver_hints_applied"] = hints_meta
-                if return_fields:
-                    new_artifacts["fields"] = f"memory:e_field:{case_name}:{freqs_hz.size}f"
-
+                new_conv["t_load_s"] = float(t_load_case)
+                new_conv["t_sweep_only_s"] = float(acc_case.t_total_e2e_s)
                 if eff_compute_adjoint:
+                    t_adj_c0 = _time.perf_counter()
                     from rfauto_helm.solver.geometric_adjoint import (
                         compute_cavity_2p5d_parametric_adjoint,
                         compute_waveguide_3d_geometric_adjoint,
@@ -479,6 +477,7 @@ class RfAutoHelmSolverPlugin:
                             f"Exact parameter adjoint is not implemented for case {case_name!r}; "
                             "refusing to substitute dS/df frequency derivative."
                         )
+                    new_conv["t_adjoint_s"] = float(_time.perf_counter() - t_adj_c0)
                 elif return_gradients and hasattr(sys_em, "coeff_fn"):
                     # Legacy frequency-derivative proxy slot (kept for backward compatibility).
                     s_mat = receipt.s_params.s_matrix
@@ -492,6 +491,23 @@ class RfAutoHelmSolverPlugin:
                         "mode": "frequency_derivative_proxy_legacy",
                         "supported": False,
                     }
+                if loaded_mask is not None:
+                    from rfauto_helm.solver.contract_mask import evaluate_fsi_early_kill
+
+                    new_conv["contract_mask_applied"] = True
+                    new_conv["fsi_early_kill"] = evaluate_fsi_early_kill(
+                        freqs_hz, receipt.s_params.s_matrix, loaded_mask
+                    )
+                if hints_meta is not None:
+                    new_conv["solver_hints_applied"] = hints_meta
+                if return_fields:
+                    new_artifacts["fields"] = f"memory:e_field:{case_name}:{freqs_hz.size}f"
+                new_conv["t_total_e2e_s"] = max(
+                    _time.perf_counter() - t_plugin_0,
+                    float(new_conv["t_load_s"])
+                    + float(new_conv["t_sweep_only_s"])
+                    + float(new_conv.get("t_adjoint_s", 0.0)),
+                )
 
                 receipt = SolveReceipt(
                     engine_identity=receipt.engine_identity,
@@ -645,10 +661,16 @@ class RfAutoHelmSolverPlugin:
         ir_hash: str,
     ) -> SolveReceipt:
         """Solve a neutral SI RF archetype dict or `LayoutDesignIR` / neutral layout dict."""
+        import time as _time
+
+        t_plugin_0 = _time.perf_counter()
         from rfauto_helm.config import SolverConfig
         from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
         from rfauto_helm.io.layout_ir import build_layout_3d_system
-        from rfauto_helm.solver.sweep_engine import run_frequency_sweep
+        from rfauto_helm.solver.sweep_engine import (
+            run_frequency_sweep,
+            run_unified_frequency_sweep,
+        )
 
         freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
         if freqs_hz.ndim != 1 or freqs_hz.size == 0:
@@ -666,6 +688,7 @@ class RfAutoHelmSolverPlugin:
             "patch_antenna",
             "rect_patch_antenna",
         }
+        t_load_0 = _time.perf_counter()
         if isinstance(arch_raw, str) and arch_raw in arch_supported:
             geom_obj, max_er, label = _build_archetype_spec_from_mapping(arch_raw, spec, mode_freq)
             sys_em, mesh = build_rf_system_from_spec(
@@ -679,18 +702,23 @@ class RfAutoHelmSolverPlugin:
             sys_em, mesh = build_layout_3d_system(
                 ir,
                 copper_thickness_um=cu_um,
-                nx=int(spec.get("nx", 3)),
-                nz=int(spec.get("nz", 4)),
+                nx=int(spec["nx"]) if spec.get("nx") is not None else None,
+                nz=int(spec["nz"]) if spec.get("nz") is not None else None,
                 ny_per_layer=int(spec.get("ny_per_layer", 1)),
                 mode_freq_hz=mode_freq,
                 port_freq_range_hz=port_range,
                 sibc_sigma=spec.get("sibc_sigma"),
+                z_ref_ohm=spec.get("z_ref_ohm"),
+                edge_grading=bool(spec.get("edge_grading", True)),
             )
+        t_load_s = _time.perf_counter() - t_load_0
 
         qa = audit_tet_mesh_quality(mesh, f_max_hz=f_hi, max_eps_r=max_er)
         geom_spec = dict(mesh.get("geometry_spec", {}))
 
-        cfg = spec.get("config") or SolverConfig()
+        cfg = spec.get("config") or SolverConfig(
+            deterministic=bool(spec.get("deterministic", False))
+        )
         tau_abs_per_freq: np.ndarray | None = None
         loaded_mask: dict[str, Any] | None = None
         hints_meta: dict[str, Any] | None = None
@@ -709,26 +737,36 @@ class RfAutoHelmSolverPlugin:
                 spec["solver_hints"], freqs_hz, cfg
             )
 
-        receipt, _ = run_frequency_sweep(
-            freqs_hz,
-            sys_em.assemble,
-            sys_em.B,
-            excited_ports=spec.get("excited_ports"),
-            port_z=sys_em.port_z_refs,
-            config=cfg,
-            semi_affine_components=(
-                None if getattr(sys_em, "has_febi", False) else sys_em.semi_affine_components
-            ),
-            coeff_fn=(None if getattr(sys_em, "has_febi", False) else sys_em.coeff_fn),
-            tau_abs_per_freq=tau_abs_per_freq,
-            s_postprocess_fn=sys_em.s_postprocess,
-            s_error_scale_fn=sys_em.s_error_scale,
-            source=str(spec.get("source", f"{self.name}:{self.version}:{label}")),
-            ir_hash=ir_hash,
-            progress_cb=progress_cb,
-            cancel_token=cancel_token,
-            seed_anchor_indices=seed_anchor_indices,
-        )
+        if getattr(sys_em, "has_febi", False):
+            receipt, acc_arch = run_unified_frequency_sweep(
+                "febi",
+                freqs_hz,
+                sys_em,
+                config=cfg,
+                source=str(spec.get("source", f"{self.name}:{self.version}:{label}")),
+                ir_hash=ir_hash,
+                progress_cb=progress_cb,
+                cancel_token=cancel_token,
+            )
+        else:
+            receipt, acc_arch = run_frequency_sweep(
+                freqs_hz,
+                sys_em.assemble,
+                sys_em.B,
+                excited_ports=spec.get("excited_ports"),
+                port_z=sys_em.port_z_refs,
+                config=cfg,
+                semi_affine_components=sys_em.semi_affine_components,
+                coeff_fn=sys_em.coeff_fn,
+                tau_abs_per_freq=tau_abs_per_freq,
+                s_postprocess_fn=sys_em.s_postprocess,
+                s_error_scale_fn=sys_em.s_error_scale,
+                source=str(spec.get("source", f"{self.name}:{self.version}:{label}")),
+                ir_hash=ir_hash,
+                progress_cb=progress_cb,
+                cancel_token=cancel_token,
+                seed_anchor_indices=seed_anchor_indices,
+            )
 
         new_artifacts = dict(receipt.artifacts)
         new_conv = dict(receipt.convergence)
@@ -736,6 +774,12 @@ class RfAutoHelmSolverPlugin:
         new_artifacts["mesh_quality"] = qa
         new_artifacts["geometry_spec"] = geom_spec
         new_conv["mesh_quality"] = qa
+        new_conv["t_load_s"] = float(t_load_s)
+        new_conv["t_sweep_only_s"] = float(acc_arch.t_total_e2e_s)
+        new_conv["t_total_e2e_s"] = max(
+            _time.perf_counter() - t_plugin_0,
+            float(t_load_s) + float(acc_arch.t_total_e2e_s),
+        )
         if loaded_mask is not None:
             from rfauto_helm.solver.contract_mask import evaluate_fsi_early_kill
 
@@ -1036,7 +1080,47 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
         if stack_layers[-1].eps_r > 1.05:
             y_top_sub = stack_layers[-1].y_top_m
             sub_h_tot = max(y_top_sub - stack_layers[0].y_bot_m, 1e-4)
-            air_h = max(5.0 * sub_h_tot, 0.003)
+            meta_obj = raw.get("metadata")
+            meta_raw: Mapping[str, Any] = meta_obj if isinstance(meta_obj, Mapping) else {}
+            spec_meta_obj = spec.get("metadata")
+            spec_meta: Mapping[str, Any] = (
+                spec_meta_obj if isinstance(spec_meta_obj, Mapping) else {}
+            )
+            fam_hint = " ".join(
+                [
+                    name.lower(),
+                    str(meta_raw.get("recipe_family", "")).lower(),
+                    str(spec_meta.get("recipe_family", "")).lower(),
+                ]
+            )
+            raw_ports = list(raw.get("ports", []))
+            raw_traces = list(raw.get("traces", []))
+            has_wide_patch_trace = any(
+                isinstance(tr, Mapping)
+                and "x_min_m" in tr
+                and "x_max_m" in tr
+                and "z_min_m" in tr
+                and "z_max_m" in tr
+                and min(
+                    float(tr["x_max_m"]) - float(tr["x_min_m"]),
+                    float(tr["z_max_m"]) - float(tr["z_min_m"]),
+                )
+                >= 10.0 * sub_h_tot
+                for tr in raw_traces
+            )
+            is_radiating_patch = ("patch" in fam_hint) or (
+                len(raw_ports) == 1 and has_wide_patch_trace
+            )
+            if is_radiating_patch:
+                raw_freqs = spec.get("freqs_hz")
+                if raw_freqs is not None and len(raw_freqs) > 0:
+                    f_mid_hz = float(np.median(np.asarray(raw_freqs, dtype=np.float64)))
+                else:
+                    f_mid_hz = float(spec.get("mode_freq_hz", 2.4e9))
+                lam_0_mid = 299_792_458.0 / max(f_mid_hz, 5.0e8)
+                air_h = min(max(0.20 * lam_0_mid, 12.0 * sub_h_tot, 0.015), 0.035)
+            else:
+                air_h = max(8.0 * sub_h_tot, 0.004)
             air_tag = 1 if 1 not in used_tags else (max(used_tags) + 1)
             stack_layers.append(
                 StackupLayer(
@@ -1197,6 +1281,22 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
                 y_top_m=vy1,
                 radius_m=float(vv["radius_m"]),
                 n_sides=max(int(vv.get("n_sides", 16)), 12),
+                net=str(vv.get("net", "")),
+                backdrill_y_bot_m=(
+                    float(vv["backdrill_y_bot_m"])
+                    if vv.get("backdrill_y_bot_m") is not None
+                    else None
+                ),
+                backdrill_y_top_m=(
+                    float(vv["backdrill_y_top_m"])
+                    if vv.get("backdrill_y_top_m") is not None
+                    else None
+                ),
+                backdrill_radius_m=(
+                    float(vv["backdrill_radius_m"])
+                    if vv.get("backdrill_radius_m") is not None
+                    else None
+                ),
             )
         )
 
@@ -1255,6 +1355,7 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
                 z0_ohm=float(pt.get("z0_ohm", 50.0)),
                 source=str(pt.get("source", "auto_connector")),
                 layer_name=str(pt.get("layer_name", "")),
+                width_m=(float(pt["width_m"]) if pt.get("width_m") is not None else None),
             )
         )
 
@@ -1305,6 +1406,10 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
         trace_segments=trace_segments,
         component_pads=comp_pads,
         source_meta=src_meta,
+        enclosure_kind=(
+            str(raw.get("enclosure_kind", spec.get("enclosure_kind", "pec"))).strip().lower()
+            or "pec"
+        ),
     )
     max_er = max((float(ly.eps_r) for ly in stack_layers), default=1.0)
     return ir, max_er, cu_um

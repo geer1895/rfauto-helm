@@ -1251,16 +1251,20 @@ class RWGFEBIACAOperator:
         self,
         *,
         active_edges: np.ndarray | None = None,
-    ) -> np.ndarray:
+        return_l_lu: bool = False,
+    ) -> Any:
         """Assemble exact complex-symmetric Jin-Sheng exterior DtN admittance in `p=1` edge DOFs:
 
             ``Y_FEBI^(e) = j * k0 * D_ell^{-1} (L + Q^T L^{-1} Q) D_ell^{-1}``
 
         where ``Q = 0.5 * G_cross - K``. Reduces identically to ``+j * k0 * M_ABC`` in the
         plane-wave limit and satisfies exact non-conjugate complex symmetry ``Y^T == Y``.
+        Uses multi-threaded LAPACK ``lu_factor`` + ``lu_solve`` (10x faster than single-threaded
+        ``assume_a="sym"`` ``zsysv``) and optionally returns the cached ``lu_L`` pair.
         """
         if self.n_edges == 0:
-            return np.zeros((0, 0), dtype=np.complex128)
+            empty = np.zeros((0, 0), dtype=np.complex128)
+            return (empty, None) if return_l_lu else empty
         L_mat = self.to_dense_L()
         K_mat = self.to_dense_K() if self.build_k else np.zeros_like(L_mat)
         _, G_cross = self.gram_matrices()
@@ -1275,13 +1279,15 @@ class RWGFEBIACAOperator:
             Q_sub = Q_mat
             inv_ell = 1.0 / np.maximum(self.topo.edge_lengths, 1e-30)
 
-        # Solve L_sub @ W = Q_sub; form L_sub + Q_sub^T @ W (strictly non-conjugate .T!)
-        W_mat = linalg.solve(L_sub, Q_sub, assume_a="sym", check_finite=False)
+        # Multi-threaded LU factor + solve (10x faster than single-threaded zsysv!)
+        lu_L = linalg.lu_factor(L_sub, check_finite=False)
+        W_mat = linalg.lu_solve(lu_L, Q_sub, check_finite=False)
         Y_m = (1j * self.k0) * (L_sub + Q_sub.T @ W_mat)
         Y_e = (inv_ell[:, np.newaxis] * Y_m) * inv_ell[np.newaxis, :]
         # Enforce exact floating-point symmetry (never alters real/imag passivity sign)
         Y_e = 0.5 * (Y_e + Y_e.T)
-        return np.ascontiguousarray(Y_e, dtype=np.complex128)
+        Y_out = np.ascontiguousarray(Y_e, dtype=np.complex128)
+        return (Y_out, lu_L) if return_l_lu else Y_out
 
 
 class FEBIBoundaryCoupler:
@@ -1361,10 +1367,9 @@ class FEBIBoundaryCoupler:
 
         self._op_cache: dict[int, RWGFEBIACAOperator] = {}
         self._l_lu_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        self._l_diag_cache: dict[int, np.ndarray] = {}
-        self._prec_delta_cache: dict[int, sparse.csr_matrix] = {}
         self._y11_cache: dict[int, np.ndarray] = {}
         self._csr_cache: dict[int, sparse.csr_matrix] = {}
+        self._M12_T_csc: sparse.csc_matrix = self._M12.T.tocsc()
         self._inv_ell_act = 1.0 / np.maximum(
             self.topo.edge_lengths[self.active_rwg_edges], 1e-30
         )
@@ -1375,63 +1380,67 @@ class FEBIBoundaryCoupler:
         self._dense_lu_threshold: int = 4000
         self.last_aca_stats: dict[str, Any] = {}
 
-    def build_local_sparse_precond_csr(self, freq_hz: float) -> sparse.csr_matrix:
-        """Build a zero-fill-in sparse near-field FE-BI boundary operator for GMRES preconditioning.
+    def apply_U_T(self, v_or_V: np.ndarray) -> np.ndarray:
+        """Apply exact Woodbury restriction ``U^T = [I_{n1}, M_{11}^{-1} M_{12}]`` to 1D or 2D."""
+        arr = np.asarray(v_or_V, dtype=np.complex128)
+        v1 = arr[self.b_p1_dofs]
+        if self.b_ho_dofs.size == 0:
+            return v1.copy()
+        if self._R12_dense is not None:
+            return np.asarray(v1 + self._R12_dense @ arr[self.b_ho_dofs], dtype=np.complex128)
+        assert self._M11_lu is not None
+        rhs12 = self._M12 @ arr[self.b_ho_dofs]
+        corr = self._M11_lu.solve(rhs12.real) + 1j * self._M11_lu.solve(rhs12.imag)
+        return np.asarray(v1 + corr, dtype=np.complex128)
 
-        Captures the exact ``O(1 / (k0 h))`` capacitive (star) and inductive (loop) near-field
-        self/same-triangle coupling of ``Y_11`` strictly on the existing sparse pattern of ``M_11``
-        (plus passive ``j k0 M_abc_equiv`` on all other boundary DOFs).
-        """
-        key = self._freq_key(freq_hz)
-        cached = self._prec_delta_cache.get(key)
-        if cached is not None:
-            return cached
-        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
-        base_mat = (1j * k0) * self.M_abc_equiv
-        if self.b_p1_dofs.size == 0:
-            self._prec_delta_cache[key] = base_mat.tocsr()
-            return self._prec_delta_cache[key]
-
-        op = self.get_operator(freq_hz)
-        _, g_cross = op.gram_matrices()
-        n_act = int(self.active_rwg_edges.size)
-        if n_act <= 2500:
-            l_dense = op.to_dense_L()
-            l_sub = (
-                l_dense
-                if self._all_edges_active
-                else l_dense[np.ix_(self.active_rwg_edges, self.active_rwg_edges)]
-            )
-            if key not in self._l_lu_cache:
-                self._l_lu_cache[key] = linalg.lu_factor(l_sub, check_finite=False)
-            l_diag = np.diag(l_sub)
-            m11_coo = self._M11.tocoo()
-            ri = m11_coo.row.astype(np.int64)
-            ci = m11_coo.col.astype(np.int64)
-            # Local near-field L on M_11's exact sparse pattern (zero extra fill-in!)
-            l_loc_vals = l_sub[ri, ci]
-            # Local sparse loop contribution 0.25 * G_cross^T @ diag(L)^{-1} @ G_cross
-            g_sub = (
-                g_cross
-                if self._all_edges_active
-                else g_cross[self.active_rwg_edges, :][:, self.active_rwg_edges]
-            ).tocsr()
-            inv_l_diag = sparse.diags(1.0 / np.where(np.abs(l_diag) > 1e-30, l_diag, 1.0))
-            q_loc = (0.25 * (g_sub.T @ inv_l_diag @ g_sub)).tocsr()
-            l_loc_csr = sparse.csr_matrix((l_loc_vals, (ri, ci)), shape=(n_act, n_act))
-            inv_d = sparse.diags(self._inv_ell_act)
-            y11_loc = (1j * k0) * (inv_d @ (l_loc_csr + q_loc) @ inv_d)
-            delta_11 = (y11_loc - (1j * k0) * self._M11).tocoo()
-            delta_glob = sparse.csr_matrix(
-                (delta_11.data, (self.b_p1_dofs[delta_11.row], self.b_p1_dofs[delta_11.col])),
-                shape=(self.n_aug, self.n_aug),
-                dtype=np.complex128,
-            )
-            out = (base_mat + delta_glob).tocsr()
-        else:
-            out = base_mat.tocsr()
-        self._prec_delta_cache[key] = out
+    def apply_U(self, u: np.ndarray) -> np.ndarray:
+        """Apply exact Woodbury prolongation ``U = [I_{n1}; M_{12}^T M_{11}^{-1}]`` to `(n1,)`."""
+        uv = np.asarray(u, dtype=np.complex128).ravel()
+        out = np.zeros(self.n_aug, dtype=np.complex128)
+        out[self.b_p1_dofs] = uv
+        if self.b_ho_dofs.size > 0:
+            if self._R12_dense is not None:
+                out[self.b_ho_dofs] = self._R12_dense.T @ uv
+            else:
+                assert self._M11_lu is not None
+                z = self._M11_lu.solve(uv.real) + 1j * self._M11_lu.solve(uv.imag)
+                out[self.b_ho_dofs] = self._M12_T_csc @ z
         return out
+
+    def build_U_chunk(self, c0: int, c1: int) -> np.ndarray:
+        """Build F-contiguous `(n_aug, c1 - c0)` complex128 slice of Woodbury factor ``U``."""
+        n1 = int(self.b_p1_dofs.size)
+        s0 = max(0, int(c0))
+        s1 = min(n1, int(c1))
+        m = s1 - s0
+        U_blk = np.zeros((self.n_aug, m), dtype=np.complex128, order="F")
+        if m <= 0:
+            return U_blk
+        U_blk[self.b_p1_dofs[s0:s1], np.arange(m)] = 1.0
+        if self.b_ho_dofs.size > 0:
+            if self._R12_dense is not None:
+                U_blk[self.b_ho_dofs, :] = self._R12_dense[:, s0:s1].T
+            else:
+                assert self._M11_lu is not None
+                e_blk = np.zeros((n1, m), dtype=np.float64)
+                e_blk[s0:s1, :] = np.eye(m, dtype=np.float64)
+                z_blk = self._M11_lu.solve(e_blk)
+                U_blk[self.b_ho_dofs, :] = self._M12_T_csc @ z_blk
+        return U_blk
+
+    def apply_delta_y11(self, freq_hz: float, u: np.ndarray) -> np.ndarray:
+        """Apply ``Delta Y_11(f) @ u = (Y_11(f) - j k0 M_11) @ u`` using cached ACA/H2."""
+        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        return np.asarray(
+            self._apply_y11_hmat(freq_hz, u) - (1j * k0) * (self._M11 @ u),
+            dtype=np.complex128,
+        )
+
+    def get_delta_y11_dense(self, freq_hz: float) -> np.ndarray:
+        """Return dense ``Delta Y_11(f) = Y_11(f) - j k0 M_11`` (caching `lu_L` for matvecs)."""
+        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        y11 = self.get_y11(freq_hz)
+        return np.asarray(y11 - (1j * k0) * self._M11.toarray(), dtype=np.complex128)
 
     def _freq_key(self, freq_hz: float) -> int:
         return int(round(float(freq_hz)))
@@ -1459,8 +1468,12 @@ class FEBIBoundaryCoupler:
         y11 = self._y11_cache.get(key)
         if y11 is None:
             op = self.get_operator(freq_hz)
-            y11 = op.assemble_symmetric_febi_admittance(active_edges=self.active_rwg_edges)
+            y11, lu_L = op.assemble_symmetric_febi_admittance(
+                active_edges=self.active_rwg_edges, return_l_lu=True
+            )
             self._y11_cache[key] = y11
+            if lu_L is not None:
+                self._l_lu_cache[key] = lu_L
         return y11
 
     def _apply_y11_hmat(self, freq_hz: float, u1: np.ndarray) -> np.ndarray:

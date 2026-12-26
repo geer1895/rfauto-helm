@@ -2,6 +2,28 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.4.0] - 2026-12-26 — Exact Woodbury FE-BI, 3D Arbitrary N-Port `layout_ir` with Lumped RLC & Via Backdrilling, Auto `c32` IR, Multi-Device OSDI HB + Platzker NDF, Honest E2E Timing & Cross-Platform `--deterministic`
+
+- **Exact End-to-End Timing Closure & Bit-Exact `--deterministic` (`python/rfauto_helm/backends/determinism.py`, `cli.py`, `config.py`, `plugin.py`, `fem/waveport_2d.py`, `fem/waveport_2d_fem.py`, `solver/sweep_engine.py`, `crates/helm_core/src/{lib.rs,febi_aca.rs}`)**:
+  - Receipts across CLI and plugin APIs now record full wall-clock breakdown: `t_load_s`, `t_sweep_only_s`, `t_adjoint_s`, `t_farfield_s`, and `t_total_e2e_s`;
+  - `--deterministic` locks `faer::Par::Seq`, `VECLIB_MAXIMUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, deterministic ARPACK starting vectors (`v0 = ones`) in both `waveport_2d.py` and `waveport_2d_fem.py`, and sequential H-matrix reductions, wrapping `benchmark`, `solve-board`, `solve-geom`, and `solve-hb` for byte-identical `.s<N>p` SHA-256 outputs.
+- **Exact Woodbury Anchor-Schur FE-BI Radiation Coupling (`crates/helm_core/src/febi_aca.rs`, `python/rfauto_helm/radiation/febi_aca.py`, `fem/mesh_solver_3d.py`)**:
+  - Replaced the slow/non-convergent 1-ring sparse `L_loc` preconditioner with exact rank-$n_1$ Woodbury reduction $(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$ preconditioned by a `complex128` midband anchor $K_a$ (`lu_factor` + `lu_solve`);
+  - `RectPatchAntennaSpec(enclosure_kind="febi")` (`60,422` DOFs / `2,886` RWG) solves in **`4.09 s/freq`** (`max_rel_res = 2.08e-13`), matching out-of-process `openEMS v0.37` + `nf2ff.exe` spherical integration to **`|df0|/f0 = 0.96%`**, **`|dD| = 0.155 dB`** (`7.023` vs `6.868 dBi`), and **`|dF/B| = 0.25 dB`** (`14.93` vs `14.68 dB`), passing `rfauto-contract diagnose` (`exit=0`).
+- **3D Arbitrary N-Port `layout_ir`, Lumped RLC Strips, Via Backdrilling, Unioned Halos & Local PMC Collars (`python/rfauto_helm/io/layout_ir.py`, `plugin.py`)**:
+  - Supports 1/2/3/4/N-port planar 3D layouts (`patch`, `wilkinson`, `branchline`), horizontal lumped `R`/`L`/`C` strips (`-148.2..-151.2 dB` vs exact analytical $\Gamma(f)$), and cylindrical via backdrill air cavities (material tag `99`);
+  - Deduplicates matching `TraceRect`/`TracePoly` loops and merges multi-trace copper minus RLC clips via pure-Rust `i_overlay` into a single `0.85 * h_sub` unioned outward halo (`wilkinson`: `102.3k -> 12.9k` tets; `branchline`: `133.9k -> 14.1k` tets);
+  - Applies local PMC collars (`tag=16`, `3–6 mm`) around flush edge lumped ports under open `abc`/`febi` boundaries (preventing the `57.5%` ABC edge-port power leak and avoiding full-wall cavity modes) and auto-sizes radiating patch air boxes;
+  - Blind-verified out-of-process vs fine-grid `openEMS v0.37`: `wilkinson` (3-port + `100 Ω` R, `0.00–0.01 dB` balance), `branchline` (4-port, `0.8%` `f0`, `0.01 dB` `S21`, `0.1°` phase), `patch` (`0.11%` `f0`), and via backdrill (`0.46%` stub notch frequency).
+- **2.5D Memory Optimization, Unified Dispersion & Hungarian Mode Tracking (`crates/helm_core/src/csc_ruiz.rs`, `python/rfauto_helm/fem/prism_board_solver.py`, `fem/waveport_2d_fem.py`)**:
+  - Eliminated duplicate CSC storage inside `RuizFaerSymbolicPool`, enabled automatic `c32_gmres_ir` (`n_free >= 20,000`) with lossless `c64_direct` fallback (`cpwg_50ohm`: `348.4 MB`, `-130.50 dB`; `diff_microstrip_100ohm`: `465.8 MB`, `-27.4%` net heap, `-119.00 dB`);
+  - Generalized `PrismLayerSpec.dispersive` to accept both `DebyeModel` and `DjordjevicSarkarModel`, and upgraded 2D port mode tracking to optimal Hungarian assignment (`track_modes_by_mac`).
+- **Multi-Device OSDI Harmonic Balance, 4-Stage Overdrive & Platzker NDF (`crates/helm_core/src/hb_kernel.rs`, `crates/helm_core/src/lib.rs`, `python/rfauto_helm/solver/piecewise_hb.py`, `cli.py`)**:
+  - Added `solve_multi_device_hb` supporting heterogeneous built-in and OSDI v0.3/v0.4 compact models on single-tone and two-tone grids with 4-stage `Gmin -> 0` overdrive continuation (`+14..+20 dBm` in 8 Newton steps, `lim_rhs = 0`);
+  - Blind-verified vs `ngspice-46`: 1-tone dual-`asmhemt.osdi` push-pull PA (`|dPout| = 0.004 dB`, `|dPAE| = 0.028%`), 2-tone `+6 dBm/tone` order-9 (`|dIM3_lo| = 0.059 dB`, `|dIM3_hi| = 0.123 dB`, `|dPf1| = 0.063 dB`), and pumped diode mixer conversion gain (`|dCG| = 0.0055 dB`);
+  - Added exact complex two-sided Toeplitz conversion matrix & Platzker NDF export (`--ndf-out`), verified `PASS` (`exit_code = 0`, `min_ndf_dist = 0.991473`) by `rfauto-contract ndf-stability`.
+- **Docs, Versionless Architecture SVGs & Tests**: bumped Python & Cargo to **`2.4.0`**, refreshed `helm-architecture-{light,dark,zh-light,zh-dark}.svg` with versionless titles, rewrote `docs/TECHNICAL_OVERVIEW{,_zh}.md`, `README{,_zh}.md`, `llms.txt`, `AGENTS.md`, `docs/FIDELITY.md`, and byte-identical `SKILL.md` mirrors, and added `tests/test_v240_accuracy_determinism_febi.py` and `tests/test_v240_nport_rlc_backdrill_hb.py`.
+
 ## [2.3.0] - 2026-12-25 — Clean-Room CAM Polygon Reconstruction (Gerber RS-274X/X2, Excellon `.drl`, ASCII DXF), Exact `i_overlay` CAD-vs-CAM Equivalence (`cam-equiv`), Kurokawa `Z0` Board Renorm, Pure Standard SPICE ROM, 2D Sphere Far-Field, Debloat & 12-Tool MCP Parity (`C-230HELM-CAM-EQUIV`)
 
 - **Clean-Room CAM Vector Reconstruction, Polygon XOR/Hausdorff & Multi-Layer DC Net Connectivity Equivalence (`crates/helm_core/src/layout_boolean.rs`, `src/lib.rs`, `python/rfauto_helm/io/layout_importers.py`, `io/layout_ir.py`, `cli.py`, `mcp_server.py`)**:

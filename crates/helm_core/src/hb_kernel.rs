@@ -1306,7 +1306,262 @@ fn run_homotopy_ramp(
     (x_cur, ok_final)
 }
 
-/// Complete multi-port Piecewise HB solver with DC->RF Source Stepping + Damped Newton + Anderson.
+/// Heterogeneous multi-device nonlinear evaluator aggregating `M >= 1` compact-model instances
+/// onto a shared external MNA node space `0..n_ext_ports` with disjoint internal nodes.
+pub struct MultiDeviceEvaluator {
+    n_ext_ports: usize,
+    n_total_nodes: usize,
+    instances: Vec<(Box<dyn HbDeviceEvaluator>, Vec<usize>, usize)>,
+}
+
+impl MultiDeviceEvaluator {
+    pub fn new(
+        n_ext_ports: usize,
+        raw_instances: Vec<(Box<dyn HbDeviceEvaluator>, Vec<usize>)>,
+    ) -> Result<Self, String> {
+        if raw_instances.is_empty() {
+            return Err("MultiDeviceEvaluator requires at least one device instance".to_string());
+        }
+        let mut int_cursor = n_ext_ports;
+        let mut instances = Vec::with_capacity(raw_instances.len());
+        for (dev, node_map) in raw_instances {
+            let p_ext = dev.n_ext_ports();
+            let p_tot = dev.n_total_nodes();
+            if node_map.len() != p_ext {
+                return Err(format!(
+                    "Device instance expects {p_ext} external nodes, got node_map len {}",
+                    node_map.len()
+                ));
+            }
+            for &gn in &node_map {
+                if gn >= n_ext_ports {
+                    return Err(format!(
+                        "Device instance node index {gn} out of range 0..{n_ext_ports}"
+                    ));
+                }
+            }
+            let n_int = p_tot.saturating_sub(p_ext);
+            instances.push((dev, node_map, int_cursor));
+            int_cursor += n_int;
+        }
+        Ok(Self {
+            n_ext_ports,
+            n_total_nodes: int_cursor,
+            instances,
+        })
+    }
+}
+
+impl HbDeviceEvaluator for MultiDeviceEvaluator {
+    fn n_ext_ports(&self) -> usize {
+        self.n_ext_ports
+    }
+
+    fn n_total_nodes(&self) -> usize {
+        self.n_total_nodes
+    }
+
+    fn eval_batch_time_domain(
+        &self,
+        v_time: &[f64],
+        n_t: usize,
+        need_jacobian: bool,
+        i_time: &mut [f64],
+        q_time: &mut [f64],
+        mut g_time: Option<&mut [f64]>,
+        mut c_time: Option<&mut [f64]>,
+    ) -> Result<f64, String> {
+        let g_tot = self.n_total_nodes;
+        i_time.fill(0.0);
+        q_time.fill(0.0);
+        if need_jacobian {
+            if let Some(gt) = g_time.as_deref_mut() {
+                gt.fill(0.0);
+            }
+            if let Some(ct) = c_time.as_deref_mut() {
+                ct.fill(0.0);
+            }
+        }
+        let mut max_lim = 0.0_f64;
+        for (dev, ext_map, int_off) in &self.instances {
+            let p_ext = dev.n_ext_ports();
+            let p_tot = dev.n_total_nodes();
+            let n_int = p_tot.saturating_sub(p_ext);
+            let mut l2g = Vec::with_capacity(p_tot);
+            l2g.extend_from_slice(ext_map);
+            for k in 0..n_int {
+                l2g.push(int_off + k);
+            }
+            let mut v_loc = vec![0.0_f64; p_tot * n_t];
+            for (li, &gi) in l2g.iter().enumerate() {
+                v_loc[li * n_t..(li + 1) * n_t]
+                    .copy_from_slice(&v_time[gi * n_t..(gi + 1) * n_t]);
+            }
+            let mut i_loc = vec![0.0_f64; p_tot * n_t];
+            let mut q_loc = vec![0.0_f64; p_tot * n_t];
+            let mut g_loc = if need_jacobian {
+                Some(vec![0.0_f64; p_tot * p_tot * n_t])
+            } else {
+                None
+            };
+            let mut c_loc = if need_jacobian {
+                Some(vec![0.0_f64; p_tot * p_tot * n_t])
+            } else {
+                None
+            };
+            let lim = dev.eval_batch_time_domain(
+                &v_loc,
+                n_t,
+                need_jacobian,
+                &mut i_loc,
+                &mut q_loc,
+                g_loc.as_deref_mut(),
+                c_loc.as_deref_mut(),
+            )?;
+            if lim > max_lim {
+                max_lim = lim;
+            }
+            for (li, &gi) in l2g.iter().enumerate() {
+                for n in 0..n_t {
+                    i_time[gi * n_t + n] += i_loc[li * n_t + n];
+                    q_time[gi * n_t + n] += q_loc[li * n_t + n];
+                }
+            }
+            if need_jacobian {
+                if let (Some(gl), Some(gt)) = (g_loc.as_deref(), g_time.as_deref_mut()) {
+                    for (ri, &gr) in l2g.iter().enumerate() {
+                        for (ci, &gc) in l2g.iter().enumerate() {
+                            let src = &gl[(ri * p_tot + ci) * n_t..(ri * p_tot + ci + 1) * n_t];
+                            let dst = &mut gt[(gr * g_tot + gc) * n_t..(gr * g_tot + gc + 1) * n_t];
+                            for n in 0..n_t {
+                                dst[n] += src[n];
+                            }
+                        }
+                    }
+                }
+                if let (Some(cl), Some(ct)) = (c_loc.as_deref(), c_time.as_deref_mut()) {
+                    for (ri, &gr) in l2g.iter().enumerate() {
+                        for (ci, &gc) in l2g.iter().enumerate() {
+                            let src = &cl[(ri * p_tot + ci) * n_t..(ri * p_tot + ci + 1) * n_t];
+                            let dst = &mut ct[(gr * g_tot + gc) * n_t..(gr * g_tot + gc + 1) * n_t];
+                            for n in 0..n_t {
+                                dst[n] += src[n];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(max_lim)
+    }
+}
+
+/// Add diagonal `gmin_s` shunt conductance in-place onto `(res, j_hb)` for safe DC continuation.
+fn add_gmin_shunt(
+    prob: &HbProblem,
+    gmin_s: f64,
+    x: &[f64],
+    res: &mut [f64],
+    j_hb: Option<&mut [f64]>,
+) {
+    if gmin_s <= 0.0 {
+        return;
+    }
+    let n = prob.n_tot;
+    for i in 0..n {
+        res[i] += gmin_s * x[i];
+    }
+    if let Some(j) = j_hb {
+        for i in 0..n {
+            j[i * n + i] += gmin_s;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_stage_damped_newton_gmin(
+    prob: &HbProblem,
+    gmin_s: f64,
+    x_start: &[f64],
+    i_src: &[f64],
+    tol_rel: f64,
+    max_iters: usize,
+    use_anderson: bool,
+    anderson_m: usize,
+) -> (Vec<f64>, bool, f64, usize, usize) {
+    if gmin_s <= 0.0 {
+        return solve_stage_damped_newton(
+            prob,
+            x_start,
+            i_src,
+            tol_rel,
+            max_iters,
+            use_anderson,
+            anderson_m,
+        );
+    }
+    let n = prob.n_tot;
+    let src_scale = vec_l2_norm(i_src).max(1.0);
+    let mut x = x_start.to_vec();
+    let mut iters = 0usize;
+    let alphas = [1.0_f64, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625];
+    let mut rel = f64::INFINITY;
+    for _ in 0..max_iters {
+        let (mut f_val, _, mut j_opt, _, _) = match prob.eval_residual_and_jacobian(&x, i_src, true)
+        {
+            Ok(v) => v,
+            Err(_) => return (x, false, rel, iters, 0),
+        };
+        add_gmin_shunt(prob, gmin_s, &x, &mut f_val, j_opt.as_deref_mut());
+        let f_norm = vec_l2_norm(&f_val);
+        rel = f_norm / src_scale;
+        if !rel.is_finite() {
+            return (x, false, f64::INFINITY, iters, 0);
+        }
+        if rel <= tol_rel {
+            return (x, true, rel, iters, 0);
+        }
+        let Some(j_hb) = j_opt else {
+            return (x, false, rel, iters, 0);
+        };
+        let neg_f: Vec<f64> = f_val.iter().map(|&v| -v).collect();
+        let Some(mut dx) = solve_dense_real_lu(&j_hb, &neg_f, n) else {
+            return (x, false, rel, iters, 0);
+        };
+        iters += 1;
+        let max_dx = dx.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+        if max_dx > 5.0 {
+            let s = 5.0 / max_dx;
+            for v in &mut dx {
+                *v *= s;
+            }
+        }
+        let mut best_x = x.clone();
+        let mut best_norm = f64::INFINITY;
+        for &alpha in &alphas {
+            let cand: Vec<f64> = (0..n).map(|i| x[i] + alpha * dx[i]).collect();
+            if let Ok((mut fc, _, _, _, _)) = prob.eval_residual_and_jacobian(&cand, i_src, false) {
+                add_gmin_shunt(prob, gmin_s, &cand, &mut fc, None);
+                let cn = vec_l2_norm(&fc);
+                if cn.is_finite() && cn < best_norm {
+                    best_norm = cn;
+                    best_x = cand;
+                    if cn < (1.0 - 1.0e-4 * alpha) * f_norm {
+                        break;
+                    }
+                }
+            }
+        }
+        if !best_norm.is_finite() || best_norm >= f_norm * (1.0 - 1.0e-12) {
+            break;
+        }
+        x = best_x;
+    }
+    (x, rel <= tol_rel, rel, iters, 0)
+}
+
+/// Complete multi-port Piecewise HB solver with 4-stage strong-overdrive continuation
+/// (DC bias -> Gmin ramp annealed to 0 -> adaptive RF source stepping -> full-drive polish).
 #[allow(clippy::too_many_arguments)]
 pub fn solve_piecewise_hb_core(
     prob: &HbProblem,
@@ -1451,7 +1706,71 @@ pub fn solve_piecewise_hb_core(
         x = x_fin;
     }
 
-    // Final exact evaluation of residual, I_nl, J_HB, J_nl, and lim_rhs at full source
+    // 4-stage strong-overdrive continuation fallback when source stepping stalls:
+    // Stage 1: DC bias -> Stage 2: Gmin ramp (1e-3 -> 1e-6 -> 0.0) -> Stage 3: RF ramp -> Stage 4: Gmin=0 polish
+    let (res_chk, _, _, _, _) = prob.eval_residual_and_jacobian(&x, &prob.i_src_full, false)?;
+    let src_scale0 = vec_l2_norm(&prob.i_src_full).max(1.0);
+    if use_source_stepping
+        && (!vec_l2_norm(&res_chk).is_finite() || vec_l2_norm(&res_chk) / src_scale0 > tol_rel)
+    {
+        let gmin_stages = [1.0e-3_f64, 1.0e-6_f64, 0.0_f64];
+        let mut x_g = vec![0.0_f64; prob.n_tot];
+        let dc_src = prob.scaled_source(1.0, 0.0);
+        for &gm in &gmin_stages {
+            let stage_tol = if gm == 0.0 { 1.0e-9 } else { 1.0e-6 };
+            let (x_dc_g, ok_dc_g, _, it_dc_g, aa_dc_g) = solve_stage_damped_newton_gmin(
+                prob,
+                gm,
+                &x_g,
+                &dc_src,
+                stage_tol,
+                max_newton_iters.max(40),
+                use_anderson,
+                anderson_m,
+            );
+            total_iters += it_dc_g;
+            total_aa += aa_dc_g;
+            source_steps_taken += 1;
+            if ok_dc_g {
+                x_g = x_dc_g;
+            }
+        }
+        let budget_g = max_newton_iters.max(60) * 12;
+        let (x_rf_g, ok_rf_g) = run_homotopy_ramp(
+            prob,
+            &x_g,
+            false,
+            1.0,
+            true,
+            0.1,
+            tol_rel,
+            max_newton_iters.max(60),
+            use_anderson,
+            anderson_m,
+            &mut total_iters,
+            &mut total_aa,
+            &mut source_steps_taken,
+            budget_g,
+        );
+        if ok_rf_g {
+            x = x_rf_g;
+        } else {
+            let (x_pol, _, _, it_p, aa_p) = solve_stage_damped_newton(
+                prob,
+                &x_rf_g,
+                &prob.i_src_full,
+                tol_rel,
+                max_newton_iters.max(60),
+                use_anderson,
+                anderson_m,
+            );
+            total_iters += it_p;
+            total_aa += aa_p;
+            x = x_pol;
+        }
+    }
+
+    // Final exact evaluation of residual, I_nl, J_HB, J_nl, and lim_rhs at full source (Gmin = 0!)
     let (res, i_nl, j_hb_opt, j_nl_opt, max_lim_rhs) =
         prob.eval_residual_and_jacobian(&x, &prob.i_src_full, true)?;
     let res_norm = vec_l2_norm(&res);
@@ -1778,6 +2097,567 @@ pub fn solve_piecewise_hb_rs<'py>(
     out.set_item("source_steps_taken", res.source_steps_taken)?;
     out.set_item("wall_time_ms", res.wall_time_ms)?;
     out.set_item("continuation_strategy", res.continuation_strategy)?;
+    Ok(out)
+}
+
+/// PyO3 binding: solve heterogeneous multi-device Piecewise Harmonic Balance (e.g., balanced
+/// dual-OSDI PA, push-pull stage, differential pair, diode ring mixer).
+/// Each entry in `devices` is a Python dict with keys:
+/// `{"device_kind": str, "params": dict, "node_map": list[int], "osdi_lib": str?, "osdi_model": str?,
+///   "osdi_port_terminals": list[int]?, "osdi_grounded_terminals": list[int]?, "osdi_temp_k": float?}`.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    freqs_hz,
+    phase_angles,
+    y_em_re,
+    y_em_im,
+    i_src_re,
+    i_src_im,
+    devices,
+    r_series,
+    v_init_re=None,
+    v_init_im=None,
+    tol_rel=1e-11,
+    max_newton_iters=80,
+    use_source_stepping=true,
+    use_anderson=true,
+    anderson_m=5,
+    n_source_steps=0
+))]
+pub fn solve_multi_device_hb_rs<'py>(
+    py: Python<'py>,
+    freqs_hz: PyReadonlyArray1<'py, f64>,
+    phase_angles: PyReadonlyArray2<'py, f64>,
+    y_em_re: PyReadonlyArray3<'py, f64>,
+    y_em_im: PyReadonlyArray3<'py, f64>,
+    i_src_re: PyReadonlyArray2<'py, f64>,
+    i_src_im: PyReadonlyArray2<'py, f64>,
+    devices: Vec<Bound<'py, PyDict>>,
+    r_series: Vec<f64>,
+    v_init_re: Option<PyReadonlyArray2<'py, f64>>,
+    v_init_im: Option<PyReadonlyArray2<'py, f64>>,
+    tol_rel: f64,
+    max_newton_iters: usize,
+    use_source_stepping: bool,
+    use_anderson: bool,
+    anderson_m: usize,
+    n_source_steps: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let freqs_v: Vec<f64> = freqs_hz.as_slice()?.to_vec();
+    let ph_arr = phase_angles.as_array();
+    let k_freqs = freqs_v.len();
+    let n_t = ph_arr.ncols();
+    let y_shape = y_em_re.as_array().shape().to_vec();
+    if y_shape.len() != 3 || y_shape[0] != k_freqs || y_shape[1] != y_shape[2] {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "y_em_re shape must be (k_freqs, n_ext_ports, n_ext_ports)",
+        ));
+    }
+    let n_ext_ports = y_shape[1];
+    let ph_v: Vec<f64> = ph_arr.iter().copied().collect();
+    let yr_v: Vec<f64> = y_em_re.as_array().iter().copied().collect();
+    let yi_v: Vec<f64> = y_em_im.as_array().iter().copied().collect();
+    let sr_v: Vec<f64> = i_src_re.as_array().iter().copied().collect();
+    let si_v: Vec<f64> = i_src_im.as_array().iter().copied().collect();
+
+    let mut raw_instances: Vec<(Box<dyn HbDeviceEvaluator>, Vec<usize>)> =
+        Vec::with_capacity(devices.len());
+    for d in &devices {
+        let kind: String = d
+            .get_item("device_kind")?
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or_else(|| "angelov_hemt".to_string());
+        let params_map = match d.get_item("params")? {
+            Some(pobj) => extract_params_map(pobj.downcast::<PyDict>()?)?,
+            None => HashMap::new(),
+        };
+        let node_map: Vec<usize> = d
+            .get_item("node_map")?
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("each device dict requires 'node_map'")
+            })?
+            .extract()?;
+        let osdi_lib: Option<String> = d
+            .get_item("osdi_lib")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?;
+        let osdi_model: Option<String> = d
+            .get_item("osdi_model")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?;
+        let osdi_ports: Option<Vec<usize>> = d
+            .get_item("osdi_port_terminals")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?;
+        let osdi_gnds: Option<Vec<usize>> = d
+            .get_item("osdi_grounded_terminals")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?;
+        let osdi_temp: f64 = d
+            .get_item("osdi_temp_k")?
+            .filter(|v| !v.is_none())
+            .map(|v| v.extract())
+            .transpose()?
+            .unwrap_or(300.15);
+        let dev = build_device_evaluator(
+            &kind,
+            &params_map,
+            osdi_lib.as_deref(),
+            osdi_model.as_deref(),
+            osdi_ports.as_deref(),
+            osdi_gnds.as_deref(),
+            osdi_temp,
+            node_map.len(),
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        raw_instances.push((dev, node_map));
+    }
+
+    let multi_dev = MultiDeviceEvaluator::new(n_ext_ports, raw_instances)
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let n_nodes = multi_dev.n_total_nodes();
+
+    let x_init_opt: Option<Vec<f64>> = match (v_init_re, v_init_im) {
+        (Some(vr), Some(vi)) => {
+            let vr_a = vr.as_array();
+            let vi_a = vi.as_array();
+            if vr_a.shape() != [k_freqs, n_ext_ports] || vi_a.shape() != [k_freqs, n_ext_ports] {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "v_init_re/v_init_im shape must be (k_freqs, n_ext_ports)",
+                ));
+            }
+            let vr_v: Vec<f64> = vr_a.iter().copied().collect();
+            let vi_v: Vec<f64> = vi_a.iter().copied().collect();
+            Some(pack_complex_kp_into_nodes(
+                &vr_v,
+                &vi_v,
+                k_freqs,
+                n_ext_ports,
+                n_nodes,
+            ))
+        }
+        _ => None,
+    };
+
+    let prob = HbProblem::new(
+        &freqs_v,
+        &ph_v,
+        n_t,
+        &yr_v,
+        &yi_v,
+        &sr_v,
+        &si_v,
+        &r_series,
+        Box::new(multi_dev),
+    )
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let n_tot = prob.n_tot;
+
+    let res = py
+        .allow_threads(|| {
+            solve_piecewise_hb_core(
+                &prob,
+                x_init_opt.as_deref(),
+                tol_rel,
+                max_newton_iters,
+                use_source_stepping,
+                use_anderson,
+                anderson_m,
+                n_source_steps,
+            )
+        })
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+    let (ve_re, ve_im) = unpack_complex_kp(&res.v_ext, k_freqs, n_ext_ports);
+    let (vi_re, vi_im) = unpack_complex_kp(&res.x, k_freqs, n_ext_ports);
+    let (in_re, in_im) = unpack_complex_kp(&res.i_nl, k_freqs, n_ext_ports);
+
+    let out = PyDict::new(py);
+    out.set_item("v_ext_re", PyArray1::from_vec(py, ve_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_ext_im", PyArray1::from_vec(py, ve_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_int_re", PyArray1::from_vec(py, vi_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("v_int_im", PyArray1::from_vec(py, vi_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("i_nl_re", PyArray1::from_vec(py, in_re).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("i_nl_im", PyArray1::from_vec(py, in_im).reshape([k_freqs, n_ext_ports])?)?;
+    out.set_item("x_vec", PyArray1::from_vec(py, res.x))?;
+    out.set_item("residual_vec", PyArray1::from_vec(py, res.residual))?;
+    out.set_item("j_hb", PyArray1::from_vec(py, res.j_hb).reshape([n_tot, n_tot])?)?;
+    out.set_item("j_nl", PyArray1::from_vec(py, res.j_nl).reshape([n_tot, n_tot])?)?;
+    out.set_item("converged", res.converged)?;
+    out.set_item("residual_norm", res.residual_norm)?;
+    out.set_item("rel_residual", res.rel_residual)?;
+    out.set_item("max_abs_lim_rhs", res.max_abs_lim_rhs)?;
+    out.set_item("n_internal_nodes", n_nodes - n_ext_ports)?;
+    out.set_item("n_devices", devices.len())?;
+    out.set_item("newton_iters", res.newton_iters)?;
+    out.set_item("anderson_accepts", res.anderson_accepts)?;
+    out.set_item("source_steps_taken", res.source_steps_taken)?;
+    out.set_item("wall_time_ms", res.wall_time_ms)?;
+    out.set_item("continuation_strategy", res.continuation_strategy)?;
+    Ok(out)
+}
+
+/// Compute exact complex two-sided HB small-signal conversion matrix `J_conv(f_ss)`
+/// and Platzker Normalized Determinant Function `NDF(f_ss)` for a converged 1-tone HB state.
+///
+/// Builds the real time-domain conductance `g(t)` and capacitance `c(t)` matrices at the
+/// large-signal operating point, Fourier-transforms them to sideband Toeplitz convolution
+/// matrices over `k = -K..K`, and forms:
+///   `J_conv(omega_s) = Y_EM(omega_s + k*omega_0) + G_conv + j*Omega_s*C_conv`.
+/// Returns `ndf_re`, `ndf_im`, `conv_gain_s21_re/im`, and `j_conv` at the last frequency.
+#[allow(clippy::too_many_arguments)]
+#[pyfunction]
+#[pyo3(signature = (
+    f0_hz,
+    n_harmonics,
+    x_vec,
+    f_ss_hz,
+    y_em_ss_re,
+    y_em_ss_im,
+    device_kind,
+    device_params,
+    n_ext_ports=1,
+    osdi_lib=None,
+    osdi_model=None,
+    osdi_port_terminals=None,
+    osdi_grounded_terminals=None,
+    osdi_temp_k=300.15,
+    devices=None
+))]
+pub fn solve_hb_conversion_matrix_rs<'py>(
+    py: Python<'py>,
+    f0_hz: f64,
+    n_harmonics: usize,
+    x_vec: PyReadonlyArray1<'py, f64>,
+    f_ss_hz: PyReadonlyArray1<'py, f64>,
+    y_em_ss_re: PyReadonlyArray3<'py, f64>,
+    y_em_ss_im: PyReadonlyArray3<'py, f64>,
+    device_kind: &str,
+    device_params: &Bound<'py, PyDict>,
+    n_ext_ports: usize,
+    osdi_lib: Option<&str>,
+    osdi_model: Option<&str>,
+    osdi_port_terminals: Option<Vec<usize>>,
+    osdi_grounded_terminals: Option<Vec<usize>>,
+    osdi_temp_k: f64,
+    devices: Option<Vec<Bound<'py, PyDict>>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    use num_complex::Complex64;
+
+    let h = n_harmonics as i32;
+    let n_sb = 2 * n_harmonics + 1;
+    let k_freqs = n_harmonics + 1;
+    let n_t = ((4 * n_harmonics + 2).max(16)).next_power_of_two();
+    let x_sl = x_vec.as_slice()?;
+    let fss_sl = f_ss_hz.as_slice()?;
+    let n_fs = fss_sl.len();
+    let dev: Box<dyn HbDeviceEvaluator> = if let Some(dev_list) = devices {
+        let mut raw_instances: Vec<(Box<dyn HbDeviceEvaluator>, Vec<usize>)> =
+            Vec::with_capacity(dev_list.len());
+        for d in &dev_list {
+            let kind: String = d
+                .get_item("device_kind")?
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or_else(|| "angelov_hemt".to_string());
+            let pmap = match d.get_item("params")? {
+                Some(pobj) => extract_params_map(pobj.downcast::<PyDict>()?)?,
+                None => HashMap::new(),
+            };
+            let nmap: Vec<usize> = d
+                .get_item("node_map")?
+                .ok_or_else(|| {
+                    pyo3::exceptions::PyValueError::new_err("each device dict requires 'node_map'")
+                })?
+                .extract()?;
+            let o_lib: Option<String> = d
+                .get_item("osdi_lib")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let o_mod: Option<String> = d
+                .get_item("osdi_model")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let o_ports: Option<Vec<usize>> = d
+                .get_item("osdi_port_terminals")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let o_gnds: Option<Vec<usize>> = d
+                .get_item("osdi_grounded_terminals")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?;
+            let o_temp: f64 = d
+                .get_item("osdi_temp_k")?
+                .filter(|v| !v.is_none())
+                .map(|v| v.extract())
+                .transpose()?
+                .unwrap_or(300.15);
+            let inst = build_device_evaluator(
+                &kind,
+                &pmap,
+                o_lib.as_deref(),
+                o_mod.as_deref(),
+                o_ports.as_deref(),
+                o_gnds.as_deref(),
+                o_temp,
+                nmap.len(),
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            raw_instances.push((inst, nmap));
+        }
+        Box::new(
+            MultiDeviceEvaluator::new(n_ext_ports, raw_instances)
+                .map_err(pyo3::exceptions::PyValueError::new_err)?,
+        )
+    } else {
+        let params_map = extract_params_map(device_params)?;
+        build_device_evaluator(
+            device_kind,
+            &params_map,
+            osdi_lib,
+            osdi_model,
+            osdi_port_terminals.as_deref(),
+            osdi_grounded_terminals.as_deref(),
+            osdi_temp_k,
+            n_ext_ports,
+        )
+        .map_err(pyo3::exceptions::PyValueError::new_err)?
+    };
+    let n_nodes = dev.n_total_nodes();
+    let n_u = 1 + 2 * n_harmonics;
+    if x_sl.len() != n_nodes * n_u {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "x_vec length {} != n_nodes ({n_nodes}) * n_u ({n_u})",
+            x_sl.len()
+        )));
+    }
+    let yr_a = y_em_ss_re.as_array();
+    let yi_a = y_em_ss_im.as_array();
+    let n_sb_y = yr_a.shape()[0];
+    if yr_a.shape() != [n_fs * n_sb, n_ext_ports, n_ext_ports] {
+        // Accept shape (n_fs * n_sb, P, P)
+        if n_sb_y != n_fs * n_sb {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "y_em_ss_re first dim {} must equal n_fs*n_sb ({})",
+                n_sb_y,
+                n_fs * n_sb
+            )));
+        }
+    }
+    let yr_v: Vec<f64> = yr_a.iter().copied().collect();
+    let yi_v: Vec<f64> = yi_a.iter().copied().collect();
+
+    // Synthesize large-signal time-domain waveforms v(t_n)
+    let mut v_time = vec![0.0_f64; n_nodes * n_t];
+    for p in 0..n_nodes {
+        let base_x = p * n_u;
+        for n in 0..n_t {
+            let mut v = x_sl[base_x];
+            for k in 1..k_freqs {
+                let th = 2.0 * PI * (k as f64) * (n as f64) / (n_t as f64);
+                v += x_sl[base_x + 2 * k - 1] * th.cos() - x_sl[base_x + 2 * k] * th.sin();
+            }
+            v_time[p * n_t + n] = v;
+        }
+    }
+    let mut i_time = vec![0.0_f64; n_nodes * n_t];
+    let mut q_time = vec![0.0_f64; n_nodes * n_t];
+    let mut g_time = vec![0.0_f64; n_nodes * n_nodes * n_t];
+    let mut c_time = vec![0.0_f64; n_nodes * n_nodes * n_t];
+    dev.eval_batch_time_domain(
+        &v_time,
+        n_t,
+        true,
+        &mut i_time,
+        &mut q_time,
+        Some(&mut g_time),
+        Some(&mut c_time),
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+
+    // Build Fourier coefficients G_m, C_m for m in -(2H)..(2H)
+    let max_m = 2 * h;
+    let m_len = (2 * max_m + 1) as usize;
+    let inv_nt = 1.0 / (n_t as f64);
+    let mut g_fourier = vec![Complex64::new(0.0, 0.0); n_nodes * n_nodes * m_len];
+    let mut c_fourier = vec![Complex64::new(0.0, 0.0); n_nodes * n_nodes * m_len];
+    for r in 0..n_nodes {
+        for c in 0..n_nodes {
+            let gt = &g_time[(r * n_nodes + c) * n_t..(r * n_nodes + c + 1) * n_t];
+            let ct = &c_time[(r * n_nodes + c) * n_t..(r * n_nodes + c + 1) * n_t];
+            for m in -max_m..=max_m {
+                let mut sg = Complex64::new(0.0, 0.0);
+                let mut sc = Complex64::new(0.0, 0.0);
+                for n in 0..n_t {
+                    let th = -2.0 * PI * (m as f64) * (n as f64) / (n_t as f64);
+                    let e = Complex64::new(th.cos(), th.sin());
+                    sg += gt[n] * e;
+                    sc += ct[n] * e;
+                }
+                let mi = (m + max_m) as usize;
+                g_fourier[(r * n_nodes + c) * m_len + mi] = sg * inv_nt;
+                c_fourier[(r * n_nodes + c) * m_len + mi] = sc * inv_nt;
+            }
+        }
+    }
+
+    // Complex LU determinant helper via faer c64
+    let det_c64 = |mat_rm: &[Complex64], dim: usize| -> Complex64 {
+        let a = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
+            let z = mat_rm[i * dim + j];
+            faer::c64::new(z.re, z.im)
+        });
+        let lu = a.partial_piv_lu();
+        let u = lu.U();
+        let mut d = faer::c64::new(1.0, 0.0);
+        for i in 0..dim {
+            d *= u[(i, i)];
+        }
+        // Account for row swap parity from permutation
+        let mut perm = vec![0usize; dim];
+        for (i, p) in perm.iter_mut().enumerate() {
+            *p = i;
+        }
+        let fwd = lu.P().arrays().0;
+        let mut visited = vec![false; dim];
+        let mut sign = 1.0_f64;
+        for i in 0..dim {
+            if visited[i] {
+                continue;
+            }
+            let mut cur = i;
+            let mut cycle = 0usize;
+            while !visited[cur] {
+                visited[cur] = true;
+                cur = fwd[cur];
+                cycle += 1;
+            }
+            if cycle > 1 && (cycle - 1) % 2 == 1 {
+                sign = -sign;
+            }
+        }
+        Complex64::new(d.re * sign, d.im * sign)
+    };
+
+    let dim = n_nodes * n_sb;
+    let mut ndf_re = vec![0.0_f64; n_fs];
+    let mut ndf_im = vec![0.0_f64; n_fs];
+    let mut det_full_re = vec![0.0_f64; n_fs];
+    let mut det_full_im = vec![0.0_f64; n_fs];
+    let mut y_conv_re = vec![0.0_f64; n_fs * n_sb * n_ext_ports * n_ext_ports];
+    let mut y_conv_im = vec![0.0_f64; n_fs * n_sb * n_ext_ports * n_ext_ports];
+
+    for fi in 0..n_fs {
+        let f_s = fss_sl[fi];
+        let mut j_act = vec![Complex64::new(0.0, 0.0); dim * dim];
+        let mut j_ref = vec![Complex64::new(0.0, 0.0); dim * dim];
+        for r in 0..n_nodes {
+            for c in 0..n_nodes {
+                for kr in 0..n_sb {
+                    let k_r = kr as i32 - h;
+                    let w_row = 2.0 * PI * (f_s + (k_r as f64) * f0_hz);
+                    for kc in 0..n_sb {
+                        let k_c = kc as i32 - h;
+                        let m = k_r - k_c;
+                        let mi = (m + max_m) as usize;
+                        let gm = g_fourier[(r * n_nodes + c) * m_len + mi];
+                        let cm = c_fourier[(r * n_nodes + c) * m_len + mi];
+                        let entry = gm + Complex64::new(0.0, w_row) * cm;
+                        let row_i = kr * n_nodes + r;
+                        let col_i = kc * n_nodes + c;
+                        j_act[row_i * dim + col_i] = entry;
+                        // Platzker (1993) passive reference denominator:
+                        //   G_pass = diag(max(Re(G_ii), 0)), C_sym = 0.5 * (C + C^T)
+                        // Guarantees NDF(f) == 1 + 0j for passive reciprocal circuits and
+                        // exact high-frequency asymptote NDF(f) -> 1 + 0j for active devices.
+                        let cm_tr = c_fourier[(c * n_nodes + r) * m_len + mi];
+                        let c_sym = 0.5 * (cm + cm_tr);
+                        let g_pass = if r == c {
+                            Complex64::new(gm.re.max(0.0), gm.im)
+                        } else {
+                            Complex64::new(0.0, 0.0)
+                        };
+                        j_ref[row_i * dim + col_i] = g_pass + Complex64::new(0.0, w_row) * c_sym;
+                    }
+                }
+            }
+        }
+        // Add external EM admittance Y_EM(f_s + k*f0)
+        for k_idx in 0..n_sb {
+            let y_base = (fi * n_sb + k_idx) * n_ext_ports * n_ext_ports;
+            for r in 0..n_ext_ports {
+                for c in 0..n_ext_ports {
+                    let z = Complex64::new(
+                        yr_v[y_base + r * n_ext_ports + c],
+                        yi_v[y_base + r * n_ext_ports + c],
+                    );
+                    let row_i = k_idx * n_nodes + r;
+                    let col_i = k_idx * n_nodes + c;
+                    j_act[row_i * dim + col_i] += z;
+                    j_ref[row_i * dim + col_i] += z;
+                }
+            }
+        }
+        let d_act = det_c64(&j_act, dim);
+        let d_ref = det_c64(&j_ref, dim);
+        let ndf = if d_ref.norm() > 1e-300 {
+            d_act / d_ref
+        } else {
+            Complex64::new(1.0, 0.0)
+        };
+        ndf_re[fi] = ndf.re;
+        ndf_im[fi] = ndf.im;
+        det_full_re[fi] = d_act.re;
+        det_full_im[fi] = d_act.im;
+
+        // Solve J_act * X = E_0 (unit current at sideband k=0 => f_s) to extract conversion Z-matrix
+        let a = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
+            let z = j_act[i * dim + j];
+            faer::c64::new(z.re, z.im)
+        });
+        let mut rhs = Mat::<faer::c64>::zeros(dim, n_ext_ports);
+        let k0_sb = n_harmonics;
+        for p in 0..n_ext_ports {
+            rhs[(k0_sb * n_nodes + p, p)] = faer::c64::new(1.0, 0.0);
+        }
+        a.partial_piv_lu()
+            .solve_in_place_with_conj(Conj::No, rhs.as_mut());
+        for ks in 0..n_sb {
+            let base = ((fi * n_sb + ks) * n_ext_ports) * n_ext_ports;
+            for r in 0..n_ext_ports {
+                for c in 0..n_ext_ports {
+                    let v = rhs[(ks * n_nodes + r, c)];
+                    y_conv_re[base + r * n_ext_ports + c] = v.re;
+                    y_conv_im[base + r * n_ext_ports + c] = v.im;
+                }
+            }
+        }
+    }
+
+    let out = PyDict::new(py);
+    out.set_item("ndf_re", PyArray1::from_vec(py, ndf_re))?;
+    out.set_item("ndf_im", PyArray1::from_vec(py, ndf_im))?;
+    out.set_item("det_full_re", PyArray1::from_vec(py, det_full_re))?;
+    out.set_item("det_full_im", PyArray1::from_vec(py, det_full_im))?;
+    out.set_item(
+        "z_conv_re",
+        PyArray1::from_vec(py, y_conv_re).reshape([n_fs, n_sb, n_ext_ports, n_ext_ports])?,
+    )?;
+    out.set_item(
+        "z_conv_im",
+        PyArray1::from_vec(py, y_conv_im).reshape([n_fs, n_sb, n_ext_ports, n_ext_ports])?,
+    )?;
+    out.set_item("n_sidebands", n_sb)?;
     Ok(out)
 }
 
@@ -2741,5 +3621,98 @@ mod tests {
         assert!(sol.converged && sol.rel_residual <= 1.0e-11);
         let dt_dc = sol.v_ext[2 * prob.n_u];
         assert!(dt_dc > 5.0 && dt_dc < 100.0, "unexpected self-heating dt_dc={dt_dc}");
+    }
+
+    #[test]
+    fn test_multi_device_evaluator_jacobian_and_overdrive_convergence() {
+        // Two Angelov HEMTs on a 4-port differential/balanced network:
+        //   inst 0 -> (G1=0, D1=1), inst 1 -> (G2=2, D2=3)
+        let (freqs, phase, n_t) = make_1tone_grid(3.5e9, 3);
+        let k = freqs.len();
+        let n_p = 4usize;
+        let mut y_re = vec![0.0_f64; k * n_p * n_p];
+        let mut y_im = vec![0.0_f64; k * n_p * n_p];
+        for p in 0..n_p {
+            y_re[p * n_p + p] = if p == 1 || p == 3 { 0.5 } else { 0.02 };
+        }
+        for idx in 1..k {
+            for p in 0..n_p {
+                y_re[(idx * n_p + p) * n_p + p] = 0.02;
+                y_im[(idx * n_p + p) * n_p + p] = 0.002;
+            }
+        }
+        let mut s_re = vec![0.0_f64; k * n_p];
+        let s_im = vec![0.0_f64; k * n_p];
+        s_re[0] = -0.3 * 0.02;
+        s_re[1] = 5.0 * 0.5;
+        s_re[2] = -0.3 * 0.02;
+        s_re[3] = 5.0 * 0.5;
+        // Strong differential overdrive at f0 (~10 dBm per gate)
+        s_re[4] = 0.035;
+        s_re[6] = -0.035;
+
+        let d0: Box<dyn HbDeviceEvaluator> =
+            Box::new(AngelovHemtDevice::from_params(&HashMap::new()));
+        let d1: Box<dyn HbDeviceEvaluator> =
+            Box::new(AngelovHemtDevice::from_params(&HashMap::new()));
+        let multi = MultiDeviceEvaluator::new(n_p, vec![(d0, vec![0, 1]), (d1, vec![2, 3])])
+            .unwrap();
+        let prob = HbProblem::new(
+            &freqs,
+            &phase,
+            n_t,
+            &y_re,
+            &y_im,
+            &s_re,
+            &s_im,
+            &[0.5, 0.5, 0.5, 0.5],
+            Box::new(multi),
+        )
+        .unwrap();
+
+        // Central FD check on full 4-port coupled Jacobian
+        let mut x_test = vec![0.0_f64; prob.n_tot];
+        x_test[0] = -0.25;
+        x_test[prob.n_u] = 4.6;
+        x_test[2 * prob.n_u] = -0.25;
+        x_test[3 * prob.n_u] = 4.6;
+        for (i, slot) in x_test.iter_mut().enumerate().take(prob.n_tot) {
+            if i % prob.n_u != 0 {
+                *slot = 0.04 * ((i as f64) * 0.8 + 0.1).sin();
+            }
+        }
+        let (_, _, j_opt, _, _) = prob
+            .eval_residual_and_jacobian(&x_test, &prob.i_src_full, true)
+            .unwrap();
+        let j_ana = j_opt.unwrap();
+        let eps = 1.0e-6;
+        let mut max_err = 0.0_f64;
+        let mut max_norm = 0.0_f64;
+        for c in 0..prob.n_tot {
+            let mut xp = x_test.clone();
+            let mut xm = x_test.clone();
+            xp[c] += eps;
+            xm[c] -= eps;
+            let (fp, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xp, &prob.i_src_full, false)
+                .unwrap();
+            let (fm, _, _, _, _) = prob
+                .eval_residual_and_jacobian(&xm, &prob.i_src_full, false)
+                .unwrap();
+            for r in 0..prob.n_tot {
+                let fd = (fp[r] - fm[r]) / (2.0 * eps);
+                max_err = max_err.max((j_ana[r * prob.n_tot + c] - fd).abs());
+                max_norm = max_norm.max(fd.abs());
+            }
+        }
+        assert!(max_err / max_norm.max(1.0) < 1.0e-8);
+
+        let sol = solve_piecewise_hb_core(&prob, None, 1.0e-11, 80, true, true, 5, 0).unwrap();
+        assert!(sol.converged && sol.rel_residual <= 1.0e-11);
+        assert_eq!(sol.max_abs_lim_rhs, 0.0);
+        // Push-pull odd-symmetry check: fundamental drain voltages must be anti-phase
+        let vd1_re = sol.v_ext[prob.n_u + 1];
+        let vd2_re = sol.v_ext[3 * prob.n_u + 1];
+        assert!((vd1_re + vd2_re).abs() < 1.0e-9, "push-pull asymmetry vd1={vd1_re} vd2={vd2_re}");
     }
 }

@@ -3908,6 +3908,137 @@ def run_hb_load_pull(
     return out_lp
 
 
+def solve_multi_device_hb(
+    freqs_hz: np.ndarray,
+    phase_angles: np.ndarray,
+    y_em: np.ndarray,
+    i_src: np.ndarray,
+    devices: Sequence[Mapping[str, Any]],
+    *,
+    r_series: Sequence[float] | np.ndarray | None = None,
+    v_init: np.ndarray | None = None,
+    tol_rel: float = 1.0e-11,
+    max_newton_iters: int = 80,
+    use_source_stepping: bool = True,
+    use_anderson: bool = True,
+    anderson_m: int = 5,
+    n_source_steps: int = 0,
+) -> dict[str, Any]:
+    """Solve heterogeneous multi-device Piecewise HB (e.g., dual-OSDI balanced/push-pull PA)."""
+    freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
+    ph = np.ascontiguousarray(np.asarray(phase_angles, dtype=np.float64))
+    y_c = np.ascontiguousarray(np.asarray(y_em, dtype=np.complex128))
+    s_c = np.ascontiguousarray(np.asarray(i_src, dtype=np.complex128))
+    n_ext = int(y_c.shape[1])
+    rs = (
+        [0.0] * n_ext
+        if r_series is None
+        else [float(v) for v in np.asarray(r_series, dtype=np.float64).ravel()]
+    )
+    dev_payload = [dict(d) for d in devices]
+    vr_in = np.ascontiguousarray(v_init.real, dtype=np.float64) if v_init is not None else None
+    vi_in = np.ascontiguousarray(v_init.imag, dtype=np.float64) if v_init is not None else None
+    raw = _helm_core.solve_multi_device_hb_rs(
+        freqs,
+        ph,
+        np.ascontiguousarray(y_c.real, dtype=np.float64),
+        np.ascontiguousarray(y_c.imag, dtype=np.float64),
+        np.ascontiguousarray(s_c.real, dtype=np.float64),
+        np.ascontiguousarray(s_c.imag, dtype=np.float64),
+        dev_payload,
+        rs,
+        vr_in,
+        vi_in,
+        float(tol_rel),
+        int(max_newton_iters),
+        bool(use_source_stepping),
+        bool(use_anderson),
+        int(anderson_m),
+        int(n_source_steps),
+    )
+    out = dict(raw)
+    out["v_ext"] = np.asarray(raw["v_ext_re"]) + 1j * np.asarray(raw["v_ext_im"])
+    out["v_int"] = np.asarray(raw["v_int_re"]) + 1j * np.asarray(raw["v_int_im"])
+    out["i_nl"] = np.asarray(raw["i_nl_re"]) + 1j * np.asarray(raw["i_nl_im"])
+    return out
+
+
+def compute_hb_conversion_matrix(
+    f0_hz: float,
+    n_harmonics: int,
+    x_vec: np.ndarray,
+    f_ss_hz: np.ndarray,
+    y_em_ss: np.ndarray,
+    *,
+    device_kind: str = "angelov_hemt",
+    device_params: Mapping[str, float] | None = None,
+    n_ext_ports: int = 1,
+    osdi_lib: str | None = None,
+    osdi_model: str | None = None,
+    osdi_port_terminals: Sequence[int] | None = None,
+    osdi_grounded_terminals: Sequence[int] | None = None,
+    osdi_temp_k: float = 300.15,
+    devices: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compute exact complex two-sided HB conversion Z-matrix and Platzker NDF(f_ss)."""
+    fss = np.ascontiguousarray(np.asarray(f_ss_hz, dtype=np.float64).ravel())
+    yc = np.ascontiguousarray(np.asarray(y_em_ss, dtype=np.complex128))
+    if yc.ndim == 4:
+        # Flatten (n_fs, n_sb, P, P) -> (n_fs * n_sb, P, P)
+        yc = yc.reshape(-1, yc.shape[2], yc.shape[3])
+    p_map = {str(k): float(v) for k, v in (device_params or {}).items()}
+    raw = _helm_core.solve_hb_conversion_matrix_rs(
+        float(f0_hz),
+        int(n_harmonics),
+        np.ascontiguousarray(np.asarray(x_vec, dtype=np.float64).ravel()),
+        fss,
+        np.ascontiguousarray(yc.real, dtype=np.float64),
+        np.ascontiguousarray(yc.imag, dtype=np.float64),
+        str(device_kind),
+        p_map,
+        int(n_ext_ports),
+        osdi_lib,
+        osdi_model,
+        [int(t) for t in osdi_port_terminals] if osdi_port_terminals is not None else None,
+        [int(t) for t in osdi_grounded_terminals] if osdi_grounded_terminals is not None else None,
+        float(osdi_temp_k),
+        [dict(d) for d in devices] if devices is not None else None,
+    )
+    ndf = np.asarray(raw["ndf_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["ndf_im"], dtype=np.float64
+    )
+    z_conv = np.asarray(raw["z_conv_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["z_conv_im"], dtype=np.float64
+    )
+    return {
+        "freqs_hz": fss,
+        "ndf": ndf,
+        "det_full": np.asarray(raw["det_full_re"]) + 1j * np.asarray(raw["det_full_im"]),
+        "z_conv": z_conv,
+        "n_sidebands": int(raw["n_sidebands"]),
+    }
+
+
+def export_ndf_stability_json(
+    freqs_hz: np.ndarray,
+    ndf: np.ndarray,
+    out_path: str | Path,
+) -> Path:
+    """Write Platzker NDF data in exact ``rfauto-contract ndf-stability`` JSON schema."""
+    fx = [float(f) for f in np.asarray(freqs_hz, dtype=np.float64).ravel()]
+    nc = np.asarray(ndf, dtype=np.complex128).ravel()
+    if len(fx) != nc.size:
+        raise ValueError(f"freqs_hz length {len(fx)} != ndf length {nc.size}")
+    payload = {
+        "freqs_hz": fx,
+        "ndf": [[float(z.real), float(z.imag)] for z in nc],
+    }
+    p = Path(out_path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return p
+
+
 __all__ = [
     "DEFAULT_ANGELOV_HEMT_PARAMS",
     "DEFAULT_SHOCKLEY_DIODE_PARAMS",
@@ -3916,6 +4047,7 @@ __all__ = [
     "build_load_pull_receipt",
     "build_single_tone_grid",
     "build_two_tone_grid",
+    "compute_hb_conversion_matrix",
     "compute_pin_sweep_and_p1db",
     "compute_single_tone_metrics_and_adjoint",
     "compute_two_tone_imd3_and_adjoint",
@@ -3925,6 +4057,7 @@ __all__ = [
     "embed_load_pull_point",
     "eval_compact_thermal_admittance",
     "eval_hb_residual_and_jacobian",
+    "export_ndf_stability_json",
     "gamma_to_admittance",
     "gamma_to_impedance",
     "generate_smith_grid",
@@ -3935,6 +4068,7 @@ __all__ = [
     "resolve_osdi_terminal_mapping",
     "run_hb_case",
     "run_hb_load_pull",
+    "solve_multi_device_hb",
     "solve_piecewise_hb",
     "sparam_to_yparam",
     "yparam_to_sparam",

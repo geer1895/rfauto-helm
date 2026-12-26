@@ -131,6 +131,9 @@ class SweepAccounting:
     t_draft_s: float = 0.0
     t_verify_s: float = 0.0
     t_iter_s: float = 0.0
+    t_sweep_only_s: float = 0.0
+    t_adjoint_s: float = 0.0
+    t_farfield_s: float = 0.0
     t_io_s: float = 0.0
     t_total_e2e_s: float = 0.0
 
@@ -153,6 +156,23 @@ class SweepAccounting:
     def anchor_ratio(self) -> float:
         return (self.n_anchors / self.n_freqs) if self.n_freqs > 0 else 0.0
 
+    def finalize_e2e_wall_time(self, t_start_perf: float) -> float:
+        """Close the wall-time ledger against `t_start_perf` with zero omitted stages."""
+        import time as _time
+
+        real_e2e = max(0.0, float(_time.perf_counter() - t_start_perf))
+        if self.t_sweep_only_s == 0.0 and self.t_total_e2e_s > 0.0:
+            self.t_sweep_only_s = float(self.t_total_e2e_s)
+        stage_sum = (
+            float(self.t_load_s)
+            + float(self.t_sweep_only_s)
+            + float(self.t_adjoint_s)
+            + float(self.t_farfield_s)
+            + float(self.t_io_s)
+        )
+        self.t_total_e2e_s = max(real_e2e, stage_sum)
+        return self.t_total_e2e_s
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "t_load_s": self.t_load_s,
@@ -162,6 +182,9 @@ class SweepAccounting:
             "t_draft_s": self.t_draft_s,
             "t_verify_s": self.t_verify_s,
             "t_iter_s": self.t_iter_s,
+            "t_sweep_only_s": self.t_sweep_only_s,
+            "t_adjoint_s": self.t_adjoint_s,
+            "t_farfield_s": self.t_farfield_s,
             "t_io_s": self.t_io_s,
             "t_total_e2e_s": self.t_total_e2e_s,
             "n_freqs": self.n_freqs,

@@ -94,7 +94,8 @@ def solve_rectangular_waveport_2d(
     if n_dof <= 400:
         evals, evecs = linalg.eig(K_t.toarray(), M_t.toarray(), check_finite=False)
     else:
-        evals, evecs = spla.eigs(K_t, k=k_req, M=M_t, sigma=1e-2)
+        v0 = np.ones(n_dof, dtype=np.float64)
+        evals, evecs = spla.eigs(K_t, k=k_req, M=M_t, sigma=1e-2, v0=v0)
 
     order = np.argsort(np.abs(evals))
     evals = evals[order]

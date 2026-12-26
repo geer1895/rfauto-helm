@@ -7,7 +7,9 @@
 
 use faer::Mat;
 use num_complex::Complex64;
-use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{
+    PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
@@ -1358,43 +1360,53 @@ impl HMatrixStorage {
 
     /// Strict non-conjugate complex-symmetric matvec `y = H @ x` (Iron Rule 1: `H^T = H`).
     fn matvec(&self, n_edges: usize, x: &[Complex64]) -> Vec<Complex64> {
-        // Dense blocks contribution (parallelized via rayon fold/reduce when large)
-        let mut y = self
-            .dense_blocks
-            .par_iter()
-            .fold(
-                || vec![Complex64::new(0.0, 0.0); n_edges],
-                |mut acc, blk| {
-                    let m = blk.rows.len();
-                    let n = blk.cols.len();
-                    for i in 0..m {
-                        let ri = blk.rows[i];
-                        let row_off = i * n;
-                        let mut sum_r = Complex64::new(0.0, 0.0);
-                        let xi = x[ri];
-                        for j in 0..n {
-                            let cj = blk.cols[j];
-                            let aij = blk.data[row_off + j];
-                            sum_r += aij * x[cj];
-                            if !blk.is_diag {
-                                // Non-conjugate transpose!
-                                acc[cj] += aij * xi;
-                            }
+        let accumulate_dense = |acc: &mut [Complex64], blk: &DenseBlock| {
+            let m = blk.rows.len();
+            let n = blk.cols.len();
+            for i in 0..m {
+                let ri = blk.rows[i];
+                let row_off = i * n;
+                let mut sum_r = Complex64::new(0.0, 0.0);
+                let xi = x[ri];
+                for j in 0..n {
+                    let cj = blk.cols[j];
+                    let aij = blk.data[row_off + j];
+                    sum_r += aij * x[cj];
+                    if !blk.is_diag {
+                        // Non-conjugate transpose!
+                        acc[cj] += aij * xi;
+                    }
+                }
+                acc[ri] += sum_r;
+            }
+        };
+
+        let mut y = if crate::is_deterministic_mode() {
+            let mut acc = vec![Complex64::new(0.0, 0.0); n_edges];
+            for blk in &self.dense_blocks {
+                accumulate_dense(&mut acc, blk);
+            }
+            acc
+        } else {
+            self.dense_blocks
+                .par_iter()
+                .fold(
+                    || vec![Complex64::new(0.0, 0.0); n_edges],
+                    |mut acc, blk| {
+                        accumulate_dense(&mut acc, blk);
+                        acc
+                    },
+                )
+                .reduce(
+                    || vec![Complex64::new(0.0, 0.0); n_edges],
+                    |mut a, b| {
+                        for i in 0..n_edges {
+                            a[i] += b[i];
                         }
-                        acc[ri] += sum_r;
-                    }
-                    acc
-                },
-            )
-            .reduce(
-                || vec![Complex64::new(0.0, 0.0); n_edges],
-                |mut a, b| {
-                    for i in 0..n_edges {
-                        a[i] += b[i];
-                    }
-                    a
-                },
-            );
+                        a
+                    },
+                )
+        };
 
         if self.use_h2 {
             // H2 forward transform: c_Y = Q_Y^T @ x_Y (non-conjugate!)
@@ -1450,61 +1462,70 @@ impl HMatrixStorage {
                 }
             }
         } else {
-            let y_lr = self
-                .lr_blocks
-                .par_iter()
-                .fold(
-                    || vec![Complex64::new(0.0, 0.0); n_edges],
-                    |mut acc, b| {
-                        if b.rank == 0 {
-                            return acc;
-                        }
-                        let m = b.rows.len();
-                        let n = b.cols.len();
-                        let r = b.rank;
-                        let mut vx = vec![Complex64::new(0.0, 0.0); r];
-                        for k in 0..r {
-                            let mut s = Complex64::new(0.0, 0.0);
-                            for j in 0..n {
-                                s += b.v[k * n + j] * x[b.cols[j]];
+            let accumulate_lr = |acc: &mut [Complex64], b: &LowRankBlock| {
+                if b.rank == 0 {
+                    return;
+                }
+                let m = b.rows.len();
+                let n = b.cols.len();
+                let r = b.rank;
+                let mut vx = vec![Complex64::new(0.0, 0.0); r];
+                for k in 0..r {
+                    let mut s = Complex64::new(0.0, 0.0);
+                    for j in 0..n {
+                        s += b.v[k * n + j] * x[b.cols[j]];
+                    }
+                    vx[k] = s;
+                }
+                for i in 0..m {
+                    let mut s = Complex64::new(0.0, 0.0);
+                    for k in 0..r {
+                        s += b.u[i * r + k] * vx[k];
+                    }
+                    acc[b.rows[i]] += s;
+                }
+                // Non-conjugate transpose: (U V)^T x = V^T (U^T x)
+                let mut utx = vec![Complex64::new(0.0, 0.0); r];
+                for i in 0..m {
+                    let xi = x[b.rows[i]];
+                    for k in 0..r {
+                        utx[k] += b.u[i * r + k] * xi;
+                    }
+                }
+                for k in 0..r {
+                    let wk = utx[k];
+                    for j in 0..n {
+                        acc[b.cols[j]] += b.v[k * n + j] * wk;
+                    }
+                }
+            };
+            if crate::is_deterministic_mode() {
+                for b in &self.lr_blocks {
+                    accumulate_lr(&mut y, b);
+                }
+            } else {
+                let y_lr = self
+                    .lr_blocks
+                    .par_iter()
+                    .fold(
+                        || vec![Complex64::new(0.0, 0.0); n_edges],
+                        |mut acc, b| {
+                            accumulate_lr(&mut acc, b);
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || vec![Complex64::new(0.0, 0.0); n_edges],
+                        |mut a, b| {
+                            for i in 0..n_edges {
+                                a[i] += b[i];
                             }
-                            vx[k] = s;
-                        }
-                        for i in 0..m {
-                            let mut s = Complex64::new(0.0, 0.0);
-                            for k in 0..r {
-                                s += b.u[i * r + k] * vx[k];
-                            }
-                            acc[b.rows[i]] += s;
-                        }
-                        // Non-conjugate transpose: (U V)^T x = V^T (U^T x)
-                        let mut utx = vec![Complex64::new(0.0, 0.0); r];
-                        for i in 0..m {
-                            let xi = x[b.rows[i]];
-                            for k in 0..r {
-                                utx[k] += b.u[i * r + k] * xi;
-                            }
-                        }
-                        for k in 0..r {
-                            let wk = utx[k];
-                            for j in 0..n {
-                                acc[b.cols[j]] += b.v[k * n + j] * wk;
-                            }
-                        }
-                        acc
-                    },
-                )
-                .reduce(
-                    || vec![Complex64::new(0.0, 0.0); n_edges],
-                    |mut a, b| {
-                        for i in 0..n_edges {
-                            a[i] += b[i];
-                        }
-                        a
-                    },
-                );
-            for i in 0..n_edges {
-                y[i] += y_lr[i];
+                            a
+                        },
+                    );
+                for i in 0..n_edges {
+                    y[i] += y_lr[i];
+                }
             }
         }
         y
@@ -1737,23 +1758,19 @@ impl RwgFebiAcaOperatorRs {
 
     fn to_dense_l<'py>(&self, py: Python<'py>) -> PyResult<PyComplexMatPair> {
         let n = self.n_edges;
-        let z = py.allow_threads(|| self.op_l.to_dense(n));
-        let mut re = Vec::with_capacity(n);
-        let mut im = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut rr = Vec::with_capacity(n);
-            let mut ri = Vec::with_capacity(n);
-            for j in 0..n {
-                let v = z[i * n + j];
-                rr.push(v.re);
-                ri.push(v.im);
+        let (re, im) = py.allow_threads(|| {
+            let z = self.op_l.to_dense(n);
+            let mut re = Vec::with_capacity(z.len());
+            let mut im = Vec::with_capacity(z.len());
+            for v in z {
+                re.push(v.re);
+                im.push(v.im);
             }
-            re.push(rr);
-            im.push(ri);
-        }
+            (re, im)
+        });
         Ok((
-            PyArray2::from_vec2(py, &re)?.unbind(),
-            PyArray2::from_vec2(py, &im)?.unbind(),
+            PyArray1::from_vec(py, re).reshape([n, n])?.unbind(),
+            PyArray1::from_vec(py, im).reshape([n, n])?.unbind(),
         ))
     }
 
@@ -1764,23 +1781,19 @@ impl RwgFebiAcaOperatorRs {
             ));
         };
         let n = self.n_edges;
-        let z = py.allow_threads(|| ok.to_dense(n));
-        let mut re = Vec::with_capacity(n);
-        let mut im = Vec::with_capacity(n);
-        for i in 0..n {
-            let mut rr = Vec::with_capacity(n);
-            let mut ri = Vec::with_capacity(n);
-            for j in 0..n {
-                let v = z[i * n + j];
-                rr.push(v.re);
-                ri.push(v.im);
+        let (re, im) = py.allow_threads(|| {
+            let z = ok.to_dense(n);
+            let mut re = Vec::with_capacity(z.len());
+            let mut im = Vec::with_capacity(z.len());
+            for v in z {
+                re.push(v.re);
+                im.push(v.im);
             }
-            re.push(rr);
-            im.push(ri);
-        }
+            (re, im)
+        });
         Ok((
-            PyArray2::from_vec2(py, &re)?.unbind(),
-            PyArray2::from_vec2(py, &im)?.unbind(),
+            PyArray1::from_vec(py, re).reshape([n, n])?.unbind(),
+            PyArray1::from_vec(py, im).reshape([n, n])?.unbind(),
         ))
     }
 

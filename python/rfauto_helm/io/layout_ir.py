@@ -70,6 +70,9 @@ def _build_pslg_triangulation(
     min_angle_deg: float = 20.0,
     use_voronoi_lfs: bool = False,
     lfs_scale: float = 1.0,
+    edge_grading: bool = True,
+    halo_base_h_m: float = 0.0,
+    halo_offsets_m: tuple[float, ...] = (),
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -106,10 +109,31 @@ def _build_pslg_triangulation(
             segs.append((base + k, base + ((k + 1) % m)))
 
     # 1. Outer rectangular boundary subdivided along X and Z for clean port/wall sampling
+    lp_sheets_all = _compute_lumped_port_sheets(ir)
     n_bx = max(int(nx), 2)
     n_bz = max(int(nz), 2)
-    bx = np.linspace(0.0, x_span, n_bx + 1, dtype=np.float64)
-    bz = np.linspace(0.0, z_span, n_bz + 1, dtype=np.float64)
+    bx_list = np.linspace(0.0, x_span, n_bx + 1, dtype=np.float64).tolist()
+    bz_list = np.linspace(0.0, z_span, n_bz + 1, dtype=np.float64).tolist()
+    for lp_s in lp_sheets_all:
+        wall = str(lp_s["wall"])
+        p0x, p0z = float(lp_s["p0"][0]), float(lp_s["p0"][1])
+        p1x, p1z = float(lp_s["p1"][0]), float(lp_s["p1"][1])
+        if wall in ("z_lo", "z_hi"):
+            bx_list.extend([min(max(p0x, 0.0), x_span), min(max(p1x, 0.0), x_span)])
+        elif wall in ("x_lo", "x_hi"):
+            bz_list.extend([min(max(p0z, 0.0), z_span), min(max(p1z, 0.0), z_span)])
+
+    def _dedupe_boundary_ticks(vals: list[float], hi: float) -> np.ndarray:
+        s = sorted(min(max(float(v), 0.0), hi) for v in vals)
+        out_t = [0.0]
+        for v in s:
+            if v - out_t[-1] > 1e-7 and hi - v > 1e-7:
+                out_t.append(v)
+        out_t.append(hi)
+        return np.asarray(out_t, dtype=np.float64)
+
+    bx = _dedupe_boundary_ticks(bx_list, x_span)
+    bz = _dedupe_boundary_ticks(bz_list, z_span)
     outer_loop: list[tuple[float, float]] = []
     outer_loop.extend((float(x), 0.0) for x in bx[:-1])
     outer_loop.extend((x_span, float(z)) for z in bz[:-1])
@@ -117,41 +141,272 @@ def _build_pslg_triangulation(
     outer_loop.extend((0.0, float(z)) for z in bz[:0:-1])
     _add_loop(outer_loop)
 
-    # 2. Axis-aligned rectangular traces
+    # 2. Deduplicate TracePoly rectangles that duplicate TraceRect and collect feature bboxes
+    def _quant_rect_key(
+        x0: float, x1: float, z0: float, z1: float, y_m: float, q_tol: float = 1e-9
+    ) -> tuple[int, int, int, int, int]:
+        inv_q = 1.0 / max(q_tol, 1e-12)
+        return (
+            round(float(y_m) * inv_q),
+            round(float(x0) * inv_q),
+            round(float(x1) * inv_q),
+            round(float(z0) * inv_q),
+            round(float(z1) * inv_q),
+        )
+
+    rect_keys: set[tuple[int, int, int, int, int]] = set()
+    trace_items: list[tuple[float, float, float, float]] = []
+    trace_y_vals: list[float] = []
     for tr in ir.traces:
         x0 = min(max(float(tr.x_min_m), 0.0), x_span)
         x1 = min(max(float(tr.x_max_m), 0.0), x_span)
         z0 = min(max(float(tr.z_min_m), 0.0), z_span)
         z1 = min(max(float(tr.z_max_m), 0.0), z_span)
         if x1 > x0 + 1e-12 and z1 > z0 + 1e-12:
-            _add_loop([(x0, z0), (x1, z0), (x1, z1), (x0, z1)])
+            rect_keys.add(_quant_rect_key(x0, x1, z0, z1, float(tr.y_m)))
+            trace_items.append((x0, x1, z0, z1))
+            trace_y_vals.append(float(tr.y_m))
 
-    # 3. Arbitrary simple polygon traces (45-deg miters, diagonals, cutouts)
+    non_dup_polys: list[tuple[TracePoly, bool, tuple[float, float, float, float] | None]] = []
     for tp in ir.trace_polys:
-        if len(tp.vertices_xz_m) >= 3:
-            _add_loop(list(tp.vertices_xz_m))
-        for hole in tp.cutouts_xz_m:
-            if len(hole) >= 3:
-                _add_loop(list(hole))
+        if len(tp.vertices_xz_m) < 3 and not tp.cutouts_xz_m:
+            continue
+        is_aa_rect = False
+        rect_bbox: tuple[float, float, float, float] | None = None
+        if not tp.cutouts_xz_m and len(tp.vertices_xz_m) == 4:
+            xs_u = sorted({float(p[0]) for p in tp.vertices_xz_m})
+            zs_u = sorted({float(p[1]) for p in tp.vertices_xz_m})
+            rx0, rx1 = min(max(xs_u[0], 0.0), x_span), min(max(xs_u[-1], 0.0), x_span)
+            rz0, rz1 = min(max(zs_u[0], 0.0), z_span), min(max(zs_u[-1], 0.0), z_span)
+            if (
+                all(abs(x - xs_u[0]) <= 1e-9 or abs(x - xs_u[-1]) <= 1e-9 for x in xs_u)
+                and all(abs(z - zs_u[0]) <= 1e-9 or abs(z - zs_u[-1]) <= 1e-9 for z in zs_u)
+                and rx1 > rx0 + 1e-12
+                and rz1 > rz0 + 1e-12
+            ):
+                is_aa_rect = True
+                rect_bbox = (rx0, rx1, rz0, rz1)
+                if _quant_rect_key(rx0, rx1, rz0, rz1, float(tp.y_m)) in rect_keys:
+                    continue
+        non_dup_polys.append((tp, is_aa_rect, rect_bbox))
 
-    # 4. Circular antipads (true >=12-sided regular polygons)
+    # Build feature bounding boxes for collision-free halo filtering
+    feature_boxes: list[tuple[float, float, float, float]] = list(trace_items)
+    poly_feature_idx: list[int | None] = []
+    for tp, _is_aa, r_bb in non_dup_polys:
+        if r_bb is not None:
+            poly_feature_idx.append(len(feature_boxes))
+            feature_boxes.append(r_bb)
+        elif len(tp.vertices_xz_m) >= 3:
+            pxs = [min(max(float(p[0]), 0.0), x_span) for p in tp.vertices_xz_m]
+            pzs = [min(max(float(p[1]), 0.0), z_span) for p in tp.vertices_xz_m]
+            poly_feature_idx.append(len(feature_boxes))
+            feature_boxes.append((min(pxs), max(pxs), min(pzs), max(pzs)))
+        else:
+            poly_feature_idx.append(None)
+
     antipad_polys: list[tuple[list[tuple[float, float]], float]] = []
     for ap in ir.antipads:
         poly_ap = _regular_polygon_xz(ap.x_m, ap.z_m, ap.radius_m, ap.n_sides, x_span, z_span)
-        _add_loop(poly_ap)
         antipad_polys.append((poly_ap, float(ap.y_m)))
+        pxs = [p[0] for p in poly_ap]
+        pzs = [p[1] for p in poly_ap]
+        feature_boxes.append((min(pxs), max(pxs), min(pzs), max(pzs)))
 
-    # 5. True cylindrical vias (n_sides >= 12, default 16, retiring square-prism approx)
     y_lo = min(float(ly.y_bot_m) for ly in ir.layers)
     y_hi = max(float(ly.y_top_m) for ly in ir.layers)
     via_polys: list[tuple[list[tuple[float, float]], float, float]] = []
+    backdrill_loops: list[list[tuple[float, float]]] = []
     for vv in ir.vias:
         vy0 = max(y_lo, float(vv.y_bot_m))
         vy1 = min(y_hi, float(vv.y_top_m))
         if vy1 > vy0 + 1e-12 and float(vv.radius_m) > 1e-12:
             poly_v = _regular_polygon_xz(vv.x_m, vv.z_m, vv.radius_m, vv.n_sides, x_span, z_span)
-            _add_loop(poly_v)
             via_polys.append((poly_v, vy0, vy1))
+            pxs = [p[0] for p in poly_v]
+            pzs = [p[1] for p in poly_v]
+            feature_boxes.append((min(pxs), max(pxs), min(pzs), max(pzs)))
+        if (
+            vv.backdrill_y_bot_m is not None
+            and vv.backdrill_y_top_m is not None
+            and vv.backdrill_radius_m is not None
+        ):
+            by0 = max(y_lo, float(vv.backdrill_y_bot_m))
+            by1 = min(y_hi, float(vv.backdrill_y_top_m))
+            br = max(float(vv.backdrill_radius_m), float(vv.radius_m))
+            if by1 > by0 + 1e-12 and br > 1e-12:
+                poly_bd = _regular_polygon_xz(vv.x_m, vv.z_m, br, vv.n_sides, x_span, z_span)
+                backdrill_loops.append(poly_bd)
+                pxs = [p[0] for p in poly_bd]
+                pzs = [p[1] for p in poly_bd]
+                feature_boxes.append((min(pxs), max(pxs), min(pzs), max(pzs)))
+
+    lumped_loops: list[list[tuple[float, float]]] = []
+    lumped_y_vals: list[float] = []
+    for le in ir.lumped_elements:
+        dx_l = float(le.pad2_xz_m[0]) - float(le.pad1_xz_m[0])
+        dz_l = float(le.pad2_xz_m[1]) - float(le.pad1_xz_m[1])
+        d_l = float(np.hypot(dx_l, dz_l))
+        if d_l > 1e-9:
+            nx_l, nz_l = -dz_l / d_l, dx_l / d_l
+            hw_l = 0.5 * max(float(le.width_m), 1e-6)
+            p1x, p1z = float(le.pad1_xz_m[0]), float(le.pad1_xz_m[1])
+            p2x, p2z = float(le.pad2_xz_m[0]), float(le.pad2_xz_m[1])
+            lp_r = [
+                (p1x - hw_l * nx_l, p1z - hw_l * nz_l),
+                (p2x - hw_l * nx_l, p2z - hw_l * nz_l),
+                (p2x + hw_l * nx_l, p2z + hw_l * nz_l),
+                (p1x + hw_l * nx_l, p1z + hw_l * nz_l),
+            ]
+            lumped_loops.append(lp_r)
+            lumped_y_vals.append(float(le.y_m))
+            pxs = [p[0] for p in lp_r]
+            pzs = [p[1] for p in lp_r]
+            feature_boxes.append((min(pxs), max(pxs), min(pzs), max(pzs)))
+
+    # Axis-aligned rectangular traces (+ collision-free outward edge-singularity grading rings)
+    def _trace_box_halo(x0: float, x1: float, z0: float, z1: float, self_idx: int) -> None:
+        if not edge_grading or halo_offsets_m is None or len(halo_offsets_m) == 0:
+            return
+        min_gap = max(0.15 * float(halo_base_h_m), 1e-6)
+        for off in halo_offsets_m:
+            ox0 = max(0.0, x0 - off)
+            ox1 = min(x_span, x1 + off)
+            oz0 = max(0.0, z0 - off)
+            oz1 = min(z_span, z1 + off)
+            # Snap near-boundary halo edges flush onto the domain wall to avoid sliver strips
+            if ox0 < min_gap:
+                ox0 = 0.0
+            if (x_span - ox1) < min_gap:
+                ox1 = x_span
+            if oz0 < min_gap:
+                oz0 = 0.0
+            if (z_span - oz1) < min_gap:
+                oz1 = z_span
+            if ox1 <= ox0 + 1e-12 or oz1 <= oz0 + 1e-12:
+                continue
+            # Skip halo ring if its padded bbox overlaps any other feature bbox
+            px0, px1 = ox0 - min_gap, ox1 + min_gap
+            pz0, pz1 = oz0 - min_gap, oz1 + min_gap
+            collides = False
+            for f_idx, (fx0, fx1, fz0, fz1) in enumerate(feature_boxes):
+                if f_idx == self_idx:
+                    continue
+                if px0 <= fx1 and px1 >= fx0 and pz0 <= fz1 and pz1 >= fz0:
+                    collides = True
+                    break
+            if not collides:
+                _add_loop([(ox0, oz0), (ox1, oz0), (ox1, oz1), (ox0, oz1)])
+
+    is_multi_trace = (len(trace_items) + len(non_dup_polys)) > 1
+    if is_multi_trace and not any(tp.cutouts_xz_m for tp, _, _ in non_dup_polys):
+        # Group planar traces by y_m plane and union via exact Rust i_overlay boolean engine
+        plane_polys_map: dict[int, list[list[tuple[float, float]]]] = defaultdict(list)
+        plane_bboxes_map: dict[int, list[tuple[float, float, float, float]]] = defaultdict(list)
+        plane_rlc_map: dict[int, list[list[tuple[float, float]]]] = defaultdict(list)
+        for (x0, x1, z0, z1), ym in zip(trace_items, trace_y_vals, strict=True):
+            pk = round(float(ym) * 1e9)
+            plane_polys_map[pk].append([(x0, z0), (x1, z0), (x1, z1), (x0, z1)])
+            plane_bboxes_map[pk].append((x0, x1, z0, z1))
+        for tp, _is_aa, r_bb in non_dup_polys:
+            if len(tp.vertices_xz_m) >= 3:
+                pk = round(float(tp.y_m) * 1e9)
+                v_cl = [
+                    (min(max(float(p[0]), 0.0), x_span), min(max(float(p[1]), 0.0), z_span))
+                    for p in tp.vertices_xz_m
+                ]
+                plane_polys_map[pk].append(v_cl)
+                if r_bb is not None:
+                    plane_bboxes_map[pk].append(r_bb)
+                else:
+                    pxs = [p[0] for p in v_cl]
+                    pzs = [p[1] for p in v_cl]
+                    plane_bboxes_map[pk].append((min(pxs), max(pxs), min(pzs), max(pzs)))
+        for lp_r, ym in zip(lumped_loops, lumped_y_vals, strict=True):
+            pk = round(float(ym) * 1e9)
+            plane_rlc_map[pk].append(lp_r)
+            pxs = [p[0] for p in lp_r]
+            pzs = [p[1] for p in lp_r]
+            plane_bboxes_map[pk].append((min(pxs), max(pxs), min(pzs), max(pzs)))
+
+        for pk, p_polys in sorted(plane_polys_map.items()):
+            p_clips = plane_rlc_map.get(pk, [])
+            cu_clean = _helm_core.clean_layout_polygons_rs(p_polys, p_clips, 1e-6)
+            for sh in cu_clean:
+                _add_loop([(float(p[0]), float(p[1])) for p in sh["outer"]])
+                for hl in sh["holes"]:
+                    _add_loop([(float(p[0]), float(p[1])) for p in hl])
+            if (
+                edge_grading
+                and float(halo_base_h_m) > 0.0
+                and not via_polys
+                and not backdrill_loops
+                and not antipad_polys
+            ):
+                off = 0.85 * float(halo_base_h_m)
+                min_gap = max(0.20 * float(halo_base_h_m), 1e-6)
+                exp_polys: list[list[tuple[float, float]]] = []
+                for bx0, bx1, bz0, bz1 in plane_bboxes_map[pk]:
+                    ox0 = max(0.0, bx0 - off)
+                    ox1 = min(x_span, bx1 + off)
+                    oz0 = max(0.0, bz0 - off)
+                    oz1 = min(z_span, bz1 + off)
+                    if ox0 < min_gap:
+                        ox0 = 0.0
+                    if (x_span - ox1) < min_gap:
+                        ox1 = x_span
+                    if oz0 < min_gap:
+                        oz0 = 0.0
+                    if (z_span - oz1) < min_gap:
+                        oz1 = z_span
+                    if ox1 > ox0 + 1e-12 and oz1 > oz0 + 1e-12:
+                        exp_polys.append([(ox0, oz0), (ox1, oz0), (ox1, oz1), (ox0, oz1)])
+                if exp_polys:
+                    halo_clean = _helm_core.clean_layout_polygons_rs(exp_polys, [], 1e-6)
+                    for sh in halo_clean:
+                        _add_loop([(float(p[0]), float(p[1])) for p in sh["outer"]])
+                        for hl in sh["holes"]:
+                            _add_loop([(float(p[0]), float(p[1])) for p in hl])
+    else:
+        for t_idx, (x0, x1, z0, z1) in enumerate(trace_items):
+            _add_loop([(x0, z0), (x1, z0), (x1, z1), (x0, z1)])
+            _trace_box_halo(x0, x1, z0, z1, t_idx)
+
+        # 3. Non-duplicate arbitrary simple polygon traces (45-deg miters, diagonals, cutouts)
+        for (tp, is_aa_rect, rect_bbox), f_idx in zip(
+            non_dup_polys, poly_feature_idx, strict=True
+        ):
+            if len(tp.vertices_xz_m) >= 3:
+                _add_loop(list(tp.vertices_xz_m))
+                if edge_grading and is_aa_rect and rect_bbox is not None and f_idx is not None:
+                    _trace_box_halo(rect_bbox[0], rect_bbox[1], rect_bbox[2], rect_bbox[3], f_idx)
+            for hole in tp.cutouts_xz_m:
+                if len(hole) >= 3:
+                    _add_loop(list(hole))
+
+    # 4. Circular antipads (true >=12-sided regular polygons)
+    for poly_ap, _ay in antipad_polys:
+        _add_loop(poly_ap)
+
+    # 5. True cylindrical vias & backdrill cavities
+    for poly_v, _vy0, _vy1 in via_polys:
+        _add_loop(poly_v)
+    for poly_bd in backdrill_loops:
+        _add_loop(poly_bd)
+
+    # 6. Horizontal lumped RLC strips (conforming rectangle between pad1 & pad2)
+    for lp_r in lumped_loops:
+        _add_loop(lp_r)
+
+    # 7. Interior vertical lumped port anchor segments (outer-wall ports already sit on outer_loop)
+    for lp_spec in lp_sheets_all:
+        if str(lp_spec["wall"]) != "interior":
+            continue
+        seg_p0, seg_p1 = lp_spec["p0"], lp_spec["p1"]
+        b_i = len(pts)
+        pts.append((float(seg_p0[0]), float(seg_p0[1])))
+        pts.append((float(seg_p1[0]), float(seg_p1[1])))
+        segs.append((b_i, b_i + 1))
 
     max_area = (x_span / max(int(nx), 2)) * (z_span / max(int(nz), 2)) * 0.75
     cdt_out = _helm_core.triangulate_pslg_2d_rs(
@@ -242,7 +497,11 @@ class CircularAntipad:
 
 @dataclass(slots=True)
 class ViaCyl:
-    """Vertical PEC shorting via centered at ``(x_m, z_m)`` from ``y_bot_m`` to ``y_top_m``."""
+    """Vertical PEC shorting via centered at ``(x_m, z_m)`` from ``y_bot_m`` to ``y_top_m``.
+
+    Optional backdrill fields remove copper and replace the drill cavity with air (`eps_r=1.0`,
+    material tag `99`) across ``[backdrill_y_bot_m, backdrill_y_top_m]``.
+    """
 
     name: str
     x_m: float
@@ -252,6 +511,9 @@ class ViaCyl:
     radius_m: float
     n_sides: int = 16
     net: str = ""
+    backdrill_y_bot_m: float | None = None
+    backdrill_y_top_m: float | None = None
+    backdrill_radius_m: float | None = None
 
 
 @dataclass(slots=True)
@@ -284,6 +546,7 @@ class AutoPortSpec:
     z0_ohm: float = 50.0
     source: str = "auto_connector"
     layer_name: str = ""
+    width_m: float | None = None
 
 
 @dataclass(slots=True)
@@ -319,6 +582,7 @@ class LayoutDesignIR:
     trace_segments: list[TraceSegmentRef] = field(default_factory=list)
     component_pads: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     source_meta: dict[str, Any] = field(default_factory=dict)
+    enclosure_kind: str = "pec"  # "pec" | "abc" | "febi"
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), indent=2)
@@ -373,16 +637,31 @@ class LayoutDesignIR:
         ]
         vias = [
             ViaCyl(
-                name=str(d["name"]),
-                x_m=float(d["x_m"]),
-                z_m=float(d["z_m"]),
-                y_bot_m=float(d["y_bot_m"]),
-                y_top_m=float(d["y_top_m"]),
-                radius_m=float(d["radius_m"]),
-                n_sides=int(d.get("n_sides", 16)),
-                net=str(d.get("net", "")),
+                name=str(v["name"]),
+                x_m=float(v["x_m"]),
+                z_m=float(v["z_m"]),
+                y_bot_m=float(v["y_bot_m"]),
+                y_top_m=float(v["y_top_m"]),
+                radius_m=float(v["radius_m"]),
+                n_sides=int(v.get("n_sides", 16)),
+                net=str(v.get("net", "")),
+                backdrill_y_bot_m=(
+                    float(v["backdrill_y_bot_m"])
+                    if v.get("backdrill_y_bot_m") is not None
+                    else None
+                ),
+                backdrill_y_top_m=(
+                    float(v["backdrill_y_top_m"])
+                    if v.get("backdrill_y_top_m") is not None
+                    else None
+                ),
+                backdrill_radius_m=(
+                    float(v["backdrill_radius_m"])
+                    if v.get("backdrill_radius_m") is not None
+                    else None
+                ),
             )
-            for d in raw.get("vias", [])
+            for v in raw.get("vias", [])
         ]
         keepouts = [
             KeepoutPoly(
@@ -420,6 +699,7 @@ class LayoutDesignIR:
                 z0_ohm=float(d.get("z0_ohm", 50.0)),
                 source=str(d.get("source", "auto_connector")),
                 layer_name=str(d.get("layer_name", "")),
+                width_m=(float(d["width_m"]) if d.get("width_m") is not None else None),
             )
             for d in raw.get("ports", [])
         ]
@@ -466,24 +746,150 @@ class LayoutDesignIR:
             trace_segments=trace_segments,
             component_pads=comp_pads,
             source_meta=src_meta,
+            enclosure_kind=str(raw.get("enclosure_kind", "pec")).strip().lower() or "pec",
         )
+
+
+def _compute_lumped_rlc_strip(le: LumpedElement) -> dict[str, Any] | None:
+    """Return corners, unit direction, width, and gap length for a horizontal RLC strip."""
+    p1x, p1z = float(le.pad1_xz_m[0]), float(le.pad1_xz_m[1])
+    p2x, p2z = float(le.pad2_xz_m[0]), float(le.pad2_xz_m[1])
+    dx = p2x - p1x
+    dz = p2z - p1z
+    d = float(np.hypot(dx, dz))
+    if d <= 1e-9:
+        return None
+    ux, uz = dx / d, dz / d
+    nx_l, nz_l = -uz, ux
+    hw = 0.5 * max(float(le.width_m), 1e-6)
+    poly = [
+        (p1x - hw * nx_l, p1z - hw * nz_l),
+        (p2x - hw * nx_l, p2z - hw * nz_l),
+        (p2x + hw * nx_l, p2z + hw * nz_l),
+        (p1x + hw * nx_l, p1z + hw * nz_l),
+    ]
+    return {
+        "poly": poly,
+        "y_m": float(le.y_m),
+        "dir": (ux, 0.0, uz),
+        "width_m": 2.0 * hw,
+        "length_m": d,
+        "kind": str(le.kind).strip().upper(),
+        "value_si": float(le.value_si),
+    }
+
+
+def _use_waveport_pair(ir: LayoutDesignIR) -> bool:
+    """Return True iff `ir` uses the classic 0/2 opposite-wall 2D-FEM waveport path."""
+    if len(ir.ports) == 0:
+        return True
+    if len(ir.ports) != 2:
+        return False
+    x_span = float(ir.x_span_m)
+    z_span = float(ir.z_span_m)
+    tol_x = max(1.0e-5, 0.02 * x_span)
+    tol_z = max(1.0e-5, 0.02 * z_span)
+    x0, z0 = float(ir.ports[0].signal_xz_m[0]), float(ir.ports[0].signal_xz_m[1])
+    x1, z1 = float(ir.ports[1].signal_xz_m[0]), float(ir.ports[1].signal_xz_m[1])
+    return (
+        (abs(z0) <= tol_z and abs(z1 - z_span) <= tol_z)
+        or (abs(z0 - z_span) <= tol_z and abs(z1) <= tol_z)
+        or (abs(x0) <= tol_x and abs(x1 - x_span) <= tol_x)
+        or (abs(x0 - x_span) <= tol_x and abs(x1) <= tol_x)
+    )
+
+
+def _compute_lumped_port_sheets(ir: LayoutDesignIR) -> list[dict[str, Any]]:
+    """Compute vertical lumped-port sheet descriptors for arbitrary 1/2/3/4/N-port 3D layouts."""
+    if _use_waveport_pair(ir) or not ir.ports:
+        return []
+    x_span = float(ir.x_span_m)
+    z_span = float(ir.z_span_m)
+    y_lo = min(float(ly.y_bot_m) for ly in ir.layers)
+    tol_x = max(1.0e-5, 0.02 * x_span)
+    tol_z = max(1.0e-5, 0.02 * z_span)
+    h_sub_est = max(
+        (float(p.y_m) - y_lo for p in ir.ports if float(p.y_m) > y_lo),
+        default=0.5e-3,
+    )
+    out: list[dict[str, Any]] = []
+    for idx, p in enumerate(ir.ports):
+        px = min(max(float(p.signal_xz_m[0]), 0.0), x_span)
+        pz = min(max(float(p.signal_xz_m[1]), 0.0), z_span)
+        py = float(p.y_m)
+        hp = max(abs(py - y_lo), 1e-6)
+        on_x_lo = abs(px) <= tol_x
+        on_x_hi = abs(px - x_span) <= tol_x
+        on_z_lo = abs(pz) <= tol_z
+        on_z_hi = abs(pz - z_span) <= tol_z
+
+        # Prefer explicit AutoPortSpec.width_m, falling back to intersecting trace width
+        if p.width_m is not None and float(p.width_m) > 1e-6:
+            w_port = float(p.width_m)
+        else:
+            w_found: float | None = None
+            for tr in ir.traces:
+                if abs(float(tr.y_m) - py) > max(1e-5, 0.1 * h_sub_est):
+                    continue
+                tx0, tx1 = float(tr.x_min_m), float(tr.x_max_m)
+                tz0, tz1 = float(tr.z_min_m), float(tr.z_max_m)
+                if (tx0 - tol_x <= px <= tx1 + tol_x) and (tz0 - tol_z <= pz <= tz1 + tol_z):
+                    cand = (tz1 - tz0) if (on_x_lo or on_x_hi) else (tx1 - tx0)
+                    if cand > 1e-6:
+                        w_found = cand if w_found is None else min(w_found, cand)
+            w_port = float(w_found) if w_found is not None else max(0.5 * h_sub_est, 0.4e-3)
+        hw = 0.5 * w_port
+        if on_x_lo:
+            p0 = (0.0, max(0.0, pz - hw))
+            p1 = (0.0, min(z_span, pz + hw))
+            wall = "x_lo"
+        elif on_x_hi:
+            p0 = (x_span, max(0.0, pz - hw))
+            p1 = (x_span, min(z_span, pz + hw))
+            wall = "x_hi"
+        elif on_z_lo:
+            p0 = (max(0.0, px - hw), 0.0)
+            p1 = (min(x_span, px + hw), 0.0)
+            wall = "z_lo"
+        elif on_z_hi:
+            p0 = (max(0.0, px - hw), z_span)
+            p1 = (min(x_span, px + hw), z_span)
+            wall = "z_hi"
+        else:
+            # Interior vertical coaxial/probe lumped port sheet (centered at px, pz)
+            w_port = max(0.35 * h_sub_est, min(w_port, 1.0e-3))
+            hw = 0.5 * w_port
+            p0 = (px, max(0.0, pz - hw))
+            p1 = (px, min(z_span, pz + hw))
+            wall = "interior"
+        eff_w = max(float(np.hypot(p1[0] - p0[0], p1[1] - p0[1])), 1e-6)
+        out.append(
+            {
+                "port_index": idx,
+                "tag": 100 + idx,
+                "p0": p0,
+                "p1": p1,
+                "y_lo": y_lo,
+                "y_hi": py,
+                "height_m": hp,
+                "width_m": eff_w,
+                "z0_ohm": float(p.z0_ohm) if float(p.z0_ohm) > 0.0 else 50.0,
+                "wall": wall,
+            }
+        )
+    return out
 
 
 def _resolve_3d_port_axis(ir: LayoutDesignIR) -> tuple[str, int, int]:
     """Determine waveport boundary axis and `(lo_face_tag, hi_face_tag)` from `ir.ports`.
 
-    Returns ``("z", 11, 12)`` or ``("x", 11, 12)`` (swapping `11`/`12` if port 0 is on the
-    high-coordinate face). Raises ``ValueError`` if 2 ports do not sit on opposite outer
-    board edges instead of silently placing waveports on empty orthogonal walls.
+    For classic 0/2 opposite-wall edge ports returns ``("z"|"x", 11|12, 12|11)``.
+    For arbitrary 1/3/4/N or interior lumped-port layouts returns ``("lumped", 14, 14)``.
     """
     if len(ir.ports) == 0:
         return "z", 11, 12
-    if len(ir.ports) != 2:
-        raise ValueError(
-            f"3D layout_ir solver supports only 0 or 2 ports, got {len(ir.ports)} ports "
-            f"on {ir.name!r}. Refusing to silently downgrade to a 2-port waveguide box; "
-            "use `rfauto-helm solve-board --layout-file <path>` for N-port layouts."
-        )
+    if not _use_waveport_pair(ir):
+        return "lumped", 14, 14
     x_span = float(ir.x_span_m)
     z_span = float(ir.z_span_m)
     tol_x = max(1.0e-5, 0.02 * x_span)
@@ -491,30 +897,54 @@ def _resolve_3d_port_axis(ir: LayoutDesignIR) -> tuple[str, int, int]:
     x0, z0 = float(ir.ports[0].signal_xz_m[0]), float(ir.ports[0].signal_xz_m[1])
     x1, z1 = float(ir.ports[1].signal_xz_m[0]), float(ir.ports[1].signal_xz_m[1])
 
-    p0_z_lo = abs(z0) <= tol_z
-    p0_z_hi = abs(z0 - z_span) <= tol_z
-    p1_z_lo = abs(z1) <= tol_z
-    p1_z_hi = abs(z1 - z_span) <= tol_z
-    if p0_z_lo and p1_z_hi:
+    if abs(z0) <= tol_z and abs(z1 - z_span) <= tol_z:
         return "z", 11, 12
-    if p0_z_hi and p1_z_lo:
+    if abs(z0 - z_span) <= tol_z and abs(z1) <= tol_z:
         return "z", 12, 11
-
-    p0_x_lo = abs(x0) <= tol_x
-    p0_x_hi = abs(x0 - x_span) <= tol_x
-    p1_x_lo = abs(x1) <= tol_x
-    p1_x_hi = abs(x1 - x_span) <= tol_x
-    if p0_x_lo and p1_x_hi:
+    if abs(x0) <= tol_x and abs(x1 - x_span) <= tol_x:
         return "x", 11, 12
-    if p0_x_hi and p1_x_lo:
-        return "x", 12, 11
+    return "x", 12, 11
 
-    raise ValueError(
-        f"3D layout_ir solver requires 2 ports on opposite outer board boundaries "
-        f"(x=0/x={x_span:.6g}m or z=0/z={z_span:.6g}m), got ports at "
-        f"({x0:.6g}, {z0:.6g})m and ({x1:.6g}, {z1:.6g})m on {ir.name!r}. "
-        "Use `rfauto-helm solve-board --layout-file <path>` for interior or arbitrary ports."
-    )
+
+def _all_trace_polys_duplicate_traces(ir: LayoutDesignIR, tol: float = 1e-9) -> bool:
+    """Return True iff every `TracePoly` (no cutouts) matches an axis-aligned `TraceRect`."""
+    if not ir.trace_polys:
+        return True
+    if not ir.traces:
+        return False
+    rect_keys: set[tuple[float, float, float, float, float]] = set()
+    for tr in ir.traces:
+        rect_keys.add(
+            (
+                round(float(tr.y_m) / max(tol, 1e-12)),
+                round(float(tr.x_min_m) / max(tol, 1e-12)),
+                round(float(tr.x_max_m) / max(tol, 1e-12)),
+                round(float(tr.z_min_m) / max(tol, 1e-12)),
+                round(float(tr.z_max_m) / max(tol, 1e-12)),
+            )
+        )
+    for tp in ir.trace_polys:
+        if tp.cutouts_xz_m or len(tp.vertices_xz_m) != 4:
+            return False
+        xs_u = sorted({float(p[0]) for p in tp.vertices_xz_m})
+        zs_u = sorted({float(p[1]) for p in tp.vertices_xz_m})
+        # Check axis-aligned rectangle (exactly 2 distinct x and 2 distinct z within tol)
+        x0, x1 = xs_u[0], xs_u[-1]
+        z0, z1 = zs_u[0], zs_u[-1]
+        if any(abs(x - x0) > tol and abs(x - x1) > tol for x in xs_u):
+            return False
+        if any(abs(z - z0) > tol and abs(z - z1) > tol for z in zs_u):
+            return False
+        key = (
+            round(float(tp.y_m) / max(tol, 1e-12)),
+            round(x0 / max(tol, 1e-12)),
+            round(x1 / max(tol, 1e-12)),
+            round(z0 / max(tol, 1e-12)),
+            round(z1 / max(tol, 1e-12)),
+        )
+        if key not in rect_keys:
+            return False
+    return True
 
 
 def _mesh_layout_ir_unified(
@@ -529,13 +959,15 @@ def _mesh_layout_ir_unified(
     min_angle_deg: float = 20.0,
     use_voronoi_lfs: bool = False,
     lfs_scale: float = 1.0,
+    edge_grading: bool = True,
 ) -> dict[str, Any]:
     """Unified Dompierre-extruded 3D RF layout mesher with pure-Rust `spade` 2D CDT + Ruppert.
 
     Automatically uses pure-Rust `spade` 2D Constrained Delaunay Triangulation + Ruppert quality
-    refinement whenever arbitrary polygons (`TracePoly`), `CircularAntipad`, or true cylindrical
-    `ViaCyl` (`n_sides >= 12`, default `16`) are present, and parity-alternating rectilinear grids
-    for pure rectangular layouts. Produces zero hanging nodes, zero slivers, and `det(J) > 0`.
+    refinement whenever non-duplicate arbitrary polygons (`TracePoly`), `CircularAntipad`, or
+    true cylindrical `ViaCyl` (`n_sides >= 12`, default `16`) are present, and parity-alternating
+    rectilinear grids for pure rectangular layouts. Applies trace-edge singularity grading halos
+    and geometric vertical air grading when `edge_grading=True`.
     """
     if not ir.layers:
         raise ValueError("LayoutDesignIR requires at least one stackup layer")
@@ -545,13 +977,37 @@ def _mesh_layout_ir_unified(
     t_cu = max(float(copper_thickness_m), 0.0)
     tol = 1e-9 * max(float(ir.x_span_m), float(ir.z_span_m), abs(y_hi - y_lo), 1e-3)
 
+    trace_y_all = sorted(
+        {float(tr.y_m) for tr in ir.traces} | {float(tp.y_m) for tp in ir.trace_polys}
+    )
+    elevated_trace_ys = [yp for yp in trace_y_all if yp > y_lo + tol and yp < y_hi - tol]
+    has_planar_traces = bool(elevated_trace_ys)
+    y_top_tr = elevated_trace_ys[-1] if has_planar_traces else y_lo
+    h_sub = max(y_top_tr - y_lo, 1e-4) if has_planar_traces else 0.0
+    halo_offsets_m: tuple[float, ...] = (
+        (0.5 * h_sub, 1.6 * h_sub) if (edge_grading and has_planar_traces) else ()
+    )
+
     y_pts: set[float] = {y_lo, y_hi}
     for ly in sorted_layers:
-        y_pts.update(
-            np.linspace(
-                float(ly.y_bot_m), float(ly.y_top_m), max(1, int(ny_per_layer)) + 1
-            ).tolist()
-        )
+        ly_bot = float(ly.y_bot_m)
+        ly_top = float(ly.y_top_m)
+        air_h = ly_top - ly_bot
+        if (
+            edge_grading
+            and has_planar_traces
+            and float(ly.eps_r) <= 1.05
+            and abs(ly_bot - y_top_tr) <= max(tol, 1e-9)
+            and air_h > 2.0 * h_sub
+        ):
+            n_air = max(int(ny_per_layer), 3 if air_h > 6.0 * h_sub else 2)
+            y_graded = ly_bot + air_h * (np.linspace(0.0, 1.0, n_air + 1)[1:] ** 1.8)
+            y_pts.add(ly_bot)
+            y_pts.update(y_graded.tolist())
+        else:
+            y_pts.update(
+                np.linspace(ly_bot, ly_top, max(1, int(ny_per_layer)) + 1).tolist()
+            )
     for tr in ir.traces:
         y_pts.add(float(tr.y_m))
         if t_cu > 0.0 and float(tr.y_m) + t_cu < y_hi - 1e-12:
@@ -567,6 +1023,15 @@ def _mesh_layout_ir_unified(
         vy1 = min(y_hi, float(vv.y_top_m))
         if vy1 > vy0 + 1e-12:
             y_pts.update([vy0, vy1])
+        if (
+            vv.backdrill_y_bot_m is not None
+            and vv.backdrill_y_top_m is not None
+            and vv.backdrill_radius_m is not None
+        ):
+            by0 = max(y_lo, float(vv.backdrill_y_bot_m))
+            by1 = min(y_hi, float(vv.backdrill_y_top_m))
+            if by1 > by0 + 1e-12:
+                y_pts.update([by0, by1])
 
     def _dedupe_coords(vals: np.ndarray, tol_c: float = 1e-11) -> np.ndarray:
         s = np.sort(np.asarray(vals, dtype=np.float64))
@@ -576,9 +1041,37 @@ def _mesh_layout_ir_unified(
                 keep.append(float(v))
         return np.asarray(keep, dtype=np.float64)
 
+    def _merge_halo_coords(
+        core_vals: np.ndarray, extra_vals: list[float], min_gap: float, hi: float
+    ) -> np.ndarray:
+        core_sorted = _dedupe_coords(core_vals, 1e-11)
+        kept = list(core_sorted.tolist())
+        for ev in extra_vals:
+            if ev <= 0.0 or ev >= hi:
+                continue
+            if all(abs(ev - kv) >= min_gap for kv in kept):
+                kept.append(float(ev))
+        return np.asarray(sorted(kept), dtype=np.float64)
+
     ys = _dedupe_coords(np.array(sorted(y_pts), dtype=np.float64))
+    lumped_port_sheets = _compute_lumped_port_sheets(ir)
+    lumped_rlc_strips: list[dict[str, Any]] = []
+    for rlc_idx, le in enumerate(ir.lumped_elements):
+        st = _compute_lumped_rlc_strip(le)
+        if st is not None:
+            st["tag"] = 200 + rlc_idx
+            lumped_rlc_strips.append(st)
+
+    has_non_dup_polys = bool(ir.trace_polys) and not _all_trace_polys_duplicate_traces(ir)
     need_cdt = (
-        bool(ir.vias or ir.trace_polys or ir.antipads or use_voronoi_lfs)
+        bool(
+            ir.vias
+            or has_non_dup_polys
+            or ir.antipads
+            or use_voronoi_lfs
+            or lumped_port_sheets
+            or lumped_rlc_strips
+        )
         if use_cdt is None
         else bool(use_cdt)
     )
@@ -596,25 +1089,36 @@ def _mesh_layout_ir_unified(
             min_angle_deg=min_angle_deg,
             use_voronoi_lfs=use_voronoi_lfs,
             lfs_scale=lfs_scale,
+            edge_grading=edge_grading and has_planar_traces,
+            halo_base_h_m=h_sub,
+            halo_offsets_m=halo_offsets_m,
         )
         verts, all_tets, _ = _extrude_dompierre_fast(uv_2d, base_tris, ys, extrude_axis=1)
         mesher_backend = "spade_cdt_dompierre"
     else:
         x_pts: set[float] = {0.0, float(ir.x_span_m)}
         z_pts: set[float] = {0.0, float(ir.z_span_m)}
+        x_halos: list[float] = []
+        z_halos: list[float] = []
         for tr in ir.traces:
             x_pts.update([float(tr.x_min_m), float(tr.x_max_m)])
             z_pts.update([float(tr.z_min_m), float(tr.z_max_m)])
-        xs = _dedupe_coords(
-            np.concatenate(
-                [np.array(sorted(x_pts)), np.linspace(0.0, float(ir.x_span_m), max(nx, 2) + 1)]
-            )
+            for off in halo_offsets_m:
+                x_halos.extend([float(tr.x_min_m) - off, float(tr.x_max_m) + off])
+                z_halos.extend([float(tr.z_min_m) - off, float(tr.z_max_m) + off])
+        xs_core = np.concatenate(
+            [np.array(sorted(x_pts)), np.linspace(0.0, float(ir.x_span_m), max(nx, 2) + 1)]
         )
-        zs = _dedupe_coords(
-            np.concatenate(
-                [np.array(sorted(z_pts)), np.linspace(0.0, float(ir.z_span_m), max(nz, 2) + 1)]
-            )
+        zs_core = np.concatenate(
+            [np.array(sorted(z_pts)), np.linspace(0.0, float(ir.z_span_m), max(nz, 2) + 1)]
         )
+        if halo_offsets_m:
+            min_gap = max(0.15 * h_sub, 1e-6)
+            xs = _merge_halo_coords(xs_core, x_halos, min_gap, float(ir.x_span_m))
+            zs = _merge_halo_coords(zs_core, z_halos, min_gap, float(ir.z_span_m))
+        else:
+            xs = _dedupe_coords(xs_core)
+            zs = _dedupe_coords(zs_core)
         try:
             uv_2d, base_tris = _build_rect_2d_triangulation(xs, zs, mirror_symmetric=True)
             verts, all_tets, _ = _extrude_dompierre_fast(uv_2d, base_tris, ys, extrude_axis=1)
@@ -636,6 +1140,23 @@ def _mesh_layout_ir_unified(
                 mask |= _points_in_polygon_2d(pts_xz, poly_ap)
         return mask
 
+    # Also build backdrill polygons from ir.vias for copper removal + air tag 99
+    backdrill_polys: list[tuple[list[tuple[float, float]], float, float]] = []
+    for vv in ir.vias:
+        if (
+            vv.backdrill_y_bot_m is not None
+            and vv.backdrill_y_top_m is not None
+            and vv.backdrill_radius_m is not None
+        ):
+            by0 = max(y_lo, float(vv.backdrill_y_bot_m))
+            by1 = min(y_hi, float(vv.backdrill_y_top_m))
+            br = max(float(vv.backdrill_radius_m), float(vv.radius_m))
+            if by1 > by0 + 1e-12 and br > 1e-12:
+                poly_bd = _regular_polygon_xz(
+                    vv.x_m, vv.z_m, br, vv.n_sides, float(ir.x_span_m), float(ir.z_span_m)
+                )
+                backdrill_polys.append((poly_bd, by0, by1))
+
     def _in_trace_plane_2d(pts_xz: np.ndarray, y_plane: float) -> np.ndarray:
         if pts_xz.shape[0] == 0:
             return np.zeros(0, dtype=bool)
@@ -656,6 +1177,9 @@ def _mesh_layout_ir_unified(
                 in_tr |= m_poly
         if antipad_polys:
             in_tr &= ~_in_antipad_at_y(pts_xz, y_plane)
+        for st in lumped_rlc_strips:
+            if abs(float(st["y_m"]) - y_plane) <= max(tol, 1e-9):
+                in_tr &= ~_points_in_polygon_2d(pts_xz, st["poly"])
         return in_tr
 
     is_cu = np.zeros(n_all, dtype=bool)
@@ -679,6 +1203,16 @@ def _mesh_layout_ir_unified(
             in_v = _points_in_polygon_2d(cen_xz[idx_b], poly_v)
             is_via[idx_b[in_v]] = True
 
+    is_backdrill = np.zeros(n_all, dtype=bool)
+    for poly_bd, by0, by1 in backdrill_polys:
+        y_band = (centroids[:, 1] >= by0) & (centroids[:, 1] <= by1)
+        if np.any(y_band):
+            idx_b = np.flatnonzero(y_band)
+            in_bd = _points_in_polygon_2d(cen_xz[idx_b], poly_bd)
+            hit = idx_b[in_bd]
+            is_via[hit] = False
+            is_backdrill[hit] = True
+
     is_metal = is_cu | is_via
     has_hollow = bool(np.any(is_metal))
 
@@ -688,6 +1222,8 @@ def _mesh_layout_ir_unified(
     tet_tags = np.full(tets.shape[0], int(sorted_layers[0].tag), dtype=np.int64)
     for ly in sorted_layers:
         tet_tags[(yc >= float(ly.y_bot_m)) & (yc <= float(ly.y_top_m))] = int(ly.tag)
+    if np.any(is_backdrill):
+        tet_tags[is_backdrill[kept_idx]] = 99
 
     tris_list: list[list[int]] = []
     tags_list: list[int] = []
@@ -699,8 +1235,45 @@ def _mesh_layout_ir_unified(
         fc_xz = np.array([[float(np.mean(pt[:, 0])), float(np.mean(pt[:, 2]))]], dtype=np.float64)
         return bool(_in_antipad_at_y(fc_xz, y_plane)[0])
 
+    def _lumped_rlc_tag_for_face(pt: np.ndarray) -> int | None:
+        if not lumped_rlc_strips:
+            return None
+        for st in lumped_rlc_strips:
+            if np.all(np.abs(pt[:, 1] - st["y_m"]) <= tol):
+                fc_xz = np.array(
+                    [[float(np.mean(pt[:, 0])), float(np.mean(pt[:, 2]))]], dtype=np.float64
+                )
+                if bool(_points_in_polygon_2d(fc_xz, st["poly"])[0]):
+                    return int(st["tag"])
+        return None
+
+    def _lumped_port_tag_for_face(pt: np.ndarray) -> int | None:
+        if not lumped_port_sheets:
+            return None
+        fc_y = float(np.mean(pt[:, 1]))
+        fc_x = float(np.mean(pt[:, 0]))
+        fc_z = float(np.mean(pt[:, 2]))
+        for lp in lumped_port_sheets:
+            if not (lp["y_lo"] - tol <= fc_y <= lp["y_hi"] + tol):
+                continue
+            p0x, p0z = lp["p0"]
+            p1x, p1z = lp["p1"]
+            dx, dz = p1x - p0x, p1z - p0z
+            slen = float(np.hypot(dx, dz))
+            if slen <= 1e-12:
+                continue
+            # All 3 vertices must lie on the vertical plane containing (p0 -> p1)
+            nx_s, nz_s = -dz / slen, dx / slen
+            if np.all(np.abs((pt[:, 0] - p0x) * nx_s + (pt[:, 2] - p0z) * nz_s) <= max(tol, 1e-6)):
+                t_c = ((fc_x - p0x) * dx + (fc_z - p0z) * dz) / (slen * slen)
+                if -0.02 <= t_c <= 1.02:
+                    return int(lp["tag"])
+        return None
+
     def _is_sheet_trace_face(pt: np.ndarray) -> bool:
         if not trace_y_planes:
+            return False
+        if _lumped_rlc_tag_for_face(pt) is not None:
             return False
         for yp in trace_y_planes:
             if np.all(np.abs(pt[:, 1] - yp) <= tol):
@@ -712,6 +1285,36 @@ def _mesh_layout_ir_unified(
         return False
 
     port_axis, tag_lo, tag_hi = _resolve_3d_port_axis(ir)
+    enc_kind = str(getattr(ir, "enclosure_kind", "pec") or "pec").strip().lower()
+    outer_wall_tag = 14 if enc_kind in ("abc", "febi") else 10
+    # Outer vertical side walls carrying flush edge lumped ports use a LOCAL PMC collar
+    # (tag 16) around each port sheet under open boundaries, while keeping ABC (tag 14) on
+    # the remainder of the side wall: flush ABC absorbs ~50-60% of port fringing fields,
+    # while full-wall PMC can trap board-edge cavity modes.
+    port_wall_collars: dict[str, list[tuple[float, float, float]]] = defaultdict(list)
+    if enc_kind in ("abc", "febi") and lumped_port_sheets:
+        for lp_w in lumped_port_sheets:
+            w_name = str(lp_w["wall"])
+            if w_name in ("x_lo", "x_hi", "z_lo", "z_hi"):
+                cx = 0.5 * (float(lp_w["p0"][0]) + float(lp_w["p1"][0]))
+                cz = 0.5 * (float(lp_w["p0"][1]) + float(lp_w["p1"][1]))
+                collar_r = min(max(3.5 * float(lp_w["width_m"]), 6.0 * h_sub, 3.0e-3), 6.0e-3)
+                port_wall_collars[w_name].append((cx, cz, collar_r))
+    seen_lp_tris: set[tuple[int, int, int]] = set()
+
+    def _side_wall_tag(wall_name: str, waveport_tag: int, tri_pts: np.ndarray) -> int:
+        if port_axis == "z" and wall_name in ("z_lo", "z_hi"):
+            return waveport_tag
+        if port_axis == "x" and wall_name in ("x_lo", "x_hi"):
+            return waveport_tag
+        collars = port_wall_collars.get(wall_name)
+        if collars:
+            fc_x = float(np.mean(tri_pts[:, 0]))
+            fc_z = float(np.mean(tri_pts[:, 2]))
+            for cx, cz, cr in collars:
+                if float(np.hypot(fc_x - cx, fc_z - cz)) <= cr:
+                    return 16
+        return outer_wall_tag
 
     if has_hollow:
         face_adj: dict[tuple[int, int, int], list[tuple[int, list[int]]]] = defaultdict(list)
@@ -730,9 +1333,24 @@ def _mesh_layout_ir_unified(
                     em = e0 if m0 else e1
                     tris_list.append(t0_v)
                     tags_list.append(15 if bool(is_via[em]) else 13)
-                elif (not m0) and t_cu == 0.0 and trace_y_planes:
+                elif (not m0):
                     pt = verts[t0_v]
-                    if _is_sheet_trace_face(pt) and key not in seen_tr:
+                    rlc_t = _lumped_rlc_tag_for_face(pt)
+                    lp_t = _lumped_port_tag_for_face(pt) if rlc_t is None else None
+                    if rlc_t is not None and key not in seen_tr:
+                        seen_tr.add(key)
+                        tris_list.append(t0_v)
+                        tags_list.append(rlc_t)
+                    elif lp_t is not None and key not in seen_lp_tris:
+                        seen_lp_tris.add(key)
+                        tris_list.append(t0_v)
+                        tags_list.append(lp_t)
+                    elif (
+                        t_cu == 0.0
+                        and trace_y_planes
+                        and _is_sheet_trace_face(pt)
+                        and key not in seen_tr
+                    ):
                         seen_tr.add(key)
                         tris_list.append(t0_v)
                         tags_list.append(13)
@@ -741,12 +1359,17 @@ def _mesh_layout_ir_unified(
                 if is_metal[e0]:
                     continue
                 pt = verts[t0_v]
-                if np.all(np.abs(pt[:, 2]) <= tol):
+                lp_t = _lumped_port_tag_for_face(pt)
+                if lp_t is not None and key not in seen_lp_tris:
+                    seen_lp_tris.add(key)
                     tris_list.append(t0_v)
-                    tags_list.append(tag_lo if port_axis == "z" else 10)
+                    tags_list.append(lp_t)
+                elif np.all(np.abs(pt[:, 2]) <= tol):
+                    tris_list.append(t0_v)
+                    tags_list.append(_side_wall_tag("z_lo", tag_lo, pt))
                 elif np.all(np.abs(pt[:, 2] - float(ir.z_span_m)) <= tol):
                     tris_list.append(t0_v)
-                    tags_list.append(tag_hi if port_axis == "z" else 10)
+                    tags_list.append(_side_wall_tag("z_hi", tag_hi, pt))
                 elif np.all(np.abs(pt[:, 1] - y_lo) <= tol):
                     if not _is_antipad_face(pt, y_lo):
                         tris_list.append(t0_v)
@@ -754,25 +1377,39 @@ def _mesh_layout_ir_unified(
                 elif np.all(np.abs(pt[:, 1] - y_hi) <= tol):
                     if not _is_antipad_face(pt, y_hi):
                         tris_list.append(t0_v)
-                        tags_list.append(10)
+                        tags_list.append(outer_wall_tag)
                 elif np.all(np.abs(pt[:, 0]) <= tol):
                     tris_list.append(t0_v)
-                    tags_list.append(tag_lo if port_axis == "x" else 10)
+                    tags_list.append(_side_wall_tag("x_lo", tag_lo, pt))
                 elif np.all(np.abs(pt[:, 0] - float(ir.x_span_m)) <= tol):
                     tris_list.append(t0_v)
-                    tags_list.append(tag_hi if port_axis == "x" else 10)
+                    tags_list.append(_side_wall_tag("x_hi", tag_hi, pt))
     else:
         for e in range(tets.shape[0]):
             nd = tets[e]
             for a, b, c in LOCAL_FACES:
                 tri = [int(nd[a]), int(nd[b]), int(nd[c])]
+                sk = sorted(tri)
+                key = (sk[0], sk[1], sk[2])
                 pt = verts[tri]
-                if np.all(np.abs(pt[:, 2]) <= tol):
+                lp_t = _lumped_port_tag_for_face(pt)
+                rlc_t = _lumped_rlc_tag_for_face(pt) if lp_t is None else None
+                if lp_t is not None:
+                    if key not in seen_lp_tris:
+                        seen_lp_tris.add(key)
+                        tris_list.append(tri)
+                        tags_list.append(lp_t)
+                elif rlc_t is not None:
+                    if key not in seen_tr:
+                        seen_tr.add(key)
+                        tris_list.append(tri)
+                        tags_list.append(rlc_t)
+                elif np.all(np.abs(pt[:, 2]) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(tag_lo if port_axis == "z" else 10)
+                    tags_list.append(_side_wall_tag("z_lo", tag_lo, pt))
                 elif np.all(np.abs(pt[:, 2] - float(ir.z_span_m)) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(tag_hi if port_axis == "z" else 10)
+                    tags_list.append(_side_wall_tag("z_hi", tag_hi, pt))
                 elif np.all(np.abs(pt[:, 1] - y_lo) <= tol):
                     if not _is_antipad_face(pt, y_lo):
                         tris_list.append(tri)
@@ -780,20 +1417,17 @@ def _mesh_layout_ir_unified(
                 elif np.all(np.abs(pt[:, 1] - y_hi) <= tol):
                     if not _is_antipad_face(pt, y_hi):
                         tris_list.append(tri)
-                        tags_list.append(10)
+                        tags_list.append(outer_wall_tag)
                 elif np.all(np.abs(pt[:, 0]) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(tag_lo if port_axis == "x" else 10)
+                    tags_list.append(_side_wall_tag("x_lo", tag_lo, pt))
                 elif np.all(np.abs(pt[:, 0] - float(ir.x_span_m)) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(tag_hi if port_axis == "x" else 10)
-                elif _is_sheet_trace_face(pt):
-                    sk = sorted(tri)
-                    key = (sk[0], sk[1], sk[2])
-                    if key not in seen_tr:
-                        seen_tr.add(key)
-                        tris_list.append(tri)
-                        tags_list.append(13)
+                    tags_list.append(_side_wall_tag("x_hi", tag_hi, pt))
+                elif _is_sheet_trace_face(pt) and key not in seen_tr:
+                    seen_tr.add(key)
+                    tris_list.append(tri)
+                    tags_list.append(13)
 
     vol_names = {int(ly.tag): str(ly.name) for ly in sorted_layers}
     surf_names: dict[int, str] = {
@@ -803,10 +1437,22 @@ def _mesh_layout_ir_unified(
         13: "signal_trace",
         15: "via_metal",
     }
+    if enc_kind in ("abc", "febi"):
+        surf_names[14] = f"outer_{enc_kind}"
+    if port_wall_collars:
+        surf_names[16] = "lumped_port_collar_pmc"
+    for lp in lumped_port_sheets:
+        surf_names[int(lp["tag"])] = f"lumped_port_{int(lp['port_index']) + 1}"
+    for st in lumped_rlc_strips:
+        surf_names[int(st["tag"])] = f"lumped_rlc_{int(st['tag']) - 200}"
     geom_spec = asdict(ir)
     geom_spec["archetype"] = "layout_ir"
     geom_spec["copper_thickness_m"] = t_cu
     geom_spec["mesher_backend"] = mesher_backend
+    if lumped_port_sheets:
+        geom_spec["lumped_port_sheets"] = lumped_port_sheets
+    if lumped_rlc_strips:
+        geom_spec["lumped_rlc_strips"] = lumped_rlc_strips
     if cdt_stats is not None:
         geom_spec["cdt_stats"] = cdt_stats
     mesh: dict[str, Any] = {
@@ -968,6 +1614,7 @@ def extrude_layout_ir_to_3d_tagged_mesh(
     ny_per_layer: int = 1,
     use_voronoi_lfs: bool = False,
     lfs_scale: float = 1.0,
+    edge_grading: bool = True,
 ) -> dict[str, Any]:
     """Build a Dompierre 3D tagged mesh with finite solid copper traces and `ViaCyl` walls."""
     cu_um = float(copper_thickness_um)
@@ -984,6 +1631,7 @@ def extrude_layout_ir_to_3d_tagged_mesh(
         ny_per_layer=ny_per_layer,
         use_voronoi_lfs=use_voronoi_lfs,
         lfs_scale=lfs_scale,
+        edge_grading=edge_grading,
     )
 
 
@@ -991,8 +1639,8 @@ def build_layout_3d_system(
     ir: LayoutDesignIR,
     *,
     copper_thickness_um: float = 17.0,
-    nx: int = 4,
-    nz: int = 6,
+    nx: int | None = None,
+    nz: int | None = None,
     ny_per_layer: int = 1,
     mode_freq_hz: float = 5.0e9,
     port_freq_range_hz: tuple[float, float] | None = None,
@@ -1001,25 +1649,46 @@ def build_layout_3d_system(
     mesher: str = "spade",
     use_voronoi_lfs: bool = False,
     lfs_scale: float = 1.0,
+    edge_grading: bool = True,
 ) -> tuple[Any, dict[str, Any]]:
     """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR`.
 
     Uses `mesher="spade"` (clean-room Rust `spade` 2D CDT + Dompierre conforming extrusion).
+    When `nx`/`nz` are omitted (`None`), applies a wavelength-aware mesh resolution floor
+    (`>= 6 cells / lambda_g` along the propagation axis, capped at `32`).
     """
+    import math as _math
+
     from rfauto_helm.fem.mesh_solver_3d import (
         BoundarySpec,
         MaterialSpec,
         build_general_3d_fem_from_tagged_mesh,
     )
 
-    if len(ir.ports) not in (0, 2):
-        raise ValueError(
-            f"3D layout_ir solver supports only 0 or 2 ports, got {len(ir.ports)} ports "
-            f"on {ir.name!r}. Refusing to silently downgrade to a 2-port waveguide box; "
-            "use `rfauto-helm solve-board --layout-file <path>` for N-port layouts."
-        )
     if mesher != "spade":
         raise ValueError(f"Unsupported mesher {mesher!r}; expected 'spade'")
+    port_axis, _, _ = _resolve_3d_port_axis(ir)
+    f_max_res = (
+        float(port_freq_range_hz[1])
+        if port_freq_range_hz is not None and port_freq_range_hz[1] > 0.0
+        else float(mode_freq_hz)
+    )
+    max_er_res = max((float(ly.eps_r) for ly in ir.layers), default=1.0)
+    lam_g = 299_792_458.0 / max(f_max_res * _math.sqrt(max(max_er_res, 1.0)), 1.0)
+    if nx is None:
+        if port_axis in ("x", "lumped"):
+            eff_nx = max(4, min(32, int(_math.ceil(float(ir.x_span_m) / (lam_g / 6.0)))))
+        else:
+            eff_nx = 4
+    else:
+        eff_nx = int(nx)
+    if nz is None:
+        if port_axis in ("z", "lumped"):
+            eff_nz = max(6, min(32, int(_math.ceil(float(ir.z_span_m) / (lam_g / 6.0)))))
+        else:
+            eff_nz = 6
+    else:
+        eff_nz = int(nz)
     z_ref_p0: float | None = None
     z_ref_p1: float | None = None
     if isinstance(z_ref_ohm, str):
@@ -1041,16 +1710,19 @@ def build_layout_3d_system(
     mesh = extrude_layout_ir_to_3d_tagged_mesh(
         ir,
         copper_thickness_um=copper_thickness_um,
-        nx=nx,
-        nz=nz,
+        nx=eff_nx,
+        nz=eff_nz,
         ny_per_layer=ny_per_layer,
         use_voronoi_lfs=use_voronoi_lfs,
         lfs_scale=lfs_scale,
+        edge_grading=edge_grading,
     )
     mats = {
         int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))
         for ly in ir.layers
     }
+    if bool(np.any(np.asarray(mesh["tet_tags"], dtype=np.int64) == 99)):
+        mats[99] = MaterialSpec(eps_r=1.0, tan_delta=0.0)
     metal_bc = (
         BoundarySpec(kind="sibc", sigma_s_per_m=float(sibc_sigma))
         if sibc_sigma is not None
@@ -1067,8 +1739,40 @@ def build_layout_3d_system(
         13: metal_bc,
     }
     tri_tags = np.asarray(mesh["tri_tags"], dtype=np.int64)
+    enc_kind = str(getattr(ir, "enclosure_kind", "pec") or "pec").strip().lower()
+    if bool(np.any(tri_tags == 14)):
+        bcs[14] = BoundarySpec(kind="febi" if enc_kind == "febi" else "abc")
     if bool(np.any(tri_tags == 15)):
         bcs[15] = metal_bc
+    if bool(np.any(tri_tags == 16)):
+        bcs[16] = BoundarySpec(kind="pmc")
+    for lp in _compute_lumped_port_sheets(ir):
+        lp_tag = int(lp["tag"])
+        if bool(np.any(tri_tags == lp_tag)):
+            bcs[lp_tag] = BoundarySpec(
+                kind="lumped_port",
+                port_index=int(lp["port_index"]),
+                z_ref_ohm=float(lp["z0_ohm"]),
+                lumped_width_m=float(lp["width_m"]),
+                lumped_height_m=float(lp["height_m"]),
+                port_axis_dir=(0.0, 1.0, 0.0),
+            )
+    for rlc_idx, le in enumerate(ir.lumped_elements):
+        st = _compute_lumped_rlc_strip(le)
+        if st is None:
+            continue
+        r_tag = 200 + rlc_idx
+        if bool(np.any(tri_tags == r_tag)):
+            kd = st["kind"]
+            bcs[r_tag] = BoundarySpec(
+                kind="lumped_rlc",
+                r_ohm=st["value_si"] if kd == "R" else None,
+                l_h=st["value_si"] if kd == "L" else None,
+                c_f=st["value_si"] if kd == "C" else None,
+                lumped_width_m=float(st["width_m"]),
+                lumped_height_m=float(st["length_m"]),
+                port_axis_dir=st["dir"],
+            )
 
     sys_em = build_general_3d_fem_from_tagged_mesh(
         mesh,

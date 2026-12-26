@@ -73,19 +73,28 @@ def test_four_port_layout_ir_rejected_without_silent_downgrade(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     ir4 = _make_nport_layout_ir(4)
-    with pytest.raises(ValueError, match="solve-board --layout-file"):
-        build_layout_3d_system(ir4)
+    # v2.4.0 supports true 3D arbitrary N-port layout_ir (zero silent downgrade to 2 ports).
+    sys4, _mesh4 = build_layout_3d_system(ir4)
+    assert sys4.n_ports == 4
 
     spec_path = tmp_path / "ir4.json"
     spec_path.write_text(ir4.to_json(), encoding="utf-8")
 
     rc_norm = cli.main(
-        ["solve-geom", "--archetype", "layout_ir", "--spec", str(spec_path), "--n-freqs", "3"]
+        [
+            "solve-geom",
+            "--archetype",
+            "layout_ir",
+            "--spec",
+            str(spec_path),
+            "--n-freqs",
+            "3",
+            "--json",
+        ]
     )
-    err_norm = capsys.readouterr().err
-    assert rc_norm == 2
-    assert "solve-board --layout-file" in err_norm
-    assert "4 ports" in err_norm
+    out_norm = capsys.readouterr().out
+    assert rc_norm == 0
+    assert json.loads(out_norm)["n_ports"] == 4
 
     rc_dwr = cli.main(
         [

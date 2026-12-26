@@ -318,6 +318,7 @@ def _cmd_self_test(args: argparse.Namespace) -> int:
 
 
 def _cmd_benchmark(args: argparse.Namespace) -> int:
+    t_cmd_0 = time.perf_counter()
     from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
     from rfauto_helm.solver.contract_mask import (
         apply_solver_hints,
@@ -437,6 +438,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         new_conv["solver_hints_applied"] = hints_meta
 
     if getattr(args, "adjoint", False):
+        t_adj_0 = time.perf_counter()
         from rfauto_helm.solver.geometric_adjoint import (
             compute_cavity_2p5d_parametric_adjoint,
             compute_waveguide_3d_geometric_adjoint,
@@ -472,6 +474,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             new_warnings.append(
                 f"Exact parameter adjoint is not implemented for case {args.case!r}."
             )
+        acc.t_adjoint_s += time.perf_counter() - t_adj_0
 
     rec = SolveReceipt(
         engine_identity=rec.engine_identity,
@@ -528,6 +531,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
     acc.t_load_s = float(t_load_s)
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
+    acc.finalize_e2e_wall_time(t_cmd_0)
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": True,
@@ -578,6 +582,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 
 
 def _cmd_solve_mesh(args: argparse.Namespace) -> int:
+    t_cmd_0 = time.perf_counter()
     from rfauto_helm.fem.mesh_solver_3d import (
         BoundarySpec,
         MaterialSpec,
@@ -697,6 +702,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     acc.t_load_s = float(t_load_s)
     acc.t_io_s += time.perf_counter() - t_io
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
+    acc.finalize_e2e_wall_time(t_cmd_0)
     port_tel = _extract_port_impedance_telemetry(sys_em, ref_freq_hz=mode_freq)
     if args.manifest:
         mp = Path(args.manifest)
@@ -1251,6 +1257,7 @@ def _execute_solve_geom(
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
     """Run autonomous 3D RF geometry -> mesh -> p=2 sweep -> S-params (shared by CLI & MCP)."""
+    t_cmd_0 = time.perf_counter()
     from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
     from rfauto_helm.fem.harmonic_ale import HarmonicALEMorpher, ParametricMorphSession
     from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
@@ -1327,7 +1334,12 @@ def _execute_solve_geom(
             mesh_c, mats_c, bcs_c = mesh_rect_patch_antenna(target)
         else:
             assert isinstance(target, LayoutDesignIR)
-            _resolve_3d_port_axis(target)
+            if len(target.ports) != 2 or _resolve_3d_port_axis(target) is None:
+                raise ValueError(
+                    f"--cascadic-dwr requires a 2-port waveport layout_ir "
+                    f"(got {len(target.ports)} ports); run without --cascadic-dwr "
+                    f"or use solve-board --layout-file."
+                )
             mesh_c = extrude_layout_ir_to_3d_tagged_mesh(
                 target,
                 copper_thickness_um=float(copper_thickness_um),
@@ -1370,11 +1382,12 @@ def _execute_solve_geom(
             config=cfg,
             source=f"rfauto-helm:{__version__}:solve-geom:cascadic_dwr:{arch}",
         )
-        t_load_s = 0.0
+        t_load_s = time.perf_counter() - t_load_0
         sys_em = dwr_res.sys_p2
         mesh = dwr_res.mesh_refined
         rec = dwr_res.receipt
         acc = dwr_res.accounting
+        acc.t_load_s = float(max(0.0, t_load_s - float(acc.t_total_e2e_s)))
         cascadic_summary = dwr_res.to_summary_dict()
     else:
         if arch == "layout_ir":
@@ -1440,6 +1453,7 @@ def _execute_solve_geom(
 
     adj_summary: dict[str, Any] | None = None
     if compute_adjoint:
+        t_adj_0 = time.perf_counter()
         verts = sys_em.vertices
         tets = sys_em.tets
         if arch == "patch_antenna":
@@ -1502,6 +1516,7 @@ def _execute_solve_geom(
                 "n_eval_freqs": int(f_adj.size),
             }
             new_conv["adjoint"] = adj_summary
+        acc.t_adjoint_s += time.perf_counter() - t_adj_0
 
     rec_final = SolveReceipt(
         engine_identity=rec.engine_identity,
@@ -1515,6 +1530,7 @@ def _execute_solve_geom(
 
     ff_payload: dict[str, Any] | None = None
     if want_ff:
+        t_ff_0 = time.perf_counter()
         h_tris = mesh.get("huygens_tris")
         if h_tris is None or int(np.asarray(h_tris).shape[0]) == 0:
             raise ValueError(
@@ -1578,7 +1594,11 @@ def _execute_solve_geom(
             fp.write_text(
                 json.dumps(ff_payload, allow_nan=False, indent=2) + "\n", encoding="utf-8"
             )
-            acc.t_io_s += time.perf_counter() - t_io
+            dt_ff_io = time.perf_counter() - t_io
+            acc.t_io_s += dt_ff_io
+            acc.t_farfield_s += max(0.0, (time.perf_counter() - t_ff_0) - dt_ff_io)
+        else:
+            acc.t_farfield_s += max(0.0, time.perf_counter() - t_ff_0)
 
     out_ts_str: str | None = None
     ts_meta: dict[str, Any] = {}
@@ -1632,6 +1652,7 @@ def _execute_solve_geom(
         acc.t_io_s += time.perf_counter() - t_io
 
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
+    acc.finalize_e2e_wall_time(t_cmd_0)
     port_tel = _extract_port_impedance_telemetry(sys_em, ref_freq_hz=mode_freq)
 
     if out_manifest:
@@ -1716,28 +1737,32 @@ def _execute_solve_geom(
 
 
 def _cmd_solve_geom(args: argparse.Namespace) -> int:
+    from rfauto_helm.backends.determinism import deterministic_execution
+
+    det_flag = bool(getattr(args, "deterministic", False))
     try:
-        payload = _execute_solve_geom(
-            archetype=args.archetype,
-            spec=args.spec,
-            layout_file=getattr(args, "layout_file", None),
-            f_start_hz=args.f_start,
-            f_stop_hz=args.f_stop,
-            n_freqs=int(args.n_freqs),
-            copper_thickness_um=float(args.copper_thickness_um),
-            use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
-            cascadic_dwr=bool(getattr(args, "cascadic_dwr", False)),
-            renorm_ohm=getattr(args, "renorm_ohm", None),
-            compute_adjoint=bool(args.adjoint),
-            compute_farfield=bool(args.farfield),
-            deterministic=bool(getattr(args, "deterministic", False)),
-            out_touchstone=args.out,
-            out_farfield=args.farfield,
-            out_gradients=args.gradients_out,
-            out_report_html=args.report,
-            out_manifest=args.manifest,
-            out_rfpack=args.rfpack,
-        )
+        with deterministic_execution(det_flag):
+            payload = _execute_solve_geom(
+                archetype=args.archetype,
+                spec=args.spec,
+                layout_file=getattr(args, "layout_file", None),
+                f_start_hz=args.f_start,
+                f_stop_hz=args.f_stop,
+                n_freqs=int(args.n_freqs),
+                copper_thickness_um=float(args.copper_thickness_um),
+                use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
+                cascadic_dwr=bool(getattr(args, "cascadic_dwr", False)),
+                renorm_ohm=getattr(args, "renorm_ohm", None),
+                compute_adjoint=bool(args.adjoint),
+                compute_farfield=bool(args.farfield),
+                deterministic=det_flag,
+                out_touchstone=args.out,
+                out_farfield=args.farfield,
+                out_gradients=args.gradients_out,
+                out_report_html=args.report,
+                out_manifest=args.manifest,
+                out_rfpack=args.rfpack,
+            )
     except Exception as exc:  # noqa: BLE001
         print(f"Error building/solving 3D FEM system: {exc}", file=sys.stderr)
         return 2
@@ -1753,6 +1778,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
 
 
 def _cmd_solve_board(args: argparse.Namespace) -> int:
+    t_cmd_0 = time.perf_counter()
     from rfauto_helm.fem.prism_board_solver import run_board_case
     from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
@@ -1995,7 +2021,22 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
                 tmp_td.cleanup()
         t_io_s += time.perf_counter() - t_io
 
-    t_load_board_s = max(0.0, t_board_wall_s - float(sw.online_sweep_ms) * 1.0e-3)
+    board_timing = dict(res.get("timing") or {})
+    t_load_board_s = float(board_timing.get("t_mesh_assemble_s", 0.0))
+    t_anchor_board_s = float(
+        board_timing.get(
+            "t_anchor_factor_s",
+            max(0.0, t_board_wall_s - float(sw.online_sweep_ms) * 1.0e-3 - t_load_board_s),
+        )
+    )
+    t_sweep_board_s = float(
+        board_timing.get("t_sweep_s", t_anchor_board_s + float(sw.online_sweep_ms) * 1.0e-3)
+    )
+    t_post_board_s = float(board_timing.get("t_post_s", 0.0))
+    t_total_board_e2e_s = max(
+        time.perf_counter() - t_cmd_0,
+        t_load_board_s + t_sweep_board_s + t_post_board_s + t_io_s,
+    )
     reported_modal_z = res.get("reported_modal_z0_ohms")
     if isinstance(reported_modal_z, list) and len(reported_modal_z) >= n_out_ports:
         port_modal_z_out: list[float | None] = [
@@ -2019,7 +2060,11 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "subspace_dim": int(sw.subspace_dim),
         "online_sweep_ms": float(sw.online_sweep_ms),
         "t_load_s": float(t_load_board_s),
+        "t_anchor_factor_s": float(t_anchor_board_s),
+        "t_sweep_only_s": float(t_sweep_board_s),
+        "t_post_s": float(t_post_board_s),
         "t_io_s": float(t_io_s),
+        "t_total_e2e_s": float(t_total_board_e2e_s),
         "peak_rss_mb": get_peak_rss_mb(),
         "gram_residual_max": float(sw.gram_residual_max),
         "prefix_hit_rate": float(sw.prefix_hit_rate),
@@ -2061,6 +2106,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
 
 
 def _cmd_solve_hb(args: argparse.Namespace) -> int:
+    t_cmd_0 = time.perf_counter()
     from rfauto_helm.io.rfpack import export_rfpack
     from rfauto_helm.plugin import _probe_backends
     from rfauto_helm.report_html import write_load_pull_report_html
@@ -2110,13 +2156,14 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
 
     from contextlib import nullcontext
 
-    from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
+    from rfauto_helm.backends.determinism import deterministic_execution
 
     det_flag = bool(getattr(args, "deterministic", False))
-    det_ctx: Any = mkl_local_threads(1) if det_flag else nullcontext()
+    det_ctx: Any = deterministic_execution(True) if det_flag else nullcontext()
     t_io_s = 0.0
 
     if getattr(args, "load_pull", False):
+        t_lp_call_0 = time.perf_counter()
         try:
             with det_ctx:
                 lp = run_hb_load_pull(
@@ -2198,6 +2245,9 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             )
             t_io_s += time.perf_counter() - t_io
 
+        t_lp_call_s = time.perf_counter() - t_lp_call_0
+        lp_kernel_ms = float(lp["wall_time_ms"])
+        t_lp_e2e_s = max(time.perf_counter() - t_cmd_0, t_lp_call_s + t_io_s)
         lp_payload: dict[str, Any] = {
             "schema_version": "3.0",
             "ok": bool(lp["all_converged"]),
@@ -2212,8 +2262,12 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             "n_points": int(lp["n_points"]),
             "n_converged": int(lp["n_converged"]),
             "max_rel_residual": float(lp["max_rel_residual"]),
-            "wall_time_ms": float(lp["wall_time_ms"]),
+            "wall_time_ms": lp_kernel_ms,
+            "hb_kernel_wall_ms": lp_kernel_ms,
+            "t_em_setup_s": max(0.0, t_lp_call_s - lp_kernel_ms * 1.0e-3),
             "t_io_s": float(t_io_s),
+            "t_total_e2e_s": float(t_lp_e2e_s),
+            "total_e2e_wall_ms": float(t_lp_e2e_s * 1.0e3),
             "peak_rss_mb": get_peak_rss_mb(),
             "deterministic": det_flag,
             "opt_pae": lp["opt_pae"],
@@ -2238,6 +2292,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             )
         return 0 if lp["all_converged"] else 1
 
+    t_hb_call_0 = time.perf_counter()
     try:
         with det_ctx:
             res = run_hb_case(
@@ -2263,6 +2318,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         print(f"solve-hb invalid input: {exc}", file=sys.stderr)
         return 2
 
+    t_hb_call_s = time.perf_counter() - t_hb_call_0
     hb_receipt = res["hb_receipt"]
     rfpack_str: str | None = None
     if args.rfpack:
@@ -2307,6 +2363,46 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         rfpack_str = str(export_rfpack(args.rfpack, rec, hb_receipt=hb_receipt))
         t_io_s += time.perf_counter() - t_io
 
+    ndf_out_str: str | None = None
+    if (
+        getattr(args, "ndf_out", None)
+        and res.get("x_vec") is not None
+        and res.get("y_em") is not None
+    ):
+        from rfauto_helm.solver.piecewise_hb import (
+            compute_hb_conversion_matrix,
+            export_ndf_stability_json,
+        )
+
+        f0_ndf = float(res["f0_hz"])
+        h_ndf = int(res["n_harmonics"])
+        n_sb_ndf = 2 * h_ndf + 1
+        y_nom = np.asarray(res["y_em"][0], dtype=np.complex128)
+        n_p_ndf = int(y_nom.shape[0])
+        f_ss_grid = np.geomspace(1.0e7, max(20.0 * f0_ndf, 50.0e9), 32)
+        y_ss = np.broadcast_to(
+            y_nom[np.newaxis, :, :], (f_ss_grid.size * n_sb_ndf, n_p_ndf, n_p_ndf)
+        ).copy()
+        conv_res = compute_hb_conversion_matrix(
+            f0_ndf,
+            h_ndf,
+            np.asarray(res["x_vec"], dtype=np.float64),
+            f_ss_grid,
+            y_ss,
+            device_kind=str(res["device_kind"]),
+            device_params=res.get("device_params"),
+            n_ext_ports=n_p_ndf,
+            osdi_lib=args.osdi_lib,
+            osdi_model=args.osdi_model,
+        )
+        t_io_n = time.perf_counter()
+        ndf_out_str = str(
+            export_ndf_stability_json(conv_res["freqs_hz"], conv_res["ndf"], args.ndf_out)
+        )
+        t_io_s += time.perf_counter() - t_io_n
+
+    hb_kernel_ms = float(res["wall_time_ms"])
+    t_hb_e2e_s = max(time.perf_counter() - t_cmd_0, t_hb_call_s + t_io_s)
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": bool(res["converged"]),
@@ -2322,8 +2418,12 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         "newton_iters": int(res["newton_iters"]),
         "anderson_accepts": int(res["anderson_accepts"]),
         "source_steps_taken": int(res["source_steps_taken"]),
-        "wall_time_ms": float(res["wall_time_ms"]),
+        "wall_time_ms": hb_kernel_ms,
+        "hb_kernel_wall_ms": hb_kernel_ms,
+        "t_em_setup_s": max(0.0, t_hb_call_s - hb_kernel_ms * 1.0e-3),
         "t_io_s": float(t_io_s),
+        "t_total_e2e_s": float(t_hb_e2e_s),
+        "total_e2e_wall_ms": float(t_hb_e2e_s * 1.0e3),
         "peak_rss_mb": get_peak_rss_mb(),
         "deterministic": det_flag,
         "continuation_strategy": str(res["continuation_strategy"]),
@@ -2333,6 +2433,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         "two_tone": res.get("two_tone"),
         "hb_receipt": hb_receipt,
         "rfpack": rfpack_str,
+        "ndf_out": ndf_out_str,
     }
     if args.json:
         print(json.dumps(payload, allow_nan=False, indent=2))
@@ -3886,6 +3987,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hb.add_argument("--adjoint", action="store_true")
     p_hb.add_argument(
+        "--ndf-out",
+        type=str,
+        default=None,
+        help="Optional output path for Platzker NDF JSON (rfauto-contract ndf-stability schema)",
+    )
+    p_hb.add_argument(
         "--deterministic",
         action="store_true",
         help="Enforce deterministic sequential reductions for bit-reproducible hashes",
@@ -4041,41 +4148,63 @@ def main(argv: Sequence[str] | None = None) -> int:
     norm_argv = _normalize_negative_option_values(
         sys.argv[1:] if argv is None else argv
     )
-    want_json = bool(norm_argv and "--json" in norm_argv)
-    if want_json:
-        err_buf = io.StringIO()
-        out_buf = io.StringIO()
-        real_err = sys.stderr
-        real_out = sys.stdout
-        try:
-            sys.stderr = err_buf
+    import os
+
+    _prev_det_env: dict[str, str | None] | None = None
+    if norm_argv and "--deterministic" in norm_argv:
+        _det_keys = (
+            "VECLIB_MAXIMUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "BLIS_NUM_THREADS",
+        )
+        _prev_det_env = {k: os.environ.get(k) for k in _det_keys}
+        for _k in _det_keys:
+            os.environ[_k] = "1"
+    try:
+        want_json = bool(norm_argv and "--json" in norm_argv)
+        if want_json:
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            real_err = sys.stderr
+            real_out = sys.stdout
             try:
-                args = parser.parse_args(norm_argv)
-            except SystemExit as exc:
+                sys.stderr = err_buf
+                try:
+                    args = parser.parse_args(norm_argv)
+                except SystemExit as exc:
+                    sys.stderr = real_err
+                    code = int(exc.code) if isinstance(exc.code, int) else 2
+                    msg = err_buf.getvalue().strip() or f"CLI argument error (exit {code})"
+                    if msg:
+                        print(msg, file=real_err)
+                    print(json.dumps({"ok": False, "error": msg, "exit_code": code}))
+                    return code
+                sys.stdout = out_buf
+                rc = _dispatch_command(args)
+            finally:
                 sys.stderr = real_err
-                code = int(exc.code) if isinstance(exc.code, int) else 2
-                msg = err_buf.getvalue().strip() or f"CLI argument error (exit {code})"
-                if msg:
-                    print(msg, file=real_err)
-                print(json.dumps({"ok": False, "error": msg, "exit_code": code}))
-                return code
-            sys.stdout = out_buf
-            rc = _dispatch_command(args)
-        finally:
-            sys.stderr = real_err
-            sys.stdout = real_out
-        out_txt = out_buf.getvalue()
-        err_txt = err_buf.getvalue()
-        if err_txt:
-            real_err.write(err_txt)
-        if out_txt:
-            real_out.write(out_txt)
-        elif rc != 0:
-            msg = err_txt.strip() or f"Command failed with exit code {rc}"
-            print(json.dumps({"ok": False, "error": msg, "exit_code": int(rc)}), file=real_out)
-        return int(rc)
-    args = parser.parse_args(norm_argv)
-    return _dispatch_command(args)
+                sys.stdout = real_out
+            out_txt = out_buf.getvalue()
+            err_txt = err_buf.getvalue()
+            if err_txt:
+                real_err.write(err_txt)
+            if out_txt:
+                real_out.write(out_txt)
+            elif rc != 0:
+                msg = err_txt.strip() or f"Command failed with exit code {rc}"
+                print(json.dumps({"ok": False, "error": msg, "exit_code": int(rc)}), file=real_out)
+            return int(rc)
+        args = parser.parse_args(norm_argv)
+        return _dispatch_command(args)
+    finally:
+        if _prev_det_env is not None:
+            for _k, _v in _prev_det_env.items():
+                if _v is None:
+                    os.environ.pop(_k, None)
+                else:
+                    os.environ[_k] = _v
 
 
 def _dispatch_command(args: argparse.Namespace) -> int:

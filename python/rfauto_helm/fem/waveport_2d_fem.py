@@ -127,18 +127,25 @@ class PortMode2DFEM:
 
 
 def _build_port_frame(pts: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute orthonormal planar frame `(origin, u_hat, v_hat, n_hat)` via SVD."""
+    """Compute deterministic orthonormal planar frame `(origin, u_hat, v_hat, n_hat)`."""
     origin = pts.mean(axis=0)
     centered = pts - origin
     _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    u_hat = vt[0]
-    v_hat = vt[1]
-    n_hat = np.cross(u_hat, v_hat)
+    n_hat = np.asarray(vt[2], dtype=np.float64).copy()
     n_hat = n_hat / max(float(np.linalg.norm(n_hat)), 1e-30)
     ax = int(np.argmax(np.abs(n_hat)))
     if n_hat[ax] < 0.0:
         n_hat = -n_hat
-        v_hat = -v_hat
+    if abs(n_hat[ax]) > 1.0 - 1e-10:
+        n_hat = np.zeros(3, dtype=np.float64)
+        n_hat[ax] = 1.0
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(n_hat[0]) < 0.9 else np.array(
+        [0.0, 1.0, 0.0], dtype=np.float64
+    )
+    u_hat = ref - float(np.dot(ref, n_hat)) * n_hat
+    u_hat = u_hat / max(float(np.linalg.norm(u_hat)), 1e-30)
+    v_hat = np.cross(n_hat, u_hat)
+    v_hat = v_hat / max(float(np.linalg.norm(v_hat)), 1e-30)
     return origin, u_hat, v_hat, n_hat
 
 
@@ -662,7 +669,11 @@ def _solve_port_at_freq(
         collected: list[tuple[complex, np.ndarray, np.ndarray]] = []
         for idx_s, sig_eps in enumerate(sig_eps_list):
             sigma_lam = -(k0_sq * sig_eps)
-            v0 = v0_warm if (idx_s == 0 and v0_warm is not None and v0_warm.size == n_blk) else None
+            v0 = (
+                v0_warm
+                if (idx_s == 0 and v0_warm is not None and v0_warm.size == n_blk)
+                else np.cos(np.arange(1, n_blk + 1, dtype=np.float64) * 0.73).astype(A_blk.dtype)
+            )
             try:
                 evals, evecs = spla.eigs(A_blk, k=k_req, M=B_blk, sigma=sigma_lam, v0=v0, tol=1e-12)
             except Exception:
@@ -832,17 +843,14 @@ def track_modes_by_mac(
             ov_mat[i, j] = ov
             mac[i, j] = float((abs(ov) ** 2) / (r_norms[i] * c_norms[j]))
 
+    from scipy.optimize import linear_sum_assignment
+
+    row_ind, col_ind = linear_sum_assignment(-mac)
     used: set[int] = set()
     ordered: list[tuple[PortMode2DFEM, np.ndarray]] = []
-    for i in range(n_ref):
-        best_j = -1
-        best_val = -1.0
-        for j in range(n_cand):
-            if j not in used and mac[i, j] > best_val:
-                best_val = mac[i, j]
-                best_j = j
-        if best_j < 0:
-            break
+    for i, best_j in zip(row_ind.tolist(), col_ind.tolist(), strict=True):
+        if mac[i, best_j] < 0.0:
+            continue
         used.add(best_j)
         m_obj, l2g = cand_modes[best_j]
         ov = ov_mat[i, best_j]

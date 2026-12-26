@@ -134,9 +134,12 @@ class MaterialSpec:
 class BoundarySpec:
     """Boundary condition assigned by physical surface tag."""
 
-    kind: Literal["pec", "pmc", "waveport", "lumped_port", "abc", "sibc", "febi"]
+    kind: Literal["pec", "pmc", "waveport", "lumped_port", "lumped_rlc", "abc", "sibc", "febi"]
     port_index: int | None = None
     z_ref_ohm: float | None = None
+    r_ohm: float | None = None
+    l_h: float | None = None
+    c_f: float | None = None
     sigma_s_per_m: float = 5.8e7
     port_axis_dir: tuple[float, float, float] | None = None
     lumped_width_m: float = 1.0
@@ -484,6 +487,7 @@ class General3DPortSystem:
     port_deembed_m: tuple[float, ...] = ()
     port_renorm_enabled: tuple[bool, ...] = ()
     sibc_groups: tuple[tuple[CausalHurayConductor, sparse.csr_matrix], ...] = ()
+    rlc_groups: tuple[tuple[float, float, float, sparse.csr_matrix], ...] = ()
     disp_groups: tuple[tuple[Any, sparse.csr_matrix], ...] = ()
     pml_eim_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
     affine_pod_ports: bool = False
@@ -613,6 +617,17 @@ class General3DPortSystem:
             omega = 2.0 * np.pi * f
             rs = np.sqrt(np.pi * f * MU0_H_PER_M / max(self.sibc_sigma, 1.0))
             coeffs.append(complex(1.0, 1.0) * (omega * MU0_H_PER_M / (2.0 * rs)))
+        if self.rlc_groups:
+            omega_rlc = 2.0 * np.pi * f
+            for inv_r, inv_l, c_f, _ in self.rlc_groups:
+                # Weak-form surface admittance coefficient [m^-1]:
+                #   j*k0*eta0*(1/R) + mu0*(1/L) - omega^2*mu0*C
+                # Matches lumped_port (+j*k0*eta0/Z_ref) when R=Z_ref, preserves A^T=A & passivity.
+                coeffs.append(
+                    1j * k0 * ETA0_OHM * inv_r
+                    + MU0_H_PER_M * inv_l
+                    - (omega_rlc * omega_rlc) * MU0_H_PER_M * c_f
+                )
         if self.disp_groups:
             for model, _ in self.disp_groups:
                 eps_c = complex(model.eval_eps_r(f_re))
@@ -640,6 +655,9 @@ class General3DPortSystem:
                 comps.append(mat_s)
         elif self.M_sibc is not None and self.M_sibc.nnz > 0:
             comps.append(self.M_sibc)
+        if self.rlc_groups:
+            for _, _, _, mat_r in self.rlc_groups:
+                comps.append(mat_r)
         if self.disp_groups:
             for _, mat_d in self.disp_groups:
                 comps.append(mat_d)
@@ -669,85 +687,386 @@ class General3DPortSystem:
         *,
         tol: float = 1e-10,
         maxiter: int = 80,
+        x0_guess: np.ndarray | None = None,
+        shared_backend: Any | None = None,
+        use_local_precond: bool = True,
+        woodbury_ctx: Any | None = None,
+        anchor_freq_hz: float | None = None,
+        exact_anchor_c128: bool | None = None,
     ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
-        """Solve coupled 3D FE-BI system at `freq_hz` via sparse-ABC-preconditioned GMRES.
+        """Solve coupled 3D FE-BI system at `freq_hz` via exact Woodbury Anchor-Schur GMRES.
 
-        Avoids assembling a dense boundary block into the 3D volume LU by preconditioning
-        ``A_vol + Y_FEBI`` with the sparse local ABC matrix ``A_vol + j k0 M_ABC`` factored
-        by pure-Rust `FaerSparseBackend` (or `MklPardisoBackend`), while applying exact
-        full-vector RWG FE-BI action via Rust `rayon` ACA/H2 matvecs.
+        Exploits the exact rank-``n1`` algebraic identity
+        ``Y_total(f) - j k0 M_abc_equiv = U @ Delta_Y11(f) @ U^T`` to reduce the full 3D
+        FE-BI system identically onto the ``n1``-DOF RWG boundary system
+        ``(I + G(f) @ Delta_Y11(f)) u = u0``, preconditioned by a single midband anchor
+        ``K_a = I + G(f_a) @ Delta_Y11(f_a)`` (reusing ``phase=11`` symbolic factorization
+        across frequencies). Outer GMRES and the independent full-space residual check run
+        strictly in FP64 ``complex128``. For ``n1 > 4000``, falls back cleanly to bare-ABC-
+        preconditioned GMRES in full ``C^n`` (never truncated 1-ring ``L_loc``).
         Returns ``(X_free, S_phys, info)``.
         """
+        from scipy import linalg
         from scipy.sparse.linalg import LinearOperator, gmres
 
-        from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
-        from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
+        from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend, FaerSymbolicPool
+        from rfauto_helm.backends.mkl_pardiso_backend import (
+            MKLPardisoBackend,
+            MKLPardisoSymbolicPool,
+            _align_csr_values_to_pattern,
+            _prepare_upper_csr_with_explicit_diag,
+        )
 
-        def _make_sparse_bk() -> Any:
-            if MKLPardisoBackend.is_available():
-                return MKLPardisoBackend()
-            return FaerSparseBackend()
+        class _FEBIWoodburyContext:
+            """Reusable exact ``complex128`` ABC pool + cached Woodbury anchor ``K_a^{-1}``."""
+
+            def __init__(self) -> None:
+                self._pool: Any = None
+                self._slot: Any = None
+                self._ia: np.ndarray | None = None
+                self._ja: np.ndarray | None = None
+                self._is_mkl: bool = False
+                self._n_sym: int = 0
+                self._n_num: int = 0
+                self.f_anchor_hz: float | None = None
+                self.lu_Ka: tuple[np.ndarray, np.ndarray] | None = None
+                self.anchor_is_c64: bool = False
+                self.n_anchors_built: int = 0
+                self.last_u_sol: np.ndarray | None = None
+
+            def factorize_abc(self, mat: sparse.spmatrix) -> None:
+                if MKLPardisoBackend.is_available():
+                    a_u = _prepare_upper_csr_with_explicit_diag(mat)
+                    if (
+                        self._pool is None
+                        or not self._is_mkl
+                        or self._ia is None
+                        or self._ja is None
+                        or not np.array_equal(a_u.indptr, self._ia)
+                        or not np.array_equal(a_u.indices, self._ja)
+                    ):
+                        self.close_pool()
+                        self._ia = np.ascontiguousarray(a_u.indptr, dtype=np.int32)
+                        self._ja = np.ascontiguousarray(a_u.indices, dtype=np.int32)
+                        self._pool = MKLPardisoSymbolicPool(
+                            a_u.shape[0],
+                            self._ia,
+                            self._ja,
+                            is_complex_symmetric=True,
+                            precision="complex128",
+                            max_live_slots=1,
+                        )
+                        self._is_mkl = True
+                        self._n_sym += 1
+                    a_vals = _align_csr_values_to_pattern(
+                        mat, self._ia, self._ja, upper_only=True
+                    )
+                    self._slot = self._pool.factorize_values(a_vals)
+                    self._n_num += 1
+                else:
+                    a_csc = mat.tocsc()
+                    a_csc.sum_duplicates()
+                    a_csc.sort_indices()
+                    if (
+                        self._pool is None
+                        or self._is_mkl
+                        or self._ia is None
+                        or self._ja is None
+                        or not np.array_equal(a_csc.indptr, self._ia)
+                        or not np.array_equal(a_csc.indices, self._ja)
+                    ):
+                        self.close_pool()
+                        self._ia = np.ascontiguousarray(a_csc.indptr, dtype=np.int64)
+                        self._ja = np.ascontiguousarray(a_csc.indices, dtype=np.int64)
+                        self._pool = FaerSymbolicPool(
+                            a_csc.shape[0],
+                            a_csc.shape[1],
+                            self._ia,
+                            self._ja,
+                            precision="complex128",
+                            max_live_slots=1,
+                        )
+                        self._is_mkl = False
+                        self._n_sym += 1
+                    self._slot = self._pool.factorize_values(
+                        np.ascontiguousarray(a_csc.data, dtype=np.complex128)
+                    )
+                    self._n_num += 1
+
+            def solve(self, rhs: np.ndarray) -> np.ndarray:
+                assert self._slot is not None
+                return np.asarray(self._slot.solve(rhs), dtype=np.complex128)
+
+            def ensure_anchor(
+                self,
+                sys_obj: General3DPortSystem,
+                f_a: float,
+                *,
+                exact_c128: bool,
+                reuse_current_slot: bool = False,
+            ) -> None:
+                cplr = sys_obj.febi_coupler
+                assert cplr is not None
+                n1_loc = int(cplr.b_p1_dofs.size)
+                k0_a = 2.0 * np.pi * float(f_a) / C0_M_PER_S
+                a_vol_a = sys_obj.assemble_volume_only(float(f_a))
+                a_abc_a = (a_vol_a + (1j * k0_a) * cplr.M_abc_equiv).tocsr()
+
+                chunk = 256
+                # Always assemble and factor K_a in complex128 (c64 degrades 1e6 static modes!)
+                del exact_c128
+                if not reuse_current_slot:
+                    self.factorize_abc(a_abc_a)
+                g_a = np.empty((n1_loc, n1_loc), dtype=np.complex128)
+                for c0 in range(0, n1_loc, chunk):
+                    c1 = min(n1_loc, c0 + chunk)
+                    u_blk = cplr.build_U_chunk(c0, c1)
+                    x_blk = self.solve(u_blk)
+                    g_a[:, c0:c1] = cplr.apply_U_T(x_blk)
+                dy_a = cplr.get_delta_y11_dense(float(f_a))
+                k_a = g_a @ dy_a
+                k_a[np.diag_indices(n1_loc)] += 1.0
+                self.lu_Ka = linalg.lu_factor(k_a, check_finite=False)
+                self.anchor_is_c64 = False
+
+                self.f_anchor_hz = float(f_a)
+                self.n_anchors_built += 1
+
+            def apply_Ka_inv(self, u: np.ndarray) -> np.ndarray:
+                assert self.lu_Ka is not None
+                if self.anchor_is_c64:
+                    return np.asarray(
+                        linalg.lu_solve(
+                            self.lu_Ka, np.asarray(u, dtype=np.complex64), check_finite=False
+                        ),
+                        dtype=np.complex128,
+                    )
+                return np.asarray(
+                    linalg.lu_solve(self.lu_Ka, u, check_finite=False), dtype=np.complex128
+                )
+
+            def close_pool(self) -> None:
+                if self._pool is not None and hasattr(self._pool, "close"):
+                    self._pool.close()
+                self._pool = None
+                self._slot = None
+                self._ia = None
+                self._ja = None
+
+            def close(self) -> None:
+                self.close_pool()
+                self.lu_Ka = None
+                self.f_anchor_hz = None
+                self.last_u_sol = None
 
         f = float(freq_hz)
         A_vol = self.assemble_volume_only(f)
         if self.febi_coupler is None:
-            bk_plain = _make_sparse_bk()
-            bk_plain.factorize(A_vol, is_complex_symmetric=True, precision="complex128")
+            bk_plain = (
+                shared_backend
+                if shared_backend is not None
+                else (
+                    MKLPardisoBackend()
+                    if MKLPardisoBackend.is_available()
+                    else FaerSparseBackend()
+                )
+            )
+            if isinstance(bk_plain, (MKLPardisoBackend, FaerSparseBackend)):
+                bk_plain.factorize(A_vol, is_complex_symmetric=True, precision="complex128")
+            else:
+                bk_plain.factorize(A_vol)
             X_sol = np.asfortranarray(
                 bk_plain.solve(np.asfortranarray(self.B)), dtype=np.complex128
             )
-            if hasattr(bk_plain, "close"):
+            if shared_backend is None and hasattr(bk_plain, "close"):
                 bk_plain.close()
             s_raw = self.B.T @ X_sol
             return X_sol, self.s_postprocess(f, s_raw), {"gmres_iters": [0], "febi": False}
 
+        coupler = self.febi_coupler
         k0 = 2.0 * np.pi * f / C0_M_PER_S
-        A_prec = (A_vol + (1j * k0) * self.febi_coupler.M_abc_equiv).tocsr()
-        bk = _make_sparse_bk()
-        bk.factorize(A_prec, is_complex_symmetric=True, precision="complex128")
+        A_abc = (A_vol + (1j * k0) * coupler.M_abc_equiv).tocsr()
+
+        owns_ctx = False
+        if woodbury_ctx is not None:
+            ctx = woodbury_ctx
+        elif shared_backend is not None and hasattr(shared_backend, "_febi_woodbury_ctx"):
+            ctx = shared_backend._febi_woodbury_ctx
+        elif shared_backend is not None and isinstance(
+            shared_backend, (MKLPardisoBackend, FaerSparseBackend)
+        ):
+            ctx = _FEBIWoodburyContext()
+            shared_backend._febi_woodbury_ctx = ctx  # type: ignore[union-attr]
+        else:
+            ctx = _FEBIWoodburyContext()
+            owns_ctx = True
 
         n = self.n_free_dofs
-        coupler = self.febi_coupler
+        n1 = int(coupler.b_p1_dofs.size)
+        use_woodbury = bool(use_local_precond) and 0 < n1 <= 4000
 
-        def _matvec(v: np.ndarray) -> np.ndarray:
-            return np.asarray(A_vol @ v, dtype=np.complex128) + coupler.apply_boundary_matvec(f, v)
+        try:
+            if use_woodbury:
+                need_anchor = ctx.lu_Ka is None
+                if (
+                    not need_anchor
+                    and ctx.f_anchor_hz is not None
+                    and abs(f - ctx.f_anchor_hz) / max(ctx.f_anchor_hz, 1.0) > 0.25
+                ):
+                    need_anchor = True
+                slot_matches_f = False
+                if need_anchor:
+                    f_a = float(anchor_freq_hz) if anchor_freq_hz is not None else f
+                    same_f = abs(f_a - f) <= 1e-3 * max(f, 1.0)
+                    ctx.ensure_anchor(
+                        self,
+                        f_a,
+                        exact_c128=True,
+                        reuse_current_slot=False,
+                    )
+                    slot_matches_f = same_f
+                del exact_anchor_c128
+                if not slot_matches_f:
+                    ctx.factorize_abc(A_abc)
 
-        def _precond(v: np.ndarray) -> np.ndarray:
-            return np.asarray(bk.solve(np.asarray(v, dtype=np.complex128)), dtype=np.complex128)
+                # Warm H-matrix operator before GMRES loop
+                _ = coupler.get_operator(f)
 
-        A_op = LinearOperator((n, n), matvec=_matvec, dtype=np.complex128)
-        M_op = LinearOperator((n, n), matvec=_precond, dtype=np.complex128)
+                def _K_matvec(u: np.ndarray) -> np.ndarray:
+                    dy_u = coupler.apply_delta_y11(f, u)
+                    return u + coupler.apply_U_T(ctx.solve(coupler.apply_U(dy_u)))
 
-        X_sol = np.empty((n, self.n_ports), dtype=np.complex128, order="F")
-        iters_per_port: list[int] = []
-        rel_res_max = 0.0
-        for p in range(self.n_ports):
-            rhs = np.asarray(self.B[:, p], dtype=np.complex128)
-            x0 = _precond(rhs)
-            it_cnt = [0]
+                def _P_mv(u: np.ndarray) -> np.ndarray:
+                    return ctx.apply_Ka_inv(u)
 
-            def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
-                _c[0] += 1
+                K_op = LinearOperator((n1, n1), matvec=_K_matvec, dtype=np.complex128)
+                P_op = LinearOperator((n1, n1), matvec=_P_mv, dtype=np.complex128)
 
-            sol_p, _ = gmres(
-                A_op,
-                rhs,
-                x0=x0,
-                M=M_op,
-                rtol=float(tol),
-                atol=0.0,
-                restart=min(100, max(20, n)),
-                maxiter=int(maxiter),
-                callback=_cb,
-                callback_type="pr_norm",
-            )
-            X_sol[:, p] = sol_p
-            iters_per_port.append(it_cnt[0])
-            res_p = float(
-                np.linalg.norm(rhs - _matvec(sol_p)) / max(float(np.linalg.norm(rhs)), 1e-30)
-            )
-            rel_res_max = max(rel_res_max, res_p)
-        bk.close()
+                X_sol = np.empty((n, self.n_ports), dtype=np.complex128, order="F")
+                U_sol = np.empty((n1, self.n_ports), dtype=np.complex128, order="F")
+                iters_per_port: list[int] = []
+                rel_res_max = 0.0
+                for p in range(self.n_ports):
+                    rhs = np.asarray(self.B[:, p], dtype=np.complex128)
+                    x0_abc = ctx.solve(rhs)
+                    u0 = coupler.apply_U_T(x0_abc)
+                    if x0_guess is not None and x0_guess.shape == (n, self.n_ports):
+                        u_init = coupler.apply_U_T(np.asarray(x0_guess[:, p], dtype=np.complex128))
+                    elif (
+                        ctx.last_u_sol is not None
+                        and ctx.last_u_sol.shape == (n1, self.n_ports)
+                    ):
+                        u_init = np.asarray(ctx.last_u_sol[:, p], dtype=np.complex128)
+                    else:
+                        u_init = _P_mv(u0)
+
+                    it_cnt = [0]
+
+                    def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
+                        _c[0] += 1
+
+                    u_p, _ = gmres(
+                        K_op,
+                        u0,
+                        x0=u_init,
+                        M=P_op,
+                        rtol=float(tol),
+                        atol=0.0,
+                        restart=min(50, max(20, n1)),
+                        maxiter=int(maxiter),
+                        callback=_cb,
+                        callback_type="pr_norm",
+                    )
+                    dy_p = coupler.apply_delta_y11(f, u_p)
+                    sol_p = x0_abc - ctx.solve(coupler.apply_U(dy_p))
+                    res_p = float(
+                        np.linalg.norm(
+                            rhs - (np.asarray(A_vol @ sol_p, dtype=np.complex128)
+                                   + coupler.apply_boundary_matvec(f, sol_p))
+                        )
+                        / max(float(np.linalg.norm(rhs)), 1e-30)
+                    )
+                    # Auto re-anchor & refine once if residual exceeds safety margin
+                    if res_p > max(float(tol) * 10.0, 1e-9):
+                        ctx.ensure_anchor(self, f, exact_c128=True, reuse_current_slot=True)
+                        u_p_ref, _ = gmres(
+                            K_op,
+                            u0,
+                            x0=u_p,
+                            M=P_op,
+                            rtol=float(tol),
+                            atol=0.0,
+                            restart=min(50, max(20, n1)),
+                            maxiter=int(maxiter),
+                            callback=_cb,
+                            callback_type="pr_norm",
+                        )
+                        dy_p = coupler.apply_delta_y11(f, u_p_ref)
+                        sol_p = x0_abc - ctx.solve(coupler.apply_U(dy_p))
+                        u_p = u_p_ref
+                        res_p = float(
+                            np.linalg.norm(
+                                rhs - (np.asarray(A_vol @ sol_p, dtype=np.complex128)
+                                       + coupler.apply_boundary_matvec(f, sol_p))
+                            )
+                            / max(float(np.linalg.norm(rhs)), 1e-30)
+                        )
+
+                    X_sol[:, p] = sol_p
+                    U_sol[:, p] = u_p
+                    iters_per_port.append(it_cnt[0])
+                    rel_res_max = max(rel_res_max, res_p)
+                ctx.last_u_sol = U_sol
+            else:
+                # Fallback for n1 > 4000: bare-ABC-preconditioned GMRES in full C^n
+                # (NEVER truncated 1-ring L_loc!)
+                ctx.factorize_abc(A_abc)
+                def _matvec(v: np.ndarray) -> np.ndarray:
+                    b_mv = coupler.apply_boundary_matvec(f, v)
+                    return np.asarray(A_vol @ v, dtype=np.complex128) + b_mv
+
+                def _precond(v: np.ndarray) -> np.ndarray:
+                    return ctx.solve(np.asarray(v, dtype=np.complex128))
+
+                A_op = LinearOperator((n, n), matvec=_matvec, dtype=np.complex128)
+                M_op = LinearOperator((n, n), matvec=_precond, dtype=np.complex128)
+                X_sol = np.empty((n, self.n_ports), dtype=np.complex128, order="F")
+                iters_per_port = []
+                rel_res_max = 0.0
+                for p in range(self.n_ports):
+                    rhs = np.asarray(self.B[:, p], dtype=np.complex128)
+                    x0 = (
+                        np.asarray(x0_guess[:, p], dtype=np.complex128)
+                        if x0_guess is not None and x0_guess.shape == (n, self.n_ports)
+                        else _precond(rhs)
+                    )
+                    it_cnt = [0]
+
+                    def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
+                        _c[0] += 1
+
+                    sol_p, _ = gmres(
+                        A_op,
+                        rhs,
+                        x0=x0,
+                        M=M_op,
+                        rtol=float(tol),
+                        atol=0.0,
+                        restart=min(100, max(20, n)),
+                        maxiter=int(maxiter),
+                        callback=_cb,
+                        callback_type="pr_norm",
+                    )
+                    X_sol[:, p] = sol_p
+                    iters_per_port.append(it_cnt[0])
+                    res_p = float(
+                        np.linalg.norm(rhs - _matvec(sol_p))
+                        / max(float(np.linalg.norm(rhs)), 1e-30)
+                    )
+                    rel_res_max = max(rel_res_max, res_p)
+        finally:
+            if owns_ctx:
+                ctx.close()
 
         # Strictly non-conjugate bilinear port reaction B^T @ X (Iron Rule 1!)
         s_raw = self.B.T @ X_sol
@@ -760,6 +1079,8 @@ class General3DPortSystem:
                 "gmres_iters": iters_per_port,
                 "max_rel_res": rel_res_max,
                 "aca_stats": dict(coupler.last_aca_stats),
+                "woodbury_anchor_schur": bool(use_woodbury),
+                "anchor_freq_hz": ctx.f_anchor_hz if use_woodbury else None,
             },
         )
 
@@ -1439,6 +1760,7 @@ def build_general_3d_fem_from_tagged_mesh(
     febi_params: tuple[float, float, int] = (1e-5, 0.8, 24)
     M_sibc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
     sibc_groups_raw: dict[tuple[object, ...], tuple[Any, sparse.csr_matrix]] = {}
+    rlc_groups_raw: list[tuple[float, float, float, sparse.csr_matrix]] = []
     sibc_sigma = 5.8e7
 
     port_entries: list[
@@ -1777,6 +2099,52 @@ def build_general_3d_fem_from_tagged_mesh(
                     None,
                 )
             )
+        elif bspec.kind == "lumped_rlc":
+            inv_r = (
+                1.0 / float(bspec.r_ohm)
+                if bspec.r_ohm is not None and float(bspec.r_ohm) > 0.0
+                else 0.0
+            )
+            inv_l = (
+                1.0 / float(bspec.l_h)
+                if bspec.l_h is not None and float(bspec.l_h) > 0.0
+                else 0.0
+            )
+            c_f = (
+                float(bspec.c_f)
+                if bspec.c_f is not None and float(bspec.c_f) > 0.0
+                else 0.0
+            )
+            if inv_r > 0.0 or inv_l > 0.0 or c_f > 0.0:
+                wt_rlc = bspec.lumped_height_m / max(bspec.lumped_width_m, 1e-12)
+                if curved_geometry and verts10 is not None and tets10 is not None:
+                    M_rlc, _, _ = assemble_curved_surface_mass_p2(
+                        verts10,
+                        tets10,
+                        elem_dofs,
+                        elem_signs,
+                        n_dofs,
+                        tri_to_tet,
+                        t_sel,
+                        weight_scalar=wt_rlc,
+                        pol_dir=bspec.port_axis_dir,
+                        emit_lumped_rhs=False,
+                    )
+                else:
+                    M_rlc, _ = _assemble_surface_mass_on_tris(
+                        verts,
+                        tets,
+                        elem_dofs,
+                        elem_signs,
+                        n_dofs,
+                        tri_to_tet,
+                        t_sel,
+                        weight_scalar=wt_rlc,
+                        pol_dir=bspec.port_axis_dir,
+                        emit_lumped_rhs=False,
+                    )
+                if M_rlc.nnz > 0:
+                    rlc_groups_raw.append((inv_r, inv_l, c_f, M_rlc))
 
     port_entries.sort(key=lambda item: (item[0], item[1]))
     pod_samples_by_port: list[tuple[list[float], np.ndarray]] = [
@@ -1796,6 +2164,11 @@ def build_general_3d_fem_from_tagged_mesh(
         for cond, mat_s in sibc_groups_raw.values()
         if mat_s.nnz > 0
     ]
+    rlc_groups_f = [
+        (inv_r, inv_l, c_f, _slice_csr_fast(mat_r, free_dofs))
+        for inv_r, inv_l, c_f, mat_r in rlc_groups_raw
+        if mat_r.nnz > 0
+    ]
     disp_groups_f = [
         (dmodel, _slice_csr_fast(mat_d, free_dofs))
         for dmodel, mat_d in disp_mats_full
@@ -1806,7 +2179,18 @@ def build_general_3d_fem_from_tagged_mesh(
         for fn_q, mat_p in pml_eim_full
         if mat_p.nnz > 0
     ]
-    del K, M, M_ports, M_abc, M_febi_surf, M_sibc, sibc_groups_raw, disp_mats_full, pml_eim_full
+    del (
+        K,
+        M,
+        M_ports,
+        M_abc,
+        M_febi_surf,
+        M_sibc,
+        sibc_groups_raw,
+        rlc_groups_raw,
+        disp_mats_full,
+        pml_eim_full,
+    )
     B_field = (
         np.column_stack([e[2][free_dofs] for e in port_entries]).astype(np.complex128)
         if n_ports > 0
@@ -1863,6 +2247,9 @@ def build_general_3d_fem_from_tagged_mesh(
         if Ms_f is not None:
             Ms_f = _pad_csr_bottom_right(Ms_f, n_aux)
         sibc_groups_f = [(c, _pad_csr_bottom_right(m, n_aux)) for c, m in sibc_groups_f]
+        rlc_groups_f = [
+            (ir, il, cf, _pad_csr_bottom_right(m, n_aux)) for ir, il, cf, m in rlc_groups_f
+        ]
         disp_groups_f = [(dm, _pad_csr_bottom_right(m, n_aux)) for dm, m in disp_groups_f]
         pml_eim_f = [(fq, _pad_csr_bottom_right(m, n_aux)) for fq, m in pml_eim_f]
     # Optional constant-RHS Affine-POD frequency-dependent waveport basis (P1)
@@ -2019,6 +2406,7 @@ def build_general_3d_fem_from_tagged_mesh(
         port_deembed_m=deembed_lens,
         port_renorm_enabled=renorm_flags,
         sibc_groups=tuple(sibc_groups_f),
+        rlc_groups=tuple(rlc_groups_f),
         disp_groups=tuple(disp_groups_f),
         pml_eim_components=tuple(pml_eim_f),
         affine_pod_ports=use_affine_pod,

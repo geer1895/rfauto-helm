@@ -185,8 +185,13 @@ def test_p0_2_layout_ir_x_oriented_ports_and_interior_port_rejection() -> None:
             ),
         ],
     )
-    with pytest.raises(ValueError, match="opposite outer board boundaries"):
-        build_layout_3d_system(ir_int, copper_thickness_um=0.0)
+    # In v2.4.0, interior vertical lumped ports are supported cleanly without fake edge wall tags.
+    sys_int, mesh_int = build_layout_3d_system(ir_int, copper_thickness_um=0.0)
+    tt_int = np.asarray(mesh_int["tri_tags"], dtype=np.int64)
+    assert sys_int.n_ports == 2
+    assert getattr(sys_int, "_has_lumped_ports", False) is True
+    assert int(np.sum(tt_int == 11)) == 0 and int(np.sum(tt_int == 12)) == 0
+    assert int(np.sum(tt_int >= 100)) > 0
 
 
 @pytest.mark.rust_ext

@@ -163,7 +163,7 @@ def _simulate_standard_spice_subckt_mna(
 @pytest.mark.rust_ext
 def test_v230_h1_kurokawa_port_renorm_95ohm_mismatch_and_dc_continuity(tmp_path: Path) -> None:
     """H-1: ~95-Ohm microstrip referenced to 50 Ohm reports |S11| ~ -9.8 dB & DC continuity."""
-    assert __version__ == "2.3.0"
+    assert __version__ == "2.4.0"
     model_95 = build_prism_microstrip_50ohm(
         board_width_m=0.006,
         trace_width_m=0.00022,
@@ -501,7 +501,8 @@ def test_v230_hf1_hf2_debloat_and_gerber_g74_g75_am_excellon_dxf_solves(
     top_dxf = [tp for tp in ir_dxf.trace_polys if tp.layer_name == "TOP_CU"]
     assert len(top_dxf) == 1 and len(top_dxf[0].cutouts_xz_m) == 1
 
-    # Non-edge DXF ports are rejected honestly by 3D solve-geom and solved by 2.5D solve-board
+    # v2.4.0 solves non-edge DXF ports natively in 3D solve-geom and in 2.5D solve-board.
+    dxf_3d_snp = tmp_path / "dxf_3d.s2p"
     dxf_snp = tmp_path / "dxf_2p5d.s2p"
     rc_sg = cli_main(
         [
@@ -515,11 +516,11 @@ def test_v230_hf1_hf2_debloat_and_gerber_g74_g75_am_excellon_dxf_solves(
             "--n-freqs",
             "3",
             "--out",
-            str(tmp_path / "dxf_3d.s2p"),
+            str(dxf_3d_snp),
             "--json",
         ]
     )
-    assert rc_sg == 2
+    assert rc_sg == 0 and dxf_3d_snp.is_file()
     rc_sb = cli_main(
         [
             "solve-board",

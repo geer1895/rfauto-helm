@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.3.0" src="https://img.shields.io/badge/Version-2.3.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.4.0" src="https://img.shields.io/badge/Version-2.4.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -24,11 +24,10 @@
 
 ## 30 秒看懂：它是干什么的？
 
-可以把 **`rfauto-helm`** 理解成**高速、无商业许可证墙的开源频域电磁扫频引擎**：基于 Apache-2.0 净室实现的麦克斯韦/亥姆霍兹求解器（Python + Rust `PyO3`/`rayon`/`faer`），内置可移植运行时硬件探测与路由，自动适配 Intel、AMD、Apple Silicon、ARM64、NVIDIA CUDA 与 AMD ROCm 服务器。
+可以把 **`rfauto-helm`** 理解成**算得准、计时准、无商业许可证墙的开源频域电磁求解器**（Python + 可移植 Rust `PyO3`/`rayon`/`faer`，Apache-2.0，零 OpenMP）。它同时覆盖高频电磁全波扫频、多器件非线性谐波平衡和加工前 CAD/CAM 等价校验。
 
-- 输入半仿射算子（或内置 5 类射频基准器件、3D 参数原型、Gmsh `.msh` 或 GDSII/OASIS/KiCad 版图）与扫频频点表；
-- 自动路由最优后端（`cuDSS -> rocm -> mkl_pardiso -> faer_sparse -> scipy`），仅在极少数均衡锚点执行矩阵分解并附带 Hermite 导数快照，其余频点经精确 $O(r^2)$ QR 无抵消非共轭 Roussopoulos 双绝对门控判定，难频点交由回收 `Block-GCRO-DR` 精修；
-- 输出原始物理 `SParamData` / `SolveReceipt`（严格保留 `#314` `measured_mask` 与 `v3.0` `AccuracyCertificate`）、标准 Touchstone `.sNp`、`.rfpack.zip` 与 Zero-CDN `Loop Bench` 双主题 HTML 报告。
+- 支持宽带高 Q 扫频、**精确 Woodbury Anchor-Schur FE-BI 开放辐射贴片**（`60,422` DOFs 仅 `4.09 s/频点`，`max_rel_res = 2.08e-13`）、**3D 任意 N 端口版图**（`wilkinson`、`branchline`、`patch`、集总 `R`/`L`/`C` 贴片与过孔背钻）、**2.5D 板级 FEM**（自动 `c32`→`c64` GMRES-IR）以及**多器件 OSDI v0.3/v0.4 谐波平衡与 Platzker NDF 稳定性导出**。
+- 所有核心路径均经外部独立求解器（`openEMS`、`ngspice-46`、HFSS、COMSOL、NGSolve）进程外盲测核验，默认导出原始无篡改 `.s<N>p`、`37 × 72` 全球面远场 JSON、真实端到端墙钟计时（`t_total_e2e_s`）与位级 `--deterministic` 结果。
 
 > **无需安装全家桶。** 本仓库属于 **RFAuto** 开源生态，**100% 独立可用**：纯数学物理引擎，零 `rfauto` 依赖、零大模型依赖、零 GPL/AGPL 传染。
 
@@ -57,10 +56,24 @@
 
 - **半仿射锚点复用**：仅对约 5–15% 的关键锚点频点执行均衡稀疏分解，零额外分解成本提取 Hermite 1/2 阶导数快照构建降阶基。
 - **高 Q 诚实门控**：严格区分非共轭双线性内积（`bilin_dot`，$A^T = A$）与厄米 Krylov 范数，通过 Roussopoulos 双绝对门控同时防除零与漏谐振。
-- **可移植纯 Rust 核心（33 个 `.rs` 模块、74 项 PyO3 导出，零 OpenMP）**：包含 Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、11 点 Keast 曲面 `p=2` 四面体（仅边界柱/平面拟合）、自主 `spade` + `i_overlay` 整数版图布尔清洗与 CAD-vs-CAM 精确多边形 XOR/边界 Hausdorff/多层镀通孔直流连通性 LVS（`layout_boolean.rs`）+ 并行 3D Delaunay/CDT-3D（`delaunay_3d.rs`）+ Voronoi LFS + Dompierre 射频网格器、板级 2.5D 共形三棱柱 FEM（含逐端口 Kurokawa `Z0` 重整化的精确非均匀 2D QTEM 端口、SMD 集总 `R`/`L`/`C`、自动端口）+ 双面 GSTC 薄铜 + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur 热盒、多端口单/双音分块谐波平衡 + 净室 OSDI v0.3/v0.4 动态加载（`osdi_ffi.rs`）+ 史密斯圆图 Load-Pull（`hb_kernel.rs`）、有界 LRU `faer` 符号池（`sparse_lu_faer.rs`）、纯 Rust PEC 锚定树-余树生成森林与相对离散上同调 `beta_1` 割集核（`ephi_asm.rs`）、全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、双通道 Robin ORAS-DDM + GenEO、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `ROCm`/`STRUMPACK` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → 纯 Rust `faer` → `SciPy`）。
+- **可移植纯 Rust 核心（33 个 `.rs` 模块、77 项 PyO3 导出，零 OpenMP）**：包含 Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、11 点 Keast 曲面 `p=2` 四面体（仅边界柱/平面拟合）、自主 `spade` + `i_overlay` 整数版图布尔清洗与 CAD-vs-CAM 精确多边形 XOR/边界 Hausdorff/多层镀通孔直流连通性 LVS（`layout_boolean.rs`）+ 并行 3D Delaunay/CDT-3D（`delaunay_3d.rs`）+ Voronoi LFS + Dompierre 射频网格器、板级 2.5D 共形三棱柱 FEM（含逐端口 Kurokawa `Z0` 重整化的精确非均匀 2D QTEM 端口、SMD 集总 `R`/`L`/`C`、自动端口）+ 双面 GSTC 薄铜 + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur 热盒、多端口单/双音分块谐波平衡 + 净室 OSDI v0.3/v0.4 动态加载（`osdi_ffi.rs`）+ 史密斯圆图 Load-Pull（`hb_kernel.rs`）、有界 LRU `faer` 符号池（`sparse_lu_faer.rs`）、纯 Rust PEC 锚定树-余树生成森林与相对离散上同调 `beta_1` 割集核（`ephi_asm.rs`）、全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、双通道 Robin ORAS-DDM + GenEO、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `ROCm`/`STRUMPACK` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → 纯 Rust `faer` → `SciPy`）。
 - **延伸阅读**：查看图文版 [核心架构与技术细节概览](docs/TECHNICAL_OVERVIEW_zh.md)（完整推导见 [MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md) 与 [FIDELITY.md](docs/FIDELITY.md)）。
 
 ---
+
+## v2.4.0 外部独立盲测汇总（零拟合、进程外）
+
+| 盲测算例 | `rfauto-helm`（`2.4.0`） | 外部独立参考 | 关键偏差与无源核验 |
+| :--- | :--- | :--- | :--- |
+| 10 GHz 3D 贴片（`FE-BI`，`60,422` DOFs，`2,886` RWG） | `f0 = 9.2728 GHz`，`D = 7.023 dBi`，`F/B = 14.93 dB`，`4.09 s/频点`，`res = 2.08e-13` | `openEMS v0.37` + `nf2ff.exe`：`f0 = 9.3631 GHz`，`D = 6.868 dBi`，`F/B = 14.68 dB` | **`\|df0\|/f0 = 0.96%`**，**`\|dD\| = 0.155 dB`**，**`\|dF/B\| = 0.25 dB`**，`contract PASS` |
+| 3D `wilkinson`（`layout_ir`，3 端口 + `100 Ω` R） | `S11 = -44.71`，`S21 = S31 = -3.64`，`S32 = -19.79..-25.36 dB` | `openEMS v0.37` 细网格：`S11 = -35.63`，`S21 = S31 = -3.36`，`S32 = -25.76 dB` | 双臂差 `0.00–0.01 dB`，`max_sv = 0.957`，`contract exit=0` |
+| 3D `branchline`（`layout_ir`，4 端口正交电桥） | `f0 = 2.150 GHz`，`S21 = -3.51`，`S31 = -3.15`，`S41 = -29.57 dB`，`dph = 90.2°` | `openEMS v0.37` 细网格：`f0 = 2.1677 GHz`，`S21 = -3.50`，`S31 = -3.04`，`S41 = -30.78 dB`，`dph = 90.1°` | **`0.8%` `f0`**，**`0.01 dB` `S21`**，**`0.1°` 相位**，`contract PASS` |
+| 3D `patch`（`layout_ir`，单端口探针 + ABC） | `f0 = 2.200 GHz`，`S11 = -10.60 dB`，`max_sv = 0.993` | `openEMS v0.37` 细网格：`f0 = 2.2024 GHz`，`S11 = -17.21 dB` | **`\|df0\|/f0 = 0.11%`**，`contract exit=0` |
+| 3D 过孔背钻（`3.50 mm` 残桩 vs `0.10 mm`） | 残桩陷波 `10.500 GHz`（`-8.57 dB`）；背钻后 `-0.65 dB` | `openEMS v0.37` 细网格：`10.4523 GHz`；背钻后 `-0.46 dB` | **`\|df_notch\|/f0 = 0.46%`**，`contract PASS` |
+| 3D 集总 RLC（`100 Ω` / `2 nH` / `0.5 pF`） | 原始复反射系数 $\Gamma(f)$ | 解析反射公式 | **`-148.2` 至 `-151.2 dB`** 误差 |
+| 双 `asmhemt.osdi` 推挽功放（单音 `+10 dBm`） | `Pout = 25.569 dBm`，`PAE = 32.536%` | `ngspice-46`：`Pout = 25.574 dBm`，`PAE = 32.564%` | **`0.004 dB` `Pout`**，**`0.028%` `PAE`** |
+| 双 `asmhemt.osdi` 推挽功放（双音 `+6 dBm/音`, 9 阶） | `IM3 = -12.569 / -12.581 dBc`，`Pf1 = 22.222 dBm` | `ngspice-46` 瞬态：`IM3 = -12.628 / -12.704 dBc`，`Pf1 = 22.285 dBm` | **`0.059 / 0.123 dB` `IM3`**，**`0.063 dB` `Pf1`** |
+| 二极管混频器变频增益与 Platzker NDF | `CG = -11.209 dB`，`NDF PASS`（`min_dist = 0.991`） | `ngspice-46`：`CG = -11.215 dB` | **`0.0055 dB` `CG`**，`ndf-stability exit=0` |
 
 ## 跨求解器 3D 精度与速度双账本基准（AMD Ryzen 7 7700，8C/16T CPU）
 
@@ -106,7 +119,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.3.0 — 共 27 项）
+## 通用默认开启 vs 专属按需插件架构（v2.4.0 — 共 27 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`21` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)`、惰性加载器 `load_plugin(name)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -139,6 +152,14 @@
 | 专属 | `prism_2p5d_board_solver` | 关闭 | 板级 2.5D 共形三棱柱 FEM（`2 µm` Snap-Rounding、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 Woodbury/Schur 热盒） |
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（内置解析二极管与 Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 + 外部 `.sNp`）+ 史密斯圆图 Load-Pull + 单次求解大信号版图/负载伴随（`dPAE/dp`、`dP1dB/dp`、`dIMD3/dp`、`grad_{Gamma_L}`） |
+
+## v2.4.0 核心能力
+- **精确 Woodbury Anchor-Schur FE-BI、3D 任意 N 端口版图、集总 RLC/背钻、自动 `c32` IR、多器件 OSDI 谐波平衡与位级 `--deterministic`（`v2.4.0`，本地迭代领先于已发 `v2.3.0`）**：
+  - **诚实端到端计时与精确 FE-BI 辐射耦合**：回执拆分 `t_load_s`、`t_sweep_only_s`、`t_adjoint_s`、`t_farfield_s` 与 `t_total_e2e_s`；精确秩-$n_1$ Woodbury Anchor-Schur（双精度中间频点锚点）在 `4.09 s/频点` 内求解 `60,422` DOFs 贴片天线（`max_rel_res = 2.08e-13`），对标 `openEMS v0.37` + `nf2ff.exe` 偏差仅 `0.96%` `f0`、`0.155 dB` 方向性、`0.25 dB` 前后比。
+  - **3D 任意 N 端口 `layout_ir`、集总 RLC 与过孔背钻**：原生打通 1/2/3/4/N 端口版图（`patch`、`wilkinson`、`branchline`）、水平集总 `R`/`L`/`C` 贴片（较解析 $\Gamma$ 误差 `-148..-151 dB`）、圆柱过孔背钻空气腔（标签 `99`）、Rust `i_overlay` 联合 `0.85 * h_sub` 多走线加密环（`102k–134k -> 12.9k–14.1k` 四面体）以及开放边界下贴边集总端口局部 PMC 套环（`3–6 mm`）。
+  - **2.5D 内存瘦身与色散升级**：清除 `RuizFaerSymbolicPool` 重复矩阵存储，在 `n_free >= 20,000` 自动启用 `c32_gmres_ir`（`diff_microstrip_100ohm` 净堆降 `-27.4%`，与 `c64_direct` 差 `-119..-130 dB`），`PrismLayerSpec.dispersive` 统一支持 `DebyeModel` 与 `DjordjevicSarkarModel`，2D 端口模式追踪升级为匈牙利最优指派（`linear_sum_assignment`）。
+  - **多器件 OSDI HB、四阶强过驱与 Platzker NDF**：`solve_multi_device_hb` 支持异构内置/OSDI v0.3/v0.4 多器件联合求解（双 `asmhemt.osdi` 推挽功放 `+6 dBm/音` 双音 IM3 与 `ngspice-46` 差 `0.059 / 0.123 dB`），配 `Gmin -> 0` 强过驱延拓（`+14..+20 dBm` 8 步收敛），并支持直接导出 `rfauto-contract ndf-stability` 兼容 JSON（`--ndf-out`）。
+  - **跨平台位级 `--deterministic`**：全程锁死 `faer::Par::Seq`、BLAS/MKL/Accelerate 单线程、固定 ARPACK 初值（`waveport_2d.py` 与 `waveport_2d_fem.py`）与顺序 H 矩阵归约，覆盖 `benchmark`、`solve-board`、`solve-geom` 与 `solve-hb`。
 
 ## v2.3.0 核心能力
 - **净室 CAM 矢量多边形重构（Gerber RS-274X/X2、Excellon `.drl`、ASCII DXF）、`i_overlay` 精确 CAD-vs-CAM 等价性校验（`cam-equiv`）、Kurokawa `Z0` 重整化、纯标准 SPICE 宏模型、全球面天线远场与 12 项 MCP 对齐（`v2.3.0`，`C-230HELM-CAM-EQUIV`）**：
@@ -229,4 +250,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.3.0`（`C-230HELM-CAM-EQUIV`，`33` 个 Rust `.rs` 模块、`74` 项活跃 PyO3 导出零未使用、`12` 项 MCP 工具含 `helm_mesh_gen`、`helm_solve_geom` 与 `helm_verify_cam_equiv`、`17` 项 `.rfpack.zip` 载荷保持 `manifest.schema_version = "1.0"` 与 `AccuracyCertificate 3.0`）：新增纯 Rust `i_overlay` `polygon_xor_and_hausdorff_rs` 与 `extract_dc_net_connectivity_rs` 内核；新增零栅格化净室 Gerber RS-274X/X2（`%ADD` `C/R/O/P`、`ast` 安全 `%AM` 宏、顺序 `%LPD*%`/`%LPC*%` 抗焊盘扣洞、`G74` 四候选与 `G75` 圆弧、`G36/G37` 区域、`.gbrjob`）、Excellon `.drl`（PTH/NPTH + `G85` 铣槽）与 ASCII DXF 闭合环版图导入器并接入 `solve-board`、`mesh-gen`、`solve-geom` 与 `eigen --layout-file`；新增 CLI `rfauto-helm cam-equiv` 与 MCP `helm_verify_cam_equiv` 执行单位缩放（`25.4x`/`1000x`）、镜像手性（`det = ±1`）、精确多边形 XOR、边界 Hausdorff（`µm`）与跨层镀通孔直流连通性 LVS 等价校验；修复 `PrismBoardModel` 逐端口 Kurokawa `Z0` 参考阻抗重整化与 `0 Hz` 直流连续性（`H-1`）、有限宽 `stripline_50ohm` 横向边缘场与 `b_ground_spacing_m` 别名（`H-2`）、纯标准 Berkeley `R`/`C`/4 节点 `G` 无源 SPICE `.subckt` 导出（零 `VALUE={...}`，`D != 0` 精度 `< -100 dB`）与诚实命名 `check_hamiltonian_passivity`（`H-3`/`H-5`）、`37 × 72` 全球面方向性与 `>= 120°` 背锥前后比（`H-4`）；清理旧版 KiCad pre-`i_overlay` 分支与惰性 `5.58 GB` `gram_blocks` 属性（`H-F1`/`H-F2`）；同步版本号（`2.3.0 == 2.3.0`）与中英文文档/双镜像 `SKILL.md`；并完成两轮实测反馈与对抗式黑盒 QA 修复（电压-功率法 `z_pv` 端口特征阻抗、`solve-geom` FE-BI 派发、`layout_ir` 端口轴向与内端口拦截、etch corners 网格保真、Load-Pull 跨仓 `load_pull_receipt.json` 兼容、非均匀端口 `Z0` Touchstone 2.0 往返、`eigen` 加载/无载 Q 诚实区分、`--json` 规范错误输出，`282/282` pytest 全绿；保持 `assets/*.svg`、零 PyPI、零 GPL/AGPL、零 `.vdot` 不变）。目前版本 v2.3.0。
+更新日志：本次更新了 `v2.4.0`（Cargo `2.4.0`，本地迭代领先于线上 `v2.3.0`），围绕“物理算得准、计时报得真、多平台可复现”完成全面跃升：精确双精度 Woodbury Anchor-Schur FE-BI 辐射耦合（`60,422` DOFs 仅 `4.09 s/频点`、`max_rel_res = 2.08e-13`，对标 `openEMS v0.37` + `nf2ff.exe` 仅差 `0.96%` `f0` / `0.155 dB` 方向性 / `0.25 dB` F/B）；3D 任意 N 端口 `layout_ir`（`wilkinson`、`branchline`、`patch`）、集总 RLC 贴片（`-148..-151 dB`）、过孔背钻空气腔（标签 `99`，较 `openEMS` 差 `0.46%`）、Rust `i_overlay` 联合加密环（`102k–134k -> 12.9k–14.1k` 四面体）与贴边集总端口局部 PMC 套环（`3–6 mm`）；2.5D 自动 `c32_gmres_ir`（`n_free >= 20,000`，净堆 `-27.4%`）、统一 `DebyeModel`/`DjordjevicSarkarModel` 色散与匈牙利 MAC 模式追踪；多器件 OSDI v0.3/v0.4 谐波平衡、四阶 `Gmin -> 0` 强过驱延拓（双 `asmhemt.osdi` 推挽功放双音 IM3 较 `ngspice-46` 差 `0.059 / 0.123 dB`）与 Platzker NDF 稳定性导出（`--ndf-out`）；以及全程端到端墙钟计时（`t_total_e2e_s`）与跨平台位级 `--deterministic` 复现。目前版本 v2.4.0。

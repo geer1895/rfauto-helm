@@ -1,115 +1,133 @@
-# `rfauto-helm`：净室频域麦克斯韦扫频、电-热谐波平衡与 CAM 等价校验引擎技术白皮书
+# `rfauto-helm`：净室频域电磁求解、多器件谐波平衡与 CAM 等价校验技术白皮书
 
-**版本：** `2.3.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
+**版本：** `2.4.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
 
 ## 摘要
 
-`rfauto-helm` 旨在不依赖商业许可证与强传染开源协议（GPL/AGPL）的前提下，解决高频高 Q 宽带电磁扫频、非线性电路-电磁协同仿真与版图加工前等价校验的计算瓶颈。引擎利用麦克斯韦算子的半仿射结构与非共轭双线性对偶性，构建多层收敛加速体系（Hermite 锚点导数复用、Roussopoulos 双绝对门控、回收式 `Block-GCRO-DR`、Ruiz 均衡混合精度 GMRES-IR、离散上同调 $\beta_1$ 割集、Hiptmair-Xu AMS、Robin ORAS-DDM、级联 `p=1->p=2` 互易 DWR 及护栏型 Anderson 加速谐波平衡），并将核心算力沉淀于 33 个纯 Rust 模块（`74` 项 PyO3 导出）。实测仅需约 5–15% 锚点频点分解即可保持亚千分贝级复数误差（WR-90 同网格提速 `18.6×`、`E_sweep = 5.33e-10`；WR-90 膜片滤波器较 HFSS 提速 `44.8×`）。本文采用简洁的论文结构，系统梳理数学原理、核心架构、量化实测以及**已验证的成功经验与被证伪淘汰的失败路线**。
+`rfauto-helm` 是一套完全独立、无需商业许可证的频域麦克斯韦/亥姆霍兹电磁求解器，同时覆盖多器件非线性谐波平衡与版图加工前等价校验。代码全部以 Python 与可移植 Rust 净室实现（零 GPL/AGPL 传染、零运行期大模型依赖）。它最看重两件工程上最不能含糊的事：**算得准**（所有核心求解路径都经 `openEMS`、`ngspice-46`、HFSS、COMSOL、NGSolve 等外部独立求解器进程外盲测核验，绝不自说自话）以及**计时准**（默认输出从读盘建网到后处理落盘的真实端到端墙钟时间 `t_total_e2e_s`）。核心特性包括：半仿射锚点复用与非共轭双线性门控、精确 Woodbury Anchor-Schur FE-BI 辐射耦合（`4.09 s/频点`，`max_rel_res < 4e-11`）、3D 任意 N 端口版图与集总 RLC/过孔背钻、自动 `c32` 混合精度 GMRES-IR（超差自动回退 `c64`）、跨平台位级 `--deterministic` 复现，以及支持多器件 OSDI v0.3/v0.4 与 Platzker NDF 稳定性导出的谐波平衡求解器。
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/helm-architecture-zh-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="../assets/helm-architecture-zh-light.svg" />
-    <img alt="rfauto-helm 内部架构与加速管线" src="../assets/helm-architecture-zh-light.svg" width="100%" />
+    <img alt="rfauto-helm 内部架构与求解管线" src="../assets/helm-architecture-zh-light.svg" width="100%" />
   </picture>
 </p>
-<p align="center"><em>图 1. <code>rfauto-helm</code>（v2.3.0）总体架构，清晰隔离可移植 Rust 数值核、多层收敛控制、OSDI 非线性谐波平衡与中性 <code>.rfpack.zip</code> 输出契约。</em></p>
+<p align="center"><em>图 1. <code>rfauto-helm</code> 整体架构：清晰划分为版图与共形网格、电磁物理核、线性求解路由、非线性 OSDI 谐波平衡与原始无篡改输出五层。</em></p>
 
 ---
 
-## 1. 问题定义与动机
+## 1. 为什么要做这个引擎
 
-常规频域全波有限元求解器通常需要在每一个频点 $f_i$（101–401 点）重复组装并分解大型复数不定稀疏矩阵 $A(f)$，矩阵分解占据绝大部分墙钟耗时与内存峰值。射频物理场景中的三类特征还会令朴素加速手段直接失效：
+做高频高 Q 宽带扫频、天线辐射仿真或功放多管非线性优化时，工程师最常踩三个坑：
 
-1. **复对称而非厄米对称**：含介质损耗、导体损耗或 PML 吸收边界的互易麦克斯韦矩阵满足 $A^T = A \neq A^H$；在变分门控或伴随投影中误用共轭转置会静默破坏灵敏度与精度。
-2. **高 Q 传输零点处的相对误差除零**：在阻带零点附近 $|S_{21}| \approx 0$，相对指标 $|\Delta S_{21}| / |S_{21}|$ 会发散并引发误判。
-3. **低频崩溃与脏工业版图**：标准棱边元在 $f \to 0$ 时（尤其在多连通导体回路上）出现条件数恶化；真实 PCB 导出文件普遍存在狭缝碎面、异网过孔与 CAD-to-CAM 偏移。
+1. **只顾快、不顾对**：不少快速扫频方法在陡峭传输零点处直接失真，或者在输出前悄悄做无源钳制，把建模和端口错误掩盖掉。
+2. **把复对称当厄米对称**：含介质损耗、导体损耗或开放边界的互易麦克斯韦矩阵满足 $A^T = A \neq A^H$。在变分门控或伴随灵敏度里一旦误用共轭内积，梯度和误差估计就会静默出错。
+3. **计时失真与工业版图难啃**：只报内层迭代耗时、隐去建网和端口求解耗时没有工程参考价值；真实 PCB 导出文件又充满窄缝、重叠加叠的铜皮以及贴边集总端口问题。
+
+`rfauto-helm` 的原则很简单：全程保留双精度外层残差，输出真实端到端墙钟耗时，默认导出未经修改的原始 `.s<N>p`，并用外部独立工具把关键物理指标核对到小数点后多位。
 
 ---
 
-## 2. 系统架构与多层收敛加速方法
+## 2. 架构与核心流程
 
-`rfauto-helm` 将算子写为半仿射形式 $A(f) = \sum_{q=1}^{Q} c_q(f) A_q$，全部计算沿确定性、零大模型流水线执行（图 2），并在运行期自动路由可用后端（`cuDSS` → `ROCm/STRUMPACK` → `MKL PARDISO` → 纯 Rust `faer` → `SciPy SuperLU`）。
+引擎将频域算子写成半仿射形式 $A(f) = \sum_{q=1}^{Q} c_q(f) A_q$，从而在扫频过程中复用符号/数值分解，并在运行期自动选择本机最优后端（`cuDSS` → `ROCm/STRUMPACK` → `MKL PARDISO` → 纯 Rust `faer` → `SciPy SuperLU`）。
 
 ```mermaid
 flowchart LR
-  IN["CAD / 网格 / 版图 (GDS, OASIS, KiCad, IPC-2581, Gerber)"] --> CLEAN["i_overlay 纳米布尔与 3D Delaunay CDT-3D"]
-  CLEAN --> ANC["Ruiz 均衡锚点 (5-15%) + Hermite + 0 Hz beta_1 直流锚点"]
-  ANC --> GATE["Roussopoulos 双绝对门控 (bilin_dot)"]
-  GATE -->|"通过"| OUT["原始 S 参数 / 坡印廷审计 / .rfpack.zip"]
-  GATE -->|"未过"| GCRO["Block-GCRO-DR + CholeskyQR2/3 + Roofline 熔断"]
-  GCRO --> OUT
-  OUT --> POST["OSDI v0.3/v0.4 HB, 史密斯圆图 Load-Pull, SPICE ROM 与 cam-equiv"]
+  IN["版图 / CAD / 网格 (KiCad, IPC-2581, Gerber, DXF, GDS, OASIS)"] --> MESH["i_overlay 联合布尔 + CDT-3D / 三棱柱拉伸"]
+  MESH --> PORT["Kurokawa 2D QTEM / N 端口 + 局部 PMC 套环"]
+  PORT --> SOLVE["锚点 LU + Woodbury FE-BI / 自动 c32->c64 IR"]
+  SOLVE --> GATE["非共轭 Roussopoulos 门控 + Block-GCRO-DR"]
+  GATE --> OUT["原始 .sNp + 37x72 远场 + 端到端计时"]
+  OUT --> NL["多器件 OSDI HB、Load-Pull 与 Platzker NDF"]
 ```
-<p align="center"><em>图 2. 从原始几何或脏制造文件出发，经半仿射锚点复用、非共轭变分门控、回收式 Krylov 精修直至非线性/CAM 闭环校验的执行流程。</em></p>
+<p align="center"><em>图 2. 从原始版图或 3D 几何出发，经共形网格、端口与辐射耦合、双绝对误差门控扫频直至非线性谐波平衡的完整执行流程。</em></p>
 
-### 2.1 扫频加速与子空间回收
-- **锚点复用与 Hermite 导数快照**：仅对约 5–15% 关键锚点执行稀疏 LU 分解，零额外分解代价通过回代提取 1/2 阶频率导数 $X'(\omega_k)$ 并扩展正交降阶基。
-- **Roussopoulos 双绝对门控**：频点仅在**同时满足**非共轭变分绝对误差门 $|\tilde{y}^T r_i| \le \tau_{\text{abs}}$（默认 `1e-3`，对应 `-60 dB`）与全局残差熔断门 $\|r_i\|_2 / \|b_i\|_2 \le \tau_{\text{res}}$（默认 `2e-2`）时免求解直出。非互易介质（$\|A - A^T\|_F / \|A\|_F > 10^{-12}$）自动切为显式转置伴随 $A^T Y = C$。
-- **回收式 `Block-GCRO-DR` 与 `V_real` 仿射有理 Krylov**：未过门控频点进入 `complex128` 外层残差的 `Block-GCRO-DR`（硬限重启 `m <= 40`、回收 `k <= 16`），采用三级自适应正交（`CholeskyQR2` → `Shifted CholeskyQR3` → Householder QR）及实时追踪 $\rho_t = \|r_t\| / \|r_{t-1}\|$ 的 Roofline 熔断器。针对色散平面板级算例，`affine_rational_krylov.py` 以 `0 Hz` 直流锚点构建实正交基 `V_real`，配合流式 `~0 MB` `r x r` Gram 残差认证、`Loewner`/`stabAAA` 窄峰选锚与带 5 频点前置探针的固定拓扑跨代前缀复用。
+### 2.1 扫频加速、端到端计时与位级确定性
+- **锚点复用与 Hermite 导数快照**：通常仅需分解 5–15% 的关键频点，并借同一次分解通过低成本回代提取 1/2 阶频率导数，构建降阶基。
+- **双绝对非共轭门控**：只有同时满足非共轭变分误差 $|\tilde{y}^T r_i| \le \tau_{\text{abs}}$（默认 `1e-3`，`-60 dB`）与全局相对残差 $\|r_i\|_2 / \|b_i\|_2 \le \tau_{\text{res}}$（默认 `2e-2`）时才跳过求解；非互易介质自动改解显式转置伴随 $A^T Y = C$。
+- **真实端到端墙钟计时**：回执中明确拆分 `t_load_s`、`t_sweep_only_s`、`t_adjoint_s`、`t_farfield_s` 与总耗时 `t_total_e2e_s`，不漏掉建网和端口求解。
+- **位级 `--deterministic` 复现**：全程锁死 `faer::Par::Seq`、BLAS/MKL/Accelerate 单线程、固定 ARPACK 初值向量 `v0` 与 Rust 顺序归约，确保多次运行输出逐字节一致的 `.s<N>p` SHA-256。
 
-### 2.2 病态预处理、低频稳定与域分解
-- **对称 Ruiz 均衡与混合精度 GMRES-IR（`csc_ruiz.rs`）**：对上三角复对称 CSC 阵执行对称 $l_\infty$ Ruiz 缩放 $D A D$；在 $\ge 40\text{k}$ DOFs（`anchor_precision="auto"`）时启用内层 `c32` 因子驱动外层 `complex128` GMRES-IR，3 步未达标自动回退双精度。
-- **低频 `E-phi` 与离散上同调 $\beta_1$ 割集（`ephi_asm.rs`）**：纯 Rust PEC 锚定并查集生成森林与 $\mathbb{F}_p$ 精确相对 $H^1(K, K_{\text{PEC}})$ 1-上闭链基，彻底消除多连通导体直流零空间伪解（零 Gmsh/GPL）。
-- **大规模预条件与奇偶模折叠**：集成非共轭 Hiptmair-Xu AMS 与纯代数聚合 AMG（`ams_precond.py`）、无 GIL `rayon` 双通道二阶 Robin ORAS-DDM + GenEO 粗空间消去（`oras_ddm.rs`）、BLR 低秩界面预条件，以及代数门控（`<= 1e-10`）1/2/3 面 PEC/PMC 奇偶折叠（即使端口激励非对称仍精确成立）。
+### 2.2 精确 Woodbury Anchor-Schur FE-BI 辐射耦合
+针对开放辐射 3D 天线（`enclosure_kind="febi"`），将内部 3D `p=2` 有限元与外部 RWG 表面积分方程耦合会引入稠密边界块。我们放弃了近似截断，直接利用精确的秩-$n_1$ Woodbury 恒等式把全空间系统等价压缩到 $n_1$ 个边界自由度：
 
-### 2.3 离散化、可移植 Rust 内核与精确 CAM 等价校验
-- **Kirby-Logg `p=2` 组装与自主网格剖分**：L1 常驻参考张量收缩并配合运行期 SIMD 分发（AVX-512/AVX2+FMA/NEON，禁 `-C target-cpu=native`）；零 `unsafe` `rayon` + `robust 1.2` 并行 3D Delaunay/CDT-3D（`delaunay_3d.rs`）、`O(N^2)` Voronoi LFS 初始尺寸场、仅边界柱/平面 10 节点曲面 `P2` 拟合（11 点 Keast 积分）及级联 `p=1->p=2` 互易 DWR + Rust NVB 局部加密。
-- **脏版图清洗与 `cam-equiv`（`layout_boolean.rs`）**：基于 MIT/Apache `i_overlay` 的 `i64` 纳米网格精确布尔运算（Union/Difference/Xor/反焊盘孔洞分解），覆盖 KiCad、IPC-2581、Gerber RS-274X/X2、Excellon、DXF、GDSII 与 ISO/IEC 25434 `Type 4 g-delta` OASIS，精确计算多边形 XOR 比例、边界 Hausdorff 距离（`um`）与多层镀通孔直流连通 LVS。
+$$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 
-### 2.4 非线性 OSDI 谐波平衡、Load-Pull 与精确伴随
-- **多端口分块谐波平衡（`osdi_ffi.rs`、`hb_kernel.rs`）**：净室 Apache-2.0 `#[repr(C)]` `libloading` 动态加载器支持 OSDI `v0.3/240B`、`v0.4/312B`、`v0.4/328B` 紧凑模型（含可折叠内部节点与第 5 自热节点 `t` 耦合 Foster/Cauer `Rth`/`Cth`）。收敛采用两阶段 Source Stepping + Armijo 阻尼牛顿 + 残差护栏型 Type-II Anderson 加速（`<= 1e-11`）。
-- **史密斯圆图 Load-Pull 与单次 LU 伴随**：从 $\Gamma_L = 0$ 沿径向最小生成树切线延拓至 $|\Gamma_L| = 0.90$（输出 `opt_pae`、`opt_pout`、`opt_imd3`、双音 `--z-bb-ohm`）；单次转置 LU 反传 $\partial \text{PAE}/\partial p$、$\partial \text{IMD3}/\partial p$ 与含 $\partial G_L / \partial \Gamma_L$ 的完整梯度。高 Q 失谐优化前期启用复频阻尼同伦退火（$\alpha \to 0$）并严格退回实频轴终验。
+其中 $G(f)$ 由稀疏 ABC 内域求解给出，$\Delta Y_{11}(f)$ 为表面积分导纳与等效 ABC 质量之差。中间频点构建一次双精度 `complex128` 锚点矩阵 $K_a = I + G(f_a)\,\Delta Y_{11}(f_a)$ 作为预条件，外层 GMRES 与独立全空间残差审计严格保持 FP64（`max_rel_res < 1e-10`）。
+
+### 2.3 3D 任意 N 端口、集总 RLC、过孔背钻与 2.5D 内存优化
+- **任意 1/2/3/4/N 端口 3D `layout_ir`**：支持内部垂直探针端口（贴片天线）、多条贴边集总端口（功分器、耦合器）、水平集总 `R`/`L`/`C` 贴片（对照解析 $\Gamma(f)$ 误差 `< -148 dB`）以及带空气腔（材料标签 `99`）的圆柱过孔背钻。
+- **多走线联合加密环与局部 PMC 端口套环**：通过纯 Rust `i_overlay` 合并相邻铜皮并裁掉集总元件重叠区，再生成单一的 `0.85 * h_sub` 联合边缘加密环。在开放边界（`abc`/`febi`）下，贴边集总端口周围 `3–6 mm` 内使用局部 PMC 套环，侧墙其余部分与顶面保持 ABC。
+- **2.5D 板级瘦身与色散扩展**：消除 `RuizFaerSymbolicPool` 中的重复 CSC 存储；在 `n_free >= 20,000` 时自动启用 `c32_gmres_ir` 并带无损 `c64_direct` 回退；`PrismLayerSpec.dispersive` 统一支持 `DebyeModel` 与 `DjordjevicSarkarModel`；2D 端口模式追踪升级为最优匈牙利指派（`linear_sum_assignment`）。
+
+### 2.4 多器件 OSDI 谐波平衡、强过驱延拓与 Platzker NDF
+- **异构多器件联合求解**：`solve_multi_device_hb` 支持内置 Shockley/Angelov 模型与动态加载的 OSDI v0.3/v0.4 模型（如双 `asmhemt.osdi` 推挽/平衡功放）在单音与双音准周期网格上混联求解。
+- **四阶强过驱延拓**：采用 `Gmin` 退火并在收敛点严格归零（`Gmin = 0.0`），确保 `+14..+20 dBm` 深度压缩仍能在约 8 步牛顿迭代内收敛（`lim_rhs = 0`）。
+- **转换矩阵与稳定性导出**：`compute_hb_conversion_matrix` 精确组装复数双边 Toeplitz 转换矩阵与 Platzker 1993 归一化行列式函数（`NDF`），直接导出兼容 `rfauto-contract ndf-stability` 的 JSON。
 
 ---
 
-## 3. 量化验证与基准测试
+## 3. 独立盲测与量化结果
 
-全部 CPU 实测基于单颗 AMD Ryzen 7 7700（8C/16T，可移植编译，无独显）。Layer A 为同网格对比直接 FP64 `mkl_pardiso`；Layer B 为进程外对标独立求解器。
+以下全部数据在单颗 AMD Ryzen 7 7700（8C/16T CPU，可移植编译，无独显）上实测；外部对比软件（`openEMS v0.37` + `nf2ff.exe`、`ngspice-46` + `asmhemt.osdi`、HFSS、COMSOL、NGSolve）均以进程外方式独立运行，引擎内零 GPL 导入。
 
-| 算例 / 指标 | 参考 / 基线 | `rfauto-helm` 实测 | 关键加速比 / 精度 |
+### 3.1 v2.4.0 外部独立盲测汇总（零拟合、原始输出）
+
+| 盲测算例 | `rfauto-helm` 实测 | 外部独立参考 | 关键偏差与无源核验 |
 | :--- | :--- | :--- | :--- |
-| 平行板 TEM（`1-10 GHz`, `51f`） | 直接 FP64 / HFSS（`38.70 s`） | `0.109 s`（`3/51` 锚点） | 同网格 **`9.5×`**；`E_sweep = 9.59e-14` |
-| WR-90 氧化铝介质板（`8.2-12.4 GHz`, `101f`） | 直接 FP64（`16.03 s`）/ HFSS（`32.35 s`） | `1.101 s`（`3/101` 锚点） | 同网格 **`18.6×`**；`E_sweep = 5.33e-10` |
-| WR-90 感应膜片滤波器（`8.2-12.4 GHz`, `101f`） | HFSS 2025 R1（`75.09 s`） | `1.678 s`（双面折叠） | 较 HFSS **`44.8×`**；`df0 = +1.8 MHz` |
-| 50 Ω RO4350B 微带线（`1-5 GHz`, `41f`） | HFSS（`71.78 s`）/ `openEMS`（`28.09 s`） | `1.743 s` / `219.12 MB`（`v2.3.0`） | 较 HFSS **`41.2×`**；`E_sweep = 4.80e-13` |
-| `kicad_4ch` 2.5D 脏版图求解 | 优化前无界 Gram/FAER 基线 | `1.69 s` / `310.02 MB` 峰值 RSS | 有界 LRU + 流式认证降 RSS 约 **`18×`** |
-| 3D `patch_antenna`（含 `37x72` 远场） | 优化前未折叠贴片基线 | `1.70 s / 422.51 MB`（`2.71 s / 427.88 MB`） | 零额外 LU 全球面远场与背锥 `F/B` |
-| Kirby-Logg `p=2` 组装 / `EPR` | Python 36 点 Duffy 黄金参考 | 纯 Rust `rayon` + SIMD | **`59.2×`**（`<= 1e-13`）/ **`3,103.5×`** EPR |
-| `asmhemt.osdi` 电-热 HB 盲测 | `ngspice-46` + 5 点中心差分 | DC `|ddT| = 2.71e-7 K` | RF 1 GHz `|ddT| = 1.89e-3 K`；伴随 `< 1e-5` |
-| 无源 Berkeley `R/C/G` SPICE `.subckt` | `rfauto-contract 1.4.0` / `ngspice-46` | 纯 `R`/`C`/4 节点 `G`（`D != 0`） | **`-274.69 dB`** vs contract / **`-166.61 dB`** vs `ngspice-46` |
-| ISO/IEC 25434 `Type 4 g-delta` OASIS | C++ `gdstk` 双向回读 | `i_overlay` + 净室写出器 | **`d_H = 1.086e-13 um`**，`xor = 0.0` |
+| 10 GHz 3D 贴片（`FE-BI`，`60,422` DOFs，`2,886` RWG） | `f0 = 9.2728 GHz`，`S11 = -8.40 dB`，`D = 7.023 dBi`，`F/B = 14.93 dB`，`4.09 s/频点`，`res = 2.08e-13` | `openEMS v0.37` + `nf2ff.exe`：`f0 = 9.3631 GHz`，`D = 6.868 dBi`，`F/B = 14.68 dB` | **`\|df0\|/f0 = 0.96%`**，**`\|dD\| = 0.155 dB`**，**`\|dF/B\| = 0.25 dB`**，`contract exit=0 (PASS)` |
+| 3D `wilkinson`（`layout_ir`，3 端口 + `100 Ω` 隔离电阻） | `S11 = -44.71 dB`，`S21 = S31 = -3.64 dB`，`S32 = -19.79..-25.36 dB`（`2.2–2.5 GHz`） | `openEMS v0.37` 细网格：`S11 = -35.63 dB`，`S21 = S31 = -3.36 dB`，`S32 = -25.76 dB` | 双臂不平衡仅 `0.00–0.01 dB`，`max_sv = 0.957`，`contract exit=0` |
+| 3D `branchline`（`layout_ir`，4 端口正交电桥） | `f0 = 2.150 GHz`，`S11 = -32.67`，`S21 = -3.51`，`S31 = -3.15`，`S41 = -29.57 dB`，`dph = 90.2°` | `openEMS v0.37` 细网格：`f0 = 2.1677 GHz`，`S21 = -3.50`，`S31 = -3.04`，`S41 = -30.78 dB`，`dph = 90.1°` | **`0.8%` `f0`**，**`0.01 dB` `S21`**，**`0.1°` 相位差**，`contract exit=0 (PASS)` |
+| 3D `patch`（`layout_ir`，单端口内部探针 + ABC） | `f0 = 2.200 GHz`，`S11 = -10.60 dB`，`max_sv = 0.993` | `openEMS v0.37` 细网格：`f0 = 2.2024 GHz`，`S11 = -17.21 dB` | **`\|df0\|/f0 = 0.11%`**，`contract exit=0` |
+| 3D 过孔背钻（`3.50 mm` 残桩 vs `0.10 mm` 背钻） | 未背钻陷波 `10.500 GHz`（`-8.57 dB`）；背钻后 `-0.65 dB` | `openEMS v0.37` 细网格：`10.4523 GHz`；背钻后 `-0.46 dB` | **`\|df_notch\|/f0 = 0.46%`**，`contract exit=0 (PASS)` |
+| 3D 集总 RLC 端接 50 Ω TEM（`100 Ω` / `2 nH` / `0.5 pF`） | 严格无源、精确复反射系数 $\Gamma(f)$ | 解析反射公式 | 复误差 **`-148.2` 至 `-151.2 dB`** |
+| 双 `asmhemt.osdi` 推挽功放（`+10 dBm`，单音） | `Pout = 25.569 dBm`，`PAE = 32.536%`，`rel = 3.53e-16` | `ngspice-46`：`Pout = 25.574 dBm`，`PAE = 32.564%` | **`0.004 dB` `Pout`**，**`0.028%` `PAE`** |
+| 双 `asmhemt.osdi` 推挽功放（`+6 dBm/音`，双音 9 阶） | `IM3_lo = -12.569`，`IM3_hi = -12.581 dBc`，`Pf1 = 22.222 dBm`，`rel = 9.6e-14` | `ngspice-46` 瞬态：`IM3_lo = -12.628`，`IM3_hi = -12.704 dBc`，`Pf1 = 22.285 dBm` | **`0.059 / 0.123 dB` `IM3`**，**`0.063 dB` `Pf1`** |
+| 二极管混频器变频增益与 Platzker NDF | `CG = -11.209 dB`，`NDF PASS`（`min_dist = 0.991`） | `ngspice-46`：`CG = -11.215 dB` | **`0.0055 dB` `CG`**，`rfauto-contract ndf-stability exit=0` |
 
-*其他实测门禁（`v2.3.0`）：* `cargo test 56/56`、`pytest 264/264`、`self-test`（`-131.00 dB`）、`74/74` PyO3 导出（`0` 冗余）、`VDOT_AST_NODES = 0`、`STRAY_PYDS = 0`、`12` 项 MCP 工具、Ruiz `c32` GMRES-IR（`cond = 1.06e22` 仅 `1` 步达 `3.13e-25`）与 `Tree-Cotree` `1 kHz` 条件数改善 `4.12e10×`。
+### 3.2 核心扫频、内存与跨求解器速度对比
+
+| 算例 / 指标 | 基线 / 参考 | `rfauto-helm` 实测 | 收益 / 精度 |
+| :--- | :--- | :--- | :--- |
+| WR-90 氧化铝介质板（`8.2–12.4 GHz`, `101f`） | 直接 FP64（`16.03 s`）/ HFSS（`32.35 s`） | `1.101 s`（`3/101` 锚点） | 同网格 **`18.6×`**；`E_sweep = 5.33e-10` |
+| WR-90 感应膜片滤波器（`8.2–12.4 GHz`, `101f`） | HFSS 2025 R1（`75.09 s`） | `1.678 s`（双面折叠） | 较 HFSS **`44.8×`**；`df0 = +1.8 MHz` |
+| `cpwg_50ohm`（`n_free = 21,731`，自动 `c32` IR） | `c64_direct`（`405.2 MB` RSS） | `348.4 MB` 峰值 RSS | 与 `c64_direct` 差 **`-130.50 dB`** |
+| `diff_microstrip_100ohm`（`n_free = 23,107`，自动 `c32` IR） | `c64_direct`（`594.8 MB` RSS） | `465.8 MB` 峰值 RSS（净堆 `-27.4%`） | 与 `c64_direct` 差 **`-119.00 dB`** |
+| `kicad_4ch` 2.5D 脏版图求解 | 优化前无界 Gram/FAER 基线 | `1.69 s` / `310 MB` 峰值 RSS | 峰值内存降低约 **`18×`** |
+| Kirby-Logg `p=2` 组装 / `EPR` | Python 36 点 Duffy 黄金参考 | 纯 Rust `rayon` + SIMD | **`59.2×`** / **`3,103.5×`** EPR |
+| 无源 Berkeley `R/C/G` SPICE `.subckt` | `ngspice-46` | 纯 `R`/`C`/4 节点 `G`（`D != 0`） | **`-166.61 dB`** 误差 |
 
 ---
 
-## 4. 经验总结：成功路线与失败/证伪复盘
+## 4. 失败与证伪复盘
 
-### 4.1 已验证的成功经验
-1. **严格隔离两套内积**：变分门控与互易伴随强制使用无共轭 `bilin_dot`，Arnoldi/QR 保持厄米范数，彻底根绝复对称静默失真。
-2. **双层内存治理**：`faer`/`MKL` 数值槽有界 LRU 淘汰加流式 `~0 MB` Gram 认证，在真实多通道 PCB 与天线上把峰值 RSS 压低 `16×–18×`。
-3. **物理驱动收敛加速**：级联 `p=1->p=2` 互易 DWR（提速 `2.47–2.72×`、误差降 `3.89–5.08×`）、离散上同调 $\beta_1$ 割集与护栏型 Anderson HB 均获得稳定可复现收益。
-4. **纯 Rust `rayon` + `i_overlay`**：消除 Windows OpenMP DLL 冲突（`libiomp5md.dll`），并用整数纳米布尔替代脆弱的浮点多边形偏移。
+把走过的弯路和修掉的真 Bug 坦诚写出来，比只报最好看的数据更有价值。
 
-### 4.2 失败与被证伪路线复盘
+### 4.1 v2.4.0 中实锤定位并修复的失败路线与缺陷
+1. **FE-BI 1 环稀疏截断预条件 `L_loc`（已证伪淘汰）**：试图将稠密 RWG 边界算子截断为局部 1 环稀疏矩阵，结果收敛比裸 ABC 还慢 **18×–370×**——长程静电荷与辐射耦合根本不能局部截断。**解决：** 改用精确秩-$n_1$ Woodbury Anchor-Schur 归约与双精度中间频点锚点 $K_a$（从 `> 30 s/频点` 未收敛 `2.2e-6` 降至 **`4.09 s/频点`、`res = 2.08e-13`**）。
+2. **`complex64` 单精度 Woodbury 锚点 $K_a$（已淘汰）**：单精度破坏了 $O(1/h)$ 静电荷模态（`~1e6`），GMRES 迭代次数翻倍（`279` vs `146`）且慢了 3.4 秒。**解决：** $K_a$ 始终在 FP64 `complex128` 下组装与分解。
+3. **单线程 `zsysv`（`assume_a="sym"`）求解 `2,886 × 2,886`（已淘汰）**：单次耗时 `11.28 s`，而改用 `lu_factor` + `lu_solve` 仅 **`1.16 s`**（**快 10 倍**）。
+4. **贴边集总端口紧邻 ABC 外墙漏电（已修复）**：在微带边沿集总端口正上方和紧邻两侧直接贴上 `377 Ω` ABC 吸收壁，导致无损微带线 **57.5% 的功率直接漏进边界墙**（`S21 = -3.83 dB`）。**解决：** 在贴边端口周围 `3–6 mm` 内改用局部 PMC 套环后立即恢复 `S21 = -0.04 dB`（`|S11|^2 + |S21|^2 = 0.9928`）。
+5. **整墙 PMC 引发板边谐振（已替换）**：若把整条侧边都设成 PMC，会困住寄生腔模并偏移功分器/耦合器频点。**解决：** 局部 PMC 端口套环 + 其余侧墙 ABC + Rust `i_overlay` 联合 `0.85 * h_sub` 多走线加密环。
+6. **`spade` CDT 中的重复 `trace_polys` 与重叠加密环（已修复）**：同一矩形同时写进 `TraceRect`/`TracePoly` 且外扩环互相穿插，导致 `wilkinson`/`branchline` 网格暴涨到 `102k–134k` 四面体（建网 `17–21 s`）。**解决：** 量化去重 + `i_overlay` 联合加密环压回 `12.9k–14.1k` 四面体（总建网 `~2.0 s`，CDT `0.005 s`）。
+7. **`solve-geom --deterministic` 漏包线程锁与未固定 ARPACK 初值（已修复）**：`waveport_2d.py` 调用 `spla.eigs` 未指定 `v0`，且 `_cmd_solve_geom` 建网/端口阶段在 `deterministic_execution()` 之外执行，造成约 `1e-14` 的微小漂移。**解决：** 固定 `v0 = ones` 并用线程锁包裹整个命令行求解流程。
 
-为避免重复踩坑，以下经数值反例证伪或红队审出的无效路径已写入 CI 红牌禁区或正式裁剪：
+### 4.2 永久写入 CI 红牌禁区的被证伪方案
 
-| 失败 / 证伪 / 裁剪路线 | 实测失效现象 | 最终替代方案 |
+| 被证伪方案 | 实测失效现象 | 现行替代方案 |
 | :--- | :--- | :--- |
-| `Muon` / Newton-Schulz 复数 Krylov 正交 | 破坏 Arnoldi 上三角旗形（`62.1%` 泄漏），高条件数直接发散 | 三级自适应 `CholeskyQR2 -> Shifted CholeskyQR3 -> Householder QR` |
-| `MoD` 空间残差冻结与有损 `FP8`/`INT8` LU | 人工 PEC 反射墙致残差卡死 `6.25e-3`；低尾数使迭代暴增 `25×–167×` | 仅做列级端口/频点 Active-Set 冻结 + 精确 `c32`/`c64` Ruiz GMRES-IR |
-| 分式 Schwinger 泛函与相对误差门控 | 高 Q 传输零点附近分母除零崩溃 | 加性 Roussopoulos 双绝对门控（`tau_abs` 与 `tau_res` 同时成立） |
-| 1D 轴对齐 Snap 与内部节点直接曲面投影 | 破坏斜角圆弧并造成内部四面体翻转 | `i_overlay` `i64` 纳米布尔 + 仅边界柱/平面曲面 `P2` 投影 |
-| 无探测 `V_real` 前缀复用、`ABS-013` 拉普拉斯先验与惰性 4D Gram | 高 Dk 算例倒退 `2.03×–5.45×`；`ABS-013` 多跑未消费 LU 且量纲有误；惰性 Gram 暴涨 `5.58 GB` | 5 频点残差探针（`< 0.25` 弃用旧前缀）、裁剪 `ABS-013`、流式 `~0 MB` Gram |
-| 2.5D QTEM 缺 Kurokawa 重归一与 PSpice `VALUE={...}` ROM | 非 50 Ω 线反射系数失真；纯 `ngspice-46` 无法直接仿真 | 逐端口 Kurokawa 功率波重归一 + 纯标准 Berkeley `R`/`C`/4 节点 `G` `.subckt` |
+| `Muon` / Newton-Schulz 复数 Krylov 正交 | 破坏 Arnoldi 上三角旗形（`62.1%` 泄漏） | `CholeskyQR2 -> Shifted CholeskyQR3 -> Householder QR` |
+| `MoD` 空间冻结 / 有损 `FP8`、`INT8` LU | 形成人工 PEC 反射墙（`6.25e-3`）；迭代暴增 `25×–167×` | 列级 Active-Set 冻结 + 精确 `c32`/`c64` Ruiz GMRES-IR |
+| 分式 Schwinger 泛函 / 相对误差门控 | 高 Q 传输零点处分母除零崩溃 | 加性 Roussopoulos 双绝对门控 |
+| 1D 轴对齐 Snap / 内部节点直接曲面投影 | 破坏斜角圆弧并造成内部四面体翻转 | `i_overlay` `i64` 纳米布尔 + 仅边界曲面 `P2` 投影 |
 
 ---
 
-## 5. 适用范围、诚实边界与深度文档索引
+## 5. 适用范围与诚实边界
 
-- **原始物理不篡改**：默认导出原始物理 S 参数，绝不静默做无源强制；无源 SPICE `.subckt` 导出仅显式按需执行。
-- **零假 GPU 实现**：`strumpack_rocm`（面向 RX 9070 XT `gfx1201` BLR 规划）与 `cudss` 在缺目标库时诚实返回 `available: false, interface_only: true`。
-- **协议与边界**：零 GPL/AGPL 代码或链接、零运行期大模型依赖、零反向 `import rfauto`；任意复杂 3D STEP/IGES 机械 CAD 经外部 Gmsh v4.1 `.msh`（`solve-mesh`）接入。
-- **延伸阅读**：[`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`BENCHMARKS_HARNESS_SPEC.md`](BENCHMARKS_HARNESS_SPEC.md) · [`ROCM_RX9070XT_GUIDE.md`](ROCM_RX9070XT_GUIDE.md)。
+- **原始物理不篡改**：默认导出原始 `.s<N>p`，绝不静默做无源强制；无源 SPICE `.subckt` 仅按需显式导出。
+- **零假 GPU 实现**：缺目标库时 `strumpack_rocm` 与 `cudss` 诚实返回 `available: false, interface_only: true`。
+- **协议与 CAD 边界**：零 GPL/AGPL 代码或链接、零运行期大模型调用；任意复杂 3D STEP/IGES 机械 CAD 经外部 Gmsh v4.1 `.msh`（`solve-mesh`）接入。
+- **延伸阅读**：[`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`ROCM_RX9070XT_GUIDE.md`](ROCM_RX9070XT_GUIDE.md)。

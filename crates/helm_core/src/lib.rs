@@ -37,15 +37,38 @@ pub mod thermal_cpu;
 pub mod topology_p2;
 
 use pyo3::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static DETERMINISTIC_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Query whether strict bit-exact sequential reduction mode is active.
+#[inline]
+pub fn is_deterministic_mode() -> bool {
+    DETERMINISTIC_MODE.load(Ordering::Relaxed)
+}
 
 #[pyfunction]
 fn core_version() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
+/// Enable or disable global deterministic sequential execution (`faer::Par::Seq` + ordered sums).
+/// Returns the previous boolean state.
+#[pyfunction]
+fn set_deterministic_mode_rs(enabled: bool) -> bool {
+    let prev = DETERMINISTIC_MODE.swap(enabled, Ordering::SeqCst);
+    if enabled {
+        faer::set_global_parallelism(faer::Par::Seq);
+    } else {
+        faer::set_global_parallelism(faer::Par::rayon(0));
+    }
+    prev
+}
+
 #[pymodule]
 fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
+    m.add_function(wrap_pyfunction!(set_deterministic_mode_rs, m)?)?;
     m.add_class::<roofline_fsm::RooflineFsm>()?;
 
     // Hilbert ordering
@@ -185,5 +208,7 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(delaunay_3d::tetrahedralize_3d_delaunay_rs, m)?)?;
     m.add_function(wrap_pyfunction!(strumpack_bridge::probe_strumpack_rocm_rs, m)?)?;
     m.add_function(wrap_pyfunction!(strumpack_bridge::solve_strumpack_rocm_csc_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(hb_kernel::solve_multi_device_hb_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_conversion_matrix_rs, m)?)?;
     Ok(())
 }

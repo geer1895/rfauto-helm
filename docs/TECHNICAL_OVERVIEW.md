@@ -1,115 +1,133 @@
-# `rfauto-helm`: A Clean-Room Frequency-Domain Maxwell Sweep, Electro-Thermal Harmonic Balance, and CAM-Equivalence Engine
+# `rfauto-helm`: A Clean-Room Frequency-Domain EM Solver, Multi-Device Harmonic Balance, and CAM Verification Engine
 
-**Version:** `2.3.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
+**Version:** `2.4.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
 
 ## Abstract
 
-`rfauto-helm` addresses the computational bottleneck of high-Q broadband electromagnetic (EM) simulation, nonlinear RF circuit-EM co-simulation, and post-layout fabrication signoff without commercial license lock-in or copyleft contamination. By exploiting semi-affine Maxwell operator structure, non-conjugate bilinear duality, multi-layer convergence acceleration (Hermite anchor reuse, Roussopoulos dual-absolute gating, recycled `Block-GCRO-DR`, Ruiz-equilibrated mixed-precision GMRES-IR, discrete cohomology `beta_1` cuts, Hiptmair-Xu AMS, Robin ORAS-DDM, cascadic `p=1->p=2` reciprocal DWR, and guarded Anderson-accelerated Harmonic Balance), and a portable 33-module Rust core (`74` PyO3 exports), `rfauto-helm` reduces sparse anchor factorizations to ~5–15% of the sweep grid while maintaining machine-tight complex S-parameter fidelity (`E_sweep <= 5.33e-10` on WR-90, `18.6x` same-mesh speedup; `44.8x` vs HFSS on WR-90 iris filter). This monograph summarizes the mathematical formulation, system pipeline, verified benchmarks, empirical lessons—including falsified acceleration paths we explicitly retired—and honest scope boundaries.
+`rfauto-helm` is an independent, license-free frequency-domain electromagnetic (EM) solver, nonlinear circuit-EM co-simulator, and CAD-to-CAM geometry checker. Written cleanly in Python and portable Rust (zero GPL/AGPL dependencies, zero runtime LLM dependency), it focuses on two practical guarantees: **trustworthy physical accuracy** verified out-of-process against independent solvers (`openEMS`, `ngspice-46`, HFSS, COMSOL, NGSolve) and **honest end-to-end wall-clock timing** (`t_total_e2e_s`) covering meshing, assembly, solving, post-processing, and far-field extraction. Key capabilities include semi-affine anchor reuse with non-conjugate bilinear gating, exact Woodbury Anchor-Schur FE-BI radiation coupling (`4.09 s/freq` at `max_rel_res < 4e-11`), 3D arbitrary N-port layouts with lumped RLC strips and via backdrilling, automatic mixed-precision `c32` GMRES-IR with lossless `c64` fallback, bit-exact `--deterministic` reductions, and multi-device OSDI v0.3/v0.4 Harmonic Balance with Platzker NDF stability export.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="../assets/helm-architecture-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="../assets/helm-architecture-light.svg" />
-    <img alt="rfauto-helm internal architecture and acceleration pipeline" src="../assets/helm-architecture-light.svg" width="100%" />
+    <img alt="rfauto-helm internal architecture" src="../assets/helm-architecture-light.svg" width="100%" />
   </picture>
 </p>
-<p align="center"><em>Fig. 1. High-level architecture of <code>rfauto-helm</code> (v2.3.0), separating portable Rust numerical kernels, multi-layer convergence control, nonlinear OSDI Harmonic Balance, and neutral <code>.rfpack.zip</code> outputs.</em></p>
+<p align="center"><em>Fig. 1. High-level architecture of <code>rfauto-helm</code>: layout import and conforming meshing, EM physics kernels, linear solver routing, nonlinear OSDI Harmonic Balance, and neutral raw outputs.</em></p>
 
 ---
 
-## 1. Problem Statement & Motivation
+## 1. Why This Engine Exists
 
-Full-wave frequency-domain finite-element solvers assemble and factorize a large, complex, indefinite sparse matrix $A(f)$ at every frequency sample $f_i$. Across a 101–401 point sweep—or hundreds of optimization evaluations—direct factorization dominates wall-clock time and peak memory. Three RF-specific pitfalls break naive numerical shortcuts:
+Engineers running broadband high-Q sweeps, antenna radiation checks, or multi-transistor PA optimization usually face three headaches:
 
-1. **Complex symmetry, not Hermitian symmetry**: With lossy dielectrics, conductors, or PML boundaries, reciprocal Maxwell matrices satisfy $A^T = A \neq A^H$. Applying Hermitian conjugation inside variational gates or adjoint projections silently corrupts port sensitivities.
-2. **Transmission zeros near high-Q poles**: Relative metrics such as $|\Delta S_{21}| / |S_{21}|$ diverge near stopband zeros, causing false rejections or unstable error estimators.
-3. **Low-frequency breakdown & dirty industrial layouts**: Standard edge elements lose conditioning as $f \to 0$ (especially on multi-connected conductors), while real PCB exports introduce tiny slivers, non-same-net vias, and CAD-to-CAM parity drift.
+1. **Speed vs. accuracy trade-offs**: Naive fast-sweep approximations break down near sharp transmission zeros, hide residual errors, or silently apply passivity clamping that masks a broken mesh or port setup.
+2. **Complex symmetry is not Hermitian symmetry**: Reciprocal Maxwell matrices with lossy materials or open boundaries satisfy $A^T = A \neq A^H$. Mixing complex conjugation into variational gates or adjoint sensitivities corrupts gradients and error estimates.
+3. **Timing honesty and real-world layouts**: Many solvers quote only the inner iteration time while omitting mesh generation, port eigensolves, and far-field integration—and choke on dirty PCB exports with slivers, overlapping traces, or edge-mounted lumped ports.
+
+`rfauto-helm` solves these problems directly: every run records full end-to-end wall timing, keeps outer residuals in FP64 `complex128`, exports untouched raw `.s<N>p` data, and verifies every major solver path against completely independent reference tools.
 
 ---
 
-## 2. System Architecture & Core Methods
+## 2. Architecture & Execution Flow
 
-`rfauto-helm` models the frequency-domain operator in semi-affine form, $A(f) = \sum_{q=1}^{Q} c_q(f) A_q$, and routes every task through a deterministic, zero-LLM pipeline (Fig. 2) with runtime backend dispatch (`cuDSS` -> `ROCm/STRUMPACK` -> `MKL PARDISO` -> pure-Rust `faer` -> `SciPy SuperLU`).
+Every linear operator is written in semi-affine form, $A(f) = \sum_{q=1}^{Q} c_q(f) A_q$, allowing the solver to reuse symbolic and numeric factorizations across frequency sweeps while routing automatically across installed backends (`cuDSS` -> `ROCm/STRUMPACK` -> `MKL PARDISO` -> pure-Rust `faer` -> `SciPy SuperLU`).
 
 ```mermaid
 flowchart LR
-  IN["CAD / Mesh / Layout (GDS, OASIS, KiCad, IPC-2581, Gerber)"] --> CLEAN["i_overlay nm Boolean & 3D Delaunay CDT-3D"]
-  CLEAN --> ANC["Ruiz Equilibrated Anchors (5-15%) + Hermite + 0 Hz beta_1 DC"]
-  ANC --> GATE["Roussopoulos Dual-Absolute Gate (bilin_dot)"]
-  GATE -->|"pass"| OUT["Raw S-Params / Poynting / .rfpack.zip"]
-  GATE -->|"miss"| GCRO["Block-GCRO-DR + CholeskyQR2/3 + Roofline Fuse"]
-  GCRO --> OUT
-  OUT --> POST["OSDI v0.3/0.4 HB, Smith Load-Pull, SPICE ROM & cam-equiv"]
+  IN["Layout / CAD / Mesh (KiCad, IPC-2581, Gerber, DXF, GDS, OASIS)"] --> MESH["i_overlay Union + CDT-3D / Prism Extrusion"]
+  MESH --> PORT["Kurokawa 2D QTEM / Lumped N-Port + Local PMC Collar"]
+  PORT --> SOLVE["Anchor LU + Woodbury FE-BI / Auto c32->c64 IR"]
+  SOLVE --> GATE["Non-Conjugate Roussopoulos Gate + Block-GCRO-DR"]
+  GATE --> OUT["Unaltered .sNp + 37x72 Far-Field + E2E Timers"]
+  OUT --> NL["Multi-Device OSDI HB, Load-Pull & Platzker NDF"]
 ```
-<p align="center"><em>Fig. 2. End-to-end execution flow from raw geometry or dirty fabrication exports through semi-affine anchor reuse, non-conjugate variational gating, recycled Krylov refinement, and downstream nonlinear/CAM verification.</em></p>
+<p align="center"><em>Fig. 2. End-to-end execution flow from raw PCB/3D geometry through conforming meshing, port and radiation coupling, accuracy-gated frequency sweeps, and nonlinear Harmonic Balance.</em></p>
 
-### 2.1 Frequency-Sweep Acceleration & Subspace Recycling
-- **Anchor selection & Hermite snapshots**: Only ~5–15% of sweep points undergo sparse LU factorization. Each factorization produces order-1/2 frequency derivatives $X'(\omega_k)$ via cheap back-substitution, populating an orthonormal reduced basis with zero extra LU cost.
-- **Roussopoulos dual-absolute gate**: A frequency is skipped only when both the non-conjugate variational bound $|\tilde{y}^T r_i| \le \tau_{\text{abs}}$ (default `1e-3`, `-60 dB`) and the global residual fuse $\|r_i\|_2 / \|b_i\|_2 \le \tau_{\text{res}}$ (default `2e-2`) hold simultaneously. Non-reciprocal media ($\|A - A^T\|_F / \|A\|_F > 10^{-12}$) automatically solve the explicit transposed adjoint $A^T Y = C$.
-- **Recycled `Block-GCRO-DR` & `V_real` affine rational Krylov**: Frequencies missing the gate enter recycled `Block-GCRO-DR` with `complex128` outer residuals, hard-capped restart/recycle dimensions (`m <= 40`, `k <= 16`), three-tier orthogonalization (`CholeskyQR2` -> `Shifted CholeskyQR3` -> Householder QR), and a deterministic Roofline fuse tracking $\rho_t = \|r_t\| / \|r_{t-1}\|$. For dispersive planar boards, `affine_rational_krylov.py` splits real/imaginary snapshots into a real orthogonal basis `V_real` anchored at `0 Hz`, certified by a streaming `~0 MB` `r x r` Gram residual certifier with `Loewner`/`stabAAA` narrow-peak anchor selection and a 5-frequency pre-flight probe guarding fixed-topology cross-step prefix reuse.
+### 2.1 Frequency-Sweep Acceleration & Honest Timing
+- **Anchor reuse with Hermite snapshots**: Only ~5–15% of sweep frequencies are factorized directly. Order-1/2 frequency derivatives reuse those same factors to populate a reduced basis.
+- **Dual-absolute non-conjugate gating**: A point is skipped only when both the bilinear variational error $|\tilde{y}^T r_i| \le \tau_{\text{abs}}$ (default `1e-3`, `-60 dB`) and the global field residual $\|r_i\|_2 / \|b_i\|_2 \le \tau_{\text{res}}$ (default `2e-2`) pass. Non-reciprocal media automatically solve the explicit transposed system $A^T Y = C$.
+- **Exact end-to-end wall timing**: Receipts report `t_load_s`, `t_sweep_only_s`, `t_adjoint_s`, `t_farfield_s`, and `t_total_e2e_s`, measured from input loading through post-processing.
+- **Bit-exact `--deterministic` mode**: Locks `faer::Par::Seq`, MKL/OpenBLAS/Accelerate thread counts (`1`), deterministic ARPACK starting vectors, and ordered Rust H-matrix reductions so repeated runs produce byte-identical `.s<N>p` hashes.
 
-### 2.2 Conditioning, Preconditioning & Domain Decomposition
-- **Ruiz equilibration & mixed-precision GMRES-IR (`csc_ruiz.rs`)**: Upper-triangular complex-symmetric CSC matrices undergo symmetric $l_\infty$ Ruiz scaling $D A D$. At $\ge 40\text{k}$ DOFs (`anchor_precision="auto"`), inner `c32` LU factors drive outer `complex128` GMRES iterative refinement with automatic fallback to `complex128` if 3 steps miss tolerance.
-- **Low-frequency `E-phi` & discrete cohomology $\beta_1$ cuts (`ephi_asm.rs`)**: Pure-Rust PEC-anchored Union-Find spanning forest plus exact relative $H^1(K, K_{\text{PEC}})$ 1-cocycle extraction over $\mathbb{F}_p$ eliminates DC nullspace loops on multi-connected conductors (zero Gmsh/GPL).
-- **Large-scale preconditioners & symmetry folding**: Non-conjugate Hiptmair-Xu AMS with pure-algebraic aggregation AMG (`ams_precond.py`), GIL-free `rayon` two-channel 2nd-order Robin ORAS-DDM with GenEO coarse deflation (`oras_ddm.rs`), BLR interface compression, and algebraically gated 1/2/3-plane PEC/PMC odd/even folding (`S_m^T A_q S_m == A_q` to `<= 1e-10`) work even under asymmetric port excitation.
+### 2.2 Exact Woodbury Anchor-Schur FE-BI Radiation Coupling
+For open 3D radiating structures (`enclosure_kind="febi"`), coupling the interior 3D `p=2` finite-element mesh with the surface boundary-integral (RWG) operator creates a dense sub-block on the boundary DOFs. Instead of using a fragile local sparse approximation, `rfauto-helm` applies the exact rank-$n_1$ Woodbury identity:
 
-### 2.3 Discretization, Portable Rust Kernels & Exact CAM Equivalence
-- **Kirby-Logg `p=2` assembly & autonomous meshing**: L1-resident reference-tensor contraction with runtime SIMD dispatch (AVX-512/AVX2+FMA/NEON; zero `-C target-cpu=native`), zero-unsafe `rayon` + `robust 1.2` parallel 3D Delaunay/CDT-3D (`delaunay_3d.rs`), `O(N^2)` Voronoi LFS Step-0 sizing, boundary-only 10-node curved isoparametric `P2` fitting (11-point Keast quadrature), and cascadic `p=1->p=2` reciprocal DWR + Rust NVB refinement.
-- **Dirty-layout cleaning & `cam-equiv` (`layout_boolean.rs`)**: MIT/Apache `i_overlay` `i64` nanometer boolean engine performs Union/Difference/Xor/antipad cutout cleaning across KiCad, IPC-2581, Gerber RS-274X/X2, Excellon, DXF, GDSII, and ISO/IEC 25434 `Type 4 g-delta` OASIS, computing exact polygon XOR ratio, boundary Hausdorff distance (`um`), and multi-layer plated-via DC LVS connectivity.
+$$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 
-### 2.4 Nonlinear OSDI Harmonic Balance, Load-Pull & Exact Adjoints
-- **Multi-port Piecewise HB (`osdi_ffi.rs`, `hb_kernel.rs`)**: Clean-room Apache-2.0 `#[repr(C)]` `libloading` ABI loader supports OSDI `v0.3/240B`, `v0.4/312B`, and `v0.4/328B` compact models (including collapsible internal nodes and self-heating node `t` coupled to Foster/Cauer `Rth`/`Cth`). Convergence combines two-phase Source Stepping, Armijo damped Newton, and residual-guarded Type-II Anderson acceleration (`<= 1e-11`).
-- **Smith-chart Load-Pull & 1-solve adjoints**: Outward radial-MST traversal from $\Gamma_L = 0$ with tangent continuation converges reliably up to $|\Gamma_L| = 0.90$ (`opt_pae`, `opt_pout`, `opt_imd3`, 2-tone `--z-bb-ohm`). Exact single-LU transpose adjoints propagate $\partial \text{PAE}/\partial p$, $\partial \text{IMD3}/\partial p$, and full $\nabla_{\Gamma_L}$ (including $\partial G_L / \partial \Gamma_L$). High-Q detuned optimization uses complex-frequency damping homotopy ($\alpha \to 0$) before real-axis Poynting signoff.
+where $G(f)$ uses the fast sparse ABC interior solve and $\Delta Y_{11}(f)$ is the exact difference between the boundary integral admittance and the ABC equivalent mass. A single midband `complex128` anchor matrix $K_a = I + G(f_a)\,\Delta Y_{11}(f_a)$ preconditions outer FP64 GMRES, followed by an independent full-space residual check (`max_rel_res < 1e-10`).
+
+### 2.3 3D Arbitrary N-Port Layouts, RLC Strips, Backdrilled Vias & Board-Level 2.5D
+- **Arbitrary 1/2/3/4/N-port 3D `layout_ir`**: Supports interior vertical lumped probes (patch antennas), multiple flush edge lumped ports (power dividers, couplers), horizontal lumped `R`/`L`/`C` boundary strips (matching exact analytical $\Gamma(f)$ to `< -148 dB`), and cylindrical vias with optional backdrill air cavities (material tag `99`).
+- **Multi-trace unioned halos & local PMC collars**: Rust `i_overlay` merges overlapping planar copper rectangles and clips lumped-element strips cleanly, then emits a single `0.85 * h_sub` unioned edge-singularity halo. Under open (`abc`/`febi`) boundaries, flush edge lumped ports use a local PMC collar (within `3–6 mm` of the port) while keeping ABC on the rest of the side wall and top boundary.
+- **Board-level 2.5D memory & dispersion**: Eliminated duplicate matrix storage inside `RuizFaerSymbolicPool`, enabled automatic `c32_gmres_ir` at `n_free >= 20,000` with lossless fallback to `c64_direct`, generalized `PrismLayerSpec.dispersive` to accept both `DebyeModel` and `DjordjevicSarkarModel`, and upgraded 2D port mode tracking to optimal Hungarian assignment (`linear_sum_assignment`).
+
+### 2.4 Multi-Device OSDI Harmonic Balance, Overdrive & Platzker NDF
+- **Heterogeneous multi-device circuits**: `solve_multi_device_hb` couples arbitrary combinations of built-in Shockley/Angelov models and dynamically loaded OSDI v0.3/v0.4 compact models (e.g., dual-`asmhemt.osdi` push-pull/balanced PAs) on both single-tone and two-tone quasi-periodic grids.
+- **4-stage strong-overdrive continuation**: Ramps `Gmin` down strictly to `0.0` at convergence so even heavily compressed `+14..+20 dBm` drives converge cleanly in ~8 Newton steps with zero residual limiting bias (`lim_rhs = 0`).
+- **Conversion matrix & stability export**: `compute_hb_conversion_matrix` builds the exact complex two-sided Toeplitz conversion matrix and Platzker 1993 normalized determinant function (`NDF`), exported in exact `rfauto-contract ndf-stability` JSON format.
 
 ---
 
-## 3. Quantitative Validation & Benchmarks
+## 3. Independent Blind Benchmarks & Verified Results
 
-All CPU timings below were measured on a single AMD Ryzen 7 7700 (8C/16T, portable build, no discrete GPU). Layer A compares `rfauto-helm` vs direct FP64 `mkl_pardiso` on identical meshes; Layer B compares out-of-process against independent solvers.
+All numbers below were measured on a single AMD Ryzen 7 7700 (8C/16T CPU, portable build, no GPU). External tools (`openEMS v0.37` + `nf2ff.exe`, `ngspice-46` + `asmhemt.osdi`, HFSS, COMSOL, NGSolve) ran strictly out-of-process with zero GPL imports inside `rfauto-helm`.
 
-| Case / Metric | Reference / Baseline | `rfauto-helm` Result | Key Speedup / Accuracy |
+### 3.1 Independent v2.4.0 Blind Benchmarks (Zero Fitting, Raw Outputs)
+
+| Blind Case | `rfauto-helm` Result | Independent Reference | Key Agreement / Passivity |
 | :--- | :--- | :--- | :--- |
-| Parallel-plate TEM (`1-10 GHz`, `51f`) | Direct FP64 / HFSS (`38.70 s`) | `0.109 s` (`3/51` anchors) | **`9.5x`** same-mesh; `E_sweep = 9.59e-14` |
-| WR-90 alumina slab (`8.2-12.4 GHz`, `101f`) | Direct FP64 (`16.03 s`) / HFSS (`32.35 s`) | `1.101 s` (`3/101` anchors) | **`18.6x`** same-mesh; `E_sweep = 5.33e-10` |
-| WR-90 iris filter (`8.2-12.4 GHz`, `101f`) | HFSS 2025 R1 (`75.09 s`) | `1.678 s` (2-plane fold) | **`44.8x`** vs HFSS; `df0 = +1.8 MHz` |
-| 50 Ohm RO4350B microstrip (`1-5 GHz`, `41f`) | HFSS (`71.78 s`) / `openEMS` (`28.09 s`) | `1.743 s` / `219.12 MB` (`v2.3.0`) | **`41.2x`** vs HFSS; `E_sweep = 4.80e-13` |
-| `kicad_4ch` 2.5D dirty-board solve | Prior unbounded Gram/FAER baseline | `1.69 s` / `310.02 MB` peak RSS | **`~18x`** lower RSS via bounded LRU + streaming |
-| 3D `patch_antenna` (+ `37x72` farfield) | Prior un-folded patch solve | `1.70 s / 422.51 MB` (`2.71 s / 427.88 MB`) | Zero extra LU farfield & rear-cone `F/B` |
-| Kirby-Logg `p=2` assembly / `EPR` | Python 36-pt Duffy golden ref | Pure-Rust `rayon` + SIMD | **`59.2x`** (`<= 1e-13`) / **`3,103.5x`** EPR |
-| `asmhemt.osdi` electro-thermal HB | `ngspice-46` blind + 5-pt FD | DC `|ddT| = 2.71e-7 K` | RF 1 GHz `|ddT| = 1.89e-3 K`; FD adj `< 1e-5` |
-| Passive Berkeley `R/C/G` SPICE `.subckt` | `rfauto-contract 1.4.0` / `ngspice-46` | Pure `R`/`C`/4-node `G` (`D != 0`) | **`-274.69 dB`** vs contract / **`-166.61 dB`** vs `ngspice-46` |
-| ISO/IEC 25434 `Type 4 g-delta` OASIS | C++ `gdstk` bidirectional readback | `i_overlay` + exact writer | **`d_H = 1.086e-13 um`**, `xor = 0.0` |
+| 10 GHz 3D Patch (`FE-BI`, `60,422` DOFs, `2,886` RWG) | `f0 = 9.2728 GHz`, `S11 = -8.40 dB`, `D = 7.023 dBi`, `F/B = 14.93 dB`, `4.09 s/freq`, `res = 2.08e-13` | `openEMS v0.37` + `nf2ff.exe`: `f0 = 9.3631 GHz`, `D = 6.868 dBi`, `F/B = 14.68 dB` | **`\|df0\|/f0 = 0.96%`**, **`\|dD\| = 0.155 dB`**, **`\|dF/B\| = 0.25 dB`**, `contract exit=0 (PASS)` |
+| 3D `wilkinson` (`layout_ir`, 3-port + `100 Ω` R) | `S11 = -44.71 dB`, `S21 = S31 = -3.64 dB`, `S32 = -19.79..-25.36 dB` (`2.2–2.5 GHz`) | `openEMS v0.37` fine: `S11 = -35.63 dB`, `S21 = S31 = -3.36 dB`, `S32 = -25.76 dB` | `0.00–0.01 dB` balance, `max_sv = 0.957`, `contract exit=0` |
+| 3D `branchline` (`layout_ir`, 4-port quadrature) | `f0 = 2.150 GHz`, `S11 = -32.67`, `S21 = -3.51`, `S31 = -3.15`, `S41 = -29.57 dB`, `dph = 90.2°` | `openEMS v0.37` fine: `f0 = 2.1677 GHz`, `S21 = -3.50`, `S31 = -3.04`, `S41 = -30.78 dB`, `dph = 90.1°` | **`0.8%` `f0`**, **`0.01 dB` `S21`**, **`0.1°` phase**, `contract exit=0 (PASS)` |
+| 3D `patch` (`layout_ir`, 1-port interior probe + ABC) | `f0 = 2.200 GHz`, `S11 = -10.60 dB`, `max_sv = 0.993` | `openEMS v0.37` fine: `f0 = 2.2024 GHz`, `S11 = -17.21 dB` | **`\|df0\|/f0 = 0.11%`**, `contract exit=0` |
+| 3D Via Backdrill (`3.50 mm` stub vs `0.10 mm` backdrilled) | Stub `f_notch = 10.500 GHz` (`-8.57 dB`); backdrilled `-0.65 dB` | `openEMS v0.37` fine: `f_notch = 10.4523 GHz`; backdrilled `-0.46 dB` | **`\|df_notch\|/f0 = 0.46%`**, `contract exit=0 (PASS)` |
+| 3D Lumped RLC on 50 Ω TEM (`R=100 Ω`, `L=2 nH`, `C=0.5 pF`) | Exact complex $\Gamma(f)$, passive | Analytical reflection formula | **`-148.2` to `-151.2 dB`** complex error |
+| Dual-`asmhemt.osdi` Push-Pull PA (`+10 dBm`, 1-tone) | `Pout = 25.569 dBm`, `PAE = 32.536%`, `rel = 3.53e-16` | `ngspice-46`: `Pout = 25.574 dBm`, `PAE = 32.564%` | **`0.004 dB` `Pout`**, **`0.028%` `PAE`** |
+| Dual-`asmhemt.osdi` Push-Pull PA (`+6 dBm/tone`, 2-tone, order 9) | `IM3_lo = -12.569`, `IM3_hi = -12.581 dBc`, `Pf1 = 22.222 dBm`, `rel = 9.6e-14` | `ngspice-46` tran: `IM3_lo = -12.628`, `IM3_hi = -12.704 dBc`, `Pf1 = 22.285 dBm` | **`0.059 / 0.123 dB` `IM3`**, **`0.063 dB` `Pf1`** |
+| Pumped Diode Mixer Conversion Gain & Platzker NDF | `CG = -11.209 dB`, `NDF PASS` (`min_dist = 0.991`) | `ngspice-46`: `CG = -11.215 dB` | **`0.0055 dB` `CG`**, `rfauto-contract ndf-stability exit=0` |
 
-*Additional verified checks (`v2.3.0`):* `cargo test 56/56`, `pytest 264/264`, `self-test` (`-131.00 dB`), `74/74` PyO3 exports (`0` unused), `VDOT_AST_NODES = 0`, `STRAY_PYDS = 0`, `12` MCP tools, Ruiz `c32` GMRES-IR (`1` step, `3.13e-25` on `cond = 1.06e22`), and `Tree-Cotree` `1 kHz` conditioning gain `4.12e10x`.
+### 3.2 Core Solver, Memory & Cross-Solver Speed Summary
+
+| Case / Metric | Baseline / Reference | `rfauto-helm` Result | Speedup / Precision |
+| :--- | :--- | :--- | :--- |
+| WR-90 alumina slab (`8.2–12.4 GHz`, `101f`) | Direct FP64 (`16.03 s`) / HFSS (`32.35 s`) | `1.101 s` (`3/101` anchors) | **`18.6×`** same-mesh; `E_sweep = 5.33e-10` |
+| WR-90 iris cavity filter (`8.2–12.4 GHz`, `101f`) | HFSS 2025 R1 (`75.09 s`) | `1.678 s` (2-plane fold) | **`44.8×`** vs HFSS; `df0 = +1.8 MHz` |
+| `cpwg_50ohm` (`n_free = 21,731`, auto `c32` IR) | `c64_direct` (`405.2 MB` RSS) | `348.4 MB` peak RSS | **`-130.50 dB`** parity vs `c64_direct` |
+| `diff_microstrip_100ohm` (`n_free = 23,107`, auto `c32` IR) | `c64_direct` (`594.8 MB` RSS) | `465.8 MB` peak RSS (`-27.4%` heap) | **`-119.00 dB`** parity vs `c64_direct` |
+| `kicad_4ch` 2.5D dirty board | Prior unbounded Gram/FAER baseline | `1.69 s` / `310 MB` peak RSS | **`~18×`** lower peak RSS |
+| Kirby-Logg `p=2` assembly / `EPR` | Python 36-pt Duffy golden ref | Pure-Rust `rayon` + SIMD | **`59.2×`** / **`3,103.5×`** EPR |
+| Passive Berkeley `R/C/G` SPICE `.subckt` | `ngspice-46` | Pure `R`/`C`/4-node `G` (`D != 0`) | **`-166.61 dB`** parity |
 
 ---
 
-## 4. Empirical Lessons: What Worked & Negative Results
+## 4. Negative Results, Root-Cause Fixes & Falsified Paths
 
-### 4.1 What Worked
-1. **Strict inner-product separation**: Enforcing `bilin_dot` (`sum(u * v)`) for variational gates and adjoints while preserving Hermitian norms in Arnoldi/QR eliminated silent complex-symmetry corruption.
-2. **Dual-layer memory discipline**: Bounded LRU eviction on `faer`/`MKL` numerical slots plus streaming `~0 MB` Gram residual checks cut peak RSS by `16x–18x` on real multi-channel PCBs and antennas without sacrificing accuracy.
-3. **Physics-first convergence accelerators**: Exact `p=1->p=2` cascadic reciprocal DWR (`2.47–2.72x` speedup, `3.89–5.08x` error reduction vs coarse `p=2`), discrete cohomology `beta_1` cuts, and guarded Type-II Anderson HB delivered large, reproducible gains across geometries.
-4. **Pure-Rust `rayon` + integer `i_overlay`**: Eliminated Windows OpenMP DLL conflicts (`libiomp5md.dll`) and turned brittle floating-point polygon offsets into exact nanometer boolean operations.
+Honest engineering means documenting what failed and why, instead of hiding dead ends.
 
-### 4.2 Negative Results & Falsified Paths
+### 4.1 Real Bugs & Failed Approaches Caught in v2.4.0
+1. **1-ring sparse truncated `L_loc` preconditioner on FE-BI (RETIRED)**: Attempting to sparsify the dense RWG surface operator down to 1-ring neighbors degraded convergence by **18×–370×** compared to bare ABC because long-range electrostatic and radiating coupling cannot be truncated locally. **Fix:** Exact rank-$n_1$ Woodbury Anchor-Schur reduction with a `complex128` midband anchor $K_a$ (`> 30 s/freq` non-convergent `2.2e-6` -> **`4.09 s/freq`, `res = 2.08e-13`**).
+2. **`complex64` Woodbury anchor $K_a$ (RETIRED)**: Quantizing $K_a$ to single precision damaged $O(1/h)$ static charge modes (`~1e6`), doubling GMRES iterations (`279` vs `146`) and running 3.4 s slower. **Fix:** Always assemble and factor $K_a$ in FP64 `complex128`.
+3. **Single-threaded `zsysv` (`linalg.solve(..., assume_a="sym")`) on `2,886 × 2,886` (RETIRED)**: Took `11.28 s` per matrix solve vs **`1.16 s`** with `lu_factor` + `lu_solve` (**10× faster**).
+4. **Flush ABC on outer edge lumped ports (FIXED)**: Placing free-space ABC (`377 Ω`) directly adjacent to and above a microstrip edge lumped port absorbed **57.5% of launched power** (`S21 = -3.83 dB` on a lossless line). **Fix:** Local PMC collar (`3–6 mm`) around flush edge ports restored `S21 = -0.04 dB` (`|S11|^2 + |S21|^2 = 0.9928`).
+5. **Full-wall PMC on multi-port boards (REPLACED)**: Extending PMC across the entire board edge trapped spurious board-cavity modes and shifted `branchline`/`wilkinson` resonances. **Fix:** Local PMC port collars + ABC on the remainder of the side wall + Rust `i_overlay` unioned `0.85 * h_sub` multi-trace halo.
+6. **Duplicate `trace_polys` + colliding halos inside `spade` CDT (FIXED)**: Inserting identical `TraceRect` and `TracePoly` loops plus overlapping outward halos exploded `wilkinson`/`branchline` meshes to `102k–134k` tets (`17–21 s` meshing). **Fix:** Quantized deduplication + `i_overlay` unioned halos cut meshing to `~12.9k–14.1k` tets (`~2.0 s` total, `0.005 s` CDT).
+7. **Unseeded ARPACK `v0` & unscoped `--deterministic` in `solve-geom` (FIXED)**: `waveport_2d.py` called `spla.eigs` with a random starting vector and `_cmd_solve_geom` ran mesh/port setup outside `deterministic_execution()`, causing `~1e-14` drift. **Fix:** Explicit `v0 = ones` + full-command thread locking.
 
-Rather than hiding dead ends, `rfauto-helm` enforces CI red cards against paths empirically falsified during development:
+### 4.2 Permanently Banned Numerical Shortcuts (Enforced by CI)
 
-| Falsified / Pruned Idea | Observed Failure Mode | Adopted Replacement |
+| Falsified Idea | Observed Failure Mode | Replacement |
 | :--- | :--- | :--- |
-| `Muon` / Newton-Schulz complex Krylov ortho | Broke Arnoldi upper-Hessenberg structure (`62.1%` leakage), causing divergence on ill-conditioned sweeps | Three-tier `CholeskyQR2 -> Shifted CholeskyQR3 -> Householder QR` |
-| `MoD` spatial residual freezing & lossy `FP8`/`INT8` LU | Artificial PEC reflection wall stalled residual at `6.25e-3`; 2–3 bit mantissas inflated iterations `25x–167x` | Column-wise port/freq Active-Set freezing + exact `c32`/`c64` Ruiz GMRES-IR |
-| Fractional Schwinger gate / relative `|dS21|/|S21|` | Division blowup near high-Q transmission zeros | Additive Roussopoulos dual-absolute gate (`tau_abs` AND `tau_res`) |
-| 1D axis snap-rounding & interior curved-`P2` projection | Corrupted mitered arcs and inverted interior tetrahedra | `i_overlay` `i64` nm booleans + boundary-only cylinder/plane `P2` projection |
-| Unprobed `V_real` prefix reuse, `ABS-013` Laplace LU & lazy 4D Gram | High-Dk sweeps regressed `2.03x–5.45x`; `ABS-013` added an unconsumed LU with wrong area scaling; lazy Gram spiked `5.58 GB` | 5-freq pre-flight residual probe (`< 0.25` discards stale prefix), `ABS-013` pruned, streaming `~0 MB` Gram |
-| Missing QTEM Kurokawa `Z0` renorm & PSpice `VALUE={...}` ROM | Skewed mismatch reflection on non-50-ohm lines; broke plain `ngspice-46` simulation | Per-port Kurokawa power-wave scaling + pure Berkeley `R`/`C`/4-node `G` `.subckt` |
+| `Muon` / Newton-Schulz complex Krylov ortho | Broke Arnoldi upper-Hessenberg structure (`62.1%` leakage) | `CholeskyQR2 -> Shifted CholeskyQR3 -> Householder QR` |
+| `MoD` spatial freezing / `FP8` & `INT8` sparse LU | Artificial PEC reflection wall (`6.25e-3`); `25×–167×` more iterations | Column-wise Active-Set freezing + exact `c32`/`c64` Ruiz GMRES-IR |
+| Fractional Schwinger gate / relative `\|dS21\|/\|S21\|` | Division blowup at high-Q transmission zeros | Additive Roussopoulos dual-absolute gate |
+| 1D axis snap-rounding / interior curved `P2` projection | Corrupted mitered arcs & inverted interior tetrahedra | `i_overlay` `i64` nm booleans + boundary-only curved `P2` |
 
 ---
 
-## 5. Scope, Honest Boundaries & Deep-Spec Pointers
+## 5. Honest Scope & Boundaries
 
-- **Raw physics only**: Exports untouched physical S-parameters; passivity enforcement is never applied silently to `.sNp` files. SPICE `.subckt` macromodel export is strictly opt-in.
-- **No fake GPU paths**: `strumpack_rocm` (`gfx1201` RX 9070 XT BLR roadmap) and `cudss` report `available: false, interface_only: true` honestly when GPU libraries are absent.
-- **License isolation**: Zero GPL/AGPL linkage or source copying; zero runtime LLM dependency; zero reverse `import rfauto`. Arbitrary 3D STEP/IGES CAD enters via external Gmsh v4.1 `.msh` (`solve-mesh`).
-- **Deep references**: [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`BENCHMARKS_HARNESS_SPEC.md`](BENCHMARKS_HARNESS_SPEC.md) · [`ROCM_RX9070XT_GUIDE.md`](ROCM_RX9070XT_GUIDE.md).
+- **Raw physics only**: `.s<N>p` outputs are never silently clamped or symmetrized. Opt-in passive SPICE `.subckt` ROMs never modify Touchstone outputs.
+- **No fake GPU paths**: `strumpack_rocm` and `cudss` report `available: false, interface_only: true` honestly when GPU libraries are absent.
+- **License & CAD boundaries**: Zero GPL/AGPL linkage or source copying; zero runtime LLM calls. Complex arbitrary 3D STEP/IGES mechanical CAD enters via external Gmsh v4.1 `.msh` (`solve-mesh`).
+- **Deep references**: [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`ROCM_RX9070XT_GUIDE.md`](ROCM_RX9070XT_GUIDE.md).

@@ -834,7 +834,7 @@ pub struct RuizFaerSymbolicPool {
     num_ruiz_iters: usize,
     tol_backward: f64,
     max_gmres_iters: usize,
-    active_a_orig: Option<CscSymComplex>,
+    active_a_orig_inf_norm: f64,
     active_a_bal: Option<CscSymComplex>,
     active_ruiz: Option<RuizScaling>,
     active_backend: Option<FaerRuizDirectBackend>,
@@ -937,7 +937,7 @@ impl RuizFaerSymbolicPool {
             num_ruiz_iters,
             tol_backward,
             max_gmres_iters,
-            active_a_orig: None,
+            active_a_orig_inf_norm: 0.0,
             active_a_bal: None,
             active_ruiz: None,
             active_backend: None,
@@ -974,7 +974,7 @@ impl RuizFaerSymbolicPool {
 
         // Release previous numerical Lu factor BEFORE allocating the next one (peak = 1 factor)
         self.active_backend = None;
-        self.active_a_orig = None;
+        self.active_a_orig_inf_norm = 0.0;
         self.active_a_bal = None;
         self.active_ruiz = None;
 
@@ -993,10 +993,10 @@ impl RuizFaerSymbolicPool {
         let prec = self.precision;
         let num_ruiz = self.num_ruiz_iters;
 
-        let (a_orig, a_bal, ruiz, backend) = py
+        let (a_orig_inf_norm, a_bal, ruiz, backend) = py
             .allow_threads(|| -> Result<_, String> {
-                let a_orig = CscSymComplex::new(dim, cp, ri, vals)?;
-                let mut a_bal = a_orig.clone();
+                let mut a_bal = CscSymComplex::new(dim, cp, ri, vals)?;
+                let a_orig_inf_norm = a_bal.inf_norm().max(1e-30);
                 let ruiz = a_bal.apply_ruiz_equilibration_in_place(num_ruiz);
                 let sym_mat = SymbolicSparseColMatRef::new_checked(dim, dim, full_cp, None, full_ri);
                 let full_nnz = full_ri.len();
@@ -1037,13 +1037,13 @@ impl RuizFaerSymbolicPool {
                     precision: prec,
                     factor: Some(factor),
                 };
-                Ok((a_orig, a_bal, ruiz, backend))
+                Ok((a_orig_inf_norm, a_bal, ruiz, backend))
             })
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
         let max_after = ruiz.max_row_norm_after;
         let min_after = ruiz.min_row_norm_after;
-        self.active_a_orig = Some(a_orig);
+        self.active_a_orig_inf_norm = a_orig_inf_norm;
         self.active_a_bal = Some(a_bal);
         self.active_ruiz = Some(ruiz);
         self.active_backend = Some(backend);
@@ -1079,12 +1079,12 @@ impl RuizFaerSymbolicPool {
             }
         }
 
-        let a_orig = self.active_a_orig.as_ref().ok_or_else(|| {
+        let a_bal = self.active_a_bal.as_ref().ok_or_else(|| {
             pyo3::exceptions::PyRuntimeError::new_err("factorize_anchor() must be called first")
         })?;
-        let a_bal = self.active_a_bal.as_ref().unwrap();
         let ruiz = self.active_ruiz.as_ref().unwrap();
         let backend = self.active_backend.as_ref().unwrap();
+        let a_inf = self.active_a_orig_inf_norm.max(1e-30);
         let tol_bw = self.tol_backward;
         let max_gmres = self.max_gmres_iters;
 
@@ -1106,19 +1106,22 @@ impl RuizFaerSymbolicPool {
                     max_gmres,
                 )?;
                 let mut x_col = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-                let a_inf = a_orig.inf_norm().max(1e-30);
                 let mut ax = vec![Complex64::new(0.0, 0.0); dim];
                 let mut worst_unscaled = 0.0_f64;
                 for c in 0..nrhs {
+                    let yc = &y_bal[c * dim..(c + 1) * dim];
                     for i in 0..dim {
-                        x_col[c * dim + i] = y_bal[c * dim + i] * ruiz.diag[i];
+                        x_col[c * dim + i] = yc[i] * ruiz.diag[i];
                     }
                     let xc = &x_col[c * dim..(c + 1) * dim];
                     let bc = &b_col[c * dim..(c + 1) * dim];
-                    a_orig.sym_matvec(xc, &mut ax);
+                    // Exact identity: A_orig * x = D^{-1} * (A_bal * (D^{-1} * x)) = D^{-1} * (A_bal * y_bal)
+                    // Zero redundant CSC matrix in RAM!
+                    a_bal.sym_matvec(yc, &mut ax);
                     let mut r_inf = 0.0_f64;
                     for i in 0..dim {
-                        r_inf = r_inf.max((bc[i] - ax[i]).norm());
+                        let ax_i = ax[i] / ruiz.diag[i].max(1e-300);
+                        r_inf = r_inf.max((bc[i] - ax_i).norm());
                     }
                     let denom = a_inf * vec_inf_norm(xc) + vec_inf_norm(bc);
                     if denom > 0.0 {
@@ -1153,9 +1156,13 @@ impl RuizFaerSymbolicPool {
 
     pub fn clear(&mut self) {
         self.active_backend = None;
-        self.active_a_orig = None;
+        self.active_a_orig_inf_norm = 0.0;
         self.active_a_bal = None;
         self.active_ruiz = None;
+    }
+
+    pub fn release_factor(&mut self) {
+        self.clear();
     }
 }
 
