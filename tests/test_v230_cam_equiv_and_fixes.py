@@ -501,11 +501,28 @@ def test_v230_hf1_hf2_debloat_and_gerber_g74_g75_am_excellon_dxf_solves(
     top_dxf = [tp for tp in ir_dxf.trace_polys if tp.layer_name == "TOP_CU"]
     assert len(top_dxf) == 1 and len(top_dxf[0].cutouts_xz_m) == 1
 
-    # Run 3D solve-geom directly on the DXF file!
-    dxf_snp = tmp_path / "dxf_3d.s2p"
+    # Non-edge DXF ports are rejected honestly by 3D solve-geom and solved by 2.5D solve-board
+    dxf_snp = tmp_path / "dxf_2p5d.s2p"
     rc_sg = cli_main(
         [
             "solve-geom",
+            "--layout-file",
+            str(dxf_path),
+            "--f-start",
+            "2e9",
+            "--f-stop",
+            "6e9",
+            "--n-freqs",
+            "3",
+            "--out",
+            str(tmp_path / "dxf_3d.s2p"),
+            "--json",
+        ]
+    )
+    assert rc_sg == 2
+    rc_sb = cli_main(
+        [
+            "solve-board",
             "--layout-file",
             str(dxf_path),
             "--f-start",
@@ -519,7 +536,7 @@ def test_v230_hf1_hf2_debloat_and_gerber_g74_g75_am_excellon_dxf_solves(
             "--json",
         ]
     )
-    assert rc_sg == 0 and dxf_snp.is_file()
+    assert rc_sb == 0 and dxf_snp.is_file()
 
 
 @pytest.mark.rust_ext

@@ -49,7 +49,9 @@ def _write_touchstone_cli(
     return out_path, meta
 
 
-def _extract_port_impedance_telemetry(sys_em: Any) -> dict[str, Any]:
+def _extract_port_impedance_telemetry(
+    sys_em: Any, *, ref_freq_hz: float | None = None
+) -> dict[str, Any]:
     """Return honest `port_z0_ohms`, `port_modal_z0_ohms`, and `port_normalization`."""
     pz_refs = [float(z) for z in np.asarray(sys_em.port_z_refs, dtype=np.float64).ravel()]
     disp_list = list(getattr(sys_em, "port_dispersion", ()) or ())
@@ -59,13 +61,24 @@ def _extract_port_impedance_telemetry(sys_em: Any) -> dict[str, Any]:
     for p_idx in range(len(pz_refs)):
         val: float | None = None
         if p_idx < len(disp_list):
+            dspec = disp_list[p_idx]
             samples = [
                 float(z)
-                for z in getattr(disp_list[p_idx], "z0_sample_ohm", ())
+                for z in getattr(dspec, "z0_sample_ohm", ())
                 if math.isfinite(float(z)) and float(z) > 0.0
             ]
             if samples:
                 val = float(np.median(samples))
+            elif (
+                getattr(dspec, "kind", None) == "waveguide"
+                and ref_freq_hz is not None
+                and math.isfinite(float(ref_freq_hz))
+                and float(ref_freq_hz) > 0.0
+            ):
+                beta_f = dspec.eval_beta(float(ref_freq_hz))
+                if float(np.real(beta_f)) > 1.0e-6:
+                    omega_f = 2.0 * math.pi * float(ref_freq_hz)
+                    val = float(omega_f * (4.0e-7 * math.pi) / float(np.real(beta_f)))
         modal_z0.append(val)
     n_p = len(pz_refs)
     if n_p > 0 and len(renorm_flags) == n_p and all(renorm_flags):
@@ -324,6 +337,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     cav_iris_eps = 14.0
     cav_loss_tan = 1e-4
     cav_pml_strength = 5.0
+    t_load_0 = time.perf_counter()
     if args.case == "cavity_2p5d":
         sys_em: Any = build_high_q_iris_cavity_2p5d(
             nz=cav_nz,
@@ -367,6 +381,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     else:
         print(f"Error: unknown case {args.case!r}", file=sys.stderr)
         return 2
+    t_load_s = time.perf_counter() - t_load_0
 
     freqs = np.linspace(8.2e9, 12.4e9, int(args.n_freqs), dtype=np.float64)
     cfg = SolverConfig(
@@ -469,9 +484,14 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     )
 
     grad_written: Path | None = None
-    if getattr(args, "gradients_out", None) and isinstance(
-        rec.artifacts.get("adjoint_dS_dp"), dict
-    ):
+    if getattr(args, "gradients_out", None):
+        if not isinstance(rec.artifacts.get("adjoint_dS_dp"), dict):
+            msg = (
+                f"Cannot write --gradients-out for benchmark case {args.case!r}: "
+                "no exact adjoint gradients were produced (pass --adjoint on a supported case)."
+            )
+            print(msg, file=sys.stderr)
+            return 2
         t_io = time.perf_counter()
         grad_written = export_gradients_json(rec, args.gradients_out, case=args.case)
         acc.t_io_s += time.perf_counter() - t_io
@@ -506,6 +526,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             )
         acc.t_io_s += time.perf_counter() - t_io
 
+    acc.t_load_s = float(t_load_s)
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
     payload: dict[str, Any] = {
         "schema_version": "3.0",
@@ -513,6 +534,8 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         "case": args.case,
         "accounting": acc.to_dict(),
     }
+    if rec.warnings:
+        payload["warnings"] = list(rec.warnings)
     if out_ts_str is not None:
         payload["out"] = out_ts_str
     payload.update(ts_meta)
@@ -632,6 +655,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     f_start = float(args.f_start)
     f_stop = float(args.f_stop)
     mode_freq = 0.5 * (f_start + f_stop)
+    t_load_0 = time.perf_counter()
     try:
         sys_em = build_general_3d_fem_from_tagged_mesh(
             mesh,
@@ -644,6 +668,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"Error building 3D FEM system from mesh: {exc}", file=sys.stderr)
         return 2
+    t_load_s = time.perf_counter() - t_load_0
     freqs = np.linspace(f_start, f_stop, int(args.n_freqs), dtype=np.float64)
     cfg = SolverConfig(
         gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
@@ -669,9 +694,10 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         )
     if args.rfpack:
         export_rfpack(args.rfpack, rec, touchstone_path=out_ts)
+    acc.t_load_s = float(t_load_s)
     acc.t_io_s += time.perf_counter() - t_io
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
-    port_tel = _extract_port_impedance_telemetry(sys_em)
+    port_tel = _extract_port_impedance_telemetry(sys_em, ref_freq_hz=mode_freq)
     if args.manifest:
         mp = Path(args.manifest)
         mp.parent.mkdir(parents=True, exist_ok=True)
@@ -721,9 +747,12 @@ def _cmd_corners(args: argparse.Namespace) -> int:
     if args.n_corners < 1 or not math.isfinite(args.sigma_frac) or args.sigma_frac < 0.0:
         print("Error: require --n-corners >= 1 and finite --sigma-frac >= 0", file=sys.stderr)
         return 2
+    if int(args.n_freqs) < 2:
+        print("Error: require --n-freqs >= 2", file=sys.stderr)
+        return 2
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    n_freqs = max(3, int(args.n_freqs))
+    n_freqs = int(args.n_freqs)
     freqs = np.linspace(8.2e9, 12.4e9, n_freqs, dtype=np.float64)
     rng = np.random.default_rng(int(args.seed))
     sigma = float(args.sigma_frac)
@@ -1112,6 +1141,11 @@ def _execute_mesh_gen(
     )
     from rfauto_helm.io.layout_ir import LayoutDesignIR, extrude_layout_ir_to_3d_tagged_mesh
 
+    cu_um = float(copper_thickness_um)
+    if not math.isfinite(cu_um) or cu_um < 0.0:
+        raise ValueError(
+            f"copper_thickness_um must be finite and >= 0, got {copper_thickness_um!r}"
+        )
     arch, target, def_range, max_er = _load_geometry_target(archetype, spec, layout_file)
     f_max = float(f_max_hz) if f_max_hz is not None else float(def_range[1])
     if not math.isfinite(f_max) or f_max <= 0.0:
@@ -1229,6 +1263,13 @@ def _execute_solve_geom(
     )
     from rfauto_helm.spi import SolveReceipt
 
+    cu_um = float(copper_thickness_um)
+    if not math.isfinite(cu_um) or cu_um < 0.0:
+        raise ValueError(
+            f"copper_thickness_um must be finite and >= 0, got {copper_thickness_um!r}"
+        )
+    if out_gradients and not compute_adjoint:
+        raise ValueError("--gradients-out requires --adjoint")
     arch, target, def_range, max_er = _load_geometry_target(archetype, spec, layout_file)
     eff_renorm = _parse_renorm_ohm(renorm_ohm)
     if eff_renorm is not None:
@@ -1255,6 +1296,7 @@ def _execute_solve_geom(
     )
     cascadic_summary: dict[str, Any] | None = None
     captured_fields: dict[str, np.ndarray] = {}
+    t_load_0 = time.perf_counter()
 
     if cascadic_dwr:
         from rfauto_helm.fem.error_estimator import run_cascadic_p1_to_p2_dwr
@@ -1265,7 +1307,10 @@ def _execute_solve_geom(
             mesh_rect_patch_antenna,
             mesh_rect_waveguide_iris,
         )
-        from rfauto_helm.io.layout_ir import extrude_layout_ir_to_3d_tagged_mesh
+        from rfauto_helm.io.layout_ir import (
+            _resolve_3d_port_axis,
+            extrude_layout_ir_to_3d_tagged_mesh,
+        )
 
         if arch == "rect_waveguide_iris":
             mesh_c, mats_c, bcs_c = mesh_rect_waveguide_iris(target)
@@ -1274,16 +1319,15 @@ def _execute_solve_geom(
         elif arch == "coax_ogrid":
             mesh_c, mats_c, bcs_c = mesh_coax_ogrid(target)
         elif arch == "patch_antenna":
+            if getattr(target, "enclosure_kind", None) == "febi":
+                raise ValueError(
+                    "cascadic_dwr is not supported with enclosure_kind='febi'; "
+                    "disable --cascadic-dwr or use enclosure_kind='abc'|'upml'|'cavity'."
+                )
             mesh_c, mats_c, bcs_c = mesh_rect_patch_antenna(target)
         else:
             assert isinstance(target, LayoutDesignIR)
-            if len(target.ports) not in (0, 2):
-                raise ValueError(
-                    f"3D layout_ir solver (cascadic_dwr) supports only 0 or 2 ports, got "
-                    f"{len(target.ports)} ports on {target.name!r}. Refusing to silently "
-                    "downgrade to a 2-port waveguide box; use "
-                    "`rfauto-helm solve-board --layout-file <path>` for N-port layouts."
-                )
+            _resolve_3d_port_axis(target)
             mesh_c = extrude_layout_ir_to_3d_tagged_mesh(
                 target,
                 copper_thickness_um=float(copper_thickness_um),
@@ -1326,6 +1370,7 @@ def _execute_solve_geom(
             config=cfg,
             source=f"rfauto-helm:{__version__}:solve-geom:cascadic_dwr:{arch}",
         )
+        t_load_s = 0.0
         sys_em = dwr_res.sys_p2
         mesh = dwr_res.mesh_refined
         rec = dwr_res.receipt
@@ -1346,30 +1391,43 @@ def _execute_solve_geom(
             sys_em, mesh = build_rf_system_from_spec(
                 target, mode_freq_hz=mode_freq, port_freq_range_hz=(f_start, f_stop)
             )
-        sym_invs = sys_em.detect_symmetry_involutions()
-        can_release_unfolded = bool(sym_invs) and not bool(compute_adjoint)
+        t_load_s = time.perf_counter() - t_load_0
+        if getattr(sys_em, "has_febi", False):
+            from rfauto_helm.solver.sweep_engine import run_unified_frequency_sweep
 
-        def _release_unfolded() -> None:
-            sym_invs.clear()
-            sys_em.release_unfolded_volume_matrices()
+            rec, acc = run_unified_frequency_sweep(
+                "febi",
+                freqs,
+                sys_em,
+                config=cfg,
+                source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
+            )
+        else:
+            sym_invs = sys_em.detect_symmetry_involutions()
+            can_release_unfolded = bool(sym_invs) and not bool(compute_adjoint)
 
-        rec, acc = run_frequency_sweep(
-            freqs,
-            sys_em.assemble,
-            sys_em.B,
-            port_z=sys_em.port_z_refs,
-            config=cfg,
-            semi_affine_components=sys_em.semi_affine_components,
-            coeff_fn=sys_em.coeff_fn,
-            general_symmetry_involutions=sym_invs or None,
-            s_postprocess_fn=sys_em.s_postprocess,
-            s_error_scale_fn=sys_em.s_error_scale,
-            source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
-            capture_fields=want_ff,
-            captured_fields_out=captured_fields if want_ff else None,
-            involutions_preverified=True,
-            on_parity_subspaces_ready=_release_unfolded if can_release_unfolded else None,
-        )
+            def _release_unfolded() -> None:
+                sym_invs.clear()
+                sys_em.release_unfolded_volume_matrices()
+
+            rec, acc = run_frequency_sweep(
+                freqs,
+                sys_em.assemble,
+                sys_em.B,
+                port_z=sys_em.port_z_refs,
+                config=cfg,
+                semi_affine_components=sys_em.semi_affine_components,
+                coeff_fn=sys_em.coeff_fn,
+                general_symmetry_involutions=sym_invs or None,
+                s_postprocess_fn=sys_em.s_postprocess,
+                s_error_scale_fn=sys_em.s_error_scale,
+                source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
+                capture_fields=want_ff,
+                captured_fields_out=captured_fields if want_ff else None,
+                involutions_preverified=True,
+                on_parity_subspaces_ready=_release_unfolded if can_release_unfolded else None,
+            )
+        acc.t_load_s = float(t_load_s)
 
     qa = audit_tet_mesh_quality(mesh, f_max_hz=f_stop, max_eps_r=max_er)
     geom_spec = dict(mesh.get("geometry_spec", {}))
@@ -1467,6 +1525,9 @@ def _execute_solve_geom(
         f_res = float(freqs[idx_res])
         if "fields" in captured_fields:
             x_free = np.asarray(captured_fields["fields"][idx_res, :, 0], dtype=np.complex128)
+        elif getattr(sys_em, "has_febi", False):
+            x_sol_fb, _, _ = sys_em.solve_febi_at_freq(f_res)
+            x_free = np.asarray(x_sol_fb[:, 0], dtype=np.complex128)
         else:
             bk = FaerSparseBackend()
             bk.factorize(sys_em.assemble(f_res), is_complex_symmetric=True, precision="complex128")
@@ -1571,7 +1632,7 @@ def _execute_solve_geom(
         acc.t_io_s += time.perf_counter() - t_io
 
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
-    port_tel = _extract_port_impedance_telemetry(sys_em)
+    port_tel = _extract_port_impedance_telemetry(sys_em, ref_freq_hz=mode_freq)
 
     if out_manifest:
         mp = Path(out_manifest)
@@ -1726,6 +1787,26 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         if "case" in raw_spec and isinstance(raw_spec["case"], str):
             case_name = raw_spec["case"]
         spec_overrides = dict(raw_spec)
+        board_schema_props = _build_cli_spec_schemas()["board"]["json_schema"]["properties"]
+        unknown_board = sorted(str(k) for k in spec_overrides if k not in board_schema_props)
+        if unknown_board:
+            print(
+                f"Error: unknown solve-board --spec key(s): {unknown_board}; "
+                f"allowed: {sorted(board_schema_props)}",
+                file=sys.stderr,
+            )
+            return 2
+
+    eff_layout_arg = getattr(args, "layout_file", None) or spec_overrides.get("layout_file")
+    if args.gradients_out and not args.adjoint:
+        print("Error: --gradients-out requires --adjoint", file=sys.stderr)
+        return 2
+    if getattr(args, "emit_layout_patch", None) and not eff_layout_arg:
+        print("Error: --emit-layout-patch requires --layout-file", file=sys.stderr)
+        return 2
+    if getattr(args, "ports_out", None) and not eff_layout_arg:
+        print("Error: --ports-out requires --layout-file", file=sys.stderr)
+        return 2
 
     freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
     opt_alpha: float | None = None
@@ -1746,6 +1827,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     elif isinstance(smd_bind_raw, str) and smd_bind_raw.strip():
         smd_bind_arg = smd_bind_raw
 
+    t_board_0 = time.perf_counter()
     try:
         res = run_board_case(
             case_name,
@@ -1770,6 +1852,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"Error running solve-board case {case_name!r}: {exc}", file=sys.stderr)
         return 2
+    t_board_wall_s = time.perf_counter() - t_board_0
 
     model = res["model"]
     sw = res["sweep"]
@@ -1912,6 +1995,15 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
                 tmp_td.cleanup()
         t_io_s += time.perf_counter() - t_io
 
+    t_load_board_s = max(0.0, t_board_wall_s - float(sw.online_sweep_ms) * 1.0e-3)
+    reported_modal_z = res.get("reported_modal_z0_ohms")
+    if isinstance(reported_modal_z, list) and len(reported_modal_z) >= n_out_ports:
+        port_modal_z_out: list[float | None] = [
+            float(z) if z is not None else None for z in reported_modal_z[:n_out_ports]
+        ]
+    else:
+        port_modal_z_out = [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]]
+
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": bool(poy.passed),
@@ -1921,11 +2013,12 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "n_ports": n_out_ports,
         "n_freqs": int(sw.freqs_hz.size),
         "port_z0_ohms": [float(z) for z in port_z_arr],
-        "port_modal_z0_ohms": [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]],
+        "port_modal_z0_ohms": port_modal_z_out,
         "n_factorizations": int(sw.n_factorizations),
         "has_dc_anchor": bool(sw.has_dc_anchor),
         "subspace_dim": int(sw.subspace_dim),
         "online_sweep_ms": float(sw.online_sweep_ms),
+        "t_load_s": float(t_load_board_s),
         "t_io_s": float(t_io_s),
         "peak_rss_mb": get_peak_rss_mb(),
         "gram_residual_max": float(sw.gram_residual_max),
@@ -1974,11 +2067,27 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     from rfauto_helm.solver.piecewise_hb import run_hb_case, run_hb_load_pull
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
-    if args.f0_ghz is not None and args.f0_ghz <= 0.0:
-        print("Require --f0-ghz > 0", file=sys.stderr)
+    if args.f0_ghz is not None and (
+        not math.isfinite(float(args.f0_ghz)) or float(args.f0_ghz) <= 0.0
+    ):
+        print("Require finite --f0-ghz > 0", file=sys.stderr)
         return 2
     if args.n_harmonics is not None and args.n_harmonics < 1:
         print("Require --n-harmonics >= 1", file=sys.stderr)
+        return 2
+    if getattr(args, "load_pull", False):
+        if args.pin_sweep is not None:
+            print("Error: --pin-sweep cannot be combined with --load-pull", file=sys.stderr)
+            return 2
+        if bool(args.adjoint):
+            print(
+                "Error: --adjoint is not supported as a separate flag with --load-pull "
+                "(tangent adjoint sensitivities are computed automatically)",
+                file=sys.stderr,
+            )
+            return 2
+    elif args.report:
+        print("Error: --report on solve-hb requires --load-pull", file=sys.stderr)
         return 2
 
     df_hz = None if args.two_tone_df_mhz is None else float(args.two_tone_df_mhz) * 1.0e6
@@ -2083,9 +2192,11 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
                 },
                 warnings=[],
             )
+            t_io = time.perf_counter()
             lp_rfpack_str = str(
                 export_rfpack(args.rfpack, rec, load_pull_receipt=lp["load_pull_receipt"])
             )
+            t_io_s += time.perf_counter() - t_io
 
         lp_payload: dict[str, Any] = {
             "schema_version": "3.0",
@@ -2192,7 +2303,9 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             artifacts={"sparams": "memory:SParamData", "hb_receipt": hb_receipt},
             warnings=[],
         )
+        t_io = time.perf_counter()
         rfpack_str = str(export_rfpack(args.rfpack, rec, hb_receipt=hb_receipt))
+        t_io_s += time.perf_counter() - t_io
 
     payload: dict[str, Any] = {
         "schema_version": "3.0",
@@ -2271,6 +2384,11 @@ def _resolve_eigen_operator(
         else:
             sys_3d, _ = build_rf_system_from_spec(
                 target, mode_freq_hz=mode_f, port_freq_range_hz=(f_lo, f_hi)
+            )
+        if getattr(sys_3d, "has_febi", False):
+            raise ValueError(
+                "Nonlinear eigenmode extraction is not supported with non-local FE-BI "
+                "radiation boundaries; use enclosure_kind='abc', 'upml', or 'cavity'."
             )
         return (
             arch,
@@ -2377,15 +2495,29 @@ def _cmd_eigen(args: argparse.Namespace) -> int:
         return 2
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
+    closed_cavity_labels = {"cavity_2p5d", "combline_cavity"}
+    is_loaded_q = label not in closed_cavity_labels
+    if label == "patch_antenna" and args.spec:
+        try:
+            sp_check = json.loads(read_text_bom_safe(args.spec))
+            if isinstance(sp_check, dict) and sp_check.get("enclosure_kind") == "cavity":
+                is_loaded_q = False
+        except Exception:  # noqa: BLE001
+            pass
+    q_kind = "loaded" if is_loaded_q else "unloaded"
+
     mode_items: list[dict[str, Any]] = []
     for idx_m, m in enumerate(modes):
         fin_q = math.isfinite(m.q_unloaded)
+        q_val = float(m.q_unloaded) if fin_q else None
         mode_items.append(
             {
                 "mode_index": idx_m,
                 "freq_real_hz": float(m.freq_real_hz),
                 "freq_imag_hz": float(m.freq_complex_hz.imag),
-                "q_unloaded": float(m.q_unloaded) if fin_q else None,
+                "q_kind": q_kind,
+                "q_unloaded": None if is_loaded_q else q_val,
+                "q_loaded": q_val if is_loaded_q else None,
                 "is_lossless_infinite_q": not fin_q,
                 "rel_residual": float(m.rel_residual),
             }
@@ -2420,10 +2552,13 @@ def _cmd_eigen(args: argparse.Namespace) -> int:
             f"[{f_lo / 1e9:.3f}, {f_hi / 1e9:.3f}] GHz ({elapsed_ms:.1f} ms)"
         )
         for item in mode_items:
-            q_str = "inf" if item["q_unloaded"] is None else f"{item['q_unloaded']:.1f}"
+            q_raw = item["q_loaded"] if item["q_kind"] == "loaded" else item["q_unloaded"]
+            q_tag = "Q_L" if item["q_kind"] == "loaded" else "Q_u"
+            q_str = "inf" if q_raw is None else f"{q_raw:.1f}"
             print(
                 f"  f{item['mode_index']} = {item['freq_real_hz'] / 1e9:.6f} GHz "
-                f"(Im={item['freq_imag_hz']:.3e} Hz, Q_u={q_str}, res={item['rel_residual']:.2e})"
+                f"(Im={item['freq_imag_hz']:.3e} Hz, {q_tag}={q_str}, "
+                f"res={item['rel_residual']:.2e})"
             )
     return 0
 
@@ -2548,6 +2683,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             },
             "board_width_m": {"type": "number", "exclusiveMinimum": 0.0},
             "trace_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "gap_m": {"type": "number", "exclusiveMinimum": 0.0},
             "signal_ground_gap_m": {"type": "number", "exclusiveMinimum": 0.0},
             "coupling_gap_m": {"type": "number", "exclusiveMinimum": 0.0},
             "sub_height_m": {"type": "number", "exclusiveMinimum": 0.0},
@@ -2610,6 +2746,20 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "clean_boolean": {"type": "boolean", "default": True},
             "simplify_tol_m": {"type": "number", "minimum": 0.0, "default": 0.0},
             "use_edge_grading": {"type": "boolean", "default": True},
+            "layer_y_map": {
+                "type": "object",
+                "description": (
+                    "Optional map from copper layer name or GDS/OAS layer number to "
+                    "elevation y (m) when using --layout-file."
+                ),
+            },
+            "layers": {
+                "type": "array",
+                "description": (
+                    "Optional explicit stackup layer specifications for --layout-file."
+                ),
+            },
+            "margin_x_m": {"type": "number", "minimum": 0.0},
             "smd_bindings": {
                 "type": "object",
                 "description": (
@@ -2686,6 +2836,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "cpwg_50ohm": [
                 "board_width_m",
                 "trace_width_m",
+                "gap_m",
                 "signal_ground_gap_m",
                 "sub_height_m",
                 "air_height_m",
@@ -2700,6 +2851,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "diff_microstrip_100ohm": [
                 "board_width_m",
                 "trace_width_m",
+                "gap_m",
                 "coupling_gap_m",
                 "sub_height_m",
                 "air_height_m",
@@ -3020,6 +3172,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     "n_air_xy": {"type": "integer", "minimum": 1},
                     "n_air_top": {"type": "integer", "minimum": 1},
                     "n_air_bot": {"type": "integer", "minimum": 1},
+                    "extra_meta": {"type": "object"},
                 },
             },
             "layout_ir": {
@@ -3882,11 +4035,50 @@ def _normalize_negative_option_values(argv: Sequence[str] | None) -> list[str] |
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import io
+
     parser = build_parser()
     norm_argv = _normalize_negative_option_values(
         sys.argv[1:] if argv is None else argv
     )
+    want_json = bool(norm_argv and "--json" in norm_argv)
+    if want_json:
+        err_buf = io.StringIO()
+        out_buf = io.StringIO()
+        real_err = sys.stderr
+        real_out = sys.stdout
+        try:
+            sys.stderr = err_buf
+            try:
+                args = parser.parse_args(norm_argv)
+            except SystemExit as exc:
+                sys.stderr = real_err
+                code = int(exc.code) if isinstance(exc.code, int) else 2
+                msg = err_buf.getvalue().strip() or f"CLI argument error (exit {code})"
+                if msg:
+                    print(msg, file=real_err)
+                print(json.dumps({"ok": False, "error": msg, "exit_code": code}))
+                return code
+            sys.stdout = out_buf
+            rc = _dispatch_command(args)
+        finally:
+            sys.stderr = real_err
+            sys.stdout = real_out
+        out_txt = out_buf.getvalue()
+        err_txt = err_buf.getvalue()
+        if err_txt:
+            real_err.write(err_txt)
+        if out_txt:
+            real_out.write(out_txt)
+        elif rc != 0:
+            msg = err_txt.strip() or f"Command failed with exit code {rc}"
+            print(json.dumps({"ok": False, "error": msg, "exit_code": int(rc)}), file=real_out)
+        return int(rc)
     args = parser.parse_args(norm_argv)
+    return _dispatch_command(args)
+
+
+def _dispatch_command(args: argparse.Namespace) -> int:
     if args.command == "info":
         return _cmd_info(args)
     if args.command == "plugins":

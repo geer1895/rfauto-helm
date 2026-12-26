@@ -1372,7 +1372,7 @@ class FEBIBoundaryCoupler:
             self.active_rwg_edges.size == self.topo.n_edges
             and bool(np.array_equal(self.active_rwg_edges, np.arange(self.topo.n_edges)))
         )
-        self._dense_lu_threshold: int = 2500
+        self._dense_lu_threshold: int = 4000
         self.last_aca_stats: dict[str, Any] = {}
 
     def build_local_sparse_precond_csr(self, freq_hz: float) -> sparse.csr_matrix:

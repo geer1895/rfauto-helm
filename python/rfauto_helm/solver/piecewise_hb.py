@@ -2041,6 +2041,82 @@ def _run_custom_spec(
     return out
 
 
+_ALLOWED_HB_SPEC_KEYS: frozenset[str] = frozenset(
+    {
+        "name",
+        "case",
+        "device_kind",
+        "osdi_lib",
+        "osdi_model",
+        "osdi_port_terminals",
+        "osdi_grounded_terminals",
+        "osdi_temp_k",
+        "osdi_self_heating",
+        "rth_k_per_w",
+        "t_amb_c",
+        "cth_j_per_k",
+        "thermal_topology",
+        "foster_stages",
+        "em_snp",
+        "f0_hz",
+        "f0_ghz",
+        "n_harmonics",
+        "pin_dbm",
+        "z0_ohm",
+        "z_bb_ohm",
+        "r_series",
+        "r_s",
+        "r_dc_feed",
+        "v_bias_dc",
+        "v_gg_dc",
+        "v_dd_dc",
+        "device_params",
+        "y_em_re",
+        "y_em_im",
+        "s_em_re",
+        "s_em_im",
+        "i_src_re",
+        "i_src_im",
+        "h_load_re",
+        "h_load_im",
+        "g_load_s",
+        "load_port",
+        "d_y_em_dp",
+        "d_i_src_dp",
+        "d_h_load_dp",
+        "d_g_load_dp",
+    }
+)
+
+
+def _validate_hb_spec_keys(spec_dict: Mapping[str, Any] | None) -> None:
+    if not spec_dict:
+        return
+    unknown = sorted(str(k) for k in spec_dict if k not in _ALLOWED_HB_SPEC_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown HB spec key(s): {unknown}; allowed keys: {sorted(_ALLOWED_HB_SPEC_KEYS)}"
+        )
+
+
+def _resolve_eff_f0_hz(
+    f0_hz: float | None,
+    spec_dict: Mapping[str, Any] | None,
+    default_hz: float = 3.5e9,
+) -> float:
+    if f0_hz is not None:
+        val = float(f0_hz)
+    elif spec_dict is not None and "f0_hz" in spec_dict and spec_dict["f0_hz"] is not None:
+        val = float(spec_dict["f0_hz"])
+    elif spec_dict is not None and "f0_ghz" in spec_dict and spec_dict["f0_ghz"] is not None:
+        val = float(spec_dict["f0_ghz"]) * 1.0e9
+    else:
+        val = float(default_hz)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"f0_hz must be finite and > 0, got {val!r}")
+    return val
+
+
 def run_hb_case(
     case: str = "hemt_pa_match",
     *,
@@ -2077,6 +2153,7 @@ def run_hb_case(
         spec_dict = json.loads(read_text_bom_safe(spec))
     elif isinstance(spec, Mapping):
         spec_dict = dict(spec)
+    _validate_hb_spec_keys(spec_dict)
 
     pin_sweep_list = parse_pin_sweep_arg(pin_sweep)
     parsed_osdi_params = parse_osdi_params_arg(osdi_params)
@@ -2195,16 +2272,18 @@ def run_hb_case(
             f"Unknown HB case {eff_case!r}; expected 'diode_mixer_match' or 'hemt_pa_match'"
         )
 
-    eff_f0 = float(
-        f0_hz
-        if f0_hz is not None
-        else (spec_dict.get("f0_hz", 3.5e9) if spec_dict else 3.5e9)
-    )
+    eff_f0 = _resolve_eff_f0_hz(f0_hz, spec_dict, default_hz=3.5e9)
     eff_h = int(
         n_harmonics
         if n_harmonics is not None
         else (spec_dict.get("n_harmonics", 5) if spec_dict else 5)
     )
+    if eff_case == "diode_mixer_match" and thermal_active and not eff_osdi_lib:
+        raise ValueError(
+            "Electro-thermal self-heating (--rth-k-per-w) is currently supported only for "
+            "2-port hemt_pa_match (angelov_hemt) or OSDI self-heating models, not 1-port "
+            "diode_mixer_match."
+        )
     default_pin = 10.0 if eff_case == "diode_mixer_match" else 6.0
     eff_pin = float(
         pin_dbm
@@ -2705,6 +2784,7 @@ def embed_load_pull_point(
     *,
     y_in: np.ndarray | None = None,
     y_out: np.ndarray | None = None,
+    y_shunt: np.ndarray | None = None,
     pin_dbm: float = 6.0,
     drive_bins: Sequence[int] = (1,),
     tuned_bins: Sequence[int] = (1,),
@@ -2812,6 +2892,8 @@ def embed_load_pull_point(
                 di_eq_dim[0, 0] = 0.0
         else:
             y_eq[:, 0, 0] = y_s + y_l
+            if y_shunt is not None:
+                y_eq[:, 0, 0] += np.asarray(y_shunt, dtype=np.complex128)
             i_eq[:, 0] = i_s
             dy_eq_dre[:, 0, 0] = dy_s_dre + dy_l_dre
             dy_eq_dim[:, 0, 0] = dy_s_dim + dy_l_dim
@@ -2907,16 +2989,48 @@ def embed_load_pull_point(
 
 
 def build_load_pull_receipt(lp_out: Mapping[str, Any]) -> dict[str, Any]:
-    """Format a `.rfpack.zip`-compatible `load_pull_receipt.json` (`schema_version = "1.0"`)."""
+    """Format a `load_pull_receipt.json` compatible with `.rfpack.zip` and `rfauto-contract`."""
+    f0_hz = float(lp_out["f0_hz"])
+    f0_ghz = f0_hz * 1.0e-9
+    pin_dbm = float(lp_out["pin_dbm"])
+    p_in_w = _power_dbm_to_watts(pin_dbm)
+    points_out: list[dict[str, Any]] = []
+    states_out: list[dict[str, Any]] = []
+    for raw_pt in lp_out["points"]:
+        pt = dict(raw_pt)
+        pt.setdefault("freq_hz", f0_hz)
+        pt.setdefault("freq_ghz", f0_ghz)
+        points_out.append(pt)
+
+        pout_dbm = float(pt["p_out_dbm"])
+        p_out_w = _power_dbm_to_watts(pout_dbm)
+        pdc_w = float(pt.get("p_dc_w", 0.0))
+        st: dict[str, Any] = {
+            "freq_hz": float(pt["freq_hz"]),
+            "freq_ghz": float(pt["freq_ghz"]),
+            "gamma_l_re": float(pt["gamma_re"]),
+            "gamma_l_im": float(pt["gamma_im"]),
+            "pin_dbm": pin_dbm,
+            "pout_dbm": pout_dbm,
+            "pdc_w": pdc_w,
+            "pdiss_w": float(pdc_w + p_in_w - p_out_w),
+            "pae_pct": float(pt["pae_pct"]),
+            "gain_db": float(pt["gain_db"]),
+        }
+        if pt.get("imd3_dbc") is not None:
+            st["imd3_dbc"] = float(pt["imd3_dbc"])
+        states_out.append(st)
+
     rec: dict[str, Any] = {
         "schema_version": "1.0",
         "source_method": "piecewise_hb_load_pull_tangent_adjoint",
         "case": str(lp_out["case"]),
         "device_kind": str(lp_out["device_kind"]),
         "pull_mode": str(lp_out["pull_mode"]),
-        "f0_hz": float(lp_out["f0_hz"]),
+        "f0_hz": f0_hz,
+        "f0_ghz": f0_ghz,
         "n_harmonics": int(lp_out["n_harmonics"]),
-        "pin_dbm": float(lp_out["pin_dbm"]),
+        "pin_dbm": pin_dbm,
         "z0_ohm": float(lp_out["z0_ohm"]),
         "gamma_max": float(lp_out["gamma_max"]),
         "n_points": int(lp_out["n_points"]),
@@ -2925,7 +3039,8 @@ def build_load_pull_receipt(lp_out: Mapping[str, Any]) -> dict[str, Any]:
         "wall_time_ms": float(lp_out["wall_time_ms"]),
         "opt_pae": dict(lp_out["opt_pae"]),
         "opt_pout": dict(lp_out["opt_pout"]),
-        "points": list(lp_out["points"]),
+        "points": points_out,
+        "states": states_out,
         "derived": True,
         "is_health_verdict": False,
     }
@@ -2977,6 +3092,7 @@ def run_hb_load_pull(
         spec_dict = json.loads(read_text_bom_safe(spec))
     elif isinstance(spec, Mapping):
         spec_dict = dict(spec)
+    _validate_hb_spec_keys(spec_dict)
 
     parsed_osdi_params = parse_osdi_params_arg(osdi_params)
     eff_osdi_lib = (
@@ -3055,9 +3171,7 @@ def run_hb_load_pull(
     )
 
     eff_case = str(spec_dict.get("case", case)) if spec_dict else str(case)
-    eff_f0 = float(
-        f0_hz if f0_hz is not None else (spec_dict.get("f0_hz", 3.5e9) if spec_dict else 3.5e9)
-    )
+    eff_f0 = _resolve_eff_f0_hz(f0_hz, spec_dict, default_hz=3.5e9)
     eff_h = int(
         n_harmonics
         if n_harmonics is not None
@@ -3100,20 +3214,64 @@ def run_hb_load_pull(
 
     n_elec_ports = 1 if eff_case == "diode_mixer_match" else 2
     n_ports = n_elec_ports
+    if thermal_active and n_elec_ports != 2 and not eff_osdi_lib:
+        raise ValueError(
+            "Electro-thermal self-heating (--rth-k-per-w) is currently supported only for "
+            "2-port hemt_pa_match (angelov_hemt) or OSDI self-heating models, not 1-port "
+            "diode_mixer_match."
+        )
     et_active = bool(thermal_active and n_elec_ports == 2)
     n_hb_ports = 3 if et_active else n_elec_ports
     s_em_nom: np.ndarray | None = None
     y_in: np.ndarray | None = None
     y_out: np.ndarray | None = None
+    y_shunt: np.ndarray | None = None
+    has_custom_em = spec_dict is not None and ("y_em_re" in spec_dict or "s_em_re" in spec_dict)
 
     if eff_em_snp is not None:
         y_snp, s_snp, z0_ohm, _ = load_em_network_from_touchstone(eff_em_snp, freqs_hz)
         s_em_nom = s_snp
         if y_snp.shape[1] == 2:
             y_out = y_snp
+        elif y_snp.shape[1] == 1 and n_ports == 1:
+            y_shunt = y_snp[:, 0, 0]
         if n_ports == 2:
             m_in = build_prism_stripline_50ohm()
             y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
+    elif has_custom_em:
+        assert spec_dict is not None
+        k_req = int(freqs_hz.size)
+        if "y_em_re" in spec_dict:
+            yr_lp = np.asarray(spec_dict["y_em_re"], dtype=np.float64)
+            yi_lp = np.asarray(spec_dict.get("y_em_im", np.zeros_like(yr_lp)), dtype=np.float64)
+            y_custom = yr_lp + 1j * yi_lp
+            try:
+                s_cand_lp = yparam_to_sparam(y_custom, z0_ohm=z0_ohm)
+                s_em_nom = s_cand_lp if bool(np.all(np.isfinite(s_cand_lp))) else None
+            except (np.linalg.LinAlgError, ValueError):
+                s_em_nom = None
+        else:
+            sr_lp = np.asarray(spec_dict["s_em_re"], dtype=np.float64)
+            si_lp = np.asarray(spec_dict.get("s_em_im", np.zeros_like(sr_lp)), dtype=np.float64)
+            s_em_nom = sr_lp + 1j * si_lp
+            y_custom = sparam_to_yparam(s_em_nom, z0_ohm=z0_ohm)
+        if (
+            y_custom.ndim != 3
+            or y_custom.shape[0] != k_req
+            or y_custom.shape[1] != y_custom.shape[2]
+        ):
+            raise ValueError(
+                f"Expected custom y_em/s_em shape ({k_req}, P, P), got {y_custom.shape}"
+            )
+        if y_custom.shape[1] == 2:
+            y_out = y_custom
+        elif y_custom.shape[1] == 1 and n_ports == 1:
+            y_shunt = y_custom[:, 0, 0]
+        else:
+            raise ValueError(
+                f"Custom y_em/s_em port count {y_custom.shape[1]} is incompatible with "
+                f"load-pull case {eff_case!r} (n_ports={n_ports})"
+            )
     elif use_output_network:
         m_cf, _ = build_prism_coupled_filter()
         y_cf, _, s_cf = _eval_prism_y_and_dy(m_cf, freqs_hz, vel=None)
@@ -3123,19 +3281,6 @@ def run_hb_load_pull(
         if n_ports == 2:
             m_in = build_prism_stripline_50ohm()
             y_in, _, _ = _eval_prism_y_and_dy(m_in, freqs_hz, vel=None)
-    if s_em_nom is None:
-        if spec_dict is not None and "s_em_re" in spec_dict:
-            sr_lp = np.asarray(spec_dict["s_em_re"], dtype=np.float64)
-            si_lp = np.asarray(spec_dict.get("s_em_im", np.zeros_like(sr_lp)), dtype=np.float64)
-            s_em_nom = sr_lp + 1j * si_lp
-        elif spec_dict is not None and "y_em_re" in spec_dict:
-            yr_lp = np.asarray(spec_dict["y_em_re"], dtype=np.float64)
-            yi_lp = np.asarray(spec_dict.get("y_em_im", np.zeros_like(yr_lp)), dtype=np.float64)
-            try:
-                s_cand_lp = yparam_to_sparam(yr_lp + 1j * yi_lp, z0_ohm=z0_ohm)
-                s_em_nom = s_cand_lp if bool(np.all(np.isfinite(s_cand_lp))) else None
-            except (np.linalg.LinAlgError, ValueError):
-                s_em_nom = None
 
     osdi_lib_str = str(eff_osdi_lib) if eff_osdi_lib is not None else None
     p_terms: list[int] | None = None
@@ -3190,6 +3335,7 @@ def run_hb_load_pull(
         0.0 + 0.0j,
         y_in=y_in,
         y_out=y_out,
+        y_shunt=y_shunt,
         pin_dbm=eff_pin,
         drive_bins=(1,),
         tuned_bins=harmonic_bins,
@@ -3238,6 +3384,7 @@ def run_hb_load_pull(
             complex(g_val),
             y_in=y_in,
             y_out=y_out,
+            y_shunt=y_shunt,
             pin_dbm=eff_pin,
             drive_bins=(1,),
             tuned_bins=harmonic_bins,

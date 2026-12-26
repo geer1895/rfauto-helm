@@ -38,6 +38,12 @@ def helm_info() -> dict[str, Any]:
 def helm_recommend_plugins(problem: Mapping[str, Any]) -> dict[str, Any]:
     """Read-only plugin recommendation from a :class:`ProblemDescriptor` mapping."""
     valid_fields = set(ProblemDescriptor.__dataclass_fields__.keys())
+    unknown = sorted(str(k) for k in problem if k not in valid_fields)
+    if unknown:
+        raise ValueError(
+            f"Unknown ProblemDescriptor field(s): {unknown}; "
+            f"allowed: {sorted(valid_fields)}"
+        )
     filtered = {k: v for k, v in problem.items() if k in valid_fields}
     desc = ProblemDescriptor(**filtered)
     rec = recommend_plugins(desc)
@@ -303,7 +309,7 @@ def helm_solve_board(
 
     grad_written: str | None = None
     if out_gradients is not None and "adjoint_dS_dp" in rec.artifacts:
-        grad_written = str(export_gradients_json(rec, out_gradients, case=str(case)))
+        grad_written = str(export_gradients_json(rec, out_gradients, case=eff_case))
 
     rfp_written: str | None = None
     if out_rfpack is not None:
@@ -314,7 +320,7 @@ def helm_solve_board(
         if grad_src is None and "adjoint_dS_dp" in rec.artifacts:
             tmp_td = tempfile.TemporaryDirectory()
             grad_src = export_gradients_json(
-                rec, Path(tmp_td.name) / "gradients.json", case=str(case)
+                rec, Path(tmp_td.name) / "gradients.json", case=eff_case
             )
         try:
             rfp_written = str(
@@ -405,11 +411,13 @@ def helm_solve_hb(
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
     """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI)."""
+    import math
+
     from rfauto_helm.solver.piecewise_hb import run_hb_case
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
-    if f0_ghz is not None and f0_ghz <= 0.0:
-        raise ValueError("f0_ghz must be > 0")
+    if f0_ghz is not None and (not math.isfinite(float(f0_ghz)) or float(f0_ghz) <= 0.0):
+        raise ValueError("f0_ghz must be finite and > 0")
     if n_harmonics is not None and n_harmonics < 1:
         raise ValueError("n_harmonics must be >= 1")
 
@@ -494,6 +502,7 @@ def helm_solve_hb(
         "continuation_strategy": str(res["continuation_strategy"]),
         "metrics": hb_receipt["metrics"],
         "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
+        "pin_sweep": res.get("pin_sweep"),
         "two_tone": res.get("two_tone"),
         "hb_receipt": hb_receipt,
         "rfpack_path": rfp_written,
@@ -749,6 +758,7 @@ def helm_solve_geom(
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
     cascadic_dwr: bool = False,
+    renorm_ohm: float | str | None = None,
     compute_adjoint: bool = False,
     compute_farfield: bool = False,
     deterministic: bool = False,
@@ -772,6 +782,7 @@ def helm_solve_geom(
         copper_thickness_um=float(copper_thickness_um),
         use_voronoi_lfs=bool(use_voronoi_lfs),
         cascadic_dwr=bool(cascadic_dwr),
+        renorm_ohm=renorm_ohm,
         compute_adjoint=bool(compute_adjoint),
         compute_farfield=bool(compute_farfield),
         deterministic=bool(deterministic),

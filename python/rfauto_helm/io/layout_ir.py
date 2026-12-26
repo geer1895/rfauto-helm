@@ -469,6 +469,54 @@ class LayoutDesignIR:
         )
 
 
+def _resolve_3d_port_axis(ir: LayoutDesignIR) -> tuple[str, int, int]:
+    """Determine waveport boundary axis and `(lo_face_tag, hi_face_tag)` from `ir.ports`.
+
+    Returns ``("z", 11, 12)`` or ``("x", 11, 12)`` (swapping `11`/`12` if port 0 is on the
+    high-coordinate face). Raises ``ValueError`` if 2 ports do not sit on opposite outer
+    board edges instead of silently placing waveports on empty orthogonal walls.
+    """
+    if len(ir.ports) == 0:
+        return "z", 11, 12
+    if len(ir.ports) != 2:
+        raise ValueError(
+            f"3D layout_ir solver supports only 0 or 2 ports, got {len(ir.ports)} ports "
+            f"on {ir.name!r}. Refusing to silently downgrade to a 2-port waveguide box; "
+            "use `rfauto-helm solve-board --layout-file <path>` for N-port layouts."
+        )
+    x_span = float(ir.x_span_m)
+    z_span = float(ir.z_span_m)
+    tol_x = max(1.0e-5, 0.02 * x_span)
+    tol_z = max(1.0e-5, 0.02 * z_span)
+    x0, z0 = float(ir.ports[0].signal_xz_m[0]), float(ir.ports[0].signal_xz_m[1])
+    x1, z1 = float(ir.ports[1].signal_xz_m[0]), float(ir.ports[1].signal_xz_m[1])
+
+    p0_z_lo = abs(z0) <= tol_z
+    p0_z_hi = abs(z0 - z_span) <= tol_z
+    p1_z_lo = abs(z1) <= tol_z
+    p1_z_hi = abs(z1 - z_span) <= tol_z
+    if p0_z_lo and p1_z_hi:
+        return "z", 11, 12
+    if p0_z_hi and p1_z_lo:
+        return "z", 12, 11
+
+    p0_x_lo = abs(x0) <= tol_x
+    p0_x_hi = abs(x0 - x_span) <= tol_x
+    p1_x_lo = abs(x1) <= tol_x
+    p1_x_hi = abs(x1 - x_span) <= tol_x
+    if p0_x_lo and p1_x_hi:
+        return "x", 11, 12
+    if p0_x_hi and p1_x_lo:
+        return "x", 12, 11
+
+    raise ValueError(
+        f"3D layout_ir solver requires 2 ports on opposite outer board boundaries "
+        f"(x=0/x={x_span:.6g}m or z=0/z={z_span:.6g}m), got ports at "
+        f"({x0:.6g}, {z0:.6g})m and ({x1:.6g}, {z1:.6g})m on {ir.name!r}. "
+        "Use `rfauto-helm solve-board --layout-file <path>` for interior or arbitrary ports."
+    )
+
+
 def _mesh_layout_ir_unified(
     ir: LayoutDesignIR,
     *,
@@ -663,6 +711,8 @@ def _mesh_layout_ir_unified(
                     return True
         return False
 
+    port_axis, tag_lo, tag_hi = _resolve_3d_port_axis(ir)
+
     if has_hollow:
         face_adj: dict[tuple[int, int, int], list[tuple[int, list[int]]]] = defaultdict(list)
         for e in range(n_all):
@@ -693,10 +743,10 @@ def _mesh_layout_ir_unified(
                 pt = verts[t0_v]
                 if np.all(np.abs(pt[:, 2]) <= tol):
                     tris_list.append(t0_v)
-                    tags_list.append(11)
+                    tags_list.append(tag_lo if port_axis == "z" else 10)
                 elif np.all(np.abs(pt[:, 2] - float(ir.z_span_m)) <= tol):
                     tris_list.append(t0_v)
-                    tags_list.append(12)
+                    tags_list.append(tag_hi if port_axis == "z" else 10)
                 elif np.all(np.abs(pt[:, 1] - y_lo) <= tol):
                     if not _is_antipad_face(pt, y_lo):
                         tris_list.append(t0_v)
@@ -705,12 +755,12 @@ def _mesh_layout_ir_unified(
                     if not _is_antipad_face(pt, y_hi):
                         tris_list.append(t0_v)
                         tags_list.append(10)
-                elif (
-                    np.all(np.abs(pt[:, 0]) <= tol)
-                    or np.all(np.abs(pt[:, 0] - float(ir.x_span_m)) <= tol)
-                ):
+                elif np.all(np.abs(pt[:, 0]) <= tol):
                     tris_list.append(t0_v)
-                    tags_list.append(10)
+                    tags_list.append(tag_lo if port_axis == "x" else 10)
+                elif np.all(np.abs(pt[:, 0] - float(ir.x_span_m)) <= tol):
+                    tris_list.append(t0_v)
+                    tags_list.append(tag_hi if port_axis == "x" else 10)
     else:
         for e in range(tets.shape[0]):
             nd = tets[e]
@@ -719,10 +769,10 @@ def _mesh_layout_ir_unified(
                 pt = verts[tri]
                 if np.all(np.abs(pt[:, 2]) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(11)
+                    tags_list.append(tag_lo if port_axis == "z" else 10)
                 elif np.all(np.abs(pt[:, 2] - float(ir.z_span_m)) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(12)
+                    tags_list.append(tag_hi if port_axis == "z" else 10)
                 elif np.all(np.abs(pt[:, 1] - y_lo) <= tol):
                     if not _is_antipad_face(pt, y_lo):
                         tris_list.append(tri)
@@ -731,12 +781,12 @@ def _mesh_layout_ir_unified(
                     if not _is_antipad_face(pt, y_hi):
                         tris_list.append(tri)
                         tags_list.append(10)
-                elif (
-                    np.all(np.abs(pt[:, 0]) <= tol)
-                    or np.all(np.abs(pt[:, 0] - float(ir.x_span_m)) <= tol)
-                ):
+                elif np.all(np.abs(pt[:, 0]) <= tol):
                     tris_list.append(tri)
-                    tags_list.append(10)
+                    tags_list.append(tag_lo if port_axis == "x" else 10)
+                elif np.all(np.abs(pt[:, 0] - float(ir.x_span_m)) <= tol):
+                    tris_list.append(tri)
+                    tags_list.append(tag_hi if port_axis == "x" else 10)
                 elif _is_sheet_trace_face(pt):
                     sk = sorted(tri)
                     key = (sk[0], sk[1], sk[2])
@@ -920,7 +970,12 @@ def extrude_layout_ir_to_3d_tagged_mesh(
     lfs_scale: float = 1.0,
 ) -> dict[str, Any]:
     """Build a Dompierre 3D tagged mesh with finite solid copper traces and `ViaCyl` walls."""
-    t_cu = max(float(copper_thickness_um) * 1e-6, 0.0)
+    cu_um = float(copper_thickness_um)
+    if not np.isfinite(cu_um) or cu_um < 0.0:
+        raise ValueError(
+            f"copper_thickness_um must be finite and >= 0, got {copper_thickness_um!r}"
+        )
+    t_cu = cu_um * 1e-6
     return _mesh_layout_ir_unified(
         ir,
         copper_thickness_m=t_cu,

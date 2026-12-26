@@ -1578,6 +1578,15 @@ def build_general_3d_fem_from_tagged_mesh(
                         z_ref_p = float(np.median(mode_samples))
                     elif fallback_modal_z0 is not None:
                         z_ref_p = fallback_modal_z0
+                    elif dspec.kind == "waveguide":
+                        omega_m = 2.0 * np.pi * float(mode_freq_hz)
+                        beta_m = dspec.eval_beta(float(mode_freq_hz))
+                        if float(np.real(beta_m)) > 1.0e-6:
+                            z_ref_p = float(
+                                omega_m * (4.0e-7 * np.pi) / float(np.real(beta_m))
+                            )
+                        else:
+                            z_ref_p = 50.0
                     else:
                         z_ref_p = 50.0
                 _, bp = _assemble_surface_mass_on_tris(

@@ -317,7 +317,7 @@ def _polish_candidates_sparse_newton(
         rel = float(np.linalg.norm(r_fin)) / pool.action_norm_T(fc, xc)
         if rel > max(residual_tol * 100.0, 1e-5):
             continue
-        if fc.real < f_lo * 0.9 or fc.real > f_hi * 1.1:
+        if fc.real < f_lo or fc.real > f_hi:
             continue
         if any(abs(fc - sf) / max(abs(sf), 1.0) < 1e-4 for sf in seen_f):
             continue

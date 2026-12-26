@@ -58,17 +58,29 @@ def write_touchstone(
     r_ref = float(np.real(s_params.port_z[0]))
     scale = _FREQ_SCALE[unit_u]
 
+    pz_vals = (
+        [float(np.real(s_params.port_z[i])) for i in range(n_ports)]
+        if s_params.port_z.size >= n_ports
+        else [r_ref] * n_ports
+    )
+    non_uniform_z0 = n_ports > 1 and not np.allclose(pz_vals, r_ref, rtol=1.0e-9, atol=1.0e-9)
+
     lines: list[str] = [
         f"! Exported by rfauto-helm (source={s_params.source})",
         f"! Zero silent passivity enforcement; {n_freq} frequencies, {n_ports} ports",
     ]
-    if n_ports > 1 and s_params.port_z.size >= n_ports:
-        pz_vals = [float(np.real(s_params.port_z[i])) for i in range(n_ports)]
-        if not np.allclose(pz_vals, r_ref, rtol=1.0e-9, atol=1.0e-9):
-            lines.append(
-                "! Per-port Z0 (ohm): " + ", ".join(f"{v:.12g}" for v in pz_vals)
-            )
-    lines.append(f"# {freq_unit} S {fmt_u} R {r_ref:.12g}")
+    if non_uniform_z0:
+        # Upgrade to Touchstone v2.0 so per-port reference impedances round-trip losslessly.
+        lines.append("[Version] 2.0")
+        lines.append(f"# {freq_unit} S {fmt_u} R {r_ref:.12g}")
+        lines.append(f"[Number of Ports] {n_ports}")
+        if n_ports == 2:
+            lines.append("[Two-Port Data Order] 21_12")
+        lines.append(f"[Number of Frequencies] {n_freq}")
+        lines.append("[Reference] " + " ".join(f"{v:.12g}" for v in pz_vals))
+        lines.append("[Network Data]")
+    else:
+        lines.append(f"# {freq_unit} S {fmt_u} R {r_ref:.12g}")
 
     for fi in range(n_freq):
         f_val = float(s_params.freqs_hz[fi]) / scale
@@ -107,30 +119,61 @@ def write_touchstone(
                             lines.append(f"{f_val:.16e} {chunk}")
                         else:
                             lines.append(f"  {chunk}")
+    if non_uniform_z0:
+        lines.append("[End]")
 
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
 
 
 def read_touchstone(path: str | Path) -> SParamData:
-    """Read a standard Touchstone v1.1 `.sNp` file into `SParamData`."""
+    """Read a standard Touchstone v1.1 / v2.0 `.sNp` (or `.ts`) file into `SParamData`."""
     p = Path(path)
     suffix = p.suffix.lower()
-    if len(suffix) < 4 or not suffix.startswith(".s") or not suffix.endswith("p"):
-        raise ValueError(f"Cannot infer port count from Touchstone extension {suffix!r}")
-    n_ports = int(suffix[2:-1])
+    raw_lines = read_text_bom_safe(p).splitlines()
+    n_ports: int | None = None
+    if len(suffix) >= 4 and suffix.startswith(".s") and suffix.endswith("p"):
+        n_ports = int(suffix[2:-1])
 
     unit_scale = 1e9
     fmt_u = "RI"
     r_ref = 50.0
+    port_z_list: list[float] | None = None
+    two_port_order = "21_12"
     param_type = "S"
     tokens: list[float] = []
-    stride = 1 + 2 * n_ports * n_ports
     prev_freq: float | None = None
+    in_network_data = True
+    reading_ref = False
+    is_v2 = False
 
-    for raw in read_text_bom_safe(p).splitlines():
+    for raw in raw_lines:
         line = raw.split("!", 1)[0].strip()
         if not line:
+            continue
+        low = line.lower()
+        if low.startswith("["):
+            reading_ref = False
+            if low.startswith("[version]"):
+                is_v2 = True
+                in_network_data = False
+            elif low.startswith("[number of ports]"):
+                is_v2 = True
+                n_ports = int(line.split("]", 1)[1].strip())
+            elif low.startswith("[two-port data order]"):
+                two_port_order = line.split("]", 1)[1].strip().upper()
+            elif low.startswith("[reference]"):
+                is_v2 = True
+                in_network_data = False
+                reading_ref = True
+                rest = line.split("]", 1)[1].strip()
+                port_z_list = [float(x) for x in rest.split()] if rest else []
+            elif low.startswith("[network data]"):
+                in_network_data = True
+            elif low.startswith(("[noise data]", "[end]")):
+                break
+            else:
+                in_network_data = False
             continue
         if line.startswith("#"):
             parts = line[1:].upper().split()
@@ -149,12 +192,22 @@ def read_touchstone(path: str | Path) -> SParamData:
                     "only S-parameters ('S') are supported"
                 )
             continue
+        if reading_ref:
+            assert port_z_list is not None
+            port_z_list.extend(float(x) for x in line.split())
+            continue
+        if is_v2 and not in_network_data:
+            continue
+        if n_ports is None:
+            raise ValueError(f"Cannot infer port count from Touchstone file {p.name!r}")
+        stride = 1 + 2 * n_ports * n_ports
         line_vals = [float(x) for x in line.split()]
         if not line_vals:
             continue
         # Touchstone v1.1 noise block follows 2-port S-parameters with a non-increasing frequency
         if (
-            n_ports == 2
+            not is_v2
+            and n_ports == 2
             and len(tokens) > 0
             and len(tokens) % stride == 0
             and prev_freq is not None
@@ -165,6 +218,9 @@ def read_touchstone(path: str | Path) -> SParamData:
             prev_freq = line_vals[0]
         tokens.extend(line_vals)
 
+    if n_ports is None:
+        raise ValueError(f"Cannot infer port count from Touchstone extension {suffix!r}")
+    stride = 1 + 2 * n_ports * n_ports
     if len(tokens) == 0 or len(tokens) % stride != 0:
         raise ValueError(f"Touchstone data token count {len(tokens)} not divisible by {stride}")
     n_freq = len(tokens) // stride
@@ -176,7 +232,11 @@ def read_touchstone(path: str | Path) -> SParamData:
         freqs[fi] = chunk[0] * unit_scale
         vals = chunk[1:]
         if n_ports == 2:
-            order = [(0, 0), (1, 0), (0, 1), (1, 1)]
+            order = (
+                [(0, 0), (0, 1), (1, 0), (1, 1)]
+                if two_port_order == "12_21"
+                else [(0, 0), (1, 0), (0, 1), (1, 1)]
+            )
         else:
             order = [(r_i, c_i) for r_i in range(n_ports) for c_i in range(n_ports)]
         for k_idx, (r_i, c_i) in enumerate(order):
@@ -189,10 +249,14 @@ def read_touchstone(path: str | Path) -> SParamData:
             else:
                 s_mat[fi, r_i, c_i] = (10.0 ** (a / 20.0)) * np.exp(1j * np.radians(b))
 
+    if port_z_list is not None and len(port_z_list) == n_ports:
+        port_z_arr = np.asarray(port_z_list, dtype=np.float64)
+    else:
+        port_z_arr = np.full(n_ports, r_ref, dtype=np.float64)
     return SParamData(
         freqs_hz=freqs,
         s_matrix=s_mat,
-        port_z=np.full(n_ports, r_ref, dtype=np.float64),
+        port_z=port_z_arr,
         source=f"touchstone:{p.name}",
     )
 

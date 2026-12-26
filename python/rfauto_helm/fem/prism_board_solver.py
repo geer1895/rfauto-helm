@@ -2604,6 +2604,8 @@ class PrismBoardModel:
             "min_det_ratio": float(min_det_seen),
             "final_real_freq_poynting_passed": bool(final_sweep.poynting_audit.passed),
             "final_poynting_residual": float(final_sweep.poynting_audit.max_power_balance_residual),
+            "final_trace_width_m": float(cur_tw) if cur_tw is not None else None,
+            "final_coupling_gap_m": float(cur_gap) if cur_gap is not None else None,
             "stages": stage_history,
         }
 
@@ -2977,9 +2979,14 @@ def evaluate_and_optimize_etch_corners(
             "eps_snap_m",
             "use_snap_cdt",
             "use_voronoi_lfs",
+            "lfs_scale",
+            "use_edge_grading",
+            "edge_h_m",
+            "ny_edge_graded",
+            "z0_ohms",
+            "port_z0_ohm",
         }
-        # Use structured grid when snapping is not explicitly requested so etch steps are crisp
-        cur_ov.setdefault("use_snap_cdt", False)
+        # Inherit the same default mesh settings (edge grading / snap CDT) as run_board_case
         return (
             build_prism_microstrip_50ohm(**{k: v for k, v in cur_ov.items() if k in allowed_ms}),
             None,
@@ -3529,6 +3536,37 @@ def _build_port_qtem_mode_vector(
     return v_p, eps_eff, z0_ohm
 
 
+def _require_board_pos_finite(val: float, name: str) -> float:
+    fv = float(val)
+    if not math.isfinite(fv) or fv <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+    return fv
+
+
+def _require_board_nonneg_finite(val: float, name: str) -> float:
+    fv = float(val)
+    if not math.isfinite(fv) or fv < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+    return fv
+
+
+def _hammerstad_jensen_microstrip_z0(w_m: float, h_m: float, eps_r: float) -> float:
+    """Standard Hammerstad-Jensen microstrip characteristic impedance (Ohm)."""
+    u = max(float(w_m) / max(float(h_m), 1.0e-12), 1.0e-6)
+    er = max(float(eps_r), 1.0)
+    if u <= 1.0:
+        eps_eff = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) * (
+            1.0 / math.sqrt(1.0 + 12.0 / u) + 0.04 * (1.0 - u) ** 2
+        )
+        z0 = (60.0 / math.sqrt(eps_eff)) * math.log(8.0 / u + 0.25 * u)
+    else:
+        eps_eff = 0.5 * (er + 1.0) + 0.5 * (er - 1.0) / math.sqrt(1.0 + 12.0 / u)
+        z0 = (120.0 * math.pi / math.sqrt(eps_eff)) / (
+            u + 1.393 + 0.667 * math.log(u + 1.444)
+        )
+    return float(z0)
+
+
 def build_prism_waveguide_cavity(
     *,
     a_m: float = 0.02286,
@@ -3544,6 +3582,11 @@ def build_prism_waveguide_cavity(
     dispersive: DjordjevicSarkarModel | None = None,
 ) -> PrismBoardModel:
     """Build WR-90 rectangular waveguide (`(p_xy=2, p_z=2)` thick cavity prisms) for `T06`/`T09`."""
+    a_m = _require_board_pos_finite(a_m, "a_m")
+    b_m = _require_board_pos_finite(b_m, "b_m")
+    length_m = _require_board_pos_finite(length_m, "length_m")
+    eps_r = _require_board_pos_finite(eps_r, "eps_r")
+    tan_delta = _require_board_nonneg_finite(tan_delta, "tan_delta")
     x_coords = np.linspace(0.0, a_m, nx + 1)
     y_coords = np.linspace(0.0, length_m, ny + 1)
     verts_2d, tris = _build_symmetric_2d_grid(x_coords, y_coords)
@@ -3640,6 +3683,11 @@ def build_prism_stripline_50ohm(
     b_m = float(b_ground_spacing_m) if b_ground_spacing_m is not None else 2.0 * float(height_m)
     if not math.isfinite(b_m) or b_m <= 0.0:
         raise ValueError(f"Stripline ground spacing must be finite and > 0, got {b_m}")
+    length_m = _require_board_pos_finite(length_m, "length_m")
+    eps_r = _require_board_pos_finite(eps_r, "eps_r")
+    tan_delta = _require_board_nonneg_finite(tan_delta, "tan_delta")
+    copper_thickness_m = _require_board_nonneg_finite(copper_thickness_m, "copper_thickness_m")
+    sigma_s_per_m = _require_board_pos_finite(sigma_s_per_m, "sigma_s_per_m")
     h_half = 0.5 * b_m
 
     if trace_width_m is not None:
@@ -3869,6 +3917,19 @@ def build_prism_microstrip_50ohm(
 ) -> PrismBoardModel:
     """Build 50-Ohm microstrip board with trace-edge singularity grading (`IDEA-21`/`IDEA-77`)
     and 4-layer graded Z stackup, or Snap-Rounding CDT + Voronoi LFS / PML when enabled."""
+    board_width_m = _require_board_pos_finite(board_width_m, "board_width_m")
+    trace_width_m = _require_board_pos_finite(trace_width_m, "trace_width_m")
+    sub_height_m = _require_board_pos_finite(sub_height_m, "sub_height_m")
+    air_height_m = _require_board_pos_finite(air_height_m, "air_height_m")
+    length_m = _require_board_pos_finite(length_m, "length_m")
+    eps_r = _require_board_pos_finite(eps_r, "eps_r")
+    tan_delta = _require_board_nonneg_finite(tan_delta, "tan_delta")
+    copper_thickness_m = _require_board_nonneg_finite(copper_thickness_m, "copper_thickness_m")
+    sigma_s_per_m = _require_board_pos_finite(sigma_s_per_m, "sigma_s_per_m")
+    if trace_width_m >= board_width_m:
+        raise ValueError(
+            f"trace_width_m ({trace_width_m}) must be < board_width_m ({board_width_m})"
+        )
     x0 = 0.5 * (board_width_m - trace_width_m)
     x1 = 0.5 * (board_width_m + trace_width_m)
     trace_poly = [[x0, 0.0], [x1, 0.0], [x1, length_m], [x0, length_m]]
@@ -4158,6 +4219,16 @@ def build_prism_cpwg_50ohm(
     port_z0_ohm: float | Sequence[float] | None = None,
 ) -> PrismBoardModel:
     """Build 50-Ohm Coplanar Waveguide with Ground (`cpwg_50ohm`) with multi-conductor 2D QTEM."""
+    board_width_m = _require_board_pos_finite(board_width_m, "board_width_m")
+    trace_width_m = _require_board_pos_finite(trace_width_m, "trace_width_m")
+    gap_m = _require_board_pos_finite(gap_m, "gap_m")
+    sub_height_m = _require_board_pos_finite(sub_height_m, "sub_height_m")
+    air_height_m = _require_board_pos_finite(air_height_m, "air_height_m")
+    length_m = _require_board_pos_finite(length_m, "length_m")
+    eps_r = _require_board_pos_finite(eps_r, "eps_r")
+    tan_delta = _require_board_nonneg_finite(tan_delta, "tan_delta")
+    copper_thickness_m = _require_board_nonneg_finite(copper_thickness_m, "copper_thickness_m")
+    sigma_s_per_m = _require_board_pos_finite(sigma_s_per_m, "sigma_s_per_m")
     xc = 0.5 * float(board_width_m)
     hw = 0.5 * float(trace_width_m)
     hg = hw + float(gap_m)
@@ -4324,6 +4395,16 @@ def build_prism_diff_microstrip_100ohm(
     port_z0_ohm: float | Sequence[float] | None = None,
 ) -> PrismBoardModel:
     """Build 100-Ohm edge-coupled differential microstrip (`diff_microstrip_100ohm`, odd QTEM)."""
+    board_width_m = _require_board_pos_finite(board_width_m, "board_width_m")
+    trace_width_m = _require_board_pos_finite(trace_width_m, "trace_width_m")
+    gap_m = _require_board_pos_finite(gap_m, "gap_m")
+    sub_height_m = _require_board_pos_finite(sub_height_m, "sub_height_m")
+    air_height_m = _require_board_pos_finite(air_height_m, "air_height_m")
+    length_m = _require_board_pos_finite(length_m, "length_m")
+    eps_r = _require_board_pos_finite(eps_r, "eps_r")
+    tan_delta = _require_board_nonneg_finite(tan_delta, "tan_delta")
+    copper_thickness_m = _require_board_nonneg_finite(copper_thickness_m, "copper_thickness_m")
+    sigma_s_per_m = _require_board_pos_finite(sigma_s_per_m, "sigma_s_per_m")
     xc = 0.5 * float(board_width_m)
     hs = 0.5 * float(gap_m)
     ho = hs + float(trace_width_m)
@@ -4467,6 +4548,18 @@ def build_prism_coupled_filter(
     smoothly widens `coupling_gap_m` over a 2-ring interior buffer while keeping all port
     and outer boundary vertices strictly rigid (for `T07` & `T08`).
     """
+    board_width_m = _require_board_pos_finite(board_width_m, "board_width_m")
+    trace_width_m = _require_board_pos_finite(trace_width_m, "trace_width_m")
+    coupling_gap_m = _require_board_pos_finite(coupling_gap_m, "coupling_gap_m")
+    sub_height_m = _require_board_pos_finite(sub_height_m, "sub_height_m")
+    air_height_m = _require_board_pos_finite(air_height_m, "air_height_m")
+    length_m = _require_board_pos_finite(length_m, "length_m")
+    eps_r = _require_board_pos_finite(eps_r, "eps_r")
+    tan_delta = _require_board_nonneg_finite(tan_delta, "tan_delta")
+    if 2.0 * trace_width_m + coupling_gap_m >= board_width_m:
+        raise ValueError(
+            "Coupled filter 2*trace_width_m + coupling_gap_m must fit inside board_width_m"
+        )
     xc = 0.5 * board_width_m
     x_left_out = xc - 0.5 * coupling_gap_m - trace_width_m
     x_left_in = xc - 0.5 * coupling_gap_m
@@ -5835,14 +5928,66 @@ def run_board_case(
 
     etch_out: dict[str, Any] | None = None
     if etch_corners_um is not None:
+        etch_ov = dict(ov)
+        if homotopy_out is not None:
+            if homotopy_out.get("final_trace_width_m") is not None:
+                etch_ov["trace_width_m"] = float(homotopy_out["final_trace_width_m"])
+            if homotopy_out.get("final_coupling_gap_m") is not None:
+                etch_ov["coupling_gap_m"] = float(homotopy_out["final_coupling_gap_m"])
         etch_out = evaluate_and_optimize_etch_corners(
             case,
             f_arr,
             delta_um=float(etch_corners_um),
             out_dir=etch_out_dir,
-            spec_overrides=ov,
+            spec_overrides=etch_ov,
             max_anchors=min(max_anchors, 6),
         )
+
+    # Honest analytical modal Z0 telemetry (reported in JSON without altering S-param renorm)
+    reported_modal_z0: list[float | None] = [float(z) for z in model.port_modal_z0_ohms]
+    if eff_layout is not None and ir_obj is not None:
+        sub_ly = sorted(ir_obj.layers, key=lambda ly: ly.y_bot_m)[0] if ir_obj.layers else None
+        h_sub_m = (
+            max(float(sub_ly.y_top_m - sub_ly.y_bot_m), 1.0e-6)
+            if sub_ly is not None
+            else 0.0
+        )
+        er_sub = float(sub_ly.eps_r) if sub_ly is not None else 1.0
+        w_est_m: float | None = None
+        if getattr(ir_obj, "trace_segments", None):
+            widths_m = [
+                float(sg.width_mm) * 1.0e-3
+                for sg in ir_obj.trace_segments
+                if float(sg.width_mm) > 0.0
+            ]
+            if widths_m:
+                w_est_m = float(np.median(widths_m))
+        elif getattr(ir_obj, "traces", None):
+            tr0 = ir_obj.traces[0]
+            w_est_m = float(min(abs(tr0.x_max_m - tr0.x_min_m), abs(tr0.z_max_m - tr0.z_min_m)))
+        if w_est_m is not None and w_est_m > 0.0 and h_sub_m > 0.0:
+            z0_est = _hammerstad_jensen_microstrip_z0(w_est_m, h_sub_m, er_sub)
+            n_ext_r = int(model.snap_meta.get("n_ext_ports", model.n_ports))
+            reported_modal_z0 = [z0_est] * n_ext_r + reported_modal_z0[n_ext_r:]
+    elif case in ("waveguide_prism", "prism_waveguide_cavity"):
+        a_wg = float(ov.get("a_m", 0.02286))
+        er_wg = float(ov.get("eps_r", 1.0))
+        pos_f = f_arr[f_arr > 0.0]
+        f_mid_wg = float(0.5 * (pos_f[0] + pos_f[-1])) if pos_f.size > 0 else 10.3e9
+        fc_wg = C0_M_PER_S / (2.0 * a_wg * math.sqrt(er_wg))
+        if f_mid_wg > fc_wg:
+            z_te_mid = (376.730313668 / math.sqrt(er_wg)) / math.sqrt(
+                1.0 - (fc_wg / f_mid_wg) ** 2
+            )
+            reported_modal_z0 = [float(z_te_mid)] * model.n_ports
+        else:
+            reported_modal_z0 = [None] * model.n_ports
+    elif case in ("coupled_filter", "prism_coupled_filter"):
+        w_cf = float(ov.get("trace_width_m", 0.0010))
+        h_cf = float(ov.get("sub_height_m", 0.000508))
+        er_cf = float(ov.get("eps_r", 3.48))
+        z0_cf = _hammerstad_jensen_microstrip_z0(w_cf, h_cf, er_cf)
+        reported_modal_z0 = [float(z0_cf)] * model.n_ports
 
     spice_info: dict[str, Any] | None = None
     if export_spice_subckt_path is not None:
@@ -5855,6 +6000,12 @@ def run_board_case(
         export_passive_spice_subckt(
             rom, export_spice_subckt_path, subckt_name=f"HELM_{model.name.upper()}"
         )
+        rom_warnings: list[str] = []
+        if float(rom.fit_rel_err) > 0.05:
+            rom_warnings.append(
+                f"SPICE ROM fit_rel_err={rom.fit_rel_err:.3f} exceeds 5%; "
+                "increase sweep frequency density or pole count before transient signoff."
+            )
         spice_info = {
             "path": str(export_spice_subckt_path),
             "n_states": int(rom.A.shape[0]),
@@ -5862,6 +6013,7 @@ def run_board_case(
             "n_hamiltonian_violations": int(rom.n_hamiltonian_violations),
             "n_half_hamiltonian_violations": int(rom.n_hamiltonian_violations),
             "max_sv_over_axis": float(rom.max_sv_over_axis),
+            "warnings": rom_warnings,
         }
 
     return {
@@ -5887,6 +6039,7 @@ def run_board_case(
         "fsi_early_kill": fsi_out,
         "spice_rom": spice_info,
         "layout_ports": layout_ports_out,
+        "reported_modal_z0_ohms": reported_modal_z0,
         "backends": list_sparse_direct_backends(),
     }
 

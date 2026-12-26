@@ -12,6 +12,7 @@ specifications for all four RF archetypes:
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
@@ -102,6 +103,18 @@ def compute_rf_graded_coords(
     return np.ascontiguousarray(out, dtype=np.float64)
 
 
+def _require_pos_finite(val: float, name: str) -> None:
+    fv = float(val)
+    if not math.isfinite(fv) or fv <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+
+
+def _require_nonneg_finite(val: float, name: str) -> None:
+    fv = float(val)
+    if not math.isfinite(fv) or fv < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0, got {val!r}")
+
+
 @dataclass(slots=True)
 class RectWaveguideIrisSpec:
     """Archetype 1: Rectangular waveguide or inductive-iris cavity filter."""
@@ -118,6 +131,22 @@ class RectWaveguideIrisSpec:
     nz: int = 8
     sibc_sigma: float | None = None
     name: str = "rect_waveguide_iris"
+
+    def __post_init__(self) -> None:
+        _require_pos_finite(self.a_m, "a_m")
+        _require_pos_finite(self.b_m, "b_m")
+        _require_pos_finite(self.length_m, "length_m")
+        _require_pos_finite(self.eps_r, "eps_r")
+        _require_nonneg_finite(self.tan_delta, "tan_delta")
+        _require_pos_finite(self.iris_gap_m, "iris_gap_m")
+        if self.iris_positions_z_m and float(self.iris_gap_m) >= float(self.a_m):
+            raise ValueError(
+                f"iris_gap_m ({self.iris_gap_m}) must be < a_m ({self.a_m})"
+            )
+        if self.sibc_sigma is not None:
+            _require_pos_finite(self.sibc_sigma, "sibc_sigma")
+        if int(self.nx) < 1 or int(self.ny) < 1 or int(self.nz) < 1:
+            raise ValueError("Require nx >= 1, ny >= 1, nz >= 1")
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -139,6 +168,13 @@ class DielectricLayerSpec:
     tan_delta: float = 0.0
     n_sublayers: int = 2
     tag: int = 2
+
+    def __post_init__(self) -> None:
+        _require_pos_finite(self.thickness_m, "thickness_m")
+        _require_pos_finite(self.eps_r, "eps_r")
+        _require_nonneg_finite(self.tan_delta, "tan_delta")
+        if int(self.n_sublayers) < 1:
+            raise ValueError("n_sublayers must be >= 1")
 
 
 @dataclass(slots=True)
@@ -165,6 +201,25 @@ class MultilayerMicrostripSpec:
     extra_sub_layers: tuple[DielectricLayerSpec, ...] = ()
     z_ref_ohm: float | None = None
     name: str = "multilayer_microstrip"
+
+    def __post_init__(self) -> None:
+        _require_pos_finite(self.w_trace_m, "w_trace_m")
+        _require_pos_finite(self.sub_h_m, "sub_h_m")
+        _require_pos_finite(self.length_m, "length_m")
+        _require_nonneg_finite(self.copper_thickness_m, "copper_thickness_m")
+        _require_pos_finite(self.eps_r_sub, "eps_r_sub")
+        _require_nonneg_finite(self.tan_delta_sub, "tan_delta_sub")
+        _require_pos_finite(self.x_half_m, "x_half_m")
+        _require_pos_finite(self.air_h_top_m, "air_h_top_m")
+        _require_nonneg_finite(self.air_h_bot_m, "air_h_bot_m")
+        if 0.5 * float(self.w_trace_m) >= float(self.x_half_m):
+            raise ValueError(
+                f"w_trace_m/2 ({0.5 * float(self.w_trace_m)}) must be < x_half_m ({self.x_half_m})"
+            )
+        if self.sibc_sigma is not None:
+            _require_pos_finite(self.sibc_sigma, "sibc_sigma")
+        if self.z_ref_ohm is not None:
+            _require_pos_finite(self.z_ref_ohm, "z_ref_ohm")
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
@@ -194,6 +249,23 @@ class CoaxOGridSpec:
     sibc_sigma: float | None = None
     z_ref_ohm: float | None = None
     name: str = "coax_ogrid"
+
+    def __post_init__(self) -> None:
+        _require_pos_finite(self.r_inner_m, "r_inner_m")
+        _require_pos_finite(self.r_outer_m, "r_outer_m")
+        if float(self.r_inner_m) >= float(self.r_outer_m):
+            raise ValueError(
+                f"r_inner_m ({self.r_inner_m}) must be < r_outer_m ({self.r_outer_m})"
+            )
+        _require_pos_finite(self.length_m, "length_m")
+        _require_pos_finite(self.eps_r, "eps_r")
+        _require_nonneg_finite(self.tan_delta, "tan_delta")
+        _require_pos_finite(self.radial_grading, "radial_grading")
+        _require_pos_finite(self.r_core_frac, "r_core_frac")
+        if self.sibc_sigma is not None:
+            _require_pos_finite(self.sibc_sigma, "sibc_sigma")
+        if self.z_ref_ohm is not None:
+            _require_pos_finite(self.z_ref_ohm, "z_ref_ohm")
 
     def analytic_z0_ohm(self) -> float:
         eta0 = 376.730313668
@@ -251,6 +323,24 @@ class RectPatchAntennaSpec:
     n_air_bot: int = 1
     name: str = "rect_patch_antenna"
     extra_meta: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        _require_pos_finite(self.patch_length_m, "patch_length_m")
+        _require_pos_finite(self.patch_width_m, "patch_width_m")
+        _require_pos_finite(self.sub_h_m, "sub_h_m")
+        _require_pos_finite(self.eps_r, "eps_r")
+        _require_nonneg_finite(self.tan_delta, "tan_delta")
+        _require_pos_finite(self.sub_margin_m, "sub_margin_m")
+        _require_pos_finite(self.air_margin_xy_m, "air_margin_xy_m")
+        _require_pos_finite(self.air_top_m, "air_top_m")
+        _require_pos_finite(self.air_bot_m, "air_bot_m")
+        _require_pos_finite(self.feed_width_m, "feed_width_m")
+        _require_pos_finite(self.z_ref_ohm, "z_ref_ohm")
+        _require_nonneg_finite(self.copper_thickness_m, "copper_thickness_m")
+        if self.feed_inset_from_edge_m is not None:
+            _require_nonneg_finite(self.feed_inset_from_edge_m, "feed_inset_from_edge_m")
+        if self.sibc_sigma is not None:
+            _require_pos_finite(self.sibc_sigma, "sibc_sigma")
 
     def resolved_feed_x_m(self) -> float:
         """Signed X coordinate of the probe feed (between `-L/2` and `0`)."""
