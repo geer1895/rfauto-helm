@@ -441,6 +441,25 @@ class SemiAffineReducedBasis:
         else:
             self._Aq_red_stack = np.ascontiguousarray(np.stack(self._Aq_red, axis=0))
 
+    def ensure_port_capacity(self, n_ports: int) -> None:
+        """Adapt `max_basis` to at least `4 * n_ports` so wide multi-port sweeps don't thrash."""
+        target = max(self._max_basis, 4 * max(int(n_ports), 1))
+        if target <= self._max_basis:
+            return
+        new_V = np.empty((self._n, target), dtype=np.complex128, order="F")
+        new_V[:, : self._r] = self._V_arena[:, : self._r]
+        self._V_arena = new_V
+        if self._is_sym:
+            self._W_arena = self._V_arena
+        else:
+            new_W = np.empty((self._n, target), dtype=np.complex128, order="F")
+            new_W[:, : self._r] = self._W_arena[:, : self._r]
+            self._W_arena = new_W
+        self._max_basis = target
+        self._qr_fwd._max_r = max(self._qr_fwd._max_r, target)
+        if not self._is_sym:
+            self._qr_adj._max_r = max(self._qr_adj._max_r, target)
+
     def add_snapshots(
         self,
         X_fwd: np.ndarray,

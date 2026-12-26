@@ -463,8 +463,9 @@ def _solve_single_space(
 
     rb = persistent_rb
     if rb is None and use_rb and semi_affine_components is not None:
+        eff_max_rb_cfg = max(int(config.max_reduced_basis), 4 * max(n_ports, 1))
         eff_max_basis = min(
-            int(config.max_reduced_basis),
+            eff_max_rb_cfg,
             max(8, n_freqs * (1 + max(int(config.hermite_order), 0)) * max(n_exc, 1) + 4),
         )
         rb = SemiAffineReducedBasis(

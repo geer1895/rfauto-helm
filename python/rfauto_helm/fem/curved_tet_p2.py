@@ -7,6 +7,7 @@ covariant Piola pullbacks `E = J^{-T} E_hat` and `curl E = (1/det J) J curl_hat 
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -1060,11 +1061,248 @@ def assemble_curved_p2_nedelec_full_tensor_csr(
     return K, M, C, elem_dofs, elem_signs, n_dofs
 
 
+@dataclass(slots=True, frozen=True)
+class AnalyticCylinderSpec:
+    """Exact analytical circular cylinder descriptor for curved `P2` edge projection."""
+
+    center: tuple[float, float, float]
+    axis: tuple[float, float, float]
+    radius_m: float
+    axial_min: float = -float("inf")
+    axial_max: float = float("inf")
+    surface_tags: tuple[int, ...] = ()
+    radial_tol_rel: float = 0.08
+    name: str = ""
+
+
+def _count_keast_inversions(verts10: np.ndarray, tets10: np.ndarray, elem_ids: np.ndarray) -> int:
+    """Count curved tets with any non-positive `det(J(q)) / det_lin` across 11 Keast points."""
+    dN = _p2_geom_grad_shape(_KEAST_11_PTS)
+    n_inv = 0
+    for e in elem_ids:
+        coords = verts10[tets10[int(e)]]
+        det_lin = float(
+            np.dot(coords[1] - coords[0], np.cross(coords[2] - coords[0], coords[3] - coords[0]))
+        )
+        if abs(det_lin) <= 1e-36:
+            n_inv += 1
+            continue
+        for q in range(11):
+            det_j = float(np.linalg.det(coords.T @ dN[q]))
+            if det_j / det_lin <= 0.0:
+                n_inv += 1
+                break
+    return n_inv
+
+
+def curve_p2_mesh_analytic_cylinders(
+    mesh: dict[str, Any],
+    cylinders: list[AnalyticCylinderSpec],
+    *,
+    min_det_ratio: float = 0.25,
+) -> dict[str, Any]:
+    """Upgrade a Hilbert-ordered linear tet mesh to curved `P2` on exact analytic cylinders.
+
+    1. Projects lateral boundary edge midpoints radially onto exact circles
+       (explicitly skipping opposite-diameter chords so `rho_mid` never collapses);
+    2. Runs two-stage interior midpoint relaxation + 16-step CBF bisection damping so all
+       11 Keast quadrature points satisfy `det(J_K) / det_lin >= min_det_ratio` (`n_inverted == 0`);
+    3. Attaches `mesh["verts10"]`, `mesh["tets10"]`, and `mesh["curved_p2_stats"]`.
+
+    MUST be called AFTER `apply_hilbert_tet_order(mesh)`.
+    """
+    verts = np.ascontiguousarray(mesh["vertices"], dtype=np.float64)
+    tets_a = np.ascontiguousarray(mesh["tets"], dtype=np.int64)
+    tris = np.asarray(mesh.get("tris", np.zeros((0, 3), dtype=np.int64)), dtype=np.int64)
+    tri_tags = np.asarray(mesh.get("tri_tags", np.zeros((0,), dtype=np.int64)), dtype=np.int64)
+
+    verts10, tets10 = build_p2_curved_geometry_nodes(verts, tets_a)
+    verts10_lin = verts10.copy()
+
+    edge_to_mid: dict[tuple[int, int], int] = {}
+    mid_to_tets: dict[int, list[int]] = {}
+    for e in range(tets10.shape[0]):
+        row = tets10[e]
+        for loc, (a, b) in enumerate(LOCAL_EDGES):
+            u, v = int(row[a]), int(row[b])
+            ek = (u, v) if u < v else (v, u)
+            mid_id = int(row[4 + loc])
+            edge_to_mid[ek] = mid_id
+            mid_to_tets.setdefault(mid_id, []).append(e)
+
+    # All boundary edges across tagged tris (or exterior faces if tris absent)
+    all_b_edges: set[tuple[int, int]] = set()
+    if tris.shape[0] > 0:
+        for row in tris:
+            a, b, c = int(row[0]), int(row[1]), int(row[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                all_b_edges.add((u, v) if u < v else (v, u))
+    else:
+        face_cnt: dict[tuple[int, int, int], int] = {}
+        for row in tets_a:
+            for fa, fb, fc in LOCAL_FACES:
+                vals = sorted((int(row[fa]), int(row[fb]), int(row[fc])))
+                fk = (vals[0], vals[1], vals[2])
+                face_cnt[fk] = face_cnt.get(fk, 0) + 1
+        for fk, cnt in face_cnt.items():
+            if cnt == 1:
+                a, b, c = fk
+                for u, v in ((a, b), (b, c), (c, a)):
+                    all_b_edges.add((u, v) if u < v else (v, u))
+
+    all_b_mids = {edge_to_mid[ek] for ek in all_b_edges if ek in edge_to_mid}
+
+    curved_mids_set: set[int] = set()
+    affected_tets_set: set[int] = set()
+    n_skipped_chords = 0
+    best_dist_by_mid: dict[int, float] = {}
+
+    for cyl in cylinders:
+        rad = float(cyl.radius_m)
+        if rad <= 0.0:
+            continue
+        ax = np.asarray(cyl.axis, dtype=np.float64)
+        ax_n = float(np.linalg.norm(ax))
+        if ax_n <= 1e-18:
+            continue
+        ax = ax / ax_n
+        cen = np.asarray(cyl.center, dtype=np.float64)
+        tol_r = float(cyl.radial_tol_rel) * rad
+        tol_ax = max(tol_r, 1e-7)
+
+        if cyl.surface_tags and tris.shape[0] > 0 and tri_tags.size == tris.shape[0]:
+            sel = np.isin(tri_tags, list(cyl.surface_tags))
+            cand_tris = tris[sel]
+            cand_edges: set[tuple[int, int]] = set()
+            for row in cand_tris:
+                a, b, c = int(row[0]), int(row[1]), int(row[2])
+                for u, v in ((a, b), (b, c), (c, a)):
+                    cand_edges.add((u, v) if u < v else (v, u))
+        else:
+            cand_edges = all_b_edges
+
+        for ek in cand_edges:
+            cyl_mid_opt = edge_to_mid.get(ek)
+            if cyl_mid_opt is None:
+                continue
+            cyl_mid_id = int(cyl_mid_opt)
+            u, v = ek
+            ru = verts[u] - cen
+            rv = verts[v] - cen
+            au = float(np.dot(ru, ax))
+            av = float(np.dot(rv, ax))
+            if (
+                au < cyl.axial_min - tol_ax
+                or au > cyl.axial_max + tol_ax
+                or av < cyl.axial_min - tol_ax
+                or av > cyl.axial_max + tol_ax
+            ):
+                continue
+            ru_p = ru - au * ax
+            rv_p = rv - av * ax
+            rho_u = float(np.linalg.norm(ru_p))
+            rho_v = float(np.linalg.norm(rv_p))
+            if abs(rho_u - rad) > tol_r or abs(rho_v - rad) > tol_r:
+                continue
+            # Skip opposite-diameter chords (endpoints ~180 deg apart across the cylinder)
+            if float(np.dot(ru_p, rv_p)) < -0.95 * (rad * rad):
+                n_skipped_chords += 1
+                continue
+            rm_p = 0.5 * (ru_p + rv_p)
+            rho_m = float(np.linalg.norm(rm_p))
+            if rho_m < 0.25 * rad:
+                n_skipped_chords += 1
+                continue
+            am = 0.5 * (au + av)
+            p_target = cen + am * ax + rm_p * (rad / rho_m)
+            # If a mid-edge matches multiple cylinders (e.g. shared tag 15), assign to closest
+            err_r = abs(rho_u - rad) + abs(rho_v - rad)
+            prev_err = best_dist_by_mid.get(cyl_mid_id)
+            if prev_err is not None and err_r >= prev_err:
+                continue
+            best_dist_by_mid[cyl_mid_id] = err_r
+            verts10[cyl_mid_id] = p_target
+            curved_mids_set.add(cyl_mid_id)
+            affected_tets_set.update(mid_to_tets.get(cyl_mid_id, ()))
+
+    affected_tets = np.array(sorted(affected_tets_set), dtype=np.int64)
+    n_relaxed = 0
+    cbf_alpha = 1.0
+    min_ratio = (
+        _eval_tet10_min_keast_det_ratio(verts10, tets10, affected_tets)
+        if affected_tets.size > 0
+        else 1.0
+    )
+
+    if affected_tets.size > 0 and min_ratio < min_det_ratio:
+        # Two-stage interior midpoint relaxation (weights 0.25 then 0.50)
+        for relax_w in (0.25, 0.50):
+            for e in affected_tets:
+                row = tets10[int(e)]
+                disps = [
+                    verts10[int(row[4 + loc])] - verts10_lin[int(row[4 + loc])]
+                    for loc in range(6)
+                    if int(row[4 + loc]) in curved_mids_set
+                ]
+                if not disps:
+                    continue
+                avg_d = relax_w * np.mean(disps, axis=0)
+                for loc in range(6):
+                    mid_id = int(row[4 + loc])
+                    if mid_id not in all_b_mids:
+                        verts10[mid_id] = verts10_lin[mid_id] + avg_d
+                        n_relaxed += 1
+            min_ratio = _eval_tet10_min_keast_det_ratio(verts10, tets10, affected_tets)
+            if min_ratio >= min_det_ratio:
+                break
+
+        # 16-step CBF bisection damping guaranteeing all 11 Keast points >= min_det_ratio
+        if min_ratio < min_det_ratio:
+            disp_full = verts10 - verts10_lin
+            lo_a, hi_a = 0.0, 1.0
+            for _ in range(16):
+                mid_a = 0.5 * (lo_a + hi_a)
+                v_try = verts10_lin + mid_a * disp_full
+                if _eval_tet10_min_keast_det_ratio(v_try, tets10, affected_tets) >= min_det_ratio:
+                    lo_a = mid_a
+                else:
+                    hi_a = mid_a
+            cbf_alpha = float(lo_a)
+            verts10 = verts10_lin + cbf_alpha * disp_full
+            min_ratio = _eval_tet10_min_keast_det_ratio(verts10, tets10, affected_tets)
+
+    n_inv = (
+        _count_keast_inversions(verts10, tets10, affected_tets)
+        if affected_tets.size > 0
+        else 0
+    )
+    stats = {
+        "enabled": True,
+        "n_cylinders": len(cylinders),
+        "n_curved_midedges": len(curved_mids_set),
+        "n_skipped_diameter_chords": int(n_skipped_chords),
+        "n_affected_tets": int(affected_tets.size),
+        "n_relaxed_interior_midedges": int(n_relaxed),
+        "cbf_alpha": float(cbf_alpha),
+        "min_keast_det_ratio": float(min_ratio),
+        "n_inverted": int(n_inv),
+        "all_keast_positive": bool(n_inv == 0 and min_ratio > 0.0),
+    }
+    mesh["verts10"] = verts10
+    mesh["tets10"] = tets10
+    mesh["curved_p2_stats"] = stats
+    return stats
+
+
 __all__ = [
+    "AnalyticCylinderSpec",
     "assemble_curved_p2_nedelec_csr",
     "assemble_curved_p2_nedelec_full_tensor_csr",
     "assemble_curved_surface_mass_p2",
     "build_p2_curved_geometry_nodes",
     "curve_cylindrical_surface_nodes",
+    "curve_p2_mesh_analytic_cylinders",
+    "curve_p2_mesh_boundary_cylinders_and_planes",
+    "fit_boundary_planes_and_cylinders",
     "upgrade_tagged_mesh_to_curved_cylinders",
 ]

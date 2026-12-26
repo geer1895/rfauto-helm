@@ -229,7 +229,7 @@ class AffineGramResidualCertifier:
         if n_f == 0:
             return out
 
-        chunk_f = max(1, min(n_f, max(1, 16 // max(n_p, 1))))
+        chunk_f = max(1, min(n_f, max(1, 128 // max(n_p, 1))))
         if precomputed_wq is not None:
             for f0 in range(0, n_f, chunk_f):
                 f1 = min(n_f, f0 + chunk_f)
@@ -535,6 +535,26 @@ def _orthonormalize_real_basis(
     return np.ascontiguousarray(u[:, :keep], dtype=np.float64)
 
 
+def _tangential_compress_svd(
+    mat: np.ndarray,
+    *,
+    max_dirs: int,
+) -> np.ndarray:
+    """Deterministic right-singular-vector tangential compression (ZERO random phases, RC-08)."""
+    arr = np.asarray(mat, dtype=np.complex128)
+    if arr.ndim != 2 or arr.shape[1] <= max_dirs:
+        return arr
+    _u, s, vh = np.linalg.svd(arr, full_matrices=False)
+    k = max(1, min(int(max_dirs), int(s.size)))
+    v_top = vh[:k, :].conj().T
+    for j in range(k):
+        idx_m = int(np.argmax(np.abs(v_top[:, j])))
+        val = v_top[idx_m, j]
+        if abs(val) > 1e-30:
+            v_top[:, j] *= np.conj(val) / abs(val)
+    return arr @ v_top
+
+
 def run_affine_rational_krylov_sweep(
     freqs_hz: np.ndarray,
     affine_real_blocks: Sequence[sparse.spmatrix],
@@ -550,6 +570,9 @@ def run_affine_rational_krylov_sweep(
     dc_s_exact_fn: Callable[[], np.ndarray] | None = None,
     max_anchors: int = 8,
     min_anchors: int = 5,
+    max_dim: int = 160,
+    tangential_ports_threshold: int = 8,
+    max_tangential_dirs: int = 6,
     tol_poynting: float = 1.0e-4,
     tol_residual: float = 1.0e-4,
     tol_passivity: float = 1.0e-4,
@@ -643,6 +666,10 @@ def run_affine_rational_krylov_sweep(
     if rf_indices.size == 0:
         raise ValueError("At least one positive frequency is required")
     f_rf_first = float(freqs[rf_indices[0]])
+    n_ports_probe = int(np.asarray(port_rhs_fn(f_rf_first), dtype=np.complex128).shape[1])
+    eff_max_dim = max(int(max_dim), 8 * max(n_ports_probe, 1))
+    use_tangential = n_ports_probe > int(tangential_ports_threshold)
+    boundary_rf_set = {int(rf_indices[0]), int(rf_indices[-1])}
     if int(rf_indices.size) <= min(5, max_anchors):
         n_seed_baseline = int(rf_indices.size)
     else:
@@ -826,7 +853,7 @@ def run_affine_rational_krylov_sweep(
             anchor_freqs.append(0.0)
             anchor_reasons.append("dc_poisson_anchor")
             has_dc_anchor = True
-        v_real = _orthonormalize_real_basis(snapshots)
+        v_real = _orthonormalize_real_basis(snapshots, max_dim=eff_max_dim)
         s_mats, x_hats, hat_blocks, rel_res_rf, online_ms = _project_sweep_and_certify(v_real)
         sv_rf = np.array(
             [float(np.linalg.svd(s_mats[int(idx)], compute_uv=False)[0]) for idx in rf_indices],
@@ -902,7 +929,7 @@ def run_affine_rational_krylov_sweep(
                 anchor_reasons.append("solver_hint_seed" if idx in hint_set else "uniform_seed")
                 n_factorizations += 1
 
-            v_real = _orthonormalize_real_basis(snapshots)
+            v_real = _orthonormalize_real_basis(snapshots, max_dim=eff_max_dim)
             r_dim_d = int(v_real.shape[1])
             x_hats = np.zeros((freqs.size, r_dim_d, n_ports0), dtype=np.complex128)
             for idx, x_a in direct_x_by_idx.items():
@@ -928,13 +955,21 @@ def run_affine_rational_krylov_sweep(
                 used_rf_idx.add(idx)
                 f_a = float(freqs[idx])
                 x_a, dx_a = anchor_solver(f_a)
-                snapshots.append(x_a)
-                snapshots.append(dx_a)
+                if use_tangential and idx not in boundary_rf_set:
+                    snapshots.append(_tangential_compress_svd(x_a, max_dirs=max_tangential_dirs))
+                    snapshots.append(_tangential_compress_svd(dx_a, max_dirs=max_tangential_dirs))
+                else:
+                    snapshots.append(x_a)
+                    snapshots.append(
+                        _tangential_compress_svd(dx_a, max_dirs=max_tangential_dirs)
+                        if use_tangential
+                        else dx_a
+                    )
                 anchor_freqs.append(f_a)
                 anchor_reasons.append("solver_hint_seed" if idx in hint_set else "uniform_seed")
                 n_factorizations += 1
 
-            v_real = _orthonormalize_real_basis(snapshots)
+            v_real = _orthonormalize_real_basis(snapshots, max_dim=eff_max_dim)
             s_mats, x_hats, hat_blocks, rel_res_rf, online_ms = _project_sweep_and_certify(v_real)
 
     # 3. Adaptive greedy enrichment up to max_anchors using exact Gram residual + Loewner/passivity
@@ -954,14 +989,22 @@ def run_affine_rational_krylov_sweep(
         used_rf_idx.add(next_idx)
         f_new = float(freqs[next_idx])
         x_n, dx_n = anchor_solver(f_new)
-        snapshots.append(x_n)
-        snapshots.append(dx_n)
+        if use_tangential and next_idx not in boundary_rf_set:
+            snapshots.append(_tangential_compress_svd(x_n, max_dirs=max_tangential_dirs))
+            snapshots.append(_tangential_compress_svd(dx_n, max_dirs=max_tangential_dirs))
+        else:
+            snapshots.append(x_n)
+            snapshots.append(
+                _tangential_compress_svd(dx_n, max_dirs=max_tangential_dirs)
+                if use_tangential
+                else dx_n
+            )
         anchor_freqs.append(f_new)
         anchor_reasons.append(reason)
         if reason in ("passivity_breach", "loewner_peak_residual"):
             loewner_picks += 1
         n_factorizations += 1
-        v_real = _orthonormalize_real_basis(snapshots)
+        v_real = _orthonormalize_real_basis(snapshots, max_dim=eff_max_dim)
         s_mats, x_hats, hat_blocks, rel_res_rf, online_ms = _project_sweep_and_certify(v_real)
 
     gram_res_max = float(np.max(rel_res_rf)) if rel_res_rf.size > 0 else 0.0

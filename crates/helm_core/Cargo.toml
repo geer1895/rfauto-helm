@@ -1,6 +1,6 @@
 [package]
 name = "helm_core"
-version = "2.5.0"
+version = "2.6.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Clean-room Rust core for rfauto-helm (Hilbert ordering, coloring, rayon assembly, PEC/PMC folding, Roofline FSM, OSDI HB, i_overlay layout boolean, parallel 3D Delaunay)"

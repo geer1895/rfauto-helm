@@ -12,7 +12,7 @@ Accelerates the dense O(N^2) free-space EFIE boundary-integral radiation operato
 
 from __future__ import annotations
 
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -1354,21 +1354,24 @@ class FEBIBoundaryCoupler:
         else:
             self._M11_lu = None
 
-        # Precompute sparse-friendly Schur complement S_22 = M_22 - M_21 M_11^{-1} M_12
+        # Precompute sparse-friendly projection R_12 = M_11^{-1} M_12 (up to 4000 p=1 DOFs)
+        # and Schur complement S_22 = M_22 - M_21 M_11^{-1} M_12 (keep dense S_22 <= 1500).
         self._R12_dense: np.ndarray | None = None
         self._S22_dense: np.ndarray | None = None
-        if self.b_p1_dofs.size > 0 and self.b_ho_dofs.size > 0 and self.b_p1_dofs.size <= 1500:
+        if self.b_p1_dofs.size > 0 and self.b_ho_dofs.size > 0 and self.b_p1_dofs.size <= 4000:
             m12_d = self._M12.real.toarray()
             r12 = self._M11_lu.solve(m12_d) if self._M11_lu is not None else np.zeros_like(m12_d)
-            s22 = self._M22.real.toarray() - (m12_d.T @ r12)
-            s22 = 0.5 * (s22 + s22.T)
             self._R12_dense = np.ascontiguousarray(r12, dtype=np.float64)
-            self._S22_dense = np.ascontiguousarray(s22, dtype=np.float64)
+            if self.b_p1_dofs.size <= 1500:
+                s22 = self._M22.real.toarray() - (m12_d.T @ r12)
+                s22 = 0.5 * (s22 + s22.T)
+                self._S22_dense = np.ascontiguousarray(s22, dtype=np.float64)
 
-        self._op_cache: dict[int, RWGFEBIACAOperator] = {}
-        self._l_lu_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}
-        self._y11_cache: dict[int, np.ndarray] = {}
-        self._csr_cache: dict[int, sparse.csr_matrix] = {}
+        self.max_cached_freqs: int = 2
+        self._op_cache: OrderedDict[int, RWGFEBIACAOperator] = OrderedDict()
+        self._l_lu_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
+        self._y11_cache: OrderedDict[int, np.ndarray] = OrderedDict()
+        self._csr_cache: OrderedDict[int, sparse.csr_matrix] = OrderedDict()
         self._M12_T_csc: sparse.csc_matrix = self._M12.T.tocsc()
         self._inv_ell_act = 1.0 / np.maximum(
             self.topo.edge_lengths[self.active_rwg_edges], 1e-30
@@ -1419,7 +1422,7 @@ class FEBIBoundaryCoupler:
         U_blk[self.b_p1_dofs[s0:s1], np.arange(m)] = 1.0
         if self.b_ho_dofs.size > 0:
             if self._R12_dense is not None:
-                U_blk[self.b_ho_dofs, :] = self._R12_dense[:, s0:s1].T
+                U_blk[self.b_ho_dofs, :] = self._R12_dense[s0:s1, :].T
             else:
                 assert self._M11_lu is not None
                 e_blk = np.zeros((n1, m), dtype=np.float64)
@@ -1428,9 +1431,59 @@ class FEBIBoundaryCoupler:
                 U_blk[self.b_ho_dofs, :] = self._M12_T_csc @ z_blk
         return U_blk
 
+    def clear_caches(self) -> None:
+        """Release all bounded per-frequency FE-BI caches."""
+        self._op_cache.clear()
+        self._l_lu_cache.clear()
+        self._y11_cache.clear()
+        self._csr_cache.clear()
+
+    def _lru_get(self, cache: OrderedDict[int, Any], key: int) -> Any:
+        val = cache.get(key)
+        if val is not None:
+            cache.move_to_end(key)
+        return val
+
+    def _lru_set(self, cache: OrderedDict[int, Any], key: int, val: Any) -> None:
+        limit = max(1, int(self.max_cached_freqs))
+        cache[key] = val
+        cache.move_to_end(key)
+        while len(cache) > limit:
+            cache.popitem(last=False)
+
+    def build_sparse_W_m11(self) -> sparse.csc_matrix:
+        """Build exact sparse `(n_aug, n1)` matrix `W = U M_11 = [M_11; M_12^T]` (complex128)."""
+        n1 = int(self.b_p1_dofs.size)
+        if n1 == 0:
+            return sparse.csc_matrix((self.n_aug, 0), dtype=np.complex128)
+        m11_coo = self._M11.tocoo()
+        rows_l: list[np.ndarray] = [self.b_p1_dofs[m11_coo.row]]
+        cols_l: list[np.ndarray] = [m11_coo.col.astype(np.int64, copy=False)]
+        vals_l: list[np.ndarray] = [m11_coo.data.astype(np.complex128, copy=False)]
+        if self.b_ho_dofs.size > 0 and self._M12_T_csc.nnz > 0:
+            m12t_coo = self._M12_T_csc.tocoo()
+            rows_l.append(self.b_ho_dofs[m12t_coo.row])
+            cols_l.append(m12t_coo.col.astype(np.int64, copy=False))
+            vals_l.append(m12t_coo.data.astype(np.complex128, copy=False))
+        w_mat = sparse.coo_matrix(
+            (np.concatenate(vals_l), (np.concatenate(rows_l), np.concatenate(cols_l))),
+            shape=(self.n_aug, n1),
+            dtype=np.complex128,
+        ).tocsc()
+        w_mat.sum_duplicates()
+        w_mat.sort_indices()
+        return w_mat
+
     def apply_delta_y11(self, freq_hz: float, u: np.ndarray) -> np.ndarray:
-        """Apply ``Delta Y_11(f) @ u = (Y_11(f) - j k0 M_11) @ u`` using cached ACA/H2."""
+        """Apply ``Delta Y_11(f) @ u = (Y_11(f) - j k0 M_11) @ u`` using cached dense/ACA."""
         k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+        key = self._freq_key(freq_hz)
+        y11_cached = self._lru_get(self._y11_cache, key)
+        if y11_cached is not None:
+            return np.asarray(
+                y11_cached @ u - (1j * k0) * (self._M11 @ u),
+                dtype=np.complex128,
+            )
         return np.asarray(
             self._apply_y11_hmat(freq_hz, u) - (1j * k0) * (self._M11 @ u),
             dtype=np.complex128,
@@ -1447,7 +1500,7 @@ class FEBIBoundaryCoupler:
 
     def get_operator(self, freq_hz: float) -> RWGFEBIACAOperator:
         key = self._freq_key(freq_hz)
-        op = self._op_cache.get(key)
+        op = self._lru_get(self._op_cache, key)
         if op is None:
             k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
             op = RWGFEBIACAOperator(
@@ -1459,21 +1512,21 @@ class FEBIBoundaryCoupler:
                 build_k=True,
                 enable_h2=self.enable_h2,
             )
-            self._op_cache[key] = op
+            self._lru_set(self._op_cache, key, op)
             self.last_aca_stats = op.compression_stats()
         return op
 
     def get_y11(self, freq_hz: float) -> np.ndarray:
         key = self._freq_key(freq_hz)
-        y11 = self._y11_cache.get(key)
+        y11 = self._lru_get(self._y11_cache, key)
         if y11 is None:
             op = self.get_operator(freq_hz)
             y11, lu_L = op.assemble_symmetric_febi_admittance(
                 active_edges=self.active_rwg_edges, return_l_lu=True
             )
-            self._y11_cache[key] = y11
+            self._lru_set(self._y11_cache, key, y11)
             if lu_L is not None:
-                self._l_lu_cache[key] = lu_L
+                self._lru_set(self._l_lu_cache, key, lu_L)
         return y11
 
     def _apply_y11_hmat(self, freq_hz: float, u1: np.ndarray) -> np.ndarray:
@@ -1501,7 +1554,7 @@ class FEBIBoundaryCoupler:
         # Solve L_act @ w = qm_act (cached LAPACK LU for n_act <= threshold, else H-matrix GMRES)
         n_act = int(self.active_rwg_edges.size)
         if n_act <= self._dense_lu_threshold:
-            lu_pair = self._l_lu_cache.get(key)
+            lu_pair = self._lru_get(self._l_lu_cache, key)
             if lu_pair is None:
                 l_dense = op.to_dense_L()
                 l_sub = (
@@ -1510,7 +1563,7 @@ class FEBIBoundaryCoupler:
                     else l_dense[np.ix_(self.active_rwg_edges, self.active_rwg_edges)]
                 )
                 lu_pair = linalg.lu_factor(l_sub, check_finite=False)
-                self._l_lu_cache[key] = lu_pair
+                self._lru_set(self._l_lu_cache, key, lu_pair)
             w_act = np.asarray(
                 linalg.lu_solve(lu_pair, qm_act, check_finite=False), dtype=np.complex128
             )
@@ -1598,7 +1651,7 @@ class FEBIBoundaryCoupler:
     def assemble_boundary_csr(self, freq_hz: float) -> sparse.csr_matrix:
         """Assemble exact ``Y_total(f)`` as a global `(n_aug, n_aug)` complex-symmetric CSR."""
         key = self._freq_key(freq_hz)
-        cached = self._csr_cache.get(key)
+        cached = self._lru_get(self._csr_cache, key)
         if cached is not None:
             return cached
         k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
@@ -1637,7 +1690,7 @@ class FEBIBoundaryCoupler:
             dtype=np.complex128,
         )
         mat.sum_duplicates()
-        self._csr_cache[key] = mat
+        self._lru_set(self._csr_cache, key, mat)
         return mat
 
 

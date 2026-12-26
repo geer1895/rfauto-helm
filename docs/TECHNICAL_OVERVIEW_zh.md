@@ -1,6 +1,6 @@
 # `rfauto-helm`：净室频域电磁求解、多器件谐波平衡与 CAM 等价校验技术白皮书
 
-**版本：** `2.4.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
+**版本：** `2.6.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
 
 ## 摘要
 
@@ -73,7 +73,7 @@ $$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 
 以下全部数据在单颗 AMD Ryzen 7 7700（8C/16T CPU，可移植编译，无独显）上实测；外部对比软件（`openEMS v0.37` + `nf2ff.exe`、`ngspice-46` + `asmhemt.osdi`、HFSS、COMSOL、NGSolve）均以进程外方式独立运行，引擎内零 GPL 导入。
 
-### 3.1 v2.4.0 外部独立盲测汇总（零拟合、原始输出）
+### 3.1 v2.4.0–v2.6.0 外部独立盲测汇总（零拟合、原始输出）
 
 | 盲测算例 | `rfauto-helm` 实测 | 外部独立参考 | 关键偏差与无源核验 |
 | :--- | :--- | :--- | :--- |
@@ -98,6 +98,7 @@ $$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 | `kicad_4ch` 2.5D 脏版图求解 | 优化前无界 Gram/FAER 基线 | `1.69 s` / `310 MB` 峰值 RSS | 峰值内存降低约 **`18×`** |
 | Kirby-Logg `p=2` 组装 / `EPR` | Python 36 点 Duffy 黄金参考 | 纯 Rust `rayon` + SIMD | **`59.2×`** / **`3,103.5×`** EPR |
 | 无源 Berkeley `R/C/G` SPICE `.subckt` | `ngspice-46` | 纯 `R`/`C`/4 节点 `G`（`D != 0`） | **`-166.61 dB`** 误差 |
+| 60,422 DOFs FE-BI 锚点（`MKLPardisoBorderedSchur`） | `chunk=256`（`6.36 s`） | 稀疏 `W = U M_11` Schur（`2.58 s`） | **`2.47×`** 提速；**`5.50e-14`** 误差 |
 
 ---
 
@@ -105,7 +106,8 @@ $$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 
 把走过的弯路和修掉的真 Bug 坦诚写出来，比只报最好看的数据更有价值。
 
-### 4.1 v2.4.0 中实锤定位并修复的失败路线与缺陷
+### 4.1 v2.4.0–v2.6.0 中实锤定位并修复的失败路线与缺陷
+0. **`FEBIBoundaryCoupler.build_U_chunk` 中 `_R12_dense` 切片方向错误（v2.6.0 已修复）**：将 `_R12_dense` 预计算阈值从 `1,500` 提至 `4,000` 时暴露了对 `(n1, n_ho)` 矩阵误用 `[:, s0:s1].T`；已修正为 `[s0:s1, :].T`。
 1. **FE-BI 1 环稀疏截断预条件 `L_loc`（已证伪淘汰）**：试图将稠密 RWG 边界算子截断为局部 1 环稀疏矩阵，结果收敛比裸 ABC 还慢 **18×–370×**——长程静电荷与辐射耦合根本不能局部截断。**解决：** 改用精确秩-$n_1$ Woodbury Anchor-Schur 归约与双精度中间频点锚点 $K_a$（从 `> 30 s/频点` 未收敛 `2.2e-6` 降至 **`4.09 s/频点`、`res = 2.08e-13`**）。
 2. **`complex64` 单精度 Woodbury 锚点 $K_a$（已淘汰）**：单精度破坏了 $O(1/h)$ 静电荷模态（`~1e6`），GMRES 迭代次数翻倍（`279` vs `146`）且慢了 3.4 秒。**解决：** $K_a$ 始终在 FP64 `complex128` 下组装与分解。
 3. **单线程 `zsysv`（`assume_a="sym"`）求解 `2,886 × 2,886`（已淘汰）**：单次耗时 `11.28 s`，而改用 `lu_factor` + `lu_solve` 仅 **`1.16 s`**（**快 10 倍**）。

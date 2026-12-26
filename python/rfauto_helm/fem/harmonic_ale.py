@@ -948,6 +948,273 @@ class ParametricMorphSession:
         self.close()
 
 
+def resolve_3d_adjoint_modes(
+    target: Any,
+    mesh: Mapping[str, Any],
+    verts: np.ndarray,
+    rigid_mask: np.ndarray,
+    mode_specs: Sequence[Mapping[str, Any]] | None = None,
+) -> list[tuple[str, np.ndarray, np.ndarray, np.ndarray]]:
+    """Resolve declarative named 3D adjoint modes `(name, driven_mask, disp, extra_rigid)`.
+
+    Supported `kind` values:
+    - `trace_width`: symmetric +/-x shift of target trace's left/right edges
+    - `length_x`: +x / -x shift of target trace or patch end along x
+    - `length_z`: +z / -z shift of target trace or patch end along z
+    - `patch_length`: symmetric expansion/contraction along patch length axis (x by default)
+    - `patch_width`: symmetric expansion/contraction along patch width axis (y or z)
+    - `via_translate`: rigid translation of target via cylinder wall along `direction`
+    - `via_radius`: radial expansion of target via cylinder wall around `(x_m, z_m)`
+    - `bbox_shift`: shift vertices inside `bbox_min`/`bbox_max` along `direction`
+
+    Honors `si_scale` (default `1.0`) and automatically locks non-target traces & `rigid_mask`.
+    """
+    v = np.asarray(verts, dtype=np.float64)
+    n_v = int(v.shape[0])
+    rm = np.asarray(rigid_mask, dtype=bool).ravel()
+    empty_extra = np.zeros(n_v, dtype=bool)
+
+    if not mode_specs:
+        z_mid = 0.5 * (float(np.min(v[:, 2])) + float(np.max(v[:, 2])))
+        z_span = max(float(np.max(v[:, 2]) - np.min(v[:, 2])), 1e-6)
+        driven = (np.abs(v[:, 2] - z_mid) <= 0.12 * z_span) & (~rm)
+        if not bool(np.any(driven)):
+            driven = ~rm
+        return [
+            (
+                "interior_z_shift",
+                driven,
+                np.array([0.0, 0.0, 1.0], dtype=np.float64),
+                empty_extra,
+            )
+        ]
+
+    traces = list(getattr(target, "traces", None) or mesh.get("traces") or [])
+    vias = list(getattr(target, "vias", None) or mesh.get("vias") or [])
+    resolved: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
+
+    def _get_trace_bounds(tr: Any) -> tuple[str, float, float, float, float, float]:
+        if isinstance(tr, Mapping):
+            return (
+                str(tr.get("name", "")),
+                float(tr["x_min_m"]),
+                float(tr["x_max_m"]),
+                float(tr["z_min_m"]),
+                float(tr["z_max_m"]),
+                float(tr.get("y_m", 0.0)),
+            )
+        return (
+            str(getattr(tr, "name", "")),
+            float(tr.x_min_m),
+            float(tr.x_max_m),
+            float(tr.z_min_m),
+            float(tr.z_max_m),
+            float(getattr(tr, "y_m", 0.0)),
+        )
+
+    def _get_via_info(vv: Any) -> tuple[str, float, float, float, float, float]:
+        if isinstance(vv, Mapping):
+            return (
+                str(vv.get("name", "")),
+                float(vv["x_m"]),
+                float(vv["z_m"]),
+                float(vv["radius_m"]),
+                float(vv.get("y_bot_m", -1e9)),
+                float(vv.get("y_top_m", 1e9)),
+            )
+        return (
+            str(getattr(vv, "name", "")),
+            float(vv.x_m),
+            float(vv.z_m),
+            float(vv.radius_m),
+            float(getattr(vv, "y_bot_m", -1e9)),
+            float(getattr(vv, "y_top_m", 1e9)),
+        )
+
+    def _find_trace(
+        t_name: str | None,
+    ) -> tuple[int, tuple[str, float, float, float, float, float]] | None:
+        if not traces:
+            return None
+        if t_name:
+            for idx, tr in enumerate(traces):
+                info = _get_trace_bounds(tr)
+                if info[0] == t_name:
+                    return idx, info
+        return 0, _get_trace_bounds(traces[0])
+
+    def _non_target_trace_mask(target_idx: int, y_tol: float) -> np.ndarray:
+        lock = np.zeros(n_v, dtype=bool)
+        for idx, tr in enumerate(traces):
+            if idx == target_idx:
+                continue
+            _nm, x0, x1, z0, z1, ym = _get_trace_bounds(tr)
+            tol_xz = max(1e-5, 0.02 * max(x1 - x0, z1 - z0))
+            in_t = (
+                (v[:, 0] >= x0 - tol_xz)
+                & (v[:, 0] <= x1 + tol_xz)
+                & (v[:, 2] >= z0 - tol_xz)
+                & (v[:, 2] <= z1 + tol_xz)
+                & (np.abs(v[:, 1] - ym) <= y_tol)
+            )
+            lock |= in_t
+        return lock
+
+    v_span = np.maximum(np.max(v, axis=0) - np.min(v, axis=0), 1e-6)
+    tol_default = float(np.max(v_span)) * 0.015
+
+    for idx_m, spec in enumerate(mode_specs):
+        kind = str(spec.get("kind", "bbox_shift")).strip().lower()
+        name = str(spec.get("name", f"{kind}_{idx_m}"))
+        si_scale = float(spec.get("si_scale", 1.0))
+        tol = float(spec.get("tol_m", tol_default))
+        extra_lock = np.zeros(n_v, dtype=bool)
+        disp = np.zeros((n_v, 3), dtype=np.float64)
+        driven = np.zeros(n_v, dtype=bool)
+
+        if kind == "trace_width":
+            t_hit = _find_trace(spec.get("target") or spec.get("trace_name"))
+            if t_hit is not None:
+                t_idx, (_nm, x0, x1, z0, z1, ym) = t_hit
+                y_tol = max(tol, 0.5e-4)
+                extra_lock = _non_target_trace_mask(t_idx, y_tol)
+                in_z = (v[:, 2] >= z0 - tol) & (v[:, 2] <= z1 + tol)
+                in_y = np.abs(v[:, 1] - ym) <= y_tol
+                left = (np.abs(v[:, 0] - x0) <= tol) & in_z & in_y & (~rm) & (~extra_lock)
+                right = (np.abs(v[:, 0] - x1) <= tol) & in_z & in_y & (~rm) & (~extra_lock)
+                driven = left | right
+                disp[left, 0] = -0.5 * si_scale
+                disp[right, 0] = 0.5 * si_scale
+            else:
+                x_mid = 0.5 * (float(np.min(v[:, 0])) + float(np.max(v[:, 0])))
+                left = (np.abs(v[:, 0] - (x_mid - 0.1 * v_span[0])) <= tol) & (~rm)
+                right = (np.abs(v[:, 0] - (x_mid + 0.1 * v_span[0])) <= tol) & (~rm)
+                driven = left | right
+                disp[left, 0] = -0.5 * si_scale
+                disp[right, 0] = 0.5 * si_scale
+
+        elif kind in ("length_x", "length_z"):
+            ax_i = 0 if kind == "length_x" else 2
+            side = str(spec.get("side", "max")).lower()
+            sign_s = -1.0 if side == "min" else 1.0
+            t_hit = _find_trace(spec.get("target") or spec.get("trace_name"))
+            if t_hit is not None:
+                t_idx, (_nm, x0, x1, z0, z1, ym) = t_hit
+                y_tol = max(tol, 0.5e-4)
+                extra_lock = _non_target_trace_mask(t_idx, y_tol)
+                if ax_i == 0:
+                    target_c = x0 if side == "min" else x1
+                    in_perp = (v[:, 2] >= z0 - tol) & (v[:, 2] <= z1 + tol)
+                else:
+                    target_c = z0 if side == "min" else z1
+                    in_perp = (v[:, 0] >= x0 - tol) & (v[:, 0] <= x1 + tol)
+                in_y = np.abs(v[:, 1] - ym) <= y_tol
+                driven = (
+                    (np.abs(v[:, ax_i] - target_c) <= tol)
+                    & in_perp
+                    & in_y
+                    & (~rm)
+                    & (~extra_lock)
+                )
+            else:
+                target_c = float(np.min(v[:, ax_i])) if side == "min" else float(np.max(v[:, ax_i]))
+                if float(np.sum((np.abs(v[:, ax_i] - target_c) <= tol) & (~rm))) == 0:
+                    target_c = 0.5 * (float(np.min(v[:, ax_i])) + float(np.max(v[:, ax_i])))
+                driven = (np.abs(v[:, ax_i] - target_c) <= max(tol, 0.12 * v_span[ax_i])) & (~rm)
+            disp[driven, ax_i] = sign_s * si_scale
+
+        elif kind in ("patch_length", "patch_width"):
+            if kind == "patch_length":
+                ax_i = int(spec.get("axis", 0))
+            else:
+                ax_i = int(spec.get("axis", 2 if traces else 1))
+            t_hit = _find_trace(spec.get("target") or spec.get("trace_name"))
+            if t_hit is not None:
+                t_idx, (_nm, x0, x1, z0, z1, ym) = t_hit
+                c_lo, c_hi = (x0, x1) if ax_i == 0 else (z0, z1)
+                y_tol = max(tol, 0.5e-4)
+                extra_lock = _non_target_trace_mask(t_idx, y_tol)
+                in_y = np.abs(v[:, 1] - ym) <= y_tol
+            else:
+                p_len = getattr(target, "patch_length_m", None)
+                p_wid = getattr(target, "patch_width_m", None)
+                half_p = (
+                    0.5 * float(p_len)
+                    if (kind == "patch_length" and p_len is not None)
+                    else (
+                        0.5 * float(p_wid)
+                        if (kind == "patch_width" and p_wid is not None)
+                        else 0.25 * float(v_span[ax_i])
+                    )
+                )
+                mid_c = 0.5 * (float(np.min(v[:, ax_i])) + float(np.max(v[:, ax_i])))
+                c_lo, c_hi = mid_c - half_p, mid_c + half_p
+                in_y = np.ones(n_v, dtype=bool)
+            m_lo = (np.abs(v[:, ax_i] - c_lo) <= tol) & in_y & (~rm) & (~extra_lock)
+            m_hi = (np.abs(v[:, ax_i] - c_hi) <= tol) & in_y & (~rm) & (~extra_lock)
+            driven = m_lo | m_hi
+            disp[m_lo, ax_i] = -0.5 * si_scale
+            disp[m_hi, ax_i] = 0.5 * si_scale
+
+        elif kind in ("via_translate", "via_radius"):
+            v_target = spec.get("target") or spec.get("via_name")
+            v_info = None
+            for vv in vias:
+                info = _get_via_info(vv)
+                if v_target is None or info[0] == v_target:
+                    v_info = info
+                    break
+            if v_info is None:
+                raise ValueError(
+                    f"Adjoint mode {name!r} ({kind}) requires a via in layout/mesh "
+                    f"(target={v_target!r})."
+                )
+            _vnm, vx, vz, vr, vy0, vy1 = v_info
+            dx = v[:, 0] - vx
+            dz = v[:, 2] - vz
+            rho = np.hypot(dx, dz)
+            r_tol = max(0.15 * vr, tol * 0.25)
+            driven = (
+                (np.abs(rho - vr) <= r_tol)
+                & (v[:, 1] >= vy0 - r_tol)
+                & (v[:, 1] <= vy1 + r_tol)
+                & (~rm)
+            )
+            if kind == "via_translate":
+                d_vec = np.asarray(spec.get("direction", [1.0, 0.0, 0.0]), dtype=np.float64)
+                dn = float(np.linalg.norm(d_vec))
+                d_unit = (d_vec / dn) if dn > 1e-18 else np.array([1.0, 0.0, 0.0])
+                disp[driven] = d_unit * si_scale
+            else:
+                safe_rho = np.maximum(rho[driven], 1e-18)
+                disp[driven, 0] = (dx[driven] / safe_rho) * si_scale
+                disp[driven, 2] = (dz[driven] / safe_rho) * si_scale
+
+        elif kind == "bbox_shift":
+            bmin = np.asarray(spec.get("bbox_min", np.min(v, axis=0)), dtype=np.float64)
+            bmax = np.asarray(spec.get("bbox_max", np.max(v, axis=0)), dtype=np.float64)
+            d_vec = np.asarray(spec.get("direction", [0.0, 0.0, 1.0]), dtype=np.float64)
+            dn = float(np.linalg.norm(d_vec))
+            d_unit = (d_vec / dn) if dn > 1e-18 else np.array([0.0, 0.0, 1.0])
+            in_box = np.all((v >= bmin - 1e-12) & (v <= bmax + 1e-12), axis=1)
+            driven = in_box & (~rm)
+            disp[driven] = d_unit * si_scale
+        else:
+            raise ValueError(
+                f"Unsupported 3D adjoint mode kind {kind!r} in {name!r}; expected one of "
+                "trace_width, length_x, length_z, patch_length, patch_width, via_translate, "
+                "via_radius, bbox_shift"
+            )
+
+        if not bool(np.any(driven)):
+            raise ValueError(
+                f"3D adjoint mode {name!r} ({kind}) matched 0 movable vertices outside rigid_mask."
+            )
+        resolved.append((name, driven, disp, extra_lock))
+
+    return resolved
+
+
 __all__ = [
     "HarmonicALEMorpher",
     "MorphAccounting",
@@ -955,4 +1222,5 @@ __all__ = [
     "MorphResult",
     "ParametricMorphSession",
     "assemble_volume_weighted_laplacian",
+    "resolve_3d_adjoint_modes",
 ]

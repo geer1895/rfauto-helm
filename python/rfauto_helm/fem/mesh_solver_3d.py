@@ -732,6 +732,7 @@ class General3DPortSystem:
                 self.lu_Ka: tuple[np.ndarray, np.ndarray] | None = None
                 self.anchor_is_c64: bool = False
                 self.n_anchors_built: int = 0
+                self.last_anchor_method: str = ""
                 self.last_u_sol: np.ndarray | None = None
                 self.recycle_U: list[np.ndarray] = []
                 self.max_recycle: int = 8
@@ -824,7 +825,7 @@ class General3DPortSystem:
                 *,
                 exact_c128: bool,
                 reuse_current_slot: bool = False,
-            ) -> None:
+            ) -> bool:
                 cplr = sys_obj.febi_coupler
                 assert cplr is not None
                 n1_loc = int(cplr.b_p1_dofs.size)
@@ -832,17 +833,65 @@ class General3DPortSystem:
                 a_vol_a = sys_obj.assemble_volume_only(float(f_a))
                 a_abc_a = (a_vol_a + (1j * k0_a) * cplr.M_abc_equiv).tocsr()
 
-                chunk = 256
                 # Always assemble and factor K_a in complex128 (c64 degrades 1e6 static modes!)
                 del exact_c128
-                if not reuse_current_slot:
-                    self.factorize_abc(a_abc_a)
-                g_a = np.empty((n1_loc, n1_loc), dtype=np.complex128)
-                for c0 in range(0, n1_loc, chunk):
-                    c1 = min(n1_loc, c0 + chunk)
-                    u_blk = cplr.build_U_chunk(c0, c1)
-                    x_blk = self.solve(u_blk)
-                    g_a[:, c0:c1] = cplr.apply_U_T(x_blk)
+                g_a: np.ndarray | None = None
+                slot_ready = bool(reuse_current_slot and self._slot is not None)
+                anchor_method = "chunked_abc_solve"
+
+                if (
+                    not reuse_current_slot
+                    and MKLPardisoBackend.is_available()
+                    and 0 < n1_loc <= 3200
+                    and cplr._M11_lu is not None
+                ):
+                    try:
+                        from rfauto_helm.backends.mkl_pardiso_backend import (
+                            MKLPardisoBorderedSchur,
+                        )
+
+                        w_m11 = cplr.build_sparse_W_m11()
+                        n_aug_a = int(a_abc_a.shape[0])
+                        a_aug = sparse.bmat(
+                            [[a_abc_a, w_m11], [w_m11.T, None]],
+                            format="csr",
+                            dtype=np.complex128,
+                        )
+                        bs = MKLPardisoBorderedSchur(
+                            a_aug,
+                            list(range(n_aug_a, n_aug_a + n1_loc)),
+                            np.zeros((n_aug_a + n1_loc, 1), dtype=np.complex128),
+                        )
+                        try:
+                            s_oo, _, _ = bs.compute_schur(a_aug)
+                        finally:
+                            bs.close()
+                        mg = -s_oo
+                        tmp = cplr._M11_lu.solve(mg.real) + 1j * cplr._M11_lu.solve(mg.imag)
+                        tmp_t = tmp.T
+                        g_cand = cplr._M11_lu.solve(tmp_t.real) + 1j * cplr._M11_lu.solve(
+                            tmp_t.imag
+                        )
+                        g_a = np.ascontiguousarray(0.5 * (g_cand + g_cand.T), dtype=np.complex128)
+                        slot_ready = False
+                        anchor_method = "mkl_pardiso_bordered_schur"
+                    except Exception:
+                        g_a = None
+                        slot_ready = False
+                        anchor_method = "chunked_abc_solve"
+
+                if g_a is None:
+                    chunk = 256
+                    if not reuse_current_slot:
+                        self.factorize_abc(a_abc_a)
+                    slot_ready = True
+                    g_a = np.empty((n1_loc, n1_loc), dtype=np.complex128)
+                    for c0 in range(0, n1_loc, chunk):
+                        c1 = min(n1_loc, c0 + chunk)
+                        u_blk = cplr.build_U_chunk(c0, c1)
+                        x_blk = self.solve(u_blk)
+                        g_a[:, c0:c1] = cplr.apply_U_T(x_blk)
+
                 dy_a = cplr.get_delta_y11_dense(float(f_a))
                 k_a = g_a @ dy_a
                 k_a[np.diag_indices(n1_loc)] += 1.0
@@ -851,7 +900,9 @@ class General3DPortSystem:
                 self.recycle_U.clear()
 
                 self.f_anchor_hz = float(f_a)
+                self.last_anchor_method = anchor_method
                 self.n_anchors_built += 1
+                return slot_ready
 
             def apply_Ka_inv(self, u: np.ndarray) -> np.ndarray:
                 assert self.lu_Ka is not None
@@ -940,15 +991,15 @@ class General3DPortSystem:
                 if need_anchor:
                     f_a = float(anchor_freq_hz) if anchor_freq_hz is not None else f
                     same_f = abs(f_a - f) <= 1e-3 * max(f, 1.0)
-                    ctx.ensure_anchor(
+                    slot_ready = ctx.ensure_anchor(
                         self,
                         f_a,
                         exact_c128=True,
                         reuse_current_slot=False,
                     )
-                    slot_matches_f = same_f
+                    slot_matches_f = same_f and slot_ready
                 del exact_anchor_c128
-                if not slot_matches_f:
+                if not slot_matches_f or ctx._slot is None:
                     ctx.factorize_abc(A_abc)
 
                 # Warm H-matrix operator before GMRES loop
@@ -1145,6 +1196,7 @@ class General3DPortSystem:
                 "max_rel_res": rel_res_max,
                 "aca_stats": dict(coupler.last_aca_stats),
                 "woodbury_anchor_schur": bool(use_woodbury),
+                "anchor_method": ctx.last_anchor_method if use_woodbury else "bare_abc_gmres",
                 "anchor_freq_hz": ctx.f_anchor_hz if use_woodbury else None,
             },
         )

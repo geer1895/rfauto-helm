@@ -643,13 +643,158 @@ def compute_epr_and_dielectric_q(
     }
 
 
+_DUN3_BARY_CMA = np.array(
+    [
+        [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
+        [1.0 / 6.0, 2.0 / 3.0, 1.0 / 6.0],
+        [1.0 / 6.0, 1.0 / 6.0, 2.0 / 3.0],
+    ],
+    dtype=np.float64,
+)
+
+
+def compute_spherical_farfield_inner_product(
+    e_theta_a: np.ndarray,
+    e_phi_a: np.ndarray,
+    e_theta_b: np.ndarray,
+    e_phi_b: np.ndarray,
+    theta_1d_rad: np.ndarray,
+    phi_1d_rad: np.ndarray,
+) -> complex:
+    """Compute radiated power inner product on full sphere `(theta, phi)` (zero `.vdot`).
+
+    `<E_a, E_b> = (1/(2*eta0)) int (E_th_a* E_th_b + E_ph_a* E_ph_b) sin(th) dth dph`
+    """
+    th = np.asarray(theta_1d_rad, dtype=np.float64).ravel()
+    ph = np.asarray(phi_1d_rad, dtype=np.float64).ravel()
+    nth = int(th.size)
+    nph = int(ph.size)
+    ea_t = np.asarray(e_theta_a, dtype=np.complex128).reshape(nth, nph)
+    ea_p = np.asarray(e_phi_a, dtype=np.complex128).reshape(nth, nph)
+    eb_t = np.asarray(e_theta_b, dtype=np.complex128).reshape(nth, nph)
+    eb_p = np.asarray(e_phi_b, dtype=np.complex128).reshape(nth, nph)
+    dth = float(th[-1] - th[0]) / max(nth - 1, 1)
+    dph = (2.0 * np.pi) / max(nph, 1)
+    w_th = np.ones(nth, dtype=np.float64) * dth
+    if nth >= 2:
+        w_th[0] *= 0.5
+        w_th[-1] *= 0.5
+    sin_w = (np.sin(th) * w_th)[:, np.newaxis] * dph
+    integrand = np.conj(ea_t) * eb_t + np.conj(ea_p) * eb_p
+    return complex(np.sum(integrand * sin_w) / (2.0 * ETA0_OHM))
+
+
+def evaluate_rwg_modal_farfield(
+    topo: Any,
+    j_vec: np.ndarray,
+    freq_hz: float,
+    *,
+    p_rad_w: float | None = None,
+    n_sphere_theta: int = 37,
+    n_sphere_phi: int = 72,
+) -> dict[str, Any]:
+    """Compute `37 x 72` sphere electric far-field `(E_theta, E_phi)` and `max_directivity_dbi`
+    directly from RWG electric surface current `J = sum_m I_m f_m` (3-pt Dunavant on `topo.tris`).
+    """
+    coeffs = np.asarray(j_vec, dtype=np.complex128).ravel()
+    verts = np.asarray(topo.vertices, dtype=np.float64)
+    tris = np.asarray(topo.tris, dtype=np.int64)
+    areas = np.asarray(topo.areas, dtype=np.float64)
+    n_t = int(tris.shape[0])
+    n_e = int(topo.n_edges)
+    if coeffs.size != n_e:
+        raise ValueError(f"j_vec length {coeffs.size} != topo.n_edges {n_e}")
+
+    # Evaluate 3-pt Dunavant quadrature points & current density J_q on every triangle
+    tri_p = verts[tris]  # (n_t, 3, 3)
+    pos_3 = np.einsum("qb,tbc->tqc", _DUN3_BARY_CMA, tri_p)  # (n_t, 3, 3)
+    j_3 = np.zeros((n_t, 3, 3), dtype=np.complex128)
+    for m in range(n_e):
+        im = complex(coeffs[m])
+        if im == 0.0:
+            continue
+        ell = float(topo.edge_lengths[m])
+        tp = int(topo.edge_tri_pos[m])
+        if tp >= 0:
+            fp = verts[int(topo.edge_free_pos[m])]
+            sc = (im * ell) / (2.0 * max(float(areas[tp]), 1e-30))
+            j_3[tp] += sc * (pos_3[tp] - fp[np.newaxis, :])
+        tn = int(topo.edge_tri_neg[m])
+        if tn >= 0:
+            fn = verts[int(topo.edge_free_neg[m])]
+            sc = -(im * ell) / (2.0 * max(float(areas[tn]), 1e-30))
+            j_3[tn] += sc * (pos_3[tn] - fn[np.newaxis, :])
+
+    pos_q = pos_3.reshape(n_t * 3, 3)
+    j_q = j_3.reshape(n_t * 3, 3)
+    w_q = np.repeat(areas / 3.0, 3)
+    jw = j_q * w_q[:, np.newaxis]
+
+    nth = int(max(n_sphere_theta, 7))
+    nph = int(max(n_sphere_phi, 12))
+    th_1d = np.linspace(0.0, np.pi, nth, dtype=np.float64)
+    ph_1d = np.linspace(0.0, 2.0 * np.pi, nph, endpoint=False, dtype=np.float64)
+    th_grid, ph_grid = np.meshgrid(th_1d, ph_1d, indexing="ij")
+    th_f = th_grid.ravel()
+    ph_f = ph_grid.ravel()
+    n_sph = int(th_f.size)
+
+    k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
+    pref = -1j * k0 * ETA0_OHM / (4.0 * np.pi)
+    e_th = np.empty(n_sph, dtype=np.complex128)
+    e_ph = np.empty(n_sph, dtype=np.complex128)
+    chunk_sz = 256
+    for i0 in range(0, n_sph, chunk_sz):
+        i1 = min(i0 + chunk_sz, n_sph)
+        ct, st = np.cos(th_f[i0:i1]), np.sin(th_f[i0:i1])
+        cp, sp = np.cos(ph_f[i0:i1]), np.sin(ph_f[i0:i1])
+        r_hat = np.column_stack([st * cp, st * sp, ct])
+        th_hat = np.column_stack([ct * cp, ct * sp, -st])
+        ph_hat = np.column_stack([-sp, cp, np.zeros_like(cp)])
+        phase = np.exp(1j * k0 * (r_hat @ pos_q.T))
+        n_vec = phase @ jw
+        e_th[i0:i1] = pref * np.sum(th_hat * n_vec, axis=1)
+        e_ph[i0:i1] = pref * np.sum(ph_hat * n_vec, axis=1)
+
+    u_rad = (np.abs(e_th) ** 2 + np.abs(e_ph) ** 2) / (2.0 * ETA0_OHM)
+    if p_rad_w is not None and float(p_rad_w) > 1e-30:
+        p_rad_eff = float(p_rad_w)
+    else:
+        p_rad_eff = float(
+            np.real(
+                compute_spherical_farfield_inner_product(
+                    e_th, e_ph, e_th, e_ph, th_1d, ph_1d
+                )
+            )
+        )
+    dir_lin = 4.0 * np.pi * u_rad / p_rad_eff if p_rad_eff > 1e-30 else np.zeros_like(u_rad)
+    dir_dbi = 10.0 * np.log10(np.maximum(dir_lin, 1e-30))
+    idx_pk = int(np.argmax(dir_lin))
+    return {
+        "freq_hz": float(freq_hz),
+        "theta_rad": th_1d,
+        "phi_rad": ph_1d,
+        "sphere_grid_shape": [nth, nph],
+        "e_theta": e_th.reshape(nth, nph),
+        "e_phi": e_ph.reshape(nth, nph),
+        "directivity_linear": dir_lin.reshape(nth, nph),
+        "directivity_dbi": dir_dbi.reshape(nth, nph),
+        "max_directivity_dbi": float(dir_dbi[idx_pk]),
+        "peak_theta_deg": float(np.degrees(th_f[idx_pk])),
+        "peak_phi_deg": float(np.degrees(ph_f[idx_pk])),
+        "radiated_power_w": p_rad_eff,
+    }
+
+
 __all__ = [
     "ArrayTileBeamformer",
     "FarFieldResult",
     "compute_antenna_farfield_metrics",
     "compute_epr_and_dielectric_q",
     "compute_radiation_efficiency_and_gain",
+    "compute_spherical_farfield_inner_product",
     "evaluate_huygens_farfield",
+    "evaluate_rwg_modal_farfield",
     "extract_huygens_currents_p2",
     "rotate_y_up_to_z_up",
 ]

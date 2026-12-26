@@ -157,10 +157,18 @@ class RfAutoHelmSolverPlugin:
                 "('assemble_fn', 'rhs') or ('case',); "
                 f"got {type(spec).__name__}"
             )
+        eff_compute_adjoint = bool(compute_adjoint or spec.get("compute_adjoint", False))
+        mode_raw = str(spec.get("mode", "")).strip().lower()
+        if mode_raw in {"hb", "hb_load_pull"}:
+            return self._solve_hb_mode(
+                spec,
+                mode=mode_raw,
+                eff_compute_adjoint=eff_compute_adjoint,
+                ir_hash=str(spec.get("ir_hash", kwargs.get("ir_hash", ""))),
+            )
+
         if "freqs_hz" not in spec:
             raise ValueError("spec is missing required key 'freqs_hz'")
-
-        eff_compute_adjoint = bool(compute_adjoint or spec.get("compute_adjoint", False))
 
         if "s_matrix" in spec:
             # Lightweight receipt pass-through for integration checks / external pre-solved sweeps.
@@ -651,6 +659,236 @@ class RfAutoHelmSolverPlugin:
             "'archetype', or 'layout_ir'"
         )
 
+    def _solve_hb_mode(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        mode: str,
+        eff_compute_adjoint: bool,
+        ir_hash: str,
+    ) -> SolveReceipt:
+        """Execute `mode='hb'` or `mode='hb_load_pull'` returning a standard `SolveReceipt`."""
+        from rfauto_helm.signoff.thermal_noise import compute_twiss_bosma_noise_correlation
+        from rfauto_helm.solver.piecewise_hb import (
+            compute_hb_conversion_matrix,
+            compute_hb_cyclostationary_noise,
+            extract_phd_x_parameters,
+            run_hb_case,
+            run_hb_load_pull,
+        )
+
+        hb_case = str(spec.get("case", "hemt_pa_match"))
+        hb_spec = spec.get("hb_spec")
+        f0_hz = spec.get("f0_hz")
+        if f0_hz is None and spec.get("f0_ghz") is not None:
+            f0_hz = float(spec["f0_ghz"]) * 1.0e9
+        n_harm = spec.get("n_harmonics")
+        pin_dbm = spec.get("pin_dbm")
+        tol_rel = float(spec.get("tol_rel", 1.0e-11))
+        em_snp = spec.get("em_snp")
+        z_bb_ohm = spec.get("z_bb_ohm")
+        two_tone_df = spec.get("two_tone_df_hz")
+
+        artifacts: dict[str, Any] = {}
+        conv: dict[str, Any] = {"mode": mode, "case": hb_case}
+        warnings: list[str] = []
+
+        if mode == "hb_load_pull":
+            lp_out = run_hb_load_pull(
+                hb_case,
+                spec=hb_spec,
+                f0_hz=float(f0_hz) if f0_hz is not None else None,
+                n_harmonics=int(n_harm) if n_harm is not None else None,
+                pin_dbm=float(pin_dbm) if pin_dbm is not None else None,
+                pull_mode=str(spec.get("pull_mode", "load")),
+                gamma_max=float(spec.get("gamma_max", 0.85)),
+                n_rings=int(spec.get("n_rings", 3)),
+                n_angles=int(spec.get("n_angles", 8)),
+                gammas=spec.get("gammas"),
+                two_tone_df_hz=float(two_tone_df) if two_tone_df is not None else None,
+                z_bb_ohm=float(z_bb_ohm) if z_bb_ohm is not None else None,
+                tol_rel=tol_rel,
+                em_snp=em_snp,
+            )
+            freqs_hz = np.asarray(lp_out["freqs_hz"], dtype=np.float64)
+            s_nom = lp_out.get("s_em_nominal")
+            if s_nom is None:
+                s_nom = np.zeros((freqs_hz.size, 1, 1), dtype=np.complex128)
+            z0 = float(lp_out.get("z0_ohm", 50.0))
+            artifacts["load_pull_receipt"] = lp_out["load_pull_receipt"]
+            artifacts["hb_receipt"] = {
+                "schema_version": "1.0",
+                "case": hb_case,
+                "mode": "hb_load_pull",
+                "n_points": int(lp_out["n_points"]),
+                "all_converged": bool(lp_out["all_converged"]),
+                "opt_pae": lp_out["opt_pae"],
+                "opt_pout": lp_out["opt_pout"],
+            }
+            conv["converged"] = bool(lp_out["all_converged"])
+            conv["max_rel_residual"] = float(lp_out["max_rel_residual"])
+            conv["load_pull"] = {
+                "n_points": int(lp_out["n_points"]),
+                "n_converged": int(lp_out["n_converged"]),
+                "opt_pae": lp_out["opt_pae"],
+                "opt_pout": lp_out["opt_pout"],
+            }
+            if bool(spec.get("compute_noise", False)) and s_nom.shape[1] == s_nom.shape[2]:
+                tb = compute_twiss_bosma_noise_correlation(
+                    freqs_hz, s_nom, t0_k=float(spec.get("temp_k", 290.0))
+                )
+                artifacts["hb_noise"] = {
+                    "mode": tb["mode"],
+                    "t0_k": tb["t0_k"],
+                    "noise_temp_k_diag": tb["noise_temp_k_diag"],
+                }
+            sparam = SParamData(
+                freqs_hz=freqs_hz,
+                s_matrix=np.asarray(s_nom, dtype=np.complex128),
+                port_z=np.full(int(s_nom.shape[1]), z0, dtype=np.float64),
+                source=f"{self.name}:{self.version}:hb_load_pull:{hb_case}",
+            )
+            return SolveReceipt(
+                engine_identity=EngineIdentity(
+                    name=self.name,
+                    version=self.version,
+                    engine="piecewise_hb_load_pull",
+                    backends=tuple(_probe_backends()),
+                ),
+                ir_hash=ir_hash,
+                s_params=sparam,
+                convergence=conv,
+                artifacts=artifacts,
+                warnings=warnings,
+            )
+
+        em_s_raw = spec.get("em_s_params")
+        if em_s_raw is not None and hasattr(em_s_raw, "freqs_hz") and hasattr(em_s_raw, "s_matrix"):
+            em_s_raw = (
+                np.asarray(em_s_raw.freqs_hz, dtype=np.float64),
+                np.asarray(em_s_raw.s_matrix, dtype=np.complex128),
+            )
+        hb_out = run_hb_case(
+            hb_case,
+            spec=hb_spec,
+            f0_hz=float(f0_hz) if f0_hz is not None else None,
+            n_harmonics=int(n_harm) if n_harm is not None else None,
+            pin_dbm=float(pin_dbm) if pin_dbm is not None else None,
+            pin_sweep=spec.get("pin_sweep"),
+            two_tone_df_hz=float(two_tone_df) if two_tone_df is not None else None,
+            z_bb_ohm=float(z_bb_ohm) if z_bb_ohm is not None else None,
+            compute_adjoint=eff_compute_adjoint,
+            tol_rel=tol_rel,
+            em_snp=em_snp,
+            em_s_params=em_s_raw,
+            em_adjoint_dS_dp=spec.get("em_adjoint_dS_dp"),
+            em_z0_ohm=float(spec.get("em_z0_ohm", 50.0)),
+        )
+        res_hb = hb_out["result"]
+        freqs_hz = np.asarray(hb_out["freqs_hz"], dtype=np.float64)
+        s_nom = hb_out.get("s_em_nominal")
+        if s_nom is None:
+            s_nom = np.zeros((freqs_hz.size, 1, 1), dtype=np.complex128)
+        z0 = float(hb_out.get("z0_ohm", 50.0))
+
+        artifacts["hb_receipt"] = hb_out["hb_receipt"]
+        artifacts["layout_adjoint_gradients"] = hb_out["layout_adjoint_gradients"]
+        conv["converged"] = bool(hb_out["converged"])
+        conv["rel_residual"] = float(hb_out["rel_residual"])
+        conv["newton_iters"] = int(hb_out["newton_iters"])
+        conv["metrics"] = hb_out["metrics"]
+        if hb_out.get("layout_adjoint_gradients"):
+            conv["layout_adjoint_gradients"] = hb_out["layout_adjoint_gradients"]
+
+        if bool(spec.get("compute_xparams", False)):
+            xp = extract_phd_x_parameters(res_hb, z0_ohm=z0)
+            artifacts["xparam_nonlinear"] = xp.to_dict()
+            conv["xparam_nonlinear"] = {
+                "model_kind": "phd_x_parameters",
+                "n_ports": int(xp.x_fb.shape[0]),
+                "max_harmonic": int(xp.x_fb.shape[1] - 1),
+            }
+
+        if bool(spec.get("compute_noise", False)):
+            noise_res = compute_hb_cyclostationary_noise(
+                hb_out,
+                f_ss_hz=spec.get("f_ss_hz"),
+                temp_k=float(spec.get("temp_k", 290.0)),
+                target_port=spec.get("target_port"),
+                target_sideband=int(spec.get("target_sideband", 0)),
+                input_port=int(spec.get("input_port", 0)),
+                input_sideband=int(spec.get("input_sideband", 0)),
+                flicker_kf=float(spec.get("flicker_kf", 0.0)),
+                flicker_af=float(spec.get("flicker_af", 1.0)),
+            )
+            artifacts["hb_noise"] = noise_res
+            conv["hb_noise"] = {
+                "nf_ssb_db": noise_res["nf_ssb_db"],
+                "nf_dsb_db": noise_res["nf_dsb_db"],
+                "conversion_gain_db": noise_res["conversion_gain_db"],
+            }
+
+        if bool(spec.get("compute_ndf", False)):
+            f_ss_ndf = np.asarray(
+                spec.get("f_ss_hz", np.linspace(0.1 * hb_out["f0_hz"], 1.5 * hb_out["f0_hz"], 9)),
+                dtype=np.float64,
+            )
+            n_h_ndf = int(hb_out["n_harmonics"])
+            n_sb_ndf = 2 * n_h_ndf + 1
+            n_ext_ndf = int(res_hb.v_ext.shape[1])
+            y_ss_ndf = np.zeros(
+                (f_ss_ndf.size * n_sb_ndf, n_ext_ndf, n_ext_ndf), dtype=np.complex128
+            )
+            for idx in range(y_ss_ndf.shape[0]):
+                y_ss_ndf[idx] = np.eye(n_ext_ndf, dtype=np.complex128) / z0
+            dk_ndf = str(hb_out.get("device_kind", "angelov_hemt"))
+            if dk_ndf.startswith("multi_device"):
+                ndf_out = compute_hb_conversion_matrix(
+                    hb_out["f0_hz"],
+                    n_h_ndf,
+                    res_hb.x_vec,
+                    f_ss_ndf,
+                    y_ss_ndf,
+                    n_ext_ports=n_ext_ndf,
+                    devices=hb_out.get("devices"),
+                )
+            else:
+                ndf_out = compute_hb_conversion_matrix(
+                    hb_out["f0_hz"],
+                    n_h_ndf,
+                    res_hb.x_vec,
+                    f_ss_ndf,
+                    y_ss_ndf,
+                    device_kind="angelov_hemt" if dk_ndf.startswith("osdi") else dk_ndf,
+                    n_ext_ports=n_ext_ndf,
+                )
+            ndf_payload = {
+                "freqs_hz": ndf_out["freqs_hz"].tolist(),
+                "ndf": [[float(z.real), float(z.imag)] for z in ndf_out["ndf"]],
+            }
+            artifacts["ndf"] = ndf_payload
+            conv["ndf"] = {"n_freqs": int(f_ss_ndf.size)}
+
+        sparam = SParamData(
+            freqs_hz=freqs_hz,
+            s_matrix=np.asarray(s_nom, dtype=np.complex128),
+            port_z=np.full(int(s_nom.shape[1]), z0, dtype=np.float64),
+            source=f"{self.name}:{self.version}:hb:{hb_case}",
+        )
+        return SolveReceipt(
+            engine_identity=EngineIdentity(
+                name=self.name,
+                version=self.version,
+                engine="piecewise_hb",
+                backends=tuple(_probe_backends()),
+            ),
+            ir_hash=ir_hash,
+            s_params=sparam,
+            convergence=conv,
+            artifacts=artifacts,
+            warnings=warnings,
+        )
+
     def _solve_archetype_or_layout_ir(
         self,
         spec: Mapping[str, Any],
@@ -688,16 +926,21 @@ class RfAutoHelmSolverPlugin:
             "patch_antenna",
             "rect_patch_antenna",
         }
+        want_curved = bool(spec.get("curved_p2", False))
+        target_geom_obj: Any = None
         t_load_0 = _time.perf_counter()
         if isinstance(arch_raw, str) and arch_raw in arch_supported:
             geom_obj, max_er, label = _build_archetype_spec_from_mapping(arch_raw, spec, mode_freq)
+            target_geom_obj = geom_obj
             sys_em, mesh = build_rf_system_from_spec(
                 geom_obj,
                 mode_freq_hz=mode_freq,
                 port_freq_range_hz=port_range,
+                curved_p2=want_curved,
             )
         else:
             ir, max_er, cu_um = _build_layout_ir_from_mapping(spec)
+            target_geom_obj = ir
             label = f"layout_ir:{ir.name}"
             sys_em, mesh = build_layout_3d_system(
                 ir,
@@ -713,6 +956,7 @@ class RfAutoHelmSolverPlugin:
                 edge_grading=bool(spec.get("edge_grading", True)),
                 auto_air_cushion=bool(spec.get("auto_air_cushion", True)),
                 hybrid_hp=bool(spec.get("hybrid_hp", False)),
+                curved_p2=want_curved,
             )
         t_load_s = _time.perf_counter() - t_load_0
 
@@ -784,6 +1028,9 @@ class RfAutoHelmSolverPlugin:
         hybrid_stats = mesh.get("hybrid_hp_stats")
         if hybrid_stats is not None:
             new_conv["hybrid_hp"] = hybrid_stats
+        curved_stats = mesh.get("curved_p2_stats")
+        if curved_stats is not None:
+            new_conv["curved_p2"] = curved_stats
         new_conv["t_load_s"] = float(t_load_s)
         new_conv["t_sweep_only_s"] = float(acc_arch.t_total_e2e_s)
         t_adj_s = 0.0
@@ -813,6 +1060,7 @@ class RfAutoHelmSolverPlugin:
                 from rfauto_helm.fem.harmonic_ale import (
                     HarmonicALEMorpher,
                     ParametricMorphSession,
+                    resolve_3d_adjoint_modes,
                 )
 
                 verts = sys_em.vertices
@@ -830,31 +1078,40 @@ class RfAutoHelmSolverPlugin:
                 )
                 rigid_tags = [10, 11, 12, 14, 16, *lp_tags]
                 rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, rigid_tags)
-                z_mid = 0.5 * (float(np.min(verts[:, 2])) + float(np.max(verts[:, 2])))
-                z_span = max(float(np.max(verts[:, 2]) - np.min(verts[:, 2])), 1e-6)
-                driven_mask = (np.abs(verts[:, 2] - z_mid) <= 0.12 * z_span) & (~rigid_mask)
-                if not bool(np.any(driven_mask)):
-                    driven_mask = ~rigid_mask
-                if bool(np.any(driven_mask)):
+                mode_specs_in = spec.get("adjoint_modes")
+                resolved_modes = resolve_3d_adjoint_modes(
+                    target_geom_obj, mesh, verts, rigid_mask, mode_specs=mode_specs_in
+                )
+                if resolved_modes:
                     morpher = HarmonicALEMorpher(
                         verts, tets, rigid_mask=rigid_mask, min_det_ratio=0.25
                     )
-                    mode_name = "interior_z_shift"
-                    morpher.add_mode(
-                        mode_name, driven_mask, np.array([0.0, 0.0, 1.0], dtype=np.float64)
-                    )
+                    reg_names: list[str] = []
+                    for m_name, d_mask, d_disp, e_lock in resolved_modes:
+                        morpher.add_mode(
+                            m_name,
+                            d_mask,
+                            d_disp,
+                            extra_rigid_mask=e_lock if bool(np.any(e_lock)) else None,
+                            strict_rigid=False,
+                        )
+                        reg_names.append(m_name)
+                    max_eval_raw = spec.get("adjoint_max_eval_freqs")
+                    max_eval_f = int(max_eval_raw) if max_eval_raw is not None else 5
+                    max_eval_f = max(1, max_eval_f)
                     idx_adj = (
                         np.arange(freqs_hz.size, dtype=np.int64)
-                        if freqs_hz.size <= 5
-                        else np.linspace(0, freqs_hz.size - 1, 5, dtype=np.int64)
+                        if freqs_hz.size <= max_eval_f
+                        else np.linspace(0, freqs_hz.size - 1, max_eval_f, dtype=np.int64)
                     )
                     f_adj = freqs_hz[idx_adj]
+                    obj_grad_s = spec.get("objective_grad_s", "s11_l2")
                     with ParametricMorphSession(sys_em, morpher, backend="faer_sparse") as sess:
                         ev = sess.evaluate(
                             f_adj,
-                            {mode_name: 0.0},
+                            {mn: 0.0 for mn in reg_names},
                             compute_gradients=True,
-                            objective_grad_s="s11_l2",
+                            objective_grad_s=obj_grad_s,
                         )
                     dS_full: dict[str, np.ndarray] = {}
                     for pname, arr_sub in ev.dS_dtheta.items():
@@ -879,8 +1136,9 @@ class RfAutoHelmSolverPlugin:
                         "mode": "harmonic_ale_exact_p2_adjoint",
                         "supported": True,
                         "case": label,
-                        "params": [mode_name],
+                        "params": reg_names,
                         "scalar_grads": ev.scalar_grads,
+                        "objective_grad_s": obj_grad_s if isinstance(obj_grad_s, str) else "custom",
                         "symbolic_reuses": int(ev.accounting.get("symbolic_reuses", 0)),
                         "n_eval_freqs": int(f_adj.size),
                     }
@@ -989,6 +1247,34 @@ class RfAutoHelmSolverPlugin:
                 }
                 t_ff_s = float(_time.perf_counter() - t_ff_0)
                 new_conv["t_farfield_s"] = t_ff_s
+
+        cma_n_modes = int(spec.get("cma_modes", 0) or 0)
+        if cma_n_modes > 0:
+            from rfauto_helm.radiation.cma_rwg import (
+                extract_cma_conductor_surface_from_mesh,
+                run_rwg_cma_sweep,
+            )
+
+            cma_tags_raw = spec.get("cma_tags")
+            cma_tags = [int(t) for t in cma_tags_raw] if cma_tags_raw else None
+            cma_v, cma_t, cma_surf_meta = extract_cma_conductor_surface_from_mesh(
+                mesh, surface_tags=cma_tags
+            )
+            cma_res = run_rwg_cma_sweep(
+                cma_v,
+                cma_t,
+                freqs_hz,
+                n_modes=cma_n_modes,
+                compute_farfield=bool(spec.get("cma_farfield", True)),
+            )
+            cma_res["surface_selection"] = cma_surf_meta
+            new_artifacts["cma_report"] = cma_res
+            new_conv["cma"] = {
+                "n_modes": int(cma_res["n_modes"]),
+                "resonant_freq_hz": cma_res["resonant_freq_hz"],
+                "power_orthogonality_max_err": float(cma_res["power_orthogonality_max_err"]),
+                "farfield_orthogonality_max_err": float(cma_res["farfield_orthogonality_max_err"]),
+            }
 
         new_conv["t_total_e2e_s"] = max(
             _time.perf_counter() - t_plugin_0,

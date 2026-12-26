@@ -1682,6 +1682,7 @@ def build_layout_3d_system(
     edge_grading: bool = True,
     auto_air_cushion: bool = True,
     hybrid_hp: bool = False,
+    curved_p2: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR`.
 
@@ -1890,6 +1891,31 @@ def build_layout_3d_system(
                 port_axis_dir=st["dir"],
             )
 
+    use_curved = False
+    if curved_p2 and ir_eff.vias:
+        from rfauto_helm.fem.curved_tet_p2 import (
+            AnalyticCylinderSpec,
+            curve_p2_mesh_analytic_cylinders,
+        )
+
+        # Runs strictly AFTER apply_hilbert_tet_order(mesh) in extrude_layout_ir_to_3d_tagged_mesh
+        via_cyls = [
+            AnalyticCylinderSpec(
+                center=(float(v.x_m), 0.0, float(v.z_m)),
+                axis=(0.0, 1.0, 0.0),
+                radius_m=float(v.radius_m),
+                axial_min=float(v.y_bot_m),
+                axial_max=float(v.y_top_m),
+                surface_tags=(15,),
+                name=str(v.name),
+            )
+            for v in ir_eff.vias
+            if float(v.radius_m) > 0.0
+        ]
+        if via_cyls:
+            curve_p2_mesh_analytic_cylinders(mesh, via_cyls, min_det_ratio=0.25)
+            use_curved = True
+
     sys_em = build_general_3d_fem_from_tagged_mesh(
         mesh,
         mats,
@@ -1897,6 +1923,7 @@ def build_layout_3d_system(
         name=ir_eff.name,
         mode_freq_hz=float(mode_freq_hz),
         port_freq_range_hz=port_freq_range_hz,
+        curved_geometry=use_curved,
     )
     if hybrid_hp:
         if getattr(sys_em, "has_febi", False):

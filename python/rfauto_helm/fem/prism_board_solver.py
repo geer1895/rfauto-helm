@@ -59,6 +59,7 @@ class LumpedBoardElement:
     kind: str  # "R", "L", or "C"
     value_si: float
     mode_vec: np.ndarray  # full or free-DOF real gap voltage-functional vector
+    temp_k: float = 290.0
 
 
 @dataclass(slots=True)
@@ -73,6 +74,7 @@ class CopperPlaneSpec:
     rough_top_area_ratio: float = 0.0
     rough_bot_radius_m: float = 0.5e-6
     rough_bot_area_ratio: float = 0.0
+    temp_k: float = 290.0
 
 
 @dataclass(slots=True)
@@ -87,6 +89,7 @@ class PrismLayerSpec:
     dispersive: DjordjevicSarkarModel | DebyeModel | Any | None = None
     pml_sigma_z: float = 0.0
     pml_sigma_x: float = 0.0
+    temp_k: float = 290.0
 
 
 def _upper_csc_to_sym_csr(
@@ -634,12 +637,16 @@ class PrismBoardModel:
         self._diel_block_specs: list[tuple[str, int]] = []
         self._mass_block_indices: list[int] = []
         self._m_total_free_cache: sparse.csr_matrix | None = None
+        self.block_temps_k: list[float] = []
+        self.block_is_radiation: list[bool] = []
         nnz_full = int(row_idx_full.size)
 
         if not any_pml:
             self.affine_blocks.append(_slice_upper(np.asarray(raw["k_inv_mu"], dtype=np.float64)))
             self.non_port_mask.append(True)
             self._diel_block_specs.append(("k_iso", -1))
+            self.block_temps_k.append(290.0)
+            self.block_is_radiation.append(False)
 
             mat_groups: list[tuple[tuple[Any, ...], int, np.ndarray]] = []
             for ell, ly in enumerate(self.layers):
@@ -655,6 +662,7 @@ class PrismBoardModel:
                     round(float(ly.eps_r), 12),
                     round(float(ly.tan_delta), 12),
                     id(ly.dispersive) if ly.dispersive is not None else None,
+                    round(float(ly.temp_k), 3),
                 )
                 matched_g = False
                 for g_sig, _rep_ell, g_acc in mat_groups:
@@ -670,8 +678,11 @@ class PrismBoardModel:
                 self.affine_blocks.append(_slice_upper(g_vals))
                 self.non_port_mask.append(True)
                 self._diel_block_specs.append(("m_iso", rep_ell))
+                self.block_temps_k.append(float(self.layers[rep_ell].temp_k))
+                self.block_is_radiation.append(False)
         else:
             for ell in range(len(self.layers)):
+                ly_t = float(self.layers[ell].temp_k)
                 if self._layer_has_pml[ell]:
                     base_idx = len(self.affine_blocks)
                     self.affine_blocks.extend(
@@ -687,6 +698,8 @@ class PrismBoardModel:
                     self._mass_block_indices.extend([base_idx + 3, base_idx + 4, base_idx + 5])
                     self.non_port_mask.extend([True] * 6)
                     self._diel_block_specs.append(("pml", ell))
+                    self.block_temps_k.extend([ly_t] * 6)
+                    self.block_is_radiation.extend([True] * 6)
                 else:
                     if ell < len(raw_k_iso) and len(raw_k_iso[ell]) == nnz_full:
                         k_iso = _slice_upper(raw_k_iso[ell])
@@ -709,6 +722,8 @@ class PrismBoardModel:
                     self.non_port_mask.extend([True, True])
                     self._diel_block_specs.append(("k_iso", ell))
                     self._diel_block_specs.append(("m_iso", ell))
+                    self.block_temps_k.extend([ly_t, ly_t])
+                    self.block_is_radiation.extend([False, False])
 
         self._copper_has_cross: list[bool] = []
         for c_idx, cp in enumerate(self.copper_planes):
@@ -717,18 +732,30 @@ class PrismBoardModel:
                 and abs(float(cp.rough_top_area_ratio) - float(cp.rough_bot_area_ratio)) <= 1e-15
             )
             self._copper_has_cross.append(has_cross)
+            cp_t = float(cp.temp_k)
             if has_cross:
                 self.affine_blocks.extend(
                     [self.gstc_be[c_idx], self.gstc_bo[c_idx], self.gstc_bc[c_idx]]
                 )
                 self.non_port_mask.extend([True, True, True])
+                self.block_temps_k.extend([cp_t, cp_t, cp_t])
+                self.block_is_radiation.extend([False, False, False])
             else:
                 self.affine_blocks.extend([self.gstc_be[c_idx], self.gstc_bo[c_idx]])
                 self.non_port_mask.extend([True, True])
+                self.block_temps_k.extend([cp_t, cp_t])
+                self.block_is_radiation.extend([False, False])
 
         for l_idx in range(len(self.lumped_blocks)):
             self.affine_blocks.append(self.lumped_blocks[l_idx])
             self.non_port_mask.append(True)
+            l_temp = (
+                float(lumped_elements[l_idx].temp_k)
+                if l_idx < len(lumped_elements)
+                else 290.0
+            )
+            self.block_temps_k.append(l_temp)
+            self.block_is_radiation.append(False)
 
         self._port_group_rep_indices: list[int] = []
         can_merge_ports = self.n_ports > 1 and any(bp.nnz > 0 for bp in self.port_blocks)
@@ -757,11 +784,15 @@ class PrismBoardModel:
                 self.affine_blocks.append(gmat)
                 self.non_port_mask.append(False)
                 self._port_group_rep_indices.append(rep_p)
+                self.block_temps_k.append(290.0)
+                self.block_is_radiation.append(False)
         else:
             for p_idx in range(self.n_ports):
                 self.affine_blocks.append(self.port_blocks[p_idx])
                 self.non_port_mask.append(False)
                 self._port_group_rep_indices.append(p_idx)
+                self.block_temps_k.append(290.0)
+                self.block_is_radiation.append(False)
 
         _keep_raw_keys = (
             "n_vec_dofs",
@@ -1466,7 +1497,7 @@ class PrismBoardModel:
             or any(kd == "R" for kd in self._lumped_block_kinds)
         )
         dense_port_cliques = (
-            0 < self.n_ports <= 16
+            0 < self.n_ports <= 128
             and n_vol + len(self._port_group_rep_indices) == len(self.affine_blocks)
             and all(self.non_port_mask[:n_vol])
             and not any(self.non_port_mask[n_vol:])

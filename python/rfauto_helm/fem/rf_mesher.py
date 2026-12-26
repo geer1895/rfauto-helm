@@ -1130,6 +1130,7 @@ def build_rf_system_from_spec(
     mode_freq_hz: float = 10.0e9,
     port_freq_range_hz: tuple[float, float] | None = None,
     hilbert_order: bool = True,
+    curved_p2: bool = False,
 ) -> tuple[General3DPortSystem, dict[str, Any]]:
     """Generate mesh + build `General3DPortSystem` directly from any of the 4 RF archetype specs."""
     if isinstance(spec, RectWaveguideIrisSpec):
@@ -1143,6 +1144,37 @@ def build_rf_system_from_spec(
     else:
         raise TypeError(f"Unsupported RF geometry spec: {type(spec).__name__}")
 
+    use_curved = False
+    if curved_p2 and isinstance(spec, CoaxOGridSpec):
+        from rfauto_helm.fem.curved_tet_p2 import (
+            AnalyticCylinderSpec,
+            curve_p2_mesh_analytic_cylinders,
+        )
+
+        # Runs strictly AFTER apply_hilbert_tet_order(mesh) inside mesh_coax_ogrid
+        cyls = [
+            AnalyticCylinderSpec(
+                center=(0.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+                radius_m=float(spec.r_inner_m),
+                axial_min=0.0,
+                axial_max=float(spec.length_m),
+                surface_tags=(13,),
+                name="coax_inner",
+            ),
+            AnalyticCylinderSpec(
+                center=(0.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+                radius_m=float(spec.r_outer_m),
+                axial_min=0.0,
+                axial_max=float(spec.length_m),
+                surface_tags=(10,),
+                name="coax_outer",
+            ),
+        ]
+        curve_p2_mesh_analytic_cylinders(mesh, cyls, min_det_ratio=0.25)
+        use_curved = True
+
     sys_em = build_general_3d_fem_from_tagged_mesh(
         mesh,
         mats,
@@ -1150,6 +1182,7 @@ def build_rf_system_from_spec(
         name=spec.name,
         mode_freq_hz=float(mode_freq_hz),
         port_freq_range_hz=port_freq_range_hz,
+        curved_geometry=use_curved,
     )
     return sys_em, mesh
 

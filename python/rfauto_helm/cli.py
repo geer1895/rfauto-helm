@@ -1132,6 +1132,7 @@ def _execute_mesh_gen(
     f_max_hz: float | None = None,
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
+    curved_p2: bool = False,
     out_msh: str | None = None,
     out_quality_json: str | None = None,
     out_spec_json: str | None = None,
@@ -1173,6 +1174,52 @@ def _execute_mesh_gen(
             use_voronoi_lfs=bool(use_voronoi_lfs),
         )
 
+    curved_stats: dict[str, Any] | None = None
+    if curved_p2:
+        from rfauto_helm.fem.curved_tet_p2 import (
+            AnalyticCylinderSpec,
+            curve_p2_mesh_analytic_cylinders,
+        )
+
+        cyls_mg: list[AnalyticCylinderSpec] = []
+        if arch == "coax_ogrid":
+            cyls_mg = [
+                AnalyticCylinderSpec(
+                    center=(0.0, 0.0, 0.0),
+                    axis=(0.0, 0.0, 1.0),
+                    radius_m=float(target.r_inner_m),
+                    axial_min=0.0,
+                    axial_max=float(target.length_m),
+                    surface_tags=(13,),
+                    name="coax_inner",
+                ),
+                AnalyticCylinderSpec(
+                    center=(0.0, 0.0, 0.0),
+                    axis=(0.0, 0.0, 1.0),
+                    radius_m=float(target.r_outer_m),
+                    axial_min=0.0,
+                    axial_max=float(target.length_m),
+                    surface_tags=(10,),
+                    name="coax_outer",
+                ),
+            ]
+        elif arch == "layout_ir" and getattr(target, "vias", None):
+            cyls_mg = [
+                AnalyticCylinderSpec(
+                    center=(float(v.x_m), 0.0, float(v.z_m)),
+                    axis=(0.0, 1.0, 0.0),
+                    radius_m=float(v.radius_m),
+                    axial_min=float(v.y_bot_m),
+                    axial_max=float(v.y_top_m),
+                    surface_tags=(15,),
+                    name=str(v.name),
+                )
+                for v in target.vias
+                if float(v.radius_m) > 0.0
+            ]
+        if cyls_mg:
+            curved_stats = curve_p2_mesh_analytic_cylinders(mesh, cyls_mg, min_det_ratio=0.25)
+
     qa = audit_tet_mesh_quality(mesh, f_max_hz=f_max, max_eps_r=max_er)
     geom_spec = mesh.get("geometry_spec", {})
     voronoi_lfs_meta: dict[str, Any] | None = None
@@ -1203,6 +1250,7 @@ def _execute_mesh_gen(
         "mesh_quality": qa,
         "geometry_spec": geom_spec,
         "voronoi_lfs": voronoi_lfs_meta,
+        "curved_p2": curved_stats,
     }
 
 
@@ -1215,6 +1263,7 @@ def _cmd_mesh_gen(args: argparse.Namespace) -> int:
             f_max_hz=args.f_max,
             copper_thickness_um=float(args.copper_thickness_um),
             use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
+            curved_p2=bool(getattr(args, "curved_p2", False)),
             out_msh=args.out,
             out_quality_json=args.quality_out,
             out_spec_json=args.spec_out,
@@ -1246,6 +1295,10 @@ def _execute_solve_geom(
     use_voronoi_lfs: bool = False,
     cascadic_dwr: bool = False,
     hybrid_hp: bool = False,
+    curved_p2: bool = False,
+    cma_modes: int = 0,
+    cma_out: str | None = None,
+    cma_tags: Sequence[int] | None = None,
     renorm_ohm: float | str | None = None,
     compute_adjoint: bool = False,
     compute_farfield: bool = False,
@@ -1260,10 +1313,18 @@ def _execute_solve_geom(
     """Run autonomous 3D RF geometry -> mesh -> p=2 sweep -> S-params (shared by CLI & MCP)."""
     t_cmd_0 = time.perf_counter()
     from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
-    from rfauto_helm.fem.harmonic_ale import HarmonicALEMorpher, ParametricMorphSession
+    from rfauto_helm.fem.harmonic_ale import (
+        HarmonicALEMorpher,
+        ParametricMorphSession,
+        resolve_3d_adjoint_modes,
+    )
     from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
     from rfauto_helm.io.layout_ir import LayoutDesignIR, build_layout_3d_system
     from rfauto_helm.io.rfpack import export_gradients_json, export_rfpack
+    from rfauto_helm.radiation.cma_rwg import (
+        extract_cma_conductor_surface_from_mesh,
+        run_rwg_cma_sweep,
+    )
     from rfauto_helm.radiation.huygens_ntff_3d import MU0 as _FF_MU0
     from rfauto_helm.radiation.huygens_ntff_3d import (
         compute_antenna_farfield_metrics,
@@ -1402,10 +1463,14 @@ def _execute_solve_geom(
                 z_ref_ohm=eff_renorm,
                 use_voronoi_lfs=bool(use_voronoi_lfs),
                 hybrid_hp=bool(hybrid_hp),
+                curved_p2=bool(curved_p2),
             )
         else:
             sys_em, mesh = build_rf_system_from_spec(
-                target, mode_freq_hz=mode_freq, port_freq_range_hz=(f_start, f_stop)
+                target,
+                mode_freq_hz=mode_freq,
+                port_freq_range_hz=(f_start, f_stop),
+                curved_p2=bool(curved_p2),
             )
         t_load_s = time.perf_counter() - t_load_0
         if getattr(sys_em, "has_febi", False):
@@ -1456,13 +1521,48 @@ def _execute_solve_geom(
     hybrid_stats = mesh.get("hybrid_hp_stats")
     if hybrid_stats is not None:
         new_conv["hybrid_hp"] = hybrid_stats
+    curved_stats_sg = mesh.get("curved_p2_stats")
+    if curved_stats_sg is not None:
+        new_conv["curved_p2"] = curved_stats_sg
+
+    cma_res: dict[str, Any] | None = None
+    if int(cma_modes) > 0:
+        cma_v, cma_t, cma_surf_meta = extract_cma_conductor_surface_from_mesh(
+            mesh, surface_tags=cma_tags
+        )
+        cma_res = run_rwg_cma_sweep(
+            cma_v, cma_t, freqs, n_modes=int(cma_modes), compute_farfield=True
+        )
+        cma_res["surface_selection"] = cma_surf_meta
+        new_artifacts["cma_report"] = cma_res
+        new_conv["cma"] = {
+            "n_modes": int(cma_res["n_modes"]),
+            "resonant_freq_hz": cma_res["resonant_freq_hz"],
+            "power_orthogonality_max_err": float(cma_res["power_orthogonality_max_err"]),
+            "farfield_orthogonality_max_err": float(cma_res["farfield_orthogonality_max_err"]),
+        }
+        if cma_out:
+            cma_p = Path(cma_out)
+            cma_p.parent.mkdir(parents=True, exist_ok=True)
+            cma_p.write_text(
+                json.dumps(cma_res, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+            )
 
     adj_summary: dict[str, Any] | None = None
     if compute_adjoint:
         t_adj_0 = time.perf_counter()
         verts = sys_em.vertices
         tets = sys_em.tets
-        if arch == "patch_antenna":
+        spec_adj_modes: Any = None
+        spec_obj_grad: str = "s11_l2"
+        spec_max_eval_f: int = 5
+        if isinstance(spec, Mapping):
+            spec_adj_modes = spec.get("adjoint_modes")
+            if spec.get("objective_grad_s"):
+                spec_obj_grad = str(spec["objective_grad_s"])
+            if spec.get("adjoint_max_eval_freqs"):
+                spec_max_eval_f = max(1, int(spec["adjoint_max_eval_freqs"]))
+        if arch == "patch_antenna" and not spec_adj_modes:
             rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, [10, 11, 14])
             L_p = float(target.patch_length_m)
             W_p = float(target.patch_width_m)
@@ -1475,30 +1575,44 @@ def _execute_solve_geom(
                 & (np.abs(verts[:, 2] - h_p) <= tol_p)
                 & (~rigid_mask)
             )
-            mode_name = "patch_dL"
-            mode_vec = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+            resolved_adj = [
+                (
+                    "patch_dL",
+                    driven_mask,
+                    np.array([1.0, 0.0, 0.0], dtype=np.float64),
+                    np.zeros(verts.shape[0], dtype=bool),
+                )
+            ] if bool(np.any(driven_mask)) else []
         else:
             rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, [10, 11, 12, 14])
-            z_mid = 0.5 * (float(np.min(verts[:, 2])) + float(np.max(verts[:, 2])))
-            z_span = max(float(np.max(verts[:, 2]) - np.min(verts[:, 2])), 1e-6)
-            driven_mask = (np.abs(verts[:, 2] - z_mid) <= 0.12 * z_span) & (~rigid_mask)
-            if not bool(np.any(driven_mask)):
-                driven_mask = ~rigid_mask
-            mode_name = "interior_z_shift"
-            mode_vec = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+            resolved_adj = resolve_3d_adjoint_modes(
+                target, mesh, verts, rigid_mask, mode_specs=spec_adj_modes
+            )
 
-        if bool(np.any(driven_mask)):
+        if resolved_adj:
             morpher = HarmonicALEMorpher(verts, tets, rigid_mask=rigid_mask, min_det_ratio=0.25)
-            morpher.add_mode(mode_name, driven_mask, mode_vec)
+            reg_adj_names: list[str] = []
+            for m_nm, d_mk, d_vc, e_lk in resolved_adj:
+                morpher.add_mode(
+                    m_nm,
+                    d_mk,
+                    d_vc,
+                    extra_rigid_mask=e_lk if bool(np.any(e_lk)) else None,
+                    strict_rigid=False,
+                )
+                reg_adj_names.append(m_nm)
             idx_adj = (
                 np.arange(n_f, dtype=np.int64)
-                if n_f <= 5
-                else np.linspace(0, n_f - 1, 5, dtype=np.int64)
+                if n_f <= spec_max_eval_f
+                else np.linspace(0, n_f - 1, spec_max_eval_f, dtype=np.int64)
             )
             f_adj = freqs[idx_adj]
             with ParametricMorphSession(sys_em, morpher, backend="faer_sparse") as sess:
                 ev = sess.evaluate(
-                    f_adj, {mode_name: 0.0}, compute_gradients=True, objective_grad_s="s11_l2"
+                    f_adj,
+                    {mn: 0.0 for mn in reg_adj_names},
+                    compute_gradients=True,
+                    objective_grad_s=spec_obj_grad,
                 )
             dS_full: dict[str, np.ndarray] = {}
             for pname, arr_sub in ev.dS_dtheta.items():
@@ -1516,8 +1630,9 @@ def _execute_solve_geom(
             new_artifacts["adjoint_dS_dp"] = dS_full
             adj_summary = {
                 "mode": "harmonic_ale_exact_p2_adjoint",
-                "params": [mode_name],
+                "params": reg_adj_names,
                 "scalar_grads": ev.scalar_grads,
+                "objective_grad_s": spec_obj_grad,
                 "symbolic_reuses": int(ev.accounting.get("symbolic_reuses", 0)),
                 "n_eval_freqs": int(f_adj.size),
             }
@@ -1652,6 +1767,7 @@ def _execute_solve_geom(
                     mesh_quality=qa,
                     geometry_spec=geom_spec,
                     farfield=ff_payload,
+                    extra_payloads={"cma_report": cma_res} if cma_res is not None else None,
                 )
             )
         finally:
@@ -1730,6 +1846,11 @@ def _execute_solve_geom(
         payload["cascadic_dwr"] = cascadic_summary
     if hybrid_stats is not None:
         payload["hybrid_hp"] = hybrid_stats
+    if curved_stats_sg is not None:
+        payload["curved_p2"] = curved_stats_sg
+    if cma_res is not None:
+        payload["cma"] = new_conv["cma"]
+        payload["cma_out"] = str(cma_out) if cma_out else None
     if ff_payload is not None:
         payload["farfield"] = {
             "freq_hz": ff_payload["freq_hz"],
@@ -1763,6 +1884,14 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
                 cascadic_dwr=bool(getattr(args, "cascadic_dwr", False)),
                 hybrid_hp=bool(getattr(args, "hybrid_hp", False)),
+                curved_p2=bool(getattr(args, "curved_p2", False)),
+                cma_modes=int(getattr(args, "cma", 0) or 0),
+                cma_out=getattr(args, "cma_out", None),
+                cma_tags=(
+                    [int(t.strip()) for t in str(args.cma_tags).split(",") if t.strip()]
+                    if getattr(args, "cma_tags", None)
+                    else None
+                ),
                 renorm_ohm=getattr(args, "renorm_ohm", None),
                 compute_adjoint=bool(args.adjoint),
                 compute_farfield=bool(args.farfield),
@@ -1936,6 +2065,41 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         poy_out_str = str(pp)
         t_io_s += time.perf_counter() - t_io
 
+    noise_out_str: str | None = None
+    noise_summary: dict[str, Any] | None = None
+    if getattr(args, "noise_out", None):
+        from rfauto_helm.signoff.thermal_noise import compute_twiss_bosma_noise_correlation
+
+        t_io_ns = time.perf_counter()
+        tb_res = compute_twiss_bosma_noise_correlation(
+            sw.freqs_hz,
+            sw.s_matrices,
+            t0_k=290.0,
+        )
+        np_path = Path(args.noise_out)
+        np_path.parent.mkdir(parents=True, exist_ok=True)
+        tb_json = {
+            "schema_version": tb_res["schema_version"],
+            "mode": tb_res["mode"],
+            "t0_k": tb_res["t0_k"],
+            "n_ports": tb_res["n_ports"],
+            "freqs_hz": tb_res["freqs_hz"],
+            "cs_re_w_per_hz": tb_res["cs_w_per_hz"].real.tolist(),
+            "cs_im_w_per_hz": tb_res["cs_w_per_hz"].imag.tolist(),
+            "noise_temp_k_diag": tb_res["noise_temp_k_diag"],
+            "min_eig_w_per_hz": tb_res["min_eig_w_per_hz"],
+            "is_psd": tb_res["is_psd"],
+        }
+        np_path.write_text(json.dumps(tb_json, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        noise_out_str = str(np_path)
+        noise_summary = {
+            "mode": tb_res["mode"],
+            "t0_k": tb_res["t0_k"],
+            "is_psd": tb_res["is_psd"],
+            "noise_out": noise_out_str,
+        }
+        t_io_s += time.perf_counter() - t_io_ns
+
     ports_out_str: str | None = None
     layout_ports_dict = res.get("layout_ports")
     ports_out_arg = getattr(args, "ports_out", None)
@@ -2084,6 +2248,8 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "out": out_ts_str,
         **ts_meta,
         "poynting_out": poy_out_str,
+        "noise_out": noise_out_str,
+        "thermal_noise": noise_summary,
         "ports_out": ports_out_str,
         "gradients_out": grad_out_str,
         "sensitivity_map_out": sens_out_str,
@@ -2331,6 +2497,24 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
 
     t_hb_call_s = time.perf_counter() - t_hb_call_0
     hb_receipt = res["hb_receipt"]
+    noise_out_str: str | None = None
+    hb_noise_res: dict[str, Any] | None = None
+    if getattr(args, "noise_out", None) and res.get("result") is not None:
+        from rfauto_helm.solver.piecewise_hb import compute_hb_cyclostationary_noise
+
+        hb_noise_res = compute_hb_cyclostationary_noise(
+            res,
+            temp_k=290.0,
+        )
+        t_io_hn = time.perf_counter()
+        hn_path = Path(args.noise_out)
+        hn_path.parent.mkdir(parents=True, exist_ok=True)
+        hn_path.write_text(
+            json.dumps(hb_noise_res, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
+        noise_out_str = str(hn_path)
+        t_io_s += time.perf_counter() - t_io_hn
+
     rfpack_str: str | None = None
     if args.rfpack:
         s_nom = res["s_em_nominal"]
@@ -2371,7 +2555,14 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             warnings=[],
         )
         t_io = time.perf_counter()
-        rfpack_str = str(export_rfpack(args.rfpack, rec, hb_receipt=hb_receipt))
+        rfpack_str = str(
+            export_rfpack(
+                args.rfpack,
+                rec,
+                hb_receipt=hb_receipt,
+                extra_payloads={"hb_noise": hb_noise_res} if hb_noise_res is not None else None,
+            )
+        )
         t_io_s += time.perf_counter() - t_io
 
     ndf_out_str: str | None = None
@@ -2474,6 +2665,16 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         "ndf_out": ndf_out_str,
         "xparam_out": xparam_out_str,
         "xparam_summary": xparam_summary,
+        "noise_out": noise_out_str,
+        "hb_noise": (
+            {
+                "nf_ssb_db": hb_noise_res["nf_ssb_db"],
+                "nf_dsb_db": hb_noise_res["nf_dsb_db"],
+                "conversion_gain_db": hb_noise_res["conversion_gain_db"],
+            }
+            if hb_noise_res is not None
+            else None
+        ),
     }
     if args.json:
         print(json.dumps(payload, allow_nan=False, indent=2))
@@ -3701,6 +3902,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable dual-Voronoi medial axis / Local Feature Size Step-0 sizing",
     )
+    p_mg.add_argument(
+        "--curved-p2",
+        action="store_true",
+        help="Project cylindrical coax/via edge midpoints onto exact P2 analytic arcs",
+    )
     p_mg.add_argument("--json", action="store_true")
 
     p_sg = sub.add_parser(
@@ -3746,6 +3952,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--hybrid-hp",
         action="store_true",
         help="Enable conformal hybrid p=1/p=2 H(curl) subspace for 3D layout_ir solves",
+    )
+    p_sg.add_argument(
+        "--curved-p2",
+        action="store_true",
+        help="Project cylindrical coax/via edge midpoints onto exact P2 analytic arcs",
+    )
+    p_sg.add_argument(
+        "--cma",
+        type=int,
+        default=0,
+        help="Compute N RWG Characteristic Mode Analysis modes on conductor surface",
+    )
+    p_sg.add_argument(
+        "--cma-out",
+        type=str,
+        default=None,
+        help="Optional output JSON path for RWG CMA report",
+    )
+    p_sg.add_argument(
+        "--cma-tags",
+        type=str,
+        default=None,
+        help="Optional comma-separated surface tags for CMA conductor selection (e.g. '13')",
     )
     p_sg.add_argument(
         "--renorm-ohm",
@@ -3817,6 +4046,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--use-voronoi-lfs", action="store_true")
     p_sb.add_argument("--out", type=str, default=None, help="Optional output Touchstone .s2p")
     p_sb.add_argument("--poynting-out", type=str, default=None, help="Optional poynting_audit.json")
+    p_sb.add_argument(
+        "--noise-out",
+        type=str,
+        default=None,
+        help="Optional Twiss-Bosma thermal noise correlation JSON output path",
+    )
     p_sb.add_argument(
         "--spice-out",
         type=str,
@@ -3899,7 +4134,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hb.add_argument(
         "--case",
-        choices=("diode_mixer_match", "hemt_pa_match"),
+        choices=(
+            "diode_mixer_match",
+            "hemt_pa_match",
+            "doherty_pa_match",
+            "balanced_pa_match",
+        ),
         default="hemt_pa_match",
     )
     p_hb.add_argument(
@@ -4042,6 +4282,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional output path for phase-referenced PHD / X-parameters JSON",
+    )
+    p_hb.add_argument(
+        "--noise-out",
+        type=str,
+        default=None,
+        help="Optional output path for cyclostationary PTV HB noise JSON",
     )
     p_hb.add_argument(
         "--deterministic",

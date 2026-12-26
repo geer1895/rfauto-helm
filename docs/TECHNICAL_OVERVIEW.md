@@ -1,6 +1,6 @@
 # `rfauto-helm`: A Clean-Room Frequency-Domain EM Solver, Multi-Device Harmonic Balance, and CAM Verification Engine
 
-**Version:** `2.4.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
+**Version:** `2.6.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
 
 ## Abstract
 
@@ -73,7 +73,7 @@ where $G(f)$ uses the fast sparse ABC interior solve and $\Delta Y_{11}(f)$ is t
 
 All numbers below were measured on a single AMD Ryzen 7 7700 (8C/16T CPU, portable build, no GPU). External tools (`openEMS v0.37` + `nf2ff.exe`, `ngspice-46` + `asmhemt.osdi`, HFSS, COMSOL, NGSolve) ran strictly out-of-process with zero GPL imports inside `rfauto-helm`.
 
-### 3.1 Independent v2.4.0 Blind Benchmarks (Zero Fitting, Raw Outputs)
+### 3.1 Independent v2.4.0–v2.6.0 Blind Benchmarks (Zero Fitting, Raw Outputs)
 
 | Blind Case | `rfauto-helm` Result | Independent Reference | Key Agreement / Passivity |
 | :--- | :--- | :--- | :--- |
@@ -98,6 +98,7 @@ All numbers below were measured on a single AMD Ryzen 7 7700 (8C/16T CPU, portab
 | `kicad_4ch` 2.5D dirty board | Prior unbounded Gram/FAER baseline | `1.69 s` / `310 MB` peak RSS | **`~18×`** lower peak RSS |
 | Kirby-Logg `p=2` assembly / `EPR` | Python 36-pt Duffy golden ref | Pure-Rust `rayon` + SIMD | **`59.2×`** / **`3,103.5×`** EPR |
 | Passive Berkeley `R/C/G` SPICE `.subckt` | `ngspice-46` | Pure `R`/`C`/4-node `G` (`D != 0`) | **`-166.61 dB`** parity |
+| 60,422-DOF FE-BI Anchor (`MKLPardisoBorderedSchur`) | `chunk=256` solve (`6.36 s`) | Sparse `W = U M_11` Schur (`2.58 s`) | **`2.47×`** faster; **`5.50e-14`** rel err |
 
 ---
 
@@ -105,7 +106,8 @@ All numbers below were measured on a single AMD Ryzen 7 7700 (8C/16T CPU, portab
 
 Honest engineering means documenting what failed and why, instead of hiding dead ends.
 
-### 4.1 Real Bugs & Failed Approaches Caught in v2.4.0
+### 4.1 Real Bugs & Failed Approaches Caught in v2.4.0–v2.6.0
+0. **Transposed `_R12_dense` slice in `FEBIBoundaryCoupler.build_U_chunk` (FIXED in v2.6.0)**: Raising `_R12_dense` precompute threshold from `1,500` to `4,000` exposed `self._R12_dense[:, s0:s1].T` on a `(n1, n_ho)` matrix; corrected to `self._R12_dense[s0:s1, :].T`.
 1. **1-ring sparse truncated `L_loc` preconditioner on FE-BI (RETIRED)**: Attempting to sparsify the dense RWG surface operator down to 1-ring neighbors degraded convergence by **18×–370×** compared to bare ABC because long-range electrostatic and radiating coupling cannot be truncated locally. **Fix:** Exact rank-$n_1$ Woodbury Anchor-Schur reduction with a `complex128` midband anchor $K_a$ (`> 30 s/freq` non-convergent `2.2e-6` -> **`4.09 s/freq`, `res = 2.08e-13`**).
 2. **`complex64` Woodbury anchor $K_a$ (RETIRED)**: Quantizing $K_a$ to single precision damaged $O(1/h)$ static charge modes (`~1e6`), doubling GMRES iterations (`279` vs `146`) and running 3.4 s slower. **Fix:** Always assemble and factor $K_a$ in FP64 `complex128`.
 3. **Single-threaded `zsysv` (`linalg.solve(..., assume_a="sym")`) on `2,886 × 2,886` (RETIRED)**: Took `11.28 s` per matrix solve vs **`1.16 s`** with `lu_factor` + `lu_solve` (**10× faster**).
