@@ -18,6 +18,10 @@
   <img alt="100% Standalone" src="https://img.shields.io/badge/100%25-Standalone-EA580C?style=flat-square" />
 </p>
 
+<p align="center">
+  <strong>技术白皮书：</strong> <a href="docs/TECHNICAL_OVERVIEW_zh.md">论文式图文技术白皮书（架构 · 实测 · 成功与证伪复盘）</a> · <a href="docs/TECHNICAL_OVERVIEW.md">Technical Monograph (EN)</a> · <a href="AGENTS.md">AGENTS.md</a>
+</p>
+
 ## 30 秒看懂：它是干什么的？
 
 可以把 **`rfauto-helm`** 理解成**高速、无商业许可证墙的开源频域电磁扫频引擎**：基于 Apache-2.0 净室实现的麦克斯韦/亥姆霍兹求解器（Python + Rust `PyO3`/`rayon`/`faer`），内置可移植运行时硬件探测与路由，自动适配 Intel、AMD、Apple Silicon、ARM64、NVIDIA CUDA 与 AMD ROCm 服务器。

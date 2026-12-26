@@ -18,6 +18,10 @@
   <img alt="100% Standalone" src="https://img.shields.io/badge/100%25-Standalone-EA580C?style=flat-square" />
 </p>
 
+<p align="center">
+  <strong>Technical Paper:</strong> <a href="docs/TECHNICAL_OVERVIEW.md">Paper-Style Illustrated Monograph (EN)</a> · <a href="docs/TECHNICAL_OVERVIEW_zh.md">论文式图文技术白皮书 (中文)</a> · <a href="AGENTS.md">AGENTS.md</a>
+</p>
+
 ## What Is This in 30 Seconds?
 
 Think of **`rfauto-helm`** as **a fast, license-free frequency-domain EM sweep engine**: Apache-2.0 clean-room Maxwell/Helmholtz solver built in Python + Rust (`PyO3`/`rayon`/`faer`) with portable runtime hardware dispatch across Intel, AMD, Apple Silicon, ARM64, NVIDIA CUDA, and AMD ROCm hosts.
