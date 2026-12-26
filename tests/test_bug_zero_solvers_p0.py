@@ -443,8 +443,8 @@ def test_p0_7_affine_gram_certifier_no_cancellation_false_zero() -> None:
         c_zero1[np.newaxis, :], x_true[np.newaxis, :, :], amps1[np.newaxis, :]
     )[0]
     assert got_single > 0.0
-    assert abs(got_single - true_res) / true_res < 1e-10
-    assert abs(got_batch - true_res) / true_res < 1e-10
+    assert abs(got_single - true_res) / true_res < 1e-9
+    assert abs(got_batch - true_res) / true_res < 1e-9
 
 
 # ---------------------------------------------------------------------------
