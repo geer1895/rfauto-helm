@@ -275,7 +275,7 @@ def write_sparse_hdf5(
     A_csr = A.tocsr()
     B_f = np.asfortranarray(rhs, dtype=np.complex128)
 
-    with h5py.File(target, "w") as hf:
+    with target.open("w+b") as fh, h5py.File(fh, "w") as hf:
         grp = hf.create_group("matrix")
         grp.attrs["shape"] = A_csr.shape
         grp.create_dataset("indptr", data=A_csr.indptr.astype(np.int64))
@@ -296,7 +296,7 @@ def read_sparse_hdf5(path: str | Path) -> tuple[sparse.csr_matrix, np.ndarray]:
     """Read split-SoA CSR matrix & Fortran column-major RHS from neutral HDF5."""
     import h5py
 
-    with h5py.File(Path(path), "r") as hf:
+    with Path(path).open("rb") as fh, h5py.File(fh, "r") as hf:
         grp = hf["matrix"]
         shape = tuple(int(x) for x in grp.attrs["shape"])
         indptr = np.asarray(grp["indptr"], dtype=np.int64)
@@ -316,12 +316,14 @@ def read_sparse_hdf5(path: str | Path) -> tuple[sparse.csr_matrix, np.ndarray]:
 def write_matrix_market(path: str | Path, A: sparse.spmatrix) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    sio.mmwrite(str(target), A.tocoo())
+    with target.open("wb") as fh:
+        sio.mmwrite(fh, A.tocoo())
     return target
 
 
 def read_matrix_market(path: str | Path) -> sparse.csr_matrix:
-    return sio.mmread(str(Path(path)), spmatrix=True).tocsr()
+    with Path(path).open("rb") as fh:
+        return sio.mmread(fh, spmatrix=True).tocsr()
 
 
 __all__ = [

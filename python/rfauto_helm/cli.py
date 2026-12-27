@@ -589,6 +589,8 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         build_general_3d_fem_from_tagged_mesh,
         read_tagged_gmsh_msh,
     )
+    from rfauto_helm.fem.rf_mesher import audit_external_mesh_and_ports
+    from rfauto_helm.fem.smd_schur_cascade import terminate_lumped_ports
     from rfauto_helm.io.rfpack import export_rfpack
 
     if (
@@ -629,10 +631,13 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         if not isinstance(port_items, list):
             raise ValueError("ports.json 'ports' must be a list")
         seen_port_indices: set[int] = set()
+        lumped_terminations: dict[int, Any] = {}
         for p_item in port_items:
             stag = int(p_item["surface_tag"])
             pid_raw = int(p_item.get("id", len(seen_port_indices) + 1))
-            pidx = max(0, pid_raw - 1)
+            if pid_raw < 1:
+                raise ValueError(f"Port id must be >= 1, got {pid_raw} in ports.json")
+            pidx = pid_raw - 1
             if pidx in seen_port_indices:
                 raise ValueError(f"Duplicate port id {pid_raw} in ports.json")
             seen_port_indices.add(pidx)
@@ -653,6 +658,14 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
                 lumped_width_m=float(p_item.get("lumped_width_m", 1.0)),
                 lumped_height_m=float(p_item.get("lumped_height_m", 1.0)),
             )
+            if p_item.get("lumped_rlc") is not None:
+                lumped_terminations[pidx] = p_item["lumped_rlc"]
+        if isinstance(ports_cfg.get("lumped_rlc"), Mapping):
+            for k_pid, term_spec in ports_cfg["lumped_rlc"].items():
+                pid_t = int(k_pid)
+                if pid_t < 1:
+                    raise ValueError(f"lumped_rlc port id must be >= 1, got {pid_t}")
+                lumped_terminations[pid_t - 1] = term_spec
     except Exception as exc:  # noqa: BLE001
         print(f"Error parsing ports.json: {exc}", file=sys.stderr)
         return 2
@@ -661,6 +674,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     f_stop = float(args.f_stop)
     mode_freq = 0.5 * (f_start + f_stop)
     t_load_0 = time.perf_counter()
+    mesh_audit = audit_external_mesh_and_ports(mesh, mats, bcs, f_max_hz=f_stop)
     try:
         sys_em = build_general_3d_fem_from_tagged_mesh(
             mesh,
@@ -691,8 +705,13 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         s_error_scale_fn=sys_em.s_error_scale,
         source=f"rfauto-helm:{__version__}:solve-mesh:{Path(args.mesh).name}",
     )
+    s_params_out = (
+        terminate_lumped_ports(rec.s_params, lumped_terminations)
+        if lumped_terminations
+        else rec.s_params
+    )
     t_io = time.perf_counter()
-    out_ts, ts_meta = _write_touchstone_cli(args.out, rec.s_params)
+    out_ts, ts_meta = _write_touchstone_cli(args.out, s_params_out)
     if args.report:
         write_sweep_report_html(
             args.report, rec, acc, title=f"rfauto-helm solve-mesh: {Path(args.mesh).name}"
@@ -715,9 +734,11 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
                     "mesh": str(args.mesh),
                     "n_tets": int(sys_em.n_tets),
                     "n_free_dofs": int(sys_em.n_free_dofs),
-                    "n_ports": int(sys_em.n_ports),
+                    "n_ports": int(s_params_out.s_matrix.shape[1]),
+                    "n_em_ports": int(sys_em.n_ports),
                     "n_freqs": int(freqs.size),
                     "touchstone_path": str(out_ts),
+                    "mesh_audit": mesh_audit,
                     **port_tel,
                     "accounting": acc.to_dict(),
                     "accuracy_certificate": rec.convergence.get("accuracy_certificate", {}),
@@ -734,8 +755,10 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         "mesh": str(args.mesh),
         "n_tets": int(sys_em.n_tets),
         "n_free_dofs": int(sys_em.n_free_dofs),
-        "n_ports": int(sys_em.n_ports),
+        "n_ports": int(s_params_out.s_matrix.shape[1]),
+        "n_em_ports": int(sys_em.n_ports),
         "out": str(out_ts),
+        "mesh_audit": mesh_audit,
         **ts_meta,
         **port_tel,
         "accounting": acc.to_dict(),
@@ -3520,9 +3543,9 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "layout_ir": {
                 "type": "object",
                 "description": (
-                    "Neutral multi-layer LayoutDesignIR JSON. Note: 3D `solve-geom` supports "
-                    "only 0 or 2 ports; for N-port layouts use "
-                    "`rfauto-helm solve-board --layout-file <path>`."
+                    "Neutral multi-layer LayoutDesignIR JSON supporting arbitrary N ports, "
+                    "lumped RLC strips, and via backdrilling for both 2.5D "
+                    "`solve-board --layout-file` and 3D `solve-geom --layout-file`."
                 ),
                 "required": ["name", "x_span_m", "z_span_m", "layers"],
                 "properties": {
@@ -3637,12 +3660,21 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                             },
                         },
                     },
+                    "lumped_elements": {
+                        "type": "array",
+                        "description": "Internal lumped R/L/C strip elements.",
+                        "items": {"type": "object"},
+                    },
+                    "backdrill_vias": {
+                        "type": "array",
+                        "description": "Backdrilled via stub-removal specifications.",
+                        "items": {"type": "object"},
+                    },
                     "ports": {
                         "type": "array",
-                        "maxItems": 2,
                         "description": (
-                            "AutoPortSpec list (3D layout_ir supports 0 or 2 ports; "
-                            "use `solve-board --layout-file` for N-port layouts)."
+                            "AutoPortSpec list supporting arbitrary N ports for both "
+                            "2.5D `solve-board` and 3D `solve-geom`."
                         ),
                         "items": {
                             "type": "object",
@@ -3734,6 +3766,80 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 "with `rfauto-helm solve-mesh`.",
             ],
         },
+        "mesh": {
+            "cli_command": (
+                "rfauto-helm solve-mesh model.msh --ports ports.json "
+                "--f-start 1e9 --f-stop 10e9 --n-freqs 11 --out out.s2p --json"
+            ),
+            "example_file": None,
+            "json_schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "title": "rfauto-helm external .msh ports.json specification",
+                "type": "object",
+                "required": ["materials", "ports"],
+                "properties": {
+                    "materials": {
+                        "type": "object",
+                        "description": "Map of physical volume tag (string int) -> MaterialSpec.",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "eps_r": {"type": "number", "exclusiveMinimum": 0.0},
+                                "tan_delta": {"type": "number", "minimum": 0.0},
+                                "mu_r": {"type": "number", "exclusiveMinimum": 0.0},
+                            },
+                        },
+                    },
+                    "pec_tags": {"type": "array", "items": {"type": "integer"}},
+                    "pmc_tags": {"type": "array", "items": {"type": "integer"}},
+                    "abc_tags": {"type": "array", "items": {"type": "integer"}},
+                    "sibc_tags": {"type": "array", "items": {"type": "integer"}},
+                    "ports": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["surface_tag"],
+                            "properties": {
+                                "id": {"type": "integer", "minimum": 1},
+                                "surface_tag": {"type": "integer"},
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["tem_or_waveport", "waveport", "lumped_port"],
+                                },
+                                "z0_ohm": {"type": "number", "exclusiveMinimum": 0.0},
+                                "port_axis_dir": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 3,
+                                    "maxItems": 3,
+                                },
+                                "lumped_width_m": {"type": "number", "exclusiveMinimum": 0.0},
+                                "lumped_height_m": {"type": "number", "exclusiveMinimum": 0.0},
+                                "lumped_rlc": {"type": ["object", "string", "number"]},
+                            },
+                        },
+                    },
+                    "lumped_rlc": {
+                        "type": "object",
+                        "description": "Optional map of 1-based port id -> Schur termination spec.",
+                    },
+                },
+            },
+            "example": {
+                "materials": {"1": {"eps_r": 1.0, "tan_delta": 0.0, "mu_r": 1.0}},
+                "pec_tags": [10],
+                "ports": [
+                    {"id": 1, "surface_tag": 11, "mode": "tem_or_waveport", "z0_ohm": 50.0},
+                    {"id": 2, "surface_tag": 12, "mode": "tem_or_waveport", "z0_ohm": 50.0},
+                ],
+            },
+            "notes": [
+                "All mesh coordinates must be in SI meters (m); port IDs are strictly 1-based "
+                "(>= 1).",
+                "Optional `lumped_rlc` entries terminate ports via exact Schur cascade "
+                "(0 extra EM solves).",
+            ],
+        },
     }
 
 
@@ -3761,7 +3867,7 @@ def _cmd_schema(args: argparse.Namespace) -> int:
         }
     else:
         print(
-            f"Unknown schema target {target!r}; expected one of board, hb, geom, all",
+            f"Unknown schema target {target!r}; expected one of board, hb, geom, mesh, all",
             file=sys.stderr,
         )
         return 2
@@ -4402,7 +4508,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sch.add_argument(
         "--target",
-        choices=("board", "hb", "geom", "all"),
+        choices=("board", "hb", "geom", "mesh", "all"),
         default="all",
         help="Spec target to emit JSON Schema + example for (default: all)",
     )
@@ -4468,18 +4574,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             real_out = sys.stdout
             try:
                 sys.stderr = err_buf
+                sys.stdout = out_buf
                 try:
                     args = parser.parse_args(norm_argv)
                 except SystemExit as exc:
                     sys.stderr = real_err
+                    sys.stdout = real_out
                     code = int(exc.code) if isinstance(exc.code, int) else 2
+                    if code == 0:
+                        help_txt = out_buf.getvalue().strip()
+                        print(
+                            json.dumps(
+                                {
+                                    "ok": True,
+                                    "exit_code": 0,
+                                    "help": help_txt,
+                                    "engine_version": __version__,
+                                },
+                                indent=2,
+                            )
+                        )
+                        return 0
                     msg = err_buf.getvalue().strip() or f"CLI argument error (exit {code})"
                     if msg:
                         print(msg, file=real_err)
                     print(json.dumps({"ok": False, "error": msg, "exit_code": code}))
                     return code
-                sys.stdout = out_buf
-                rc = _dispatch_command(args)
+                try:
+                    rc = _dispatch_command(args)
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr = real_err
+                    sys.stdout = real_out
+                    msg = f"{type(exc).__name__}: {exc}"
+                    print(msg, file=real_err)
+                    print(json.dumps({"ok": False, "error": msg, "exit_code": 2}))
+                    return 2
             finally:
                 sys.stderr = real_err
                 sys.stdout = real_out

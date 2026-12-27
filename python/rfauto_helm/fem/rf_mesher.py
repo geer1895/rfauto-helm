@@ -11,7 +11,9 @@ Supports all 4 canonical RF archetypes:
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -1399,8 +1401,237 @@ def write_tagged_gmsh_msh(mesh: dict[str, Any], out_path: str | Path) -> Path:
     return target
 
 
+def audit_external_mesh_and_ports(
+    mesh: dict[str, Any],
+    materials_by_tag: Mapping[int, Any] | None = None,
+    boundaries_by_tag: Mapping[int, Any] | None = None,
+    *,
+    f_max_hz: float | None = None,
+) -> dict[str, Any]:
+    """Audit an external tagged tetrahedral mesh and its port/boundary assignments.
+
+    Reports per-`tet_tag` volume and element counts, untagged exterior boundary faces
+    (which silently become PMC in Maxwell weak form!), worst/degenerate tet coordinates
+    and shortest edge coordinates, port triangle counts/planarity/conductor islands, and
+    unit-scale sanity warnings.
+    """
+    verts = np.asarray(mesh["vertices"], dtype=np.float64)
+    tets = np.asarray(mesh["tets"], dtype=np.int64)
+    tet_tags = np.asarray(
+        mesh.get("tet_tags", np.ones(tets.shape[0], dtype=np.int64)), dtype=np.int64
+    )
+    tris = np.asarray(mesh.get("tris", np.empty((0, 3), dtype=np.int64)), dtype=np.int64)
+    tri_tags = np.asarray(mesh.get("tri_tags", np.empty(0, dtype=np.int64)), dtype=np.int64)
+    mats = dict(materials_by_tag or {})
+    bcs = dict(boundaries_by_tag or {})
+    warnings_out: list[str] = []
+
+    # 1. Per-tet_tag volume & element counts + worst tet / shortest edge coordinates
+    n_t = int(tets.shape[0])
+    p0 = verts[tets[:, 0]]
+    e1 = verts[tets[:, 1]] - p0
+    e2 = verts[tets[:, 2]] - p0
+    e3 = verts[tets[:, 3]] - p0
+    vols = np.abs(np.einsum("ij,ij->i", e1, np.cross(e2, e3))) / 6.0
+
+    per_tag: dict[str, dict[str, Any]] = {}
+    for tg in sorted(int(x) for x in np.unique(tet_tags)):
+        m = tet_tags == tg
+        per_tag[str(tg)] = {
+            "count": int(np.count_nonzero(m)),
+            "volume_m3": float(np.sum(vols[m])),
+            "has_material": bool(tg in mats),
+        }
+        if mats and tg not in mats:
+            warnings_out.append(
+                f"Volume tag {tg} has {int(np.count_nonzero(m))} tets but no material entry "
+                "(defaults to vacuum eps_r=1.0)."
+            )
+
+    min_vol_idx = int(np.argmin(vols)) if n_t > 0 else -1
+    worst_tet_centroid = (
+        [float(v) for v in verts[tets[min_vol_idx]].mean(axis=0)] if min_vol_idx >= 0 else None
+    )
+    n_degenerate = int(np.count_nonzero(vols <= 1e-30))
+    if n_degenerate > 0:
+        warnings_out.append(f"Detected {n_degenerate} degenerate zero-volume tetrahedra.")
+
+    pairs = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+    best_elen = float("inf")
+    shortest_edge_coords: list[list[float]] | None = None
+    for a, b in pairs:
+        diff = verts[tets[:, b]] - verts[tets[:, a]]
+        elens = np.linalg.norm(diff, axis=1)
+        if elens.size > 0:
+            loc_i = int(np.argmin(elens))
+            lv = float(elens[loc_i])
+            if lv < best_elen:
+                best_elen = lv
+                ua = int(tets[loc_i, a])
+                ub = int(tets[loc_i, b])
+                shortest_edge_coords = [
+                    [float(v) for v in verts[ua]],
+                    [float(v) for v in verts[ub]],
+                ]
+
+    # 2. Unit-scale heuristic check
+    bb_min = verts.min(axis=0) if verts.size > 0 else np.zeros(3)
+    bb_max = verts.max(axis=0) if verts.size > 0 else np.zeros(3)
+    bb_span = bb_max - bb_min
+    max_span = float(np.max(bb_span)) if bb_span.size > 0 else 0.0
+    if max_span > 5.0:
+        warnings_out.append(
+            f"Bounding box max span is {max_span:.3g} m (> 5 m); verify mesh units are SI meters "
+            "(not mm/um)."
+        )
+    elif 0.0 < max_span < 1.0e-5:
+        warnings_out.append(
+            f"Bounding box max span is {max_span:.3e} m (< 10 um); verify mesh units are SI meters."
+        )
+
+    # 3. Detect untagged exterior boundary faces (silent PMC warning!)
+    def _tri_key(i0: int, i1: int, i2: int) -> tuple[int, int, int]:
+        s = sorted((i0, i1, i2))
+        return (s[0], s[1], s[2])
+
+    face_count: dict[tuple[int, int, int], int] = {}
+    for row in tets:
+        a, b, c, d = int(row[0]), int(row[1]), int(row[2]), int(row[3])
+        for f in (
+            _tri_key(a, b, c),
+            _tri_key(a, b, d),
+            _tri_key(a, c, d),
+            _tri_key(b, c, d),
+        ):
+            face_count[f] = face_count.get(f, 0) + 1
+    ext_faces = {f for f, cnt in face_count.items() if cnt == 1}
+    tagged_face_map: dict[tuple[int, int, int], int] = {}
+    for idx_f in range(tris.shape[0]):
+        r = tris[idx_f]
+        tagged_face_map[_tri_key(int(r[0]), int(r[1]), int(r[2]))] = int(tri_tags[idx_f])
+    untagged_ext = sum(1 for f in ext_faces if f not in tagged_face_map)
+    unassigned_bc_ext = sum(
+        1 for f in ext_faces if (f in tagged_face_map and tagged_face_map[f] not in bcs)
+    )
+    if untagged_ext > 0:
+        warnings_out.append(
+            f"{untagged_ext} exterior boundary faces have NO surface tag "
+            "(they silently act as natural PMC walls in Maxwell weak form)."
+        )
+    if bcs and unassigned_bc_ext > 0:
+        warnings_out.append(
+            f"{unassigned_bc_ext} tagged exterior faces have no BC entry in ports.json "
+            "(they silently act as natural PMC walls)."
+        )
+
+    # 4. Port diagnostics (triangle count, planarity residual, conductor islands)
+    pec_tags = {
+        int(tg) for tg, spec in bcs.items() if str(getattr(spec, "kind", "")).lower() == "pec"
+    }
+    pec_edges: set[tuple[int, int]] = set()
+    if pec_tags and tris.shape[0] > 0:
+        for idx_f in range(tris.shape[0]):
+            if int(tri_tags[idx_f]) in pec_tags:
+                r = tris[idx_f]
+                for u, v in (
+                    (int(r[0]), int(r[1])),
+                    (int(r[1]), int(r[2])),
+                    (int(r[2]), int(r[0])),
+                ):
+                    pec_edges.add((u, v) if u < v else (v, u))
+
+    ports_audit: list[dict[str, Any]] = []
+    for tg, spec in sorted(bcs.items()):
+        kind_s = str(getattr(spec, "kind", "")).lower()
+        if kind_s not in ("waveport", "lumped_port"):
+            continue
+        p_tris = tris[tri_tags == int(tg)]
+        n_pt = int(p_tris.shape[0])
+        planarity_err = 0.0
+        n_islands = 0
+        if n_pt > 0:
+            p_vids = np.unique(p_tris)
+            pts_p = verts[p_vids]
+            cen_p = pts_p.mean(axis=0)
+            if pts_p.shape[0] >= 3:
+                _, _, vh = np.linalg.svd(pts_p - cen_p, full_matrices=False)
+                n_hat = vh[-1]
+                planarity_err = float(np.max(np.abs((pts_p - cen_p) @ n_hat)))
+            if planarity_err > 1e-6 * max(max_span, 1.0):
+                warnings_out.append(
+                    f"Port surface tag {tg} deviates from planarity by {planarity_err:.3e} m."
+                )
+            # Count connected PEC vertex islands touching port boundary/interior edges
+            adj_p: dict[int, set[int]] = {}
+            p_edge_cnt: dict[tuple[int, int], int] = {}
+            for r in p_tris:
+                for u, v in (
+                    (int(r[0]), int(r[1])),
+                    (int(r[1]), int(r[2])),
+                    (int(r[2]), int(r[0])),
+                ):
+                    ke = (u, v) if u < v else (v, u)
+                    p_edge_cnt[ke] = p_edge_cnt.get(ke, 0) + 1
+            for ke, cnt in p_edge_cnt.items():
+                if ke in pec_edges or cnt == 1:
+                    adj_p.setdefault(ke[0], set()).add(ke[1])
+                    adj_p.setdefault(ke[1], set()).add(ke[0])
+            seen_v: set[int] = set()
+            for sv in sorted(adj_p):
+                if sv in seen_v:
+                    continue
+                n_islands += 1
+                stk = [sv]
+                while stk:
+                    cur = stk.pop()
+                    if cur in seen_v:
+                        continue
+                    seen_v.add(cur)
+                    stk.extend(nb for nb in adj_p.get(cur, ()) if nb not in seen_v)
+        ports_audit.append(
+            {
+                "surface_tag": int(tg),
+                "kind": kind_s,
+                "port_index": int(getattr(spec, "port_index", 0)),
+                "n_tris": n_pt,
+                "planarity_max_err_m": planarity_err,
+                "n_conductor_islands": n_islands,
+            }
+        )
+
+    qa_basic = audit_tet_mesh_quality(
+        mesh,
+        f_max_hz=float(f_max_hz) if (f_max_hz is not None and f_max_hz > 0.0) else 10.0e9,
+        max_eps_r=max(
+            (float(getattr(m, "eps_r", 1.0)) for m in mats.values()),
+            default=1.0,
+        ),
+    )
+    return {
+        "n_vertices": int(verts.shape[0]),
+        "n_tets": n_t,
+        "n_tris": int(tris.shape[0]),
+        "bbox_min_m": [float(v) for v in bb_min],
+        "bbox_max_m": [float(v) for v in bb_max],
+        "max_span_m": max_span,
+        "volumes_by_tag": per_tag,
+        "n_exterior_faces": len(ext_faces),
+        "n_untagged_exterior_faces": int(untagged_ext),
+        "n_unassigned_bc_exterior_faces": int(unassigned_bc_ext),
+        "n_degenerate_tets": n_degenerate,
+        "min_tet_volume_m3": float(vols[min_vol_idx]) if min_vol_idx >= 0 else 0.0,
+        "worst_tet_centroid_m": worst_tet_centroid,
+        "shortest_edge_m": float(best_elen) if math.isfinite(best_elen) else 0.0,
+        "shortest_edge_coords_m": shortest_edge_coords,
+        "ports": ports_audit,
+        "mesh_quality": qa_basic,
+        "warnings": warnings_out,
+    }
+
+
 __all__ = [
     "apply_hilbert_tet_order",
+    "audit_external_mesh_and_ports",
     "audit_tet_mesh_quality",
     "build_rf_system_from_spec",
     "compute_voronoi_lfs_sizing",

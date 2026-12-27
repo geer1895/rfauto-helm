@@ -43,6 +43,7 @@ class PortImpedanceInfo:
     voltage_v: complex | None
     n_conductor_islands: int
     z0_recommended_ohm: float | None
+    z_consistency_rel: float | None = None
 
 
 def _cross2d(a: np.ndarray, b: np.ndarray) -> np.ndarray | float:
@@ -604,18 +605,24 @@ def _filter_physical_modes(
         n_sq_t = eps_t
     eps_max_re = float(np.max(np.real(n_sq_t)))
     im_cap = max(0.5, 5.0 * float(np.max(np.abs(np.imag(n_sq_t)))))
-    ee_all = -evals / max(k0_sq, 1e-30)
+    denom = max(k0_sq, 1e-30)
+    fin = np.isfinite(evals)
+    if not np.any(fin):
+        return np.empty(0, dtype=np.int64)
+    fin_idx = np.flatnonzero(fin)
+    ev_f = evals[fin_idx]
+    ee_f = -ev_f / denom
     mask = (
-        np.isfinite(ee_all)
-        & (np.abs(evals) > 1e-8)
-        & (np.real(ee_all) <= eps_max_re + tol_above)
-        & (np.real(ee_all) >= -100.0)
-        & (np.abs(np.imag(ee_all)) <= im_cap)
+        np.isfinite(ee_f)
+        & (np.abs(ev_f) > 1e-8)
+        & (np.real(ee_f) <= eps_max_re + tol_above)
+        & (np.real(ee_f) >= -100.0)
+        & (np.abs(np.imag(ee_f)) <= im_cap)
     )
-    cands = np.flatnonzero(mask)
+    cands = fin_idx[mask]
     if cands.size == 0:
         return np.empty(0, dtype=np.int64)
-    return cands[np.argsort(-np.real(ee_all[cands]))]
+    return cands[np.argsort(-np.real(ee_f[mask]))]
 
 
 def _solve_port_at_freq(
@@ -730,9 +737,12 @@ def _solve_port_at_freq(
         evals, evecs_t = linalg.eig(A_tt.toarray(), B_red, check_finite=False)
         picked = _filter_physical_modes(evals, k0_sq, asm.eps_t, asm.imu_t, tol_above=0.05)
         if picked.size == 0:
-            ee_all = -evals / max(k0_sq, 1e-30)
-            cands = np.flatnonzero(np.isfinite(ee_all) & (np.real(ee_all) <= eps_max_re + 0.2))
-            picked = cands[np.argsort(-np.real(ee_all[cands]))]
+            fin_fb = np.flatnonzero(np.isfinite(evals))
+            if fin_fb.size > 0:
+                ee_fb = -evals[fin_fb] / max(k0_sq, 1e-30)
+                ok_fb = np.isfinite(ee_fb) & (np.real(ee_fb) <= eps_max_re + 0.2)
+                cands = fin_fb[ok_fb]
+                picked = cands[np.argsort(-np.real(ee_fb[ok_fb]))]
         mode_pairs = []
         for idx_m in picked[:n_modes]:
             e_t_f = evecs_t[:, idx_m].astype(np.complex128)
@@ -779,74 +789,100 @@ def _solve_port_at_freq(
             tri_lookup=asm.tri_lookup,
         )
 
-        if align_dir is not None:
-            adir = np.asarray(align_dir, dtype=np.float64)
-            adir = adir / max(float(np.linalg.norm(adir)), 1e-30)
-            proj_sum = 0.0 + 0.0j
-            rad_sum = 0.0 + 0.0j
-            azi_sum = 0.0 + 0.0j
-            half_sum = 0.0 + 0.0j
-            area_mag_sum = 0.0
-            best_e_mag = -1.0
-            best_uv_key = (-float("inf"), -float("inf"))
-            best_e_vec = np.zeros(3, dtype=np.complex128)
-            bary_c = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
-            for ti in range(asm.local_tris.shape[0]):
-                uv_tri = asm.uv[asm.local_tris[ti]]
-                area_ti = 0.5 * abs(
-                    float(_cross2d(uv_tri[1] - uv_tri[0], uv_tri[2] - uv_tri[0]))
-                )
-                r_uv = uv_tri.mean(axis=0)
-                r_norm = float(np.hypot(r_uv[0], r_uv[1]))
-                et_c, _ = mode._eval_on_tri(ti, bary_c)
-                ev_t = et_c[0]
-                em = float(np.linalg.norm(ev_t))
-                proj_sum += area_ti * complex(ev_t @ adir)
-                area_mag_sum += area_ti * em
-                if r_norm > 1e-12:
-                    r_3d = r_uv[0] * mode.u_hat + r_uv[1] * mode.v_hat
-                    r_hat = r_3d / r_norm
-                    azi_hat = np.cross(mode.n_hat, r_hat)
-                    rad_sum += area_ti * complex(ev_t @ r_hat)
-                    azi_sum += area_ti * complex(ev_t @ azi_hat)
-                    if float(r_3d @ adir) > 1e-12:
-                        half_sum += area_ti * complex(ev_t @ adir)
-                uv_key = (round(float(r_uv[0]), 9), round(float(r_uv[1]), 9))
-                if em > best_e_mag * (1.0 + 1e-9) or (
-                    abs(em - best_e_mag) <= 1e-9 * max(best_e_mag, 1e-30) and uv_key > best_uv_key
-                ):
-                    best_e_mag = em
-                    best_uv_key = uv_key
-                    best_e_vec = ev_t
-            # Physical multipole priority avoids ULP tie-flips on symmetric modes
-            # (coax TEM / TE0n / TE20).
-            if abs(proj_sum) > 1e-5 * max(area_mag_sum, 1e-30):
-                ref_proj = proj_sum
-            elif abs(rad_sum) > 1e-4 * max(area_mag_sum, 1e-30):
-                ref_proj = rad_sum
-            elif abs(azi_sum) > 1e-4 * max(area_mag_sum, 1e-30):
-                ref_proj = azi_sum
-            elif abs(half_sum) > 1e-4 * max(area_mag_sum, 1e-30):
-                ref_proj = half_sum
-            else:
-                p_loc = complex(best_e_vec @ adir)
-                if abs(p_loc) > 1e-12 * max(best_e_mag, 1e-30):
-                    ref_proj = p_loc
-                else:
-                    # Canonical dominant-axis component sign
-                    dom_ax = int(np.argmax(np.abs(best_e_vec)))
-                    ref_proj = complex(best_e_vec[dom_ax])
-            if abs(ref_proj) > 1e-18:
-                if abs(ref_proj.real) >= abs(ref_proj.imag):
-                    if ref_proj.real < 0.0:
-                        mode.e_t_full = -mode.e_t_full
-                        mode.e_z_full = -mode.e_z_full
-                elif ref_proj.imag < 0.0:
-                    mode.e_t_full = -mode.e_t_full
-                    mode.e_z_full = -mode.e_z_full
+        _align_mode_polarity_canonical(asm, mode, align_dir=align_dir)
 
         results.append((mode, asm.local_to_global.copy()))
     return results, next_warm
+
+
+def _align_mode_polarity_canonical(
+    asm: _Port2DAssembly,
+    mode: PortMode2DFEM | PortMode2DP3FEM,
+    *,
+    align_dir: tuple[float, float, float] | np.ndarray | None = None,
+) -> None:
+    """Apply canonical multipole polarity alignment (runs EVEN when `align_dir is None`).
+
+    For multi-conductor coax/TEM ports, centers the radial vector `r_hat` on the inner
+    signal conductor island centroid rather than `pts.mean(axis=0)` so arbitrary-axis
+    and offset-center coaxial ports always receive consistent `+r` outward polarity!
+    """
+    adir = (
+        np.asarray(align_dir, dtype=np.float64)
+        / max(float(np.linalg.norm(align_dir)), 1e-30)
+        if align_dir is not None
+        else None
+    )
+    islands = _find_pec_conductor_islands(asm)
+    if len(islands) >= 2:
+        _gnd_nodes, sig_nodes = _select_ground_and_signal_islands(asm, islands)
+        center_uv = asm.uv[np.array(sorted(sig_nodes), dtype=np.int64)].mean(axis=0)
+    else:
+        center_uv = np.zeros(2, dtype=np.float64)
+
+    proj_sum = 0.0 + 0.0j
+    rad_sum = 0.0 + 0.0j
+    azi_sum = 0.0 + 0.0j
+    half_sum = 0.0 + 0.0j
+    area_mag_sum = 0.0
+    best_e_mag = -1.0
+    best_uv_key = (-float("inf"), -float("inf"))
+    best_e_vec = np.zeros(3, dtype=np.complex128)
+    bary_c = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
+    for ti in range(asm.local_tris.shape[0]):
+        uv_tri = asm.uv[asm.local_tris[ti]]
+        area_ti = 0.5 * abs(
+            float(_cross2d(uv_tri[1] - uv_tri[0], uv_tri[2] - uv_tri[0]))
+        )
+        r_uv = uv_tri.mean(axis=0) - center_uv
+        r_norm = float(np.hypot(r_uv[0], r_uv[1]))
+        et_c, _ = mode._eval_on_tri(ti, bary_c)
+        ev_t = et_c[0]
+        em = float(np.linalg.norm(ev_t))
+        if adir is not None:
+            proj_sum += area_ti * complex(ev_t @ adir)
+        area_mag_sum += area_ti * em
+        if r_norm > 1e-12:
+            r_3d = r_uv[0] * mode.u_hat + r_uv[1] * mode.v_hat
+            r_hat = r_3d / r_norm
+            azi_hat = np.cross(mode.n_hat, r_hat)
+            rad_sum += area_ti * complex(ev_t @ r_hat)
+            azi_sum += area_ti * complex(ev_t @ azi_hat)
+            if adir is not None and float(r_3d @ adir) > 1e-12:
+                half_sum += area_ti * complex(ev_t @ adir)
+        uv_key = (round(float(r_uv[0]), 9), round(float(r_uv[1]), 9))
+        if em > best_e_mag * (1.0 + 1e-9) or (
+            abs(em - best_e_mag) <= 1e-9 * max(best_e_mag, 1e-30) and uv_key > best_uv_key
+        ):
+            best_e_mag = em
+            best_uv_key = uv_key
+            best_e_vec = ev_t
+
+    if adir is not None and abs(proj_sum) > 1e-5 * max(area_mag_sum, 1e-30):
+        ref_proj = proj_sum
+    elif abs(rad_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+        ref_proj = rad_sum
+    elif abs(azi_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+        ref_proj = azi_sum
+    elif adir is not None and abs(half_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+        ref_proj = half_sum
+    else:
+        p_loc = complex(best_e_vec @ adir) if adir is not None else 0.0 + 0.0j
+        if adir is not None and abs(p_loc) > 1e-12 * max(best_e_mag, 1e-30):
+            ref_proj = p_loc
+        elif best_e_mag > 0.0:
+            dom_ax = int(np.argmax(np.abs(best_e_vec)))
+            ref_proj = complex(best_e_vec[dom_ax])
+        else:
+            ref_proj = 0.0 + 0.0j
+    if abs(ref_proj) > 1e-18:
+        if abs(ref_proj.real) >= abs(ref_proj.imag):
+            if ref_proj.real < 0.0:
+                mode.e_t_full = -mode.e_t_full
+                mode.e_z_full = -mode.e_z_full
+        elif ref_proj.imag < 0.0:
+            mode.e_t_full = -mode.e_t_full
+            mode.e_z_full = -mode.e_z_full
 
 
 def track_modes_by_mac(
@@ -927,16 +963,58 @@ def _find_pec_conductor_islands(asm: _Port2DAssembly) -> list[set[int]]:
     return islands
 
 
+def _select_ground_and_signal_islands(
+    asm: _Port2DAssembly,
+    islands: list[set[int]],
+) -> tuple[set[int], set[int]]:
+    """Select outer ground/shield vs interior signal island topologically!
+
+    Counts exterior boundary vertices (`edge_tri_count == 1` on the outer perimeter convex
+    hull/bounding rim) first so a finely meshed inner coax pin is NEVER mistaken for ground.
+    """
+    edge_count: dict[tuple[int, int], int] = {}
+    for ti in range(asm.local_tris.shape[0]):
+        ln = asm.local_tris[ti]
+        for a, b in _LOCAL_TRI_EDGES:
+            u, v = int(ln[a]), int(ln[b])
+            key = (u, v) if u < v else (v, u)
+            edge_count[key] = edge_count.get(key, 0) + 1
+    bnd_verts: set[int] = set()
+    for (u, v), cnt in edge_count.items():
+        if cnt == 1:
+            bnd_verts.add(u)
+            bnd_verts.add(v)
+
+    uv_all = asm.uv
+    uv_min = uv_all.min(axis=0)
+    uv_max = uv_all.max(axis=0)
+    span = np.maximum(uv_max - uv_min, 1e-18)
+    cen = 0.5 * (uv_min + uv_max)
+    max_r = max(float(np.max(np.linalg.norm((uv_all - cen) / span, axis=1))), 1e-18)
+
+    def _island_outer_score(isl: set[int]) -> tuple[int, float, int]:
+        pts = uv_all[np.array(sorted(isl), dtype=np.int64)]
+        # Primary: vertices lying on outer perimeter (radius > 0.72 * max_r among boundary edges)
+        on_bnd = sum(1 for v in isl if v in bnd_verts)
+        mean_r_norm = float(np.mean(np.linalg.norm((pts - cen) / span, axis=1))) / max_r
+        max_r_norm = float(np.max(np.linalg.norm((pts - cen) / span, axis=1))) / max_r
+        # Outer shield has both larger radial extent and outer-rim boundary vertices
+        touches_rim = int(on_bnd > 0 and max_r_norm > 0.85)
+        return (touches_rim, max_r_norm + 0.5 * mean_r_norm, on_bnd)
+
+    ranked = sorted(islands, key=_island_outer_score, reverse=True)
+    return ranked[0], ranked[-1]
+
+
 def compute_port_modal_impedance(
     asm: _Port2DAssembly,
     mode: PortMode2DFEM,
 ) -> PortImpedanceInfo:
-    """Extract modal `Z_pi`, `Z_pv`, `Z_vi` from a 2D `p=2` port eigenmode (P2 fix).
+    """Extract modal `Z_pi`, `Z_pv`, `Z_vi` & consistency from a 2D `p=2` port eigenmode.
 
-    For multi-conductor transmission lines (microstrip, SISL, stripline, CPW, coax), the
-    largest PEC vertex island is treated as ground/shield and the smallest interior island as
-    the signal conductor. For hollow single-conductor waveguides (`n_islands <= 1`), returns
-    `z0_recommended_ohm=None` so Kurokawa renormalization is NOT mistakenly applied.
+    Identifies the outer ground/shield island topologically via exterior boundary edges
+    (`edge_tri_count == 1` on outer perimeter) instead of vertex count, avoiding swaps when
+    an inner signal pin is meshed more finely than the outer shield.
     """
     omega = 2.0 * np.pi * max(float(mode.freq_hz), 1.0)
     pts_q = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
@@ -974,8 +1052,7 @@ def compute_port_modal_impedance(
             z0_recommended_ohm=None,
         )
 
-    gnd_nodes = islands[0]
-    sig_nodes = islands[-1]
+    gnd_nodes, sig_nodes = _select_ground_and_signal_islands(asm, islands)
 
     # Integrate current I = oint_{sig_contour} H_t . dl along triangles touching signal PEC edges
     # Map each PEC edge on signal island to its adjacent triangle(s)
@@ -1060,6 +1137,9 @@ def compute_port_modal_impedance(
         z_rec = float(z_pv.real)
     elif z_pi is not None and 1.0 <= z_pi.real <= 1000.0:
         z_rec = float(z_pi.real)
+    z_cons: float | None = None
+    if z_pi is not None and z_pv is not None and max(abs(z_pi), abs(z_pv)) > 1e-18:
+        z_cons = float(abs(z_pi - z_pv) / max(abs(z_pi), abs(z_pv)))
     return PortImpedanceInfo(
         z_pi_ohm=z_pi,
         z_pv_ohm=z_pv,
@@ -1069,6 +1149,7 @@ def compute_port_modal_impedance(
         voltage_v=v_total if hit_count >= n_seg // 2 else None,
         n_conductor_islands=len(islands),
         z0_recommended_ohm=z_rec,
+        z_consistency_rel=z_cons,
     )
 
 
@@ -1617,29 +1698,7 @@ def solve_waveport_2d_p3_fem(
             e_z_full=m_sh.e_z_full,
             tri_lookup=m_sh.tri_lookup,
         )
-        if align_dir is not None:
-            adir = np.asarray(align_dir, dtype=np.float64)
-            adir = adir / max(float(np.linalg.norm(adir)), 1e-30)
-            bary_c = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
-            proj_sum = 0.0 + 0.0j
-            for ti in range(asm.local_tris.shape[0]):
-                et_c, _ = m3._eval_on_tri(ti, bary_c)
-                proj_sum += complex(et_c[0] @ adir)
-            if abs(proj_sum) > 1e-18:
-                if (abs(proj_sum.real) >= abs(proj_sum.imag) and proj_sum.real < 0.0) or (
-                    abs(proj_sum.real) < abs(proj_sum.imag) and proj_sum.imag < 0.0
-                ):
-                    m3.e_t_full = -m3.e_t_full
-                    m3.e_z_full = -m3.e_z_full
-            elif m3.e_t_full.size > 0:
-                # P0-17: Zero-mean polarity fallback (e.g. radial TEM coax / odd modes)
-                idx_pk = int(np.argmax(np.abs(m3.e_t_full)))
-                pk_val = complex(m3.e_t_full[idx_pk])
-                if (abs(pk_val.real) >= abs(pk_val.imag) and pk_val.real < 0.0) or (
-                    abs(pk_val.real) < abs(pk_val.imag) and pk_val.imag < 0.0
-                ):
-                    m3.e_t_full = -m3.e_t_full
-                    m3.e_z_full = -m3.e_z_full
+        _align_mode_polarity_canonical(asm, m3, align_dir=align_dir)
         out.append((m3, l2g))
     return out
 

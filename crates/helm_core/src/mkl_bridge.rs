@@ -52,7 +52,44 @@ pub fn has_pardiso_64(lib_path: &str) -> bool {
 
 type OocEnvState = (Option<PathBuf>, Option<String>, Option<String>);
 
+/// Convert a Windows path to its 8.3 ASCII short form via Win32 `GetShortPathNameW`, if available.
+#[cfg(windows)]
+fn to_windows_ascii_short_path(path: &std::path::Path) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    extern "system" {
+        fn GetShortPathNameW(lpszLongPath: *const u16, lpszShortPath: *mut u16, cchBuffer: u32) -> u32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let needed = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; needed as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), needed) };
+    if written == 0 || written >= needed {
+        return None;
+    }
+    buf.truncate(written as usize);
+    let candidate = PathBuf::from(OsString::from_wide(&buf));
+    if candidate.to_string_lossy().is_ascii() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// Write an isolated temporary `pardiso_ooc.cfg` inside a unique per-pool subdir of `ooc_dir`.
+///
+/// Hardened for Windows non-ASCII / Chinese user or project paths: attempts Win32
+/// `GetShortPathNameW` 8.3 ASCII conversion first, then falls back to an ASCII-safe temp
+/// directory, failing loudly if no ASCII writable directory is available.
 fn configure_ooc_env(
     ooc_mode: i64,
     ooc_dir: Option<&str>,
@@ -67,9 +104,57 @@ fn configure_ooc_env(
         _ => std::env::temp_dir().join("rfauto_helm_pardiso_ooc"),
     };
     let seq = OOC_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir_path = base_dir.join(format!("pool_{}_{}", std::process::id(), seq));
-    std::fs::create_dir_all(&dir_path)
-        .map_err(|e| format!("Failed to create OOC scratch dir {dir_path:?}: {e}"))?;
+    let raw_dir_path = base_dir.join(format!("pool_{}_{}", std::process::id(), seq));
+    std::fs::create_dir_all(&raw_dir_path)
+        .map_err(|e| format!("Failed to create OOC scratch dir {raw_dir_path:?}: {e}"))?;
+
+    let dir_path = if raw_dir_path.to_string_lossy().is_ascii() {
+        raw_dir_path
+    } else {
+        #[cfg(windows)]
+        let resolved: Option<PathBuf> = to_windows_ascii_short_path(&raw_dir_path);
+        #[cfg(not(windows))]
+        let resolved: Option<PathBuf> = None;
+        if let Some(short_p) = resolved {
+            short_p
+        } else {
+            // Remove the unusable non-ASCII empty subdir and try ASCII-safe temp candidates
+            let _ = std::fs::remove_dir(&raw_dir_path);
+            let mut candidates: Vec<PathBuf> = vec![std::env::temp_dir()];
+            #[cfg(windows)]
+            {
+                if let Ok(pub_dir) = std::env::var("PUBLIC") {
+                    candidates.push(PathBuf::from(pub_dir));
+                }
+                if let Ok(sys_root) = std::env::var("SystemRoot").or_else(|_| std::env::var("WINDIR")) {
+                    candidates.push(PathBuf::from(sys_root).join("Temp"));
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                candidates.push(PathBuf::from("/tmp"));
+            }
+            let mut picked: Option<PathBuf> = None;
+            for cand_root in candidates {
+                let cand = cand_root
+                    .join("rfauto_helm_pardiso_ooc")
+                    .join(format!("pool_{}_{}", std::process::id(), seq));
+                if !cand.to_string_lossy().is_ascii() {
+                    continue;
+                }
+                if std::fs::create_dir_all(&cand).is_ok() {
+                    picked = Some(cand);
+                    break;
+                }
+            }
+            picked.ok_or_else(|| {
+                format!(
+                    "MKL PARDISO OOC path {raw_dir_path:?} contains non-ASCII characters and no writable ASCII fallback temp directory was found"
+                )
+            })?
+        }
+    };
+
     let cfg_path = dir_path.join("pardiso_ooc.cfg");
     let data_prefix = dir_path
         .join("ooc_factor")

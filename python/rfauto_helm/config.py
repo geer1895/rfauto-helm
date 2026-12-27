@@ -2,10 +2,30 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from rfauto_helm.plugins_registry import AccelerationFlags
+
+
+def coerce_bool(val: Any, *, field: str = "") -> bool:
+    """Strictly parse boolean flags from external JSON/YAML dicts (rejects `'false'`->`True`!)."""
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if val == 1:
+            return True
+        if val == 0:
+            return False
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("true", "1", "yes", "on"):
+            return True
+        if norm in ("false", "0", "no", "off", ""):
+            return False
+    ctx = f" for field {field!r}" if field else ""
+    raise ValueError(f"Expected boolean value{ctx}, got {val!r}")
 
 
 @dataclass(slots=True)
@@ -89,6 +109,18 @@ class SolverConfig:
     def __post_init__(self) -> None:
         validate_numerical_redcard(self.backend, context="SolverConfig.backend")
         validate_numerical_redcard(self.anchor_precision, context="SolverConfig.anchor_precision")
+        if self.backend not in (
+            "auto",
+            "cudss",
+            "rocm",
+            "mkl_pardiso",
+            "faer_sparse",
+            "scipy",
+        ):
+            raise ValueError(
+                f"Unsupported backend {self.backend!r}; expected one of "
+                "'auto', 'cudss', 'rocm', 'mkl_pardiso', 'faer_sparse', 'scipy'."
+            )
         if self.anchor_precision not in ("auto", "complex64", "complex128"):
             raise ValueError(
                 f"Unsupported anchor_precision {self.anchor_precision!r}; "
@@ -99,6 +131,12 @@ class SolverConfig:
                 f"Unsupported ozaki2_fp64_emulation {self.ozaki2_fp64_emulation!r}; "
                 "expected 'auto', 'force_on', or 'off'."
             )
+        if not math.isfinite(self.outer_tol) or self.outer_tol <= 0.0:
+            raise ValueError("outer_tol must be finite and strictly positive.")
+        if self.max_reduced_basis < 2:
+            raise ValueError("max_reduced_basis must be >= 2.")
+        if self.max_anchors is not None and self.max_anchors < 1:
+            raise ValueError("max_anchors must be >= 1 when specified.")
         if self.max_restart_m > 40 or self.max_restart_m < 2:
             raise ValueError("Iron Rule 5: max_restart_m must satisfy 2 <= m <= 40.")
         if self.recycle_k > 16 or self.recycle_k < 0:
@@ -126,11 +164,17 @@ class SweepAccounting:
 
     t_load_s: float = 0.0
     t_assemble_s: float = 0.0
+    t_template_setup_s: float = 0.0
     t_equilibrate_s: float = 0.0
     t_anchor_factor_s: float = 0.0
+    t_anchor_solve_s: float = 0.0
+    t_hermite_s: float = 0.0
+    t_rb_update_s: float = 0.0
+    t_pole_scan_s: float = 0.0
     t_draft_s: float = 0.0
     t_verify_s: float = 0.0
     t_iter_s: float = 0.0
+    t_postprocess_s: float = 0.0
     t_sweep_only_s: float = 0.0
     t_adjoint_s: float = 0.0
     t_farfield_s: float = 0.0
@@ -178,11 +222,17 @@ class SweepAccounting:
         return {
             "t_load_s": self.t_load_s,
             "t_assemble_s": self.t_assemble_s,
+            "t_template_setup_s": self.t_template_setup_s,
             "t_equilibrate_s": self.t_equilibrate_s,
             "t_anchor_factor_s": self.t_anchor_factor_s,
+            "t_anchor_solve_s": self.t_anchor_solve_s,
+            "t_hermite_s": self.t_hermite_s,
+            "t_rb_update_s": self.t_rb_update_s,
+            "t_pole_scan_s": self.t_pole_scan_s,
             "t_draft_s": self.t_draft_s,
             "t_verify_s": self.t_verify_s,
             "t_iter_s": self.t_iter_s,
+            "t_postprocess_s": self.t_postprocess_s,
             "t_sweep_only_s": self.t_sweep_only_s,
             "t_adjoint_s": self.t_adjoint_s,
             "t_farfield_s": self.t_farfield_s,

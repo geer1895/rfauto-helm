@@ -486,6 +486,7 @@ class MKLPardisoSymbolicPool:
         precision: str = "complex64",
         maxfct: int = 32,
         max_live_slots: int = 2,
+        release_evicted_values: bool = False,
         a_init: np.ndarray | None = None,
     ) -> None:
         self._lib = _load_mkl_rt()
@@ -504,6 +505,7 @@ class MKLPardisoSymbolicPool:
         )
         self._live_limit = min(int(maxfct), int(max_live_slots))
         self._maxfct = self._live_limit
+        self._release_evicted_values = bool(release_evicted_values)
         self._next_logical_id = 1
         self._logical_values: dict[int, np.ndarray] = {}
         self._lru_logical_to_mnum: OrderedDict[int, int] = OrderedDict()
@@ -617,9 +619,15 @@ class MKLPardisoSymbolicPool:
     def _alloc_phys_mnum_locked(self) -> int:
         if self._free_mnums:
             return self._free_mnums.pop()
-        _evicted_logical, phys_mnum = self._lru_logical_to_mnum.popitem(last=False)
+        evicted_logical, phys_mnum = self._lru_logical_to_mnum.popitem(last=False)
+        if self._release_evicted_values:
+            self._logical_values.pop(evicted_logical, None)
         self._eviction_count += 1
         return phys_mnum
+
+    def is_slot_available(self, slot_id: int) -> bool:
+        with self._lock:
+            return int(slot_id) in self._logical_values
 
     def factorize_values(self, a_values: np.ndarray) -> MKLPardisoPoolSlot:
         """Run numerical factorization ONLY (`phase=22`) with bounded LRU slot eviction."""

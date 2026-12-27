@@ -30,7 +30,9 @@ from typing import Any
 import numpy as np
 from scipy.optimize import minimize
 
+from rfauto_helm.config import coerce_bool
 from rfauto_helm.io.neutral_contract import read_touchstone
+from rfauto_helm.spi import SParamData
 
 L0_METERS: float = 1.0e-3
 MU0_H_PER_M: float = 4.0e-7 * math.pi
@@ -155,7 +157,7 @@ def _dict_to_binding(name: str, obj: Mapping[str, Any]) -> SmdBindingSpec:
         value_si=None if val is None else float(val),
         s2p_path=None if s2p is None else str(s2p),
         z0_ohm=float(obj.get("z0_ohm", 50.0)),
-        tunable=bool(obj.get("tunable", s2p is None)),
+        tunable=coerce_bool(obj.get("tunable", s2p is None), field=f"smd[{name}].tunable"),
         min_value_si=None if obj.get("min_value_si") is None else float(obj["min_value_si"]),
         max_value_si=None if obj.get("max_value_si") is None else float(obj["max_value_si"]),
         port_topology=str(obj.get("port_topology", "auto")),
@@ -273,11 +275,23 @@ def load_vendor_snp_interpolated(
     """
     sp = read_touchstone(snp_path)
     f_src = np.asarray(sp.freqs_hz, dtype=np.float64)
+    if f_src.size > 1 and not bool(np.all(np.diff(f_src) > 0.0)):
+        raise ValueError(f"Vendor Touchstone {snp_path} frequency axis must be strictly ascending")
     s_src = np.asarray(sp.s_matrix, dtype=np.complex128)
     n_p = int(s_src.shape[1])
     if n_p < 1:
         raise ValueError(f"Vendor Touchstone {snp_path} must have at least 1 port, got {n_p}")
     f_tgt = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    if f_src.size > 0 and f_tgt.size > 0 and float(np.max(f_tgt)) > float(f_src[-1]):
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"Vendor Touchstone {snp_path} clamped above its highest sample "
+            f"{f_src[-1] / 1e9:.4f} GHz (requested up to {float(np.max(f_tgt)) / 1e9:.4f} GHz; "
+            "hf_extrapolated=True).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     s_interp = np.empty((f_tgt.size, n_p, n_p), dtype=np.complex128)
     for r in range(n_p):
         for c in range(n_p):
@@ -584,6 +598,198 @@ class BoardSmdSchurTuner:
         }
 
 
+def _eval_lumped_termination_gamma(
+    freqs_hz: np.ndarray,
+    spec: Mapping[str, Any] | str | float | complex,
+    z0_ohm: float,
+) -> np.ndarray:
+    """Evaluate exact 1-port reflection `Gamma(f)` for a general lumped termination spec.
+
+    Supports:
+    - `'open'`, `'short'`, `'match'` / `'load'`
+    - scalar resistance `R` (Ohm)
+    - dict with `kind` in `('r', 'l', 'c', 'series_rlc', 'parallel_rlc', 'open', 'short',
+      'match', 'z_load', 's1p')` or explicit `r_ohm`/`l_h`/`c_f` keys.
+    """
+    f = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    w = 2.0 * math.pi * f
+    z0 = float(z0_ohm)
+    if isinstance(spec, str):
+        tok = spec.strip().lower()
+        if tok == "open":
+            return np.ones(f.size, dtype=np.complex128)
+        if tok == "short":
+            return -np.ones(f.size, dtype=np.complex128)
+        if tok in ("match", "load", "matched"):
+            return np.zeros(f.size, dtype=np.complex128)
+        if re.search(r"\.(?:s1p|ts)$", tok):
+            s_raw, pz_raw = load_vendor_snp_interpolated(spec, f)
+            s_ren = _renorm_snp_batch_kurokawa(s_raw, pz_raw, z0)
+            return s_ren[:, 0, 0]
+        from rfauto_helm.io.layout_importers import _parse_kicad_smd_value
+
+        parsed = _parse_kicad_smd_value("R", spec)
+        if parsed is not None:
+            kd, v_si = parsed
+            return eval_rlc_1port_s_and_deriv(f, kd, v_si, z0_ohm=z0)[0]
+        r_val = float(spec)
+        return eval_rlc_1port_s_and_deriv(f, "R", r_val, z0_ohm=z0)[0]
+
+    if isinstance(spec, (int, float, complex)):
+        z_l = np.full(f.size, complex(spec), dtype=np.complex128)
+        return (z_l - z0) / (z_l + z0)
+
+    kind = str(spec.get("kind", "")).strip().lower()
+    if kind == "open":
+        return np.ones(f.size, dtype=np.complex128)
+    if kind == "short":
+        return -np.ones(f.size, dtype=np.complex128)
+    if kind in ("match", "load", "matched"):
+        return np.zeros(f.size, dtype=np.complex128)
+    if kind == "s1p" or spec.get("s1p_path") or spec.get("s1p"):
+        spath = str(spec.get("s1p_path") or spec.get("s1p"))
+        s_raw, pz_raw = load_vendor_snp_interpolated(spath, f)
+        s_ren = _renorm_snp_batch_kurokawa(s_raw, pz_raw, z0)
+        return s_ren[:, 0, 0]
+    if kind == "z_load" or "z_load" in spec:
+        zl_raw = spec["z_load"]
+        if callable(zl_raw):
+            z_l = np.asarray([complex(zl_raw(float(fi))) for fi in f], dtype=np.complex128)
+        else:
+            z_l = np.asarray(zl_raw, dtype=np.complex128).ravel()
+            if z_l.size == 1:
+                z_l = np.full(f.size, z_l[0], dtype=np.complex128)
+            elif z_l.size != f.size:
+                raise ValueError(f"z_load length {z_l.size} does not match freqs length {f.size}")
+        return (z_l - z0) / (z_l + z0)
+
+    r_raw = spec.get("r_ohm", spec.get("r"))
+    l_raw = spec.get("l_h", spec.get("l"))
+    c_raw = spec.get("c_f", spec.get("c"))
+    if kind in ("r", "l", "c") and "value_si" in spec:
+        return eval_rlc_1port_s_and_deriv(f, kind.upper(), float(spec["value_si"]), z0_ohm=z0)[0]
+    if kind == "r" and r_raw is not None:
+        return eval_rlc_1port_s_and_deriv(f, "R", float(r_raw), z0_ohm=z0)[0]
+    if kind == "l" and l_raw is not None:
+        return eval_rlc_1port_s_and_deriv(f, "L", float(l_raw), z0_ohm=z0)[0]
+    if kind == "c" and c_raw is not None:
+        return eval_rlc_1port_s_and_deriv(f, "C", float(c_raw), z0_ohm=z0)[0]
+
+    # Parallel or series RLC (default to parallel RLC when multiple R/L/C keys are present)
+    is_series = kind == "series_rlc" or str(spec.get("topology", "")).lower() == "series"
+    if is_series:
+        z_tot = np.zeros(f.size, dtype=np.complex128)
+        if r_raw is not None:
+            z_tot = z_tot + float(r_raw)
+        if l_raw is not None:
+            z_tot = z_tot + 1j * w * float(l_raw)
+        if c_raw is not None:
+            c_v = float(c_raw)
+            if c_v <= 0.0:
+                raise ValueError("Capacitor value c_f must be > 0")
+            # Avoid divide-by-zero at w=0: series C -> open (Gamma = +1)
+            out = np.ones(f.size, dtype=np.complex128)
+            nz = w > 0.0
+            if np.any(nz):
+                z_nz = z_tot[nz] + 1.0 / (1j * w[nz] * c_v)
+                out[nz] = (z_nz - z0) / (z_nz + z0)
+            return out
+        return (z_tot - z0) / (z_tot + z0)
+
+    # Parallel RLC admittance form (DC-safe: L==0 handled via impedance check)
+    y_tot = np.zeros(f.size, dtype=np.complex128)
+    if r_raw is not None:
+        r_v = float(r_raw)
+        if r_v <= 0.0:
+            return -np.ones(f.size, dtype=np.complex128)
+        y_tot = y_tot + (1.0 / r_v)
+    if c_raw is not None:
+        y_tot = y_tot + 1j * w * float(c_raw)
+    if l_raw is not None:
+        l_v = float(l_raw)
+        if l_v <= 0.0:
+            raise ValueError("Inductor value l_h must be > 0")
+        out_p = -np.ones(f.size, dtype=np.complex128)
+        nz = w > 0.0
+        if np.any(nz):
+            y_nz = y_tot[nz] + 1.0 / (1j * w[nz] * l_v)
+            out_p[nz] = (1.0 - z0 * y_nz) / (1.0 + z0 * y_nz)
+        return out_p
+    return (1.0 - z0 * y_tot) / (1.0 + z0 * y_tot)
+
+
+def terminate_lumped_ports(
+    s_params: SParamData,
+    terminations: Mapping[int, Mapping[str, Any] | str | float | complex],
+    *,
+    keep_ports: Sequence[int] | None = None,
+) -> SParamData:
+    """Terminate arbitrary ports of an N-port `SParamData` via exact Schur cascade (`0` EM solves).
+
+    Parameters
+    ----------
+    s_params : SParamData
+        Source N-port scattering data with per-port `port_z`.
+    terminations : Mapping[int, spec]
+        Map of **0-based** port index -> termination spec (`'open'`, `'short'`, `'match'`,
+        resistance float, `{'kind': 'series_rlc'|'parallel_rlc'|'r'|'l'|'c'|'z_load'|'s1p', ...}`).
+    keep_ports : optional Sequence[int]
+        Explicit ordering of retained 0-based external ports (defaults to all unterminated ports
+        in ascending order).
+    """
+    freqs = np.asarray(s_params.freqs_hz, dtype=np.float64).ravel()
+    s_arr = np.asarray(s_params.s_matrix, dtype=np.complex128)
+    n_f, n_p, _ = s_arr.shape
+    pz_raw = np.asarray(s_params.port_z, dtype=np.complex128).ravel()
+    pz = (
+        pz_raw.copy()
+        if pz_raw.size == n_p
+        else np.full(n_p, pz_raw[0] if pz_raw.size > 0 else 50.0, dtype=np.complex128)
+    )
+
+    term_idx = sorted(int(p) for p in terminations)
+    for p_i in term_idx:
+        if p_i < 0 or p_i >= n_p:
+            raise ValueError(f"Termination port index {p_i} out of range [0, {n_p - 1}]")
+    term_set = set(term_idx)
+    if keep_ports is None:
+        ext_idx = [p for p in range(n_p) if p not in term_set]
+    else:
+        ext_idx = [int(p) for p in keep_ports]
+        for p_i in ext_idx:
+            if p_i < 0 or p_i >= n_p:
+                raise ValueError(f"keep_ports index {p_i} out of range [0, {n_p - 1}]")
+            if p_i in term_set:
+                raise ValueError(f"Port {p_i} cannot be both kept and terminated")
+    if not ext_idx:
+        raise ValueError("terminate_lumped_ports requires at least 1 retained external port")
+    if not term_idx:
+        return SParamData(
+            freqs_hz=freqs.copy(),
+            s_matrix=s_arr[:, ext_idx, :][:, :, ext_idx].copy(),
+            port_z=pz[ext_idx].real.copy(),
+            source=s_params.source,
+        )
+
+    perm = ext_idx + term_idx
+    s_perm = np.ascontiguousarray(s_arr[:, perm, :][:, :, perm])
+    n_ext = len(ext_idx)
+    s_blocks: list[tuple[tuple[int, ...], np.ndarray]] = []
+    for loc_i, orig_p in enumerate(term_idx):
+        gamma_i = _eval_lumped_termination_gamma(
+            freqs, terminations[orig_p], float(np.real(pz[orig_p]))
+        )
+        s_blocks.append(((loc_i,), gamma_i[:, np.newaxis, np.newaxis]))
+
+    s_loaded, _ = schur_cascade_sparams_and_gradients(s_perm, n_ext, s_blocks, None)
+    return SParamData(
+        freqs_hz=freqs.copy(),
+        s_matrix=s_loaded,
+        port_z=pz[ext_idx].real.copy(),
+        source=f"{s_params.source}+schur_term",
+    )
+
+
 __all__ = [
     "BoardSmdSchurTuner",
     "SmdBindingSpec",
@@ -593,4 +799,5 @@ __all__ = [
     "load_vendor_snp_interpolated",
     "parse_smd_bindings_arg",
     "schur_cascade_sparams_and_gradients",
+    "terminate_lumped_ports",
 ]

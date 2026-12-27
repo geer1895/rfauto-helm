@@ -289,6 +289,32 @@ class _AnchorEntry:
         return self.d_scale[:, np.newaxis] * x_eq
 
 
+def _spmm_csr_fast(A_op: sparse.spmatrix, X: np.ndarray) -> np.ndarray:
+    """Multiply sparse CSR `A_op` by dense `X`, routing multi-RHS through multithreaded Rust."""
+    if X.ndim == 2 and X.shape[1] >= 2 and int(A_op.shape[0]) >= 256:
+        try:
+            from rfauto_helm import _helm_core
+
+            fn = getattr(_helm_core, "csr_spmm_soa_complex128", None)
+            if fn is not None:
+                a_csr = A_op if isinstance(A_op, sparse.csr_matrix) else A_op.tocsr()
+                ip = np.ascontiguousarray(a_csr.indptr, dtype=np.int64)
+                ix = np.ascontiguousarray(a_csr.indices, dtype=np.int64)
+                vr = np.ascontiguousarray(a_csr.data.real, dtype=np.float64)
+                vi = (
+                    np.ascontiguousarray(a_csr.data.imag, dtype=np.float64)
+                    if np.iscomplexobj(a_csr.data)
+                    else np.zeros(a_csr.nnz, dtype=np.float64)
+                )
+                xr = np.ascontiguousarray(X.real, dtype=np.float64)
+                xi = np.ascontiguousarray(X.imag, dtype=np.float64)
+                yr, yi = fn(ip, ix, vr, vi, xr, xi)
+                return np.asarray(yr + 1j * yi, dtype=np.complex128)
+        except ImportError:
+            pass
+    return np.asarray(A_op @ X, dtype=np.complex128)
+
+
 def _refine_direct_anchor(
     A: sparse.spmatrix,
     B: np.ndarray,
@@ -307,7 +333,7 @@ def _refine_direct_anchor(
     rel = 1.0
     prev_rel = float("inf")
     for step in range(max_steps):
-        R = B - (A_op @ X)
+        R = B - _spmm_csr_fast(A_op, X)
         rel = float(np.max(np.linalg.norm(R, axis=0) / b_norms))
         if rel <= tol:
             break
@@ -319,7 +345,7 @@ def _refine_direct_anchor(
             break
         prev_rel = rel
         X = X + solve_fn(R)
-    R = B - (A_op @ X)
+    R = B - _spmm_csr_fast(A_op, X)
     rel = float(np.max(np.linalg.norm(R, axis=0) / b_norms))
     return X, rel
 
@@ -346,11 +372,17 @@ def _make_roofline_fsm(
 
 def _merge_accounting(dst: SweepAccounting, src: SweepAccounting) -> None:
     dst.t_assemble_s += src.t_assemble_s
+    dst.t_template_setup_s += src.t_template_setup_s
     dst.t_equilibrate_s += src.t_equilibrate_s
     dst.t_anchor_factor_s += src.t_anchor_factor_s
+    dst.t_anchor_solve_s += src.t_anchor_solve_s
+    dst.t_hermite_s += src.t_hermite_s
+    dst.t_rb_update_s += src.t_rb_update_s
+    dst.t_pole_scan_s += src.t_pole_scan_s
     dst.t_draft_s += src.t_draft_s
     dst.t_verify_s += src.t_verify_s
     dst.t_iter_s += src.t_iter_s
+    dst.t_postprocess_s += src.t_postprocess_s
     dst.n_anchors += src.n_anchors
     dst.n_variational_skips += src.n_variational_skips
     dst.n_iter_converged += src.n_iter_converged
@@ -434,7 +466,9 @@ def _solve_single_space(
     # Template & symbolic pool setup (fast path for semi-affine sweeps on MKL or pure-Rust faer)
     sa_template = persistent_template
     if sa_template is None and use_rb and semi_affine_components is not None:
+        t_tpl0 = time.perf_counter()
         sa_template = _SemiAffineSubspaceTemplate(semi_affine_components, is_sym=is_sym)
+        accounting.t_template_setup_s += time.perf_counter() - t_tpl0
 
     use_mkl_pool = (
         sa_template is not None
@@ -463,6 +497,7 @@ def _solve_single_space(
 
     rb = persistent_rb
     if rb is None and use_rb and semi_affine_components is not None:
+        t_rb_init0 = time.perf_counter()
         eff_max_rb_cfg = max(int(config.max_reduced_basis), 4 * max(n_ports, 1))
         eff_max_basis = min(
             eff_max_rb_cfg,
@@ -475,6 +510,7 @@ def _solve_single_space(
             enable_mla_latent=config.enable_mla_latent,
             enable_srht_prescreen=config.enable_srht_prescreen,
         )
+        accounting.t_template_setup_s += time.perf_counter() - t_rb_init0
 
     mri_fwd = PradoveraMRI()
     mri_adj = PradoveraMRI() if not is_sym else None
@@ -482,6 +518,10 @@ def _solve_single_space(
     fsm: Any | None = None
     p22_calibrated = False
     is_full_sym_ports = is_sym and n_exc == n_ports and np.array_equal(B_exc, C_obs)
+    if rb is not None and rb.size == 0:
+        t_seed0 = time.perf_counter()
+        rb.seed_excitation_basis(B_exc, None if is_full_sym_ports else C_obs)
+        accounting.t_template_setup_s += time.perf_counter() - t_seed0
     tau_arr = (
         np.asarray(tau_abs_per_freq, dtype=np.float64)
         if tau_abs_per_freq is not None
@@ -550,7 +590,7 @@ def _solve_single_space(
             out = np.zeros_like(vec, dtype=np.complex128)
             for q_c, mat_q in zip(dcoef, ops, strict=True):
                 if abs(q_c) > 0.0:
-                    out += q_c * (mat_q @ vec)
+                    out += q_c * _spmm_csr_fast(mat_q, vec)
             return out
 
         def _solve_deriv(rhs_normed: np.ndarray) -> np.ndarray:
@@ -559,9 +599,9 @@ def _solve_single_space(
                     A_use_mat,
                     rhs_normed,
                     entry,
-                    tol=config.outer_tol,
+                    tol=1e-6,
                     transpose=transpose,
-                    max_steps=4,
+                    max_steps=1,
                 )[0]
             return solve_fn(rhs_normed)
 
@@ -583,7 +623,10 @@ def _solve_single_space(
     def _acquire_pool_slot(u_eq: np.ndarray, *, prec_override: str | None = None) -> Any:
         assert sa_template is not None
         use_p = eff_prec if prec_override is None else prec_override
-        live_cap = 1 if (owns_pool and n_freqs <= 16) else 2
+        slim_mkl = bool(
+            use_rb and (config.speculative_k > 1 or config.hermite_order >= 1)
+        )
+        live_cap = 1 if (slim_mkl or (owns_pool and n_freqs <= 16)) else 2
         if use_mkl_pool:
             if prec_override is not None:
                 stale_mkl = [
@@ -618,10 +661,22 @@ def _solve_single_space(
                         precision=use_p,
                         maxfct=live_cap,
                         max_live_slots=live_cap,
+                        release_evicted_values=slim_mkl,
                         a_init=u_eq,
                     )
                 )
-            return pools[-1].factorize_values(u_eq)
+            slot = pools[-1].factorize_values(u_eq)
+            if slim_mkl:
+                pool_cur = pools[-1]
+                for a_fi in [
+                    k
+                    for k, ent in anchors.items()
+                    if getattr(ent.backend, "_pool", None) is pool_cur
+                    and isinstance(pool_cur, MKLPardisoSymbolicPool)
+                    and not pool_cur.is_slot_available(ent.backend._mnum)
+                ]:
+                    del anchors[a_fi]
+            return slot
         assert use_faer_pool
         if prec_override is not None:
             # V2-10: Close stale lower-precision FaerSymbolicPool instances on c32->c128 promotion
@@ -748,6 +803,7 @@ def _solve_single_space(
         auto_fp32 = eff_prec == "complex64" and config.anchor_precision == "auto"
         ir_steps = 4 if auto_fp32 else 8
         mono_after = 2 if auto_fp32 else None
+        t_as0 = time.perf_counter()
         X_f, rel_f = _refine_direct_anchor(
             A_use,
             B_exc,
@@ -770,6 +826,7 @@ def _solve_single_space(
                 max_steps=ir_steps,
                 monotone_only_after=mono_after,
             )
+        accounting.t_anchor_solve_s += time.perf_counter() - t_as0
         if max(rel_f, rel_a) > config.outer_tol and eff_prec == "complex64":
             if config.anchor_precision == "complex64":
                 import warnings as _warnings
@@ -804,6 +861,7 @@ def _solve_single_space(
                 d_scale=d_scale,
                 is_sym=is_sym,
             )
+            t_as1 = time.perf_counter()
             X_f, rel_f = _refine_direct_anchor(
                 A_use, B_exc, entry, tol=config.outer_tol, transpose=False
             )
@@ -813,13 +871,15 @@ def _solve_single_space(
                 X_a, rel_a = _refine_direct_anchor(
                     A_use, C_obs, entry, tol=config.outer_tol, transpose=True
                 )
+            accounting.t_anchor_solve_s += time.perf_counter() - t_as1
 
         accounting.max_rel_residual = max(accounting.max_rel_residual, rel_f, rel_a)
         anchors[fi] = entry
         anchor_indices.append(fi)
-        anchor_snaps_fwd.append(X_f)
-        if not is_sym:
-            anchor_snaps_adj.append(X_a)
+        if rb is None:
+            anchor_snaps_fwd.append(X_f)
+            if not is_sym:
+                anchor_snaps_adj.append(X_a)
         accounting.n_anchors += 1
 
         if rb is not None:
@@ -833,8 +893,10 @@ def _solve_single_space(
                 n_keep = min(len(snaps_f), len(snaps_a))
                 X_f_pack = np.hstack(snaps_f[:n_keep]) if n_keep > 1 else X_f
                 X_a_pack = np.hstack(snaps_a[:n_keep]) if n_keep > 1 else X_a
-            accounting.t_draft_s += time.perf_counter() - t_h0
+            accounting.t_hermite_s += time.perf_counter() - t_h0
+            t_rbu0 = time.perf_counter()
             rb.add_snapshots(X_f_pack, X_a_pack)
+            accounting.t_rb_update_s += time.perf_counter() - t_rbu0
 
         S_blk = bilin_batch_dot(C_obs, X_f)
         for loc_c, port_i in enumerate(excited_cols):
@@ -995,6 +1057,7 @@ def _solve_single_space(
                 )
                 accounting.t_draft_s += time.perf_counter() - t_d0
                 if batch_out is not None:
+                    t_v0 = time.perf_counter()
                     S_b, rel_b, var_b, valid_b = batch_out
                     tau_rem = tau_arr[rem_arr]
                     acc_m = valid_b & (rel_b <= 0.9 * config.gate.tau_res) & (var_b <= tau_rem)
@@ -1015,6 +1078,7 @@ def _solve_single_space(
                         accounting.max_var_correction = max(
                             accounting.max_var_correction, float(np.max(var_b[acc_pos]))
                         )
+                    accounting.t_verify_s += time.perf_counter() - t_v0
                     if bool(np.all(solved_mask)):
                         break
 
@@ -1029,7 +1093,14 @@ def _solve_single_space(
                         ),
                         1e12,
                     )
-                    poles = rb.extract_reduced_poles(freqs_hz, coeff_fn)
+                    t_ps0 = time.perf_counter()
+                    poles = rb.extract_reduced_poles(
+                        freqs_hz,
+                        coeff_fn,
+                        inv_norm_hint=rb._last_inv_norm_est,
+                        hint_freqs_hz=freqs_hz[rem_arr],
+                    )
+                    accounting.t_pole_scan_s += time.perf_counter() - t_ps0
                     if poles.size > 0:
                         d_min = np.min(np.abs(f_fail[:, np.newaxis] - poles[np.newaxis, :]), axis=1)
                         scores = scores * np.where(d_min / freq_span < 0.05, 1.25, 1.0)
@@ -1243,7 +1314,9 @@ def _solve_single_space(
                         r_adj_den = max(float(np.linalg.norm(C_obs)), 1e-30)
                         adj_res_max = r_adj_num / r_adj_den
                 if rb is not None:
+                    t_rbu1 = time.perf_counter()
                     rb.add_snapshots(X_f, None if is_sym else X_a)
+                    accounting.t_rb_update_s += time.perf_counter() - t_rbu1
                 S_blk = bilin_batch_dot(C_obs, X_f)
                 for loc_c, port_i in enumerate(excited_cols):
                     S_out[best_fi, :, port_i] = S_blk[:, loc_c]
@@ -1257,9 +1330,10 @@ def _solve_single_space(
                     adj_res_max,
                 )
                 anchor_indices.append(best_fi)
-                anchor_snaps_fwd.append(X_f)
-                if not is_sym:
-                    anchor_snaps_adj.append(X_a)
+                if rb is None:
+                    anchor_snaps_fwd.append(X_f)
+                    if not is_sym:
+                        anchor_snaps_adj.append(X_a)
                 refit_mri()
             else:
                 if gcro_res.fused:
@@ -1774,13 +1848,12 @@ def run_frequency_sweep(
         if capture_fields and captured_fields_out is not None and full_cap_u:
             captured_fields_out["fields"] = full_cap_u[0]
 
+    t_pp0 = time.perf_counter()
     if s_postprocess_fn is not None:
         S_phys = np.empty_like(S_total)
         for fi, f_hz in enumerate(freqs):
             S_phys[fi] = s_postprocess_fn(float(f_hz), S_total[fi])
         S_total = S_phys
-
-    accounting.t_total_e2e_s = time.perf_counter() - t_e2e_start
 
     from rfauto_helm.hardware import detect_hardware_profile
     from rfauto_helm.io.text_io import get_peak_rss_mb
@@ -1815,6 +1888,8 @@ def run_frequency_sweep(
         backend=accounting.backend_name or cfg.backend,
         hardware_tier=f"{hw.cpu_vendor}/{hw.isa_tier}",
     )
+    accounting.t_postprocess_s += time.perf_counter() - t_pp0
+    accounting.t_total_e2e_s = time.perf_counter() - t_e2e_start
     conv_dict = accounting.to_dict()
     conv_dict["accuracy_certificate"] = cert.to_dict()
 

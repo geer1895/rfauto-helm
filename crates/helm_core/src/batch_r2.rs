@@ -42,6 +42,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<f64>>,
     Bound<'py, PyArray1<bool>>,
+    Bound<'py, PyArray1<f64>>,
 )> {
     let cr_v = coeffs_re.as_array();
     let ci_v = coeffs_im.as_array();
@@ -155,7 +156,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
         };
 
     let s_stride = n_obs * n_exc;
-    let out: Vec<(Vec<f64>, Vec<f64>, f64, f64, bool)> = py.allow_threads(|| {
+    let out: Vec<(Vec<f64>, Vec<f64>, f64, f64, bool, f64)> = py.allow_threads(|| {
         (0..m_freqs)
             .into_par_iter()
             .map_init(
@@ -217,6 +218,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                             f64::INFINITY,
                             f64::INFINITY,
                             false,
+                            f64::INFINITY,
                         );
                     }
 
@@ -249,6 +251,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 f64::INFINITY,
                                 f64::INFINITY,
                                 false,
+                                f64::INFINITY,
                             );
                         }
                         let mut sum_sq = bpsq[p].max(0.0);
@@ -285,6 +288,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 f64::INFINITY,
                                 f64::INFINITY,
                                 false,
+                                f64::INFINITY,
                             );
                         }
                         r_fwd_norms[p] = rn;
@@ -360,6 +364,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                             f64::INFINITY,
                             f64::INFINITY,
                             false,
+                            f64::INFINITY,
                         );
                     }
 
@@ -400,6 +405,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                         f64::INFINITY,
                                         f64::INFINITY,
                                         false,
+                                        f64::INFINITY,
                                     );
                                 }
                                 let eff_v = vm.max(dual_b);
@@ -408,7 +414,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 }
                             }
                         }
-                        (sr_out, si_out, rel_fwd, var_abs, true)
+                        (sr_out, si_out, rel_fwd, var_abs, true, inv_norm_est)
                     } else {
                         for i in 0..r_dim {
                             for j in 0..n_obs {
@@ -427,6 +433,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                         f64::INFINITY,
                                         f64::INFINITY,
                                         false,
+                                        f64::INFINITY,
                                     );
                                 }
                             }
@@ -441,6 +448,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                     f64::INFINITY,
                                     f64::INFINITY,
                                     false,
+                                    f64::INFINITY,
                                 );
                             }
                             let mut sum_sq = cpsq_f[j].max(0.0);
@@ -477,6 +485,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                     f64::INFINITY,
                                     f64::INFINITY,
                                     false,
+                                    f64::INFINITY,
                                 );
                             }
                             r_adj_norms[j] = rn;
@@ -514,6 +523,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                         f64::INFINITY,
                                         f64::INFINITY,
                                         false,
+                                        f64::INFINITY,
                                     );
                                 }
                                 let eff_v = vm.max(dual_b);
@@ -522,7 +532,7 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
                                 }
                             }
                         }
-                        (sr_out, si_out, rel_fwd.max(rel_adj), var_abs, true)
+                        (sr_out, si_out, rel_fwd.max(rel_adj), var_abs, true, inv_norm_est)
                     }
                 },
             )
@@ -534,12 +544,14 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
     let mut rel_all = Vec::with_capacity(m_freqs);
     let mut var_all = Vec::with_capacity(m_freqs);
     let mut val_all = Vec::with_capacity(m_freqs);
-    for (sr, si, rl, va, ok) in out {
+    let mut inv_all = Vec::with_capacity(m_freqs);
+    for (sr, si, rl, va, ok, iv) in out {
         s_re_all.extend(sr);
         s_im_all.extend(si);
         rel_all.push(rl);
         var_all.push(va);
         val_all.push(ok);
+        inv_all.push(iv);
     }
 
     Ok((
@@ -548,5 +560,6 @@ pub fn batch_roussopoulos_r2_qr_complex128<'py>(
         PyArray1::from_vec(py, rel_all),
         PyArray1::from_vec(py, var_all),
         PyArray1::from_vec(py, val_all),
+        PyArray1::from_vec(py, inv_all),
     ))
 }

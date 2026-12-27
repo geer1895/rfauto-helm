@@ -85,7 +85,7 @@ def _make_rect_plate_mesh(
 
 @pytest.mark.rust_ext
 def test_v260_febi_bounded_lru_and_bordered_schur_parity() -> None:
-    assert __version__ == "2.6.0"
+    assert __version__ == "2.7.0"
     spec = RectPatchAntennaSpec(enclosure_kind="febi", n_patch_x=2, n_patch_y=2)
     sys_em, _mesh = build_rf_system_from_spec(spec, mode_freq_hz=3.5e9)
     cplr: FEBIBoundaryCoupler = sys_em.febi_coupler

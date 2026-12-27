@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.6.0" src="https://img.shields.io/badge/Version-2.6.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.7.0" src="https://img.shields.io/badge/Version-2.7.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -153,16 +153,17 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
 | Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (built-in Shockley diode & Angelov HEMT + clean-room OSDI v0.3/v0.4 dynamic loader + external `.sNp`) + Smith-chart Load-Pull + 1-solve layout/load adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`, `grad_{Gamma_L}`) |
 
-## Key Capabilities in v2.6.0
+## Key Capabilities in v2.7.0
 
-| Pillar (`v2.6.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.7.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
-| **FE-BI Bounded LRU & Sparse-Bordered `MKLPardisoBorderedSchur`** | Bounded `max_cached_freqs=2` `OrderedDict` caches, `_R12_dense` raised to `4,000` (fixing the `build_U_chunk` slice bug), sparse `W = U M_11` augmented Schur extraction (**2.47x faster** anchor on 60,422-DOF patch, `rel_err = 5.50e-14`), clean fallback to `chunk=256`. |
-| **RWG Characteristic Mode Analysis (`RES-03`)** | Radiation-subspace-whitened `X J_n = lambda_n R J_n` (`cma_rwg.py`), Hungarian `M_rwg` mode tracking, `37×72` sphere modal far-fields & orthogonality verification (`solve-geom --cma`), `.rfpack.zip` `extra_payloads={"cma_report": ...}`. |
-| **Analytic Curved `p=2` Cylindrical Vias & Coax (`N03`/`RES-09`)** | Opt-in `--curved-p2` / `curved_p2=True` projecting lateral edges radially onto exact circles (skipping diameter chords), two-stage interior relaxation + 16-step CBF bisection (`all_keast_positive`, `n_inverted == 0`). |
-| **Multi-Port Krylov / TIMOR (`N13`) & Twiss-Bosma Noise (`N17`)** | `dense_port_cliques` raised to `128` ports, deterministic SVD tangential compression (`P > 8`, full-rank `0 Hz`/boundary anchors, RC-08 compliant), non-isothermal Twiss-Bosma `C_s(f)` + cascaded LNA `d(NF)/dp` (`solve-board --noise-out`). |
-| **Multi-Device Doherty / Balanced PA Load-Pull & PTV HB Noise** | Built-in `doherty_pa_match` & `balanced_pa_match`, multi-device `solve_hb_load_pull_rs`, `faer` `Conj::Yes` cyclostationary PTV noise (`NF_SSB`/`NF_DSB`/PM/AM noise, `solve-hb --noise-out`), and `plugin.py` `mode in {"hb", "hb_load_pull"}`. |
-| **Declarative 3D Shape Adjoint (`spec["adjoint_modes"]`)** | Named modes (`trace_width`, `length_x`/`z`, `patch_length`/`width`, `via_translate`/`radius`, `bbox_shift`) honoring `si_scale`, locking non-target traces & `rigid_mask`, wired across `plugin.py` & `cli.py`. |
+| **Windows Non-ASCII / Chinese Path Hardening (`IO-01`)** | Binary-stream `write_matrix_market`/`read_matrix_market` & `write_sparse_hdf5`/`read_sparse_hdf5`, Win32 `GetShortPathNameW` + ASCII temp fallback in `mkl_bridge.rs:configure_ooc_env`, and UTF-8 BOM `\u{feff}` stripping in `mesh_io.rs`. |
+| **Honest Timing Breakdown & Slab-Based Rank-Truncated RB (`EM-01`)** | Added `t_template_setup_s`, `t_anchor_solve_s`, `t_hermite_s`, `t_rb_update_s`, `t_pole_scan_s`, `t_postprocess_s` to `SweepAccounting`; 64-col Fortran slabs replace 2x doubling buffers; Gram/pivoted-QR rank truncation drops redundant columns (`sigma <= 1e-13 * sigma_max`); real-valued CSR fast path in Rust `csr_spmm_soa_complex128`; `inv_norm_est` peak detection kills 96 dense SVDs; incremental RHS cache; slim `live_cap=1` MKL pool eviction. |
+| **External `.msh` Multi-Port Usability & `0.0 Hz` DC Port Fix (`EM-01`/`EM-02`)** | NaN/Inf-safe eigenvalue filtering in `waveport_2d_fem.py`; `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)` prevents DC corruption; canonical multipole polarity even when `align_dir=None` centered on signal island; topological outer-perimeter ground-vs-signal selection + `z_consistency_rel`; `terminate_lumped_ports` Schur cascade & `audit_external_mesh_and_ports` in `solve-mesh`. |
+| **Strict Config Coercion, Extrapolation Flags & CLI `--json` Hygiene** | Added `coerce_bool` & `SolverConfig` validations, `hf_extrapolated` warning + monotonic frequency checks in `piecewise_hb.py` & `smd_schur_cascade.py`, `--help --json` returning `ok: true`, exception envelope in `_dispatch_command`, `pid_raw >= 1`, arbitrary-N `layout_ir` schema, and `schema --target mesh`. |
+
+### Previous Highlights (`v2.4.0`–`v2.6.0`)
+- **FE-BI bounded LRU & sparse-bordered `MKLPardisoBorderedSchur`, RWG CMA, analytic curved `p=2`, 128-port TIMOR, Twiss-Bosma noise, Doherty/Balanced PA Load-Pull + PTV noise & declarative 3D adjoint (`v2.6.0`)**: `60,422`-DOF patch anchor **2.47x** faster (`rel_err = 5.50e-14`), `cma_rwg.py` (`--cma`), `--curved-p2` (`n_inverted == 0`), `solve-board --noise-out`, `solve-hb --noise-out`, `plugin.py` `mode="hb"`, and `spec["adjoint_modes"]`.
 
 ### Previous Highlights (`v2.4.0`–`v2.5.0`)
 - **Multi-step symmetric Ruiz equilibration & sticky `complex128` (`v2.5.0`)**: pre-factorization `dyn_ratio > 1e11` promotion (`n_fp64_promotions`, zero `c64` warnings), recycled FE-BI Krylov (`1.69×` MKL / `2.17×` `faer`), conformal `--hybrid-hp` (`-25.14%` DOFs), 5-wall Huygens `+y -> +z` far-field, and phase-referenced PHD / X-parameters (`--xparam-out`).
@@ -257,4 +258,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.6.0` (Cargo `2.6.0`, local build ahead of published `v2.3.0`) adds bounded FE-BI LRU caches & sparse-bordered `MKLPardisoBorderedSchur` (**2.47×** faster anchor at `60,422` DOFs, `rel_err = 5.50e-14`), RWG Characteristic Mode Analysis (`cma_rwg.py`, `solve-geom --cma`), analytic curved `p=2` cylindrical vias/coax (`--curved-p2`), 128-port Krylov/TIMOR deterministic SVD tangential compression, non-isothermal Twiss-Bosma thermal noise & LNA `d(NF)/dp` (`solve-board --noise-out`), multi-device Doherty/Balanced PA Load-Pull & cyclostationary PTV HB noise (`solve-hb --noise-out`, `plugin.py` `mode="hb"`), and declarative 3D shape adjoint modes (`spec["adjoint_modes"]`). Current version: `v2.6.0`.
+Release Notes: `rfauto-helm v2.7.0` (Cargo `2.7.0`, local build ahead of published `v2.3.0`) hardens Windows non-ASCII/Chinese paths across Matrix Market, HDF5, MKL OOC, and Gmsh `.msh` BOM parsing (`IO-01`), introduces complete honest `SweepAccounting` stage timing alongside slab-based rank-truncated reduced basis, multithreaded real-CSR SpMM, `inv_norm_est`-driven pole hints, incremental RHS caching, and slim `live_cap=1` MKL pool eviction (`EM-01`), fixes `0.0 Hz` DC port dispersion, `align_dir=None` coax polarity, topological ground-vs-signal island selection, general `terminate_lumped_ports` Schur cascades, and `audit_external_mesh_and_ports` diagnostics in `solve-mesh` (`EM-01`/`EM-02`), and adds `hf_extrapolated` checks, strict `coerce_bool` config validation, `--help --json`, arbitrary-N `layout_ir` schema, and `schema --target mesh`. Current version: `v2.7.0`.

@@ -26,7 +26,11 @@ def test_cli_schema_all_and_individual_targets(
     assert doc_all["schema_version"] == "3.0"
     assert doc_all["engine_version"] == __version__
     assert doc_all["target"] == "all"
-    assert set(doc_all["targets"].keys()) == {"board", "hb", "geom"}
+    assert set(doc_all["targets"].keys()) == {"board", "hb", "geom", "mesh"}
+    rc_mesh = cli.main(["schema", "--target", "mesh"])
+    assert rc_mesh == 0
+    doc_mesh = json.loads(capsys.readouterr().out)
+    assert doc_mesh["target"] == "mesh"
 
     expected_files = {
         "board": "board_microstrip_min.json",

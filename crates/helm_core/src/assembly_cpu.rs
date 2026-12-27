@@ -281,6 +281,7 @@ pub fn csr_spmm_soa_rs(
     nrhs: usize,
 ) -> (Vec<f64>, Vec<f64>) {
     let n_rows = indptr.len().saturating_sub(1);
+    let all_real = val_im.iter().all(|&v| v == 0.0);
     let mut y_re = vec![0.0f64; n_rows * nrhs];
     let mut y_im = vec![0.0f64; n_rows * nrhs];
 
@@ -290,16 +291,28 @@ pub fn csr_spmm_soa_rs(
         .for_each(|(r, (yr_row, yi_row))| {
             let start = indptr[r] as usize;
             let end = indptr[r + 1] as usize;
-            for idx in start..end {
-                let c = indices[idx] as usize;
-                let ar = val_re[idx];
-                let ai = val_im[idx];
-                let x_base = c * nrhs;
-                for k in 0..nrhs {
-                    let xr = x_re[x_base + k];
-                    let xi = x_im[x_base + k];
-                    yr_row[k] += ar * xr - ai * xi;
-                    yi_row[k] += ar * xi + ai * xr;
+            if all_real {
+                for idx in start..end {
+                    let c = indices[idx] as usize;
+                    let ar = val_re[idx];
+                    let x_base = c * nrhs;
+                    for k in 0..nrhs {
+                        yr_row[k] += ar * x_re[x_base + k];
+                        yi_row[k] += ar * x_im[x_base + k];
+                    }
+                }
+            } else {
+                for idx in start..end {
+                    let c = indices[idx] as usize;
+                    let ar = val_re[idx];
+                    let ai = val_im[idx];
+                    let x_base = c * nrhs;
+                    for k in 0..nrhs {
+                        let xr = x_re[x_base + k];
+                        let xi = x_im[x_base + k];
+                        yr_row[k] += ar * xr - ai * xi;
+                        yi_row[k] += ar * xi + ai * xr;
+                    }
                 }
             }
         });

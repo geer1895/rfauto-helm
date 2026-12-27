@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from rfauto_helm import __version__
+from rfauto_helm.config import coerce_bool
 from rfauto_helm.plugins_registry import PLUGIN_REGISTRY
 from rfauto_helm.spi import (
     EngineIdentity,
@@ -157,7 +158,9 @@ class RfAutoHelmSolverPlugin:
                 "('assemble_fn', 'rhs') or ('case',); "
                 f"got {type(spec).__name__}"
             )
-        eff_compute_adjoint = bool(compute_adjoint or spec.get("compute_adjoint", False))
+        eff_compute_adjoint = bool(compute_adjoint) or coerce_bool(
+            spec.get("compute_adjoint", False), field="compute_adjoint"
+        )
         mode_raw = str(spec.get("mode", "")).strip().lower()
         if mode_raw in {"hb", "hb_load_pull"}:
             return self._solve_hb_mode(
@@ -251,7 +254,9 @@ class RfAutoHelmSolverPlugin:
                     raise SweepCancelledError("Prism Krylov sweep cancelled before launch.")
                 freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
                 cfg = spec.get("config") or SolverConfig(
-                    deterministic=bool(spec.get("deterministic", False))
+                    deterministic=coerce_bool(
+                        spec.get("deterministic", False), field="deterministic"
+                    )
                 )
                 t0_board = time.perf_counter()
                 res_b = run_board_case(
@@ -384,7 +389,7 @@ class RfAutoHelmSolverPlugin:
 
             freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
             cfg = spec.get("config") or SolverConfig(
-                deterministic=bool(spec.get("deterministic", False))
+                deterministic=coerce_bool(spec.get("deterministic", False), field="deterministic")
             )
             tau_abs_per_freq: np.ndarray | None = None
             loaded_mask: dict[str, Any] | None = None
@@ -407,8 +412,12 @@ class RfAutoHelmSolverPlugin:
                     spec["solver_hints"], freqs_hz, cfg
                 )
             excited = spec.get("excited_ports")
-            return_fields = bool(spec.get("return_fields", False))
-            return_gradients = bool(spec.get("return_gradients", False))
+            return_fields = coerce_bool(
+                spec.get("return_fields", False), field="return_fields"
+            )
+            return_gradients = coerce_bool(
+                spec.get("return_gradients", False), field="return_gradients"
+            )
             receipt, acc_case = run_frequency_sweep(
                 freqs_hz,
                 sys_em.assemble,
@@ -534,7 +543,7 @@ class RfAutoHelmSolverPlugin:
 
             freqs_hz = np.asarray(spec["freqs_hz"], dtype=np.float64)
             cfg = spec.get("config") or SolverConfig(
-                deterministic=bool(spec.get("deterministic", False))
+                deterministic=coerce_bool(spec.get("deterministic", False), field="deterministic")
             )
             tau_abs_op: np.ndarray | None = None
             loaded_mask_op: dict[str, Any] | None = None
@@ -733,7 +742,10 @@ class RfAutoHelmSolverPlugin:
                 "opt_pae": lp_out["opt_pae"],
                 "opt_pout": lp_out["opt_pout"],
             }
-            if bool(spec.get("compute_noise", False)) and s_nom.shape[1] == s_nom.shape[2]:
+            if (
+                coerce_bool(spec.get("compute_noise", False), field="compute_noise")
+                and s_nom.shape[1] == s_nom.shape[2]
+            ):
                 tb = compute_twiss_bosma_noise_correlation(
                     freqs_hz, s_nom, t0_k=float(spec.get("temp_k", 290.0))
                 )
@@ -800,7 +812,7 @@ class RfAutoHelmSolverPlugin:
         if hb_out.get("layout_adjoint_gradients"):
             conv["layout_adjoint_gradients"] = hb_out["layout_adjoint_gradients"]
 
-        if bool(spec.get("compute_xparams", False)):
+        if coerce_bool(spec.get("compute_xparams", False), field="compute_xparams"):
             xp = extract_phd_x_parameters(res_hb, z0_ohm=z0)
             artifacts["xparam_nonlinear"] = xp.to_dict()
             conv["xparam_nonlinear"] = {
@@ -809,7 +821,7 @@ class RfAutoHelmSolverPlugin:
                 "max_harmonic": int(xp.x_fb.shape[1] - 1),
             }
 
-        if bool(spec.get("compute_noise", False)):
+        if coerce_bool(spec.get("compute_noise", False), field="compute_noise"):
             noise_res = compute_hb_cyclostationary_noise(
                 hb_out,
                 f_ss_hz=spec.get("f_ss_hz"),
@@ -828,7 +840,7 @@ class RfAutoHelmSolverPlugin:
                 "conversion_gain_db": noise_res["conversion_gain_db"],
             }
 
-        if bool(spec.get("compute_ndf", False)):
+        if coerce_bool(spec.get("compute_ndf", False), field="compute_ndf"):
             f_ss_ndf = np.asarray(
                 spec.get("f_ss_hz", np.linspace(0.1 * hb_out["f0_hz"], 1.5 * hb_out["f0_hz"], 9)),
                 dtype=np.float64,
@@ -926,7 +938,7 @@ class RfAutoHelmSolverPlugin:
             "patch_antenna",
             "rect_patch_antenna",
         }
-        want_curved = bool(spec.get("curved_p2", False))
+        want_curved = coerce_bool(spec.get("curved_p2", False), field="curved_p2")
         target_geom_obj: Any = None
         t_load_0 = _time.perf_counter()
         if isinstance(arch_raw, str) and arch_raw in arch_supported:
@@ -953,9 +965,11 @@ class RfAutoHelmSolverPlugin:
                 sibc_sigma=spec.get("sibc_sigma"),
                 huray_radius_m=float(spec.get("huray_radius_m", 0.0)),
                 z_ref_ohm=spec.get("z_ref_ohm"),
-                edge_grading=bool(spec.get("edge_grading", True)),
-                auto_air_cushion=bool(spec.get("auto_air_cushion", True)),
-                hybrid_hp=bool(spec.get("hybrid_hp", False)),
+                edge_grading=coerce_bool(spec.get("edge_grading", True), field="edge_grading"),
+                auto_air_cushion=coerce_bool(
+                    spec.get("auto_air_cushion", True), field="auto_air_cushion"
+                ),
+                hybrid_hp=coerce_bool(spec.get("hybrid_hp", False), field="hybrid_hp"),
                 curved_p2=want_curved,
             )
         t_load_s = _time.perf_counter() - t_load_0
@@ -964,7 +978,7 @@ class RfAutoHelmSolverPlugin:
         geom_spec = dict(mesh.get("geometry_spec", {}))
 
         cfg = spec.get("config") or SolverConfig(
-            deterministic=bool(spec.get("deterministic", False))
+            deterministic=coerce_bool(spec.get("deterministic", False), field="deterministic")
         )
         tau_abs_per_freq: np.ndarray | None = None
         loaded_mask: dict[str, Any] | None = None
@@ -984,7 +998,7 @@ class RfAutoHelmSolverPlugin:
                 spec["solver_hints"], freqs_hz, cfg
             )
 
-        want_ff = bool(spec.get("compute_farfield", False))
+        want_ff = coerce_bool(spec.get("compute_farfield", False), field="compute_farfield")
         captured_fields: dict[str, np.ndarray] = {}
         if getattr(sys_em, "has_febi", False):
             receipt, acc_arch = run_unified_frequency_sweep(
@@ -1265,7 +1279,9 @@ class RfAutoHelmSolverPlugin:
                 cma_t,
                 freqs_hz,
                 n_modes=cma_n_modes,
-                compute_farfield=bool(spec.get("cma_farfield", True)),
+                compute_farfield=coerce_bool(
+                    spec.get("cma_farfield", True), field="cma_farfield"
+                ),
             )
             cma_res["surface_selection"] = cma_surf_meta
             new_artifacts["cma_report"] = cma_res

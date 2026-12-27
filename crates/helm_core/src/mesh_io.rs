@@ -31,7 +31,8 @@ fn tet_signed_det(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], v3: [f64; 3]) -> f64
 /// Parse a Gmsh `.msh` v4.1 ASCII buffer preserving `$PhysicalNames`, `$Entities`,
 /// 4-node tetrahedra (`type 4`), and 3-node boundary triangles (`type 2`).
 pub fn parse_gmsh_v41_tagged_mesh(content: &str) -> Result<TaggedTetMesh, String> {
-    let mut lines = content.lines().map(str::trim);
+    let clean = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = clean.lines().map(str::trim);
     let mut node_tags: Vec<usize> = Vec::new();
     let mut coords_raw: Vec<[f64; 3]> = Vec::new();
     let mut tets_raw: Vec<([usize; 4], i64)> = Vec::new();
@@ -259,8 +260,9 @@ pub fn read_gmsh_v41_tagged_mesh<'py>(py: Python<'py>, path: &str) -> PyResult<B
     let text = fs::read_to_string(path).map_err(|e| {
         pyo3::exceptions::PyIOError::new_err(format!("Failed to read {path}: {e}"))
     })?;
+    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mesh = py
-        .allow_threads(|| parse_gmsh_v41_tagged_mesh(&text))
+        .allow_threads(|| parse_gmsh_v41_tagged_mesh(clean_text))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     let out = PyDict::new(py);
@@ -301,7 +303,8 @@ pub struct TetMesh {
 
 /// Parse a Gmsh `.msh` v4.1 ASCII text buffer and extract nodes and 4-node tetrahedra (type 4).
 pub fn parse_gmsh_v41_tet_mesh(content: &str) -> Result<TetMesh, String> {
-    let mut lines = content.lines().map(str::trim);
+    let clean = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let mut lines = clean.lines().map(str::trim);
     let mut node_tags: Vec<usize> = Vec::new();
     let mut coords_raw: Vec<[f64; 3]> = Vec::new();
     let mut tets_raw: Vec<([usize; 4], i64)> = Vec::new();
@@ -427,8 +430,9 @@ pub fn read_gmsh_v41_tet_mesh<'py>(
     let text = fs::read_to_string(path).map_err(|e| {
         pyo3::exceptions::PyIOError::new_err(format!("Failed to read {path}: {e}"))
     })?;
+    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     let mesh = py
-        .allow_threads(|| parse_gmsh_v41_tet_mesh(&text))
+        .allow_threads(|| parse_gmsh_v41_tet_mesh(clean_text))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     let n_v = mesh.vertices.len();

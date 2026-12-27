@@ -843,15 +843,19 @@ def load_em_network_from_touchstone(
     freqs_hz: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, float, bool]:
     """Load external Touchstone `.sNp` network and interpolate `S(f)` & `Y(f)` onto `freqs_hz`."""
+    from rfauto_helm.config import coerce_bool
     from rfauto_helm.io.neutral_contract import read_touchstone
 
     sp = read_touchstone(snp_path)
     src_f = np.asarray(sp.freqs_hz, dtype=np.float64)
+    if src_f.size > 1 and not bool(np.all(np.diff(src_f) > 0.0)):
+        raise ValueError(f"EM Touchstone {snp_path} frequency axis must be strictly ascending")
     src_s = np.asarray(sp.s_matrix, dtype=np.complex128)
     n_ports = int(src_s.shape[1])
     z0_ohm = float(np.real(sp.port_z[0])) if sp.port_z.size > 0 else 50.0
     target_f = np.asarray(freqs_hz, dtype=np.float64).ravel()
     k_freqs = int(target_f.size)
+    del coerce_bool
 
     s_interp = np.zeros((k_freqs, n_ports, n_ports), dtype=np.complex128)
     for r in range(n_ports):
@@ -861,6 +865,18 @@ def load_em_network_from_touchstone(
             s_interp[:, r, c] = re_v + 1j * im_v
 
     dc_extrapolated = bool(src_f.size > 0 and src_f[0] > 0.0)
+    hf_extrapolated = bool(
+        src_f.size > 0 and target_f.size > 0 and float(np.max(target_f)) > float(src_f[-1])
+    )
+    if hf_extrapolated:
+        import warnings as _warnings
+
+        _warnings.warn(
+            f"EM Touchstone {snp_path} clamped above {src_f[-1] / 1e9:.4f} GHz "
+            f"(requested up to {float(np.max(target_f)) / 1e9:.4f} GHz; hf_extrapolated=True).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     if k_freqs > 0 and abs(float(target_f[0])) == 0.0:
         # Enforce strictly real passive DC scattering matrix at k=0
         s_interp[0] = np.real(s_interp[0]).astype(np.complex128)
@@ -1709,7 +1725,11 @@ def _run_custom_spec(
         else spec.get("osdi_grounded_terminals")
     )
     eff_temp_k = float(spec.get("osdi_temp_k", osdi_temp_k))
-    eff_sh = bool(spec.get("osdi_self_heating", osdi_self_heating))
+    from rfauto_helm.config import coerce_bool
+
+    eff_sh = coerce_bool(
+        spec.get("osdi_self_heating", osdi_self_heating), field="osdi_self_heating"
+    )
     device_kind = "osdi" if eff_osdi_lib else str(spec.get("device_kind", "angelov_hemt"))
     device_params = dict(spec.get("device_params") or {})
     if osdi_params:
@@ -2264,10 +2284,15 @@ def run_hb_case(
             float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
         )
     )
+    from rfauto_helm.config import coerce_bool
+
     eff_sh = bool(
         thermal_active
         or (
-            bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
+            coerce_bool(
+                spec_dict.get("osdi_self_heating", osdi_self_heating),
+                field="osdi_self_heating",
+            )
             if spec_dict
             else bool(osdi_self_heating)
         )
@@ -2376,8 +2401,11 @@ def run_hb_case(
     m_cf: PrismBoardModel | None = None
     vel_cf: np.ndarray | None = None
     snp_dc_extrap = False
+    snp_hf_extrap = False
     if em_s_params is not None:
         src_f_mem = np.asarray(em_s_params[0], dtype=np.float64).ravel()
+        if src_f_mem.size > 1 and not bool(np.all(np.diff(src_f_mem) > 0.0)):
+            raise ValueError("In-memory em_s_params frequency axis must be strictly ascending")
         src_s_mem = np.asarray(em_s_params[1], dtype=np.complex128)
         n_p_mem = int(src_s_mem.shape[1])
         s_cf = np.zeros((freqs_hz.size, n_p_mem, n_p_mem), dtype=np.complex128)
@@ -2404,9 +2432,23 @@ def run_hb_case(
                     ds_interp[0] = np.real(ds_interp[0]).astype(np.complex128)
                 dy_cf[str(pname_m)] = dsparam_to_dyparam(s_cf, ds_interp, z0_ohm=z0_em)
         snp_dc_extrap = bool(src_f_mem.size > 0 and src_f_mem[0] > 0.0)
+        snp_hf_extrap = bool(
+            src_f_mem.size > 0
+            and freqs_hz.size > 0
+            and float(np.max(freqs_hz)) > float(src_f_mem[-1])
+        )
         m_cf = None
         vel_cf = None
     elif eff_em_snp is not None:
+        from rfauto_helm.io.neutral_contract import read_touchstone as _rt_hf
+
+        _sp_hf = _rt_hf(eff_em_snp)
+        _src_f_hf = np.asarray(_sp_hf.freqs_hz, dtype=np.float64).ravel()
+        snp_hf_extrap = bool(
+            _src_f_hf.size > 0
+            and freqs_hz.size > 0
+            and float(np.max(freqs_hz)) > float(_src_f_hf[-1])
+        )
         y_cf, s_cf, z0_em, snp_dc_extrap = load_em_network_from_touchstone(eff_em_snp, freqs_hz)
         dy_cf = {}
         m_cf = None
@@ -2612,6 +2654,7 @@ def run_hb_case(
             "s_em_nominal": s_cf,
             "z0_ohm": z0_em,
             "em_snp_dc_extrapolated": snp_dc_extrap,
+            "em_snp_hf_extrapolated": snp_hf_extrap,
             "result": res_nom,
             "metrics": metrics,
             "layout_adjoint_gradients": grads,
@@ -2821,6 +2864,7 @@ def run_hb_case(
         "s_em_nominal": s_cf,
         "z0_ohm": z0_em,
         "em_snp_dc_extrapolated": snp_dc_extrap,
+        "em_snp_hf_extrapolated": snp_hf_extrap,
         "result": res_nom,
         "metrics": metrics,
         "layout_adjoint_gradients": grads,
@@ -3261,10 +3305,15 @@ def run_hb_load_pull(
             float(spec_dict.get("osdi_temp_k", osdi_temp_k)) if spec_dict else float(osdi_temp_k)
         )
     )
+    from rfauto_helm.config import coerce_bool
+
     eff_sh = bool(
         thermal_active
         or (
-            bool(spec_dict.get("osdi_self_heating", osdi_self_heating))
+            coerce_bool(
+                spec_dict.get("osdi_self_heating", osdi_self_heating),
+                field="osdi_self_heating",
+            )
             if spec_dict
             else bool(osdi_self_heating)
         )

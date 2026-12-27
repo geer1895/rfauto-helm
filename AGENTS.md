@@ -1,14 +1,14 @@
 # AGENTS.md — rfauto-helm 架构宪法与工程铁律
 
 ## AI Coding Agent 快速入口
-- **定位**：RFAuto 开源家族的物理算力层（`v2.6.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
+- **定位**：RFAuto 开源家族的物理算力层（`v2.7.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
 - **常用命令（建议优先带 `--json`）**：
 
 | 任务 | 命令 |
 | :--- | :--- |
 | 探测环境、ISA 与可用后端（含动态 `strumpack_rocm` 探测） | `rfauto-helm info --json` |
 | 查看通用默认（6）与专属按需（21）插件 | `rfauto-helm plugins --json` |
-| 导出 CLI `--spec` 的 JSON Schema 与最小可运行样例（含 `examples/specs/` 模板） | `rfauto-helm schema --target {board,hb,geom,all} [--out spec_schema.json]` |
+| 导出 CLI `--spec` 的 JSON Schema 与最小可运行样例（含 `examples/specs/` 模板） | `rfauto-helm schema --target {board,hb,geom,mesh,all} [--out spec_schema.json]` |
 | 运行数学与物理内置自检 | `rfauto-helm self-test --json` |
 | 审计 Touchstone `.sNp` 无源/互易/因果 | `rfauto-helm audit-snp out.s2p --json` |
 | 板级 2.5D 三棱柱 FEM + 多导体 2D QTEM 端口（`microstrip_50ohm`、`cpwg_50ohm`、`diff_microstrip_100ohm`，逐端口 Kurokawa `Z0` 重整化）+ PEC/PMC 奇偶对称折叠 + 脏版图 `i_overlay` 布尔清洗/未填铜区自动填充/RF-Net ROI 自动裁剪/N 端口 `.sNp` 与可调 R/L/C 毫秒 Schur 级联（`--smd-bind`/`--smd-tune`）/可微 KiCad 走线边缘敏感度补丁（`--emit-layout-patch`）/KiCad·IPC-2581 Rev B/C XML·Gerber RS-274X/X2+Excellon CAM·DXF·GDSII·OASIS 导入（`--layout-file`）+ 流式零开销 Gram 残差认证 + Poynting 自检 + 纯标准 `R`/`C`/4 节点 `G`（含 `D != 0` 直通项）无源 SPICE `.subckt`（模板见 `examples/specs/board_microstrip_min.json`） | `rfauto-helm solve-board [--case {microstrip_50ohm,stripline_50ohm,coupled_filter,waveguide_prism,cpwg_50ohm,diff_microstrip_100ohm}] [--layout-file board.kicad_pcb\|board.xml\|cam_dir] [--ports-out layout_ports.json] [--smd-bind C1=cap.s2p --smd-bind U1=part.s3p --smd-bind L1=3.3nH --smd-tune] [--emit-layout-patch patch.json] [--spec spec.json] --f-start 0 --f-stop 20e9 --n-freqs 51 --out out.s2p [--use-voronoi-lfs --poynting-out poynting_audit.json --spice-out rom.subckt --adjoint --gradients-out g.json --sensitivity-map sens.json --optimize --homotopy-alpha 1.5e9 --etch-corners-um 15 --etch-out-dir etch_out --solver-hints hints.json --contract-mask mask.json --deterministic --rfpack out.rfpack.zip] --json` |
@@ -23,7 +23,7 @@
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
 | 可选零 LLM stdio MCP 服务（12 项工具，含 `helm_solve_hb`、`helm_load_pull`、`helm_extract_poles_q`、`helm_mesh_gen`、`helm_solve_geom`、`helm_verify_cam_equiv`） | `rfauto-helm mcp` |
 | 60 秒公开擂台基准 / 进程外沙盒 / RX 9070 XT STRUMPACK 探测 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` / `python scripts/verify_rx9070xt_strumpack.py` |
-| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.6.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
+| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.7.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples scripts`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。

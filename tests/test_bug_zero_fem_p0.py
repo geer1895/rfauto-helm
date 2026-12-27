@@ -755,7 +755,7 @@ def test_p0_23_p0_24_p0_26_p0_27_fem_builders_and_fss() -> None:
 @pytest.mark.rust_ext
 def test_blind_spot_p0_batch_r2_package_via_and_guards(tmp_path: Path) -> None:
     # 1. batch_r2.rs: NaN must fail closed (never swallowed by .max(0.0)!)
-    _sr, _si, _evar, _rfwd, ok_flags = _helm_core.batch_roussopoulos_r2_qr_complex128(
+    _sr, _si, _evar, _rfwd, ok_flags, _inv_norm = _helm_core.batch_roussopoulos_r2_qr_complex128(
         np.array([[float("nan"), 1.0]], dtype=np.float64),
         np.array([[0.0, 0.0]], dtype=np.float64),
         np.ones((2, 2, 2), dtype=np.float64),

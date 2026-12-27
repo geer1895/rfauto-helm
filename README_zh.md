@@ -153,16 +153,17 @@
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（内置解析二极管与 Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 + 外部 `.sNp`）+ 史密斯圆图 Load-Pull + 单次求解大信号版图/负载伴随（`dPAE/dp`、`dP1dB/dp`、`dIMD3/dp`、`grad_{Gamma_L}`） |
 
-## v2.6.0 核心能力
+## v2.7.0 核心能力
 
-| 模块（`v2.6.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.7.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
-| **FE-BI 有界 LRU 与稀疏镶边 `MKLPardisoBorderedSchur`** | `max_cached_freqs=2` 有界 `OrderedDict` 缓存、`_R12_dense` 阈值提至 `4,000`（修复 `build_U_chunk` 切片 Bug）、稀疏 `W = U M_11` 增广 Schur 提取（`60,422` DOFs 贴片锚点提速 **2.47×**，`rel_err = 5.50e-14`），异常回退 `chunk=256`。 |
-| **RWG 特征模分析 CMA（`RES-03`）** | 辐射子空间白化 `X J_n = lambda_n R J_n`（`cma_rwg.py`）、Hungarian `M_rwg` 追踪、`37×72` 球面模态远场与正交性校验（`solve-geom --cma`），支持 `.rfpack.zip` `extra_payloads={"cma_report": ...}`。 |
-| **解析曲面 `p=2` 圆柱过孔与同轴（`N03`/`RES-09`）** | 可选 `--curved-p2` / `curved_p2=True`，将侧壁边中点径向投影至精确圆弧（跳过对径弦），两阶段内部松弛 + 16 步 CBF 二分阻尼确保全 11 个 Keast 点为正（`n_inverted == 0`）。 |
-| **多端口 Krylov / TIMOR（`N13`）与 Twiss-Bosma 热噪声（`N17`）** | `dense_port_cliques` 上限扩至 `128` 端口、确定性 SVD 切向压缩（`P > 8`，保留 `0 Hz`/边界满秩锚点，合规 `RC-08`）、非等温 Twiss-Bosma `C_s(f)` 与级联 LNA `d(NF)/dp`（`solve-board --noise-out`）。 |
-| **多器件 Doherty / Balanced PA Load-Pull 与周期稳态 PTV 噪声** | 内置 `doherty_pa_match` / `balanced_pa_match`、多器件 `solve_hb_load_pull_rs`、`faer` `Conj::Yes` 周期稳态噪声（`NF_SSB`/`NF_DSB`/相位与幅度噪声，`solve-hb --noise-out`），打通 `plugin.py` `mode in {"hb", "hb_load_pull"}`。 |
-| **声明式 3D 几何形状伴随（`spec["adjoint_modes"]`）** | 支持 `trace_width`、`length_x`/`z`、`patch_length`/`width`、`via_translate`/`radius`、`bbox_shift`，尊重 `si_scale`，锁定非目标走线与 `rigid_mask`，全面接入 `plugin.py` 与 `cli.py`。 |
+| **Windows 非 ASCII/中文路径全流程加固（`IO-01`）** | `write_matrix_market`/`read_matrix_market` 与 `write_sparse_hdf5`/`read_sparse_hdf5` 改用 Python 二进制文件对象；`mkl_bridge.rs:configure_ooc_env` 增加 Win32 `GetShortPathNameW` 与 ASCII 临时目录回退；`mesh_io.rs` 自动剥离 UTF-8 BOM `\u{feff}`。 |
+| **诚实分阶段计时与分块秩截断降阶基（`EM-01`）** | `SweepAccounting` 新增 `t_template_setup_s`/`t_anchor_solve_s`/`t_hermite_s`/`t_rb_update_s`/`t_pole_scan_s`/`t_postprocess_s`；64 列 Fortran 分块取代 2 倍倍增缓冲；Gram/列主元 QR 截断丢弃线性相关冗余列（`sigma <= 1e-13 * sigma_max`）；实值 CSR 走多线程 Rust `csr_spmm_soa_complex128`；复用 `inv_norm_est` 消除 96 次稠密 SVD；增量 RHS 缓存与 `live_cap=1` MKL 符号池淘汰瘦身。 |
+| **外部 `.msh` 多端口可用性与 `0.0 Hz` 直流端口修复（`EM-01`/`EM-02`）** | `waveport_2d_fem.py` 过滤非有限特征值消除除零警告；下限夹紧 `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)`；`align_dir=None` 下仍按信号导体岛质心执行规范多极性对齐；按外边界边拓扑识别地/信号岛并暴露 `z_consistency_rel`；`solve-mesh` 集成 `terminate_lumped_ports` Schur 级联与 `audit_external_mesh_and_ports` 诊断。 |
+| **严格配置解析、高频外推告警与 CLI `--json` 规范化** | 新增 `coerce_bool` 与 `SolverConfig` 字段校验；`piecewise_hb.py` 与 `smd_schur_cascade.py` 增加单调频轴校验与 `hf_extrapolated` 告警；修复 `--help --json` 返回 `ok: true`、异常信封兜底、`pid_raw >= 1`、更新任意 N 端口 `layout_ir` Schema 并新增 `schema --target mesh`。 |
+
+### 前序里程碑要点（`v2.4.0`–`v2.6.0`）
+- **有界 FE-BI LRU 与稀疏镶边 `MKLPardisoBorderedSchur`、RWG CMA、解析曲面 `p=2`、128 端口 TIMOR、Twiss-Bosma 噪声、Doherty/Balanced PA Load-Pull + PTV 噪声与声明式 3D 伴随（`v2.6.0`）**：`60,422` DOFs 贴片锚点提速 **2.47×**（`rel_err = 5.50e-14`），`cma_rwg.py`（`--cma`），`--curved-p2`（`n_inverted == 0`），`solve-board --noise-out`，`solve-hb --noise-out`，`plugin.py` `mode="hb"` 与 `spec["adjoint_modes"]`。
 
 ### 前序里程碑要点（`v2.4.0`–`v2.5.0`）
 - **多步对称 Ruiz 平衡与粘性 `complex128`（`v2.5.0`）**：分解前 `dyn_ratio > 1e11` 静默升阶（`n_fp64_promotions`），回收 FE-BI Krylov（MKL **`1.69×`** / `faer` **`2.17×`**），共形 `--hybrid-hp`（DOFs `-25.14%`），5 开放壁惠更斯 `+y -> +z` 远场及相位参考 PHD / X 参数（`--xparam-out`）。
@@ -257,4 +258,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.6.0`（Cargo `2.6.0`，本地迭代领先于线上 `v2.3.0`），新增有界 FE-BI LRU 与稀疏镶边 `MKLPardisoBorderedSchur`（`60,422` DOFs 锚点提速 **2.47×**、`rel_err = 5.50e-14`）、RWG 特征模分析（`cma_rwg.py`、`solve-geom --cma`）、解析曲面 `p=2` 圆柱过孔/同轴（`--curved-p2`）、128 端口 Krylov/TIMOR 确定性 SVD 切向压缩、非等温 Twiss-Bosma 热噪声与 LNA `d(NF)/dp`（`solve-board --noise-out`）、多器件 Doherty/Balanced PA Load-Pull 与周期稳态 PTV 噪声（`solve-hb --noise-out`、`plugin.py` `mode="hb"`），以及声明式 3D 几何形状伴随（`spec["adjoint_modes"]`）。目前版本 v2.6.0。
+更新日志：本次更新了 `v2.7.0`（Cargo `2.7.0`，本地迭代领先于线上 `v2.3.0`），完成 Windows 非 ASCII/中文路径全流程加固（`IO-01`），补齐 `SweepAccounting` 诚实分阶段计时并上线分块秩截断降阶基、多线程实值 CSR SpMM、`inv_norm_est` 极点峰值检测、增量 RHS 缓存与 `live_cap=1` MKL 符号池瘦身（`EM-01`），修复 `0.0 Hz` 直流端口色散、`align_dir=None` 同轴极性、拓扑地/信号岛识别、通用 `terminate_lumped_ports` Schur 级联与 `audit_external_mesh_and_ports` 网格诊断（`EM-01`/`EM-02`），并增加 `hf_extrapolated` 告警、`coerce_bool` 严格布尔校验、`--help --json`、任意 N 端口 `layout_ir` Schema 与 `schema --target mesh`。目前版本 v2.7.0。

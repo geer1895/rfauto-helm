@@ -66,47 +66,69 @@ def _blas3_herm_dot(Q: np.ndarray, X: np.ndarray) -> np.ndarray:
     return np.asarray(blas.zgemm(1.0, Q_f, X_f, trans_a=2), dtype=np.complex128)
 
 
-def _try_rust_fused_cgs2(Q: np.ndarray, X: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
-    """Fused SIMD CGS2 orthogonalization `X <- X - Q (Q^H X)` via Rust (zero `.conj()` copies)."""
-    n, s = Q.shape
-    p = X.shape[1]
-    if s == 0 or p == 0 or n < 128:
-        return None
-    try:
-        from rfauto_helm import _helm_core
+def _rank_trunc_orthonormalize(W: np.ndarray, *, rel_tol: float = 1e-13) -> np.ndarray:
+    """Orthonormalize columns of `W` with exact rank truncation (`sigma <= rel_tol * sigma_max`).
 
-        if not hasattr(_helm_core, "fused_cgs2_project_subtract_soa"):
-            return None
-    except ImportError:
-        return None
-    q_f = np.asfortranarray(Q, dtype=np.complex128)
-    x_f = np.asfortranarray(X, dtype=np.complex128)
-    hr, hi, xro, xio = _helm_core.fused_cgs2_project_subtract_soa(
-        n,
-        s,
-        p,
-        np.ascontiguousarray(q_f.real.ravel(order="F")),
-        np.ascontiguousarray(q_f.imag.ravel(order="F")),
-        np.ascontiguousarray(x_f.real.ravel(order="F")),
-        np.ascontiguousarray(x_f.imag.ravel(order="F")),
-        False,
-    )
-    H = (hr + 1j * hi).reshape((s, p), order="F")
-    X_out = (xro + 1j * xio).reshape((n, p), order="F")
-    return H, np.ascontiguousarray(X_out)
+    Uses tiny `p x p` Hermitian Gram eigendecomposition on well-conditioned blocks, falling
+    back cleanly to column-pivoted Householder QR when `cond(W) > 1e7`.
+    """
+    n, p = W.shape
+    if n == 0 or p == 0:
+        return np.empty((n, 0), dtype=np.complex128, order="F")
+    col_norms = np.linalg.norm(W, axis=0)
+    nz = col_norms > 1e-30
+    if not np.any(nz):
+        return np.empty((n, 0), dtype=np.complex128, order="F")
+    W_n = np.asfortranarray(W[:, nz] / col_norms[nz][np.newaxis, :], dtype=np.complex128)
+    p_eff = int(W_n.shape[1])
+    if p_eff == 1:
+        return W_n
+
+    gram = _blas3_herm_dot(W_n, W_n)
+    gram = 0.5 * (gram + gram.conj().T)
+    try:
+        evals, evecs = linalg.eigh(gram, check_finite=False)
+    except linalg.LinAlgError:
+        evals = np.array([0.0], dtype=np.float64)
+        evecs = np.empty((0, 0), dtype=np.complex128)
+
+    ev_max = float(evals[-1]) if evals.size > 0 else 0.0
+    ev_min = float(evals[0]) if evals.size > 0 else 0.0
+    # Condition number > 1e2 <=> ev_min <= 1e-4 * ev_max -> column-pivoted Householder QR
+    if ev_max <= 0.0 or ev_min <= 1e-4 * ev_max or not np.all(np.isfinite(evals)):
+        q_piv, r_piv, _ = linalg.qr(
+            W_n, mode="economic", pivoting=True, check_finite=False
+        )
+        diag_r = np.abs(np.diag(r_piv))
+        if diag_r.size == 0 or float(diag_r[0]) <= 1e-30:
+            return np.empty((n, 0), dtype=np.complex128, order="F")
+        rank = int(np.count_nonzero(diag_r > rel_tol * float(diag_r[0])))
+        if rank <= 0:
+            return np.empty((n, 0), dtype=np.complex128, order="F")
+        return np.asfortranarray(q_piv[:, :rank], dtype=np.complex128)
+
+    sig_max = float(np.sqrt(ev_max))
+    keep_e = np.sqrt(np.maximum(evals, 0.0)) > (rel_tol * sig_max)
+    if not np.any(keep_e):
+        return np.empty((n, 0), dtype=np.complex128, order="F")
+    scales_e = 1.0 / np.sqrt(evals[keep_e])
+    q_out = blas.zgemm(1.0, W_n, np.asfortranarray(evecs[:, keep_e]))
+    q_out = q_out * scales_e[np.newaxis, :]
+    return np.asfortranarray(q_out, dtype=np.complex128)
 
 
 class _IncrementalQRBasis:
-    """Arena-backed incremental column-scaled orthonormal basis for `U_0, ..., U_{Q-1}`."""
+    """Slab-backed incremental column-scaled orthonormal basis (zero 2x doubling copy spike!)."""
 
-    def __init__(self, n: int, n_q: int, max_r: int) -> None:
+    def __init__(self, n: int, n_q: int, max_r: int, *, slab_cols: int = 64) -> None:
         self._n = int(n)
         self._n_q = int(n_q)
         self._max_r = max(2, int(max_r))
-        # Start compact and grow dynamically via _ensure_capacity to save 150-350 MB on short sweeps
+        self._slab_cols = max(16, int(slab_cols))
+        self._Q_slabs: list[np.ndarray] = []
+        self._Q_flat_cache: np.ndarray | None = None
         init_r = min(self._max_r, 8)
         cap_s = min(max(self._n_q * init_r + 4, 16), max(self._n, 1))
-        self._Q_buf = np.empty((self._n, cap_s), dtype=np.complex128, order="F")
         self._R_buf = np.zeros((self._n_q, cap_s, init_r), dtype=np.complex128)
         self._s = 0
         self._r = 0
@@ -119,42 +141,126 @@ class _IncrementalQRBasis:
     def r(self) -> int:
         return self._r
 
-    def _ensure_capacity(self, need_s: int, need_r: int) -> None:
-        cur_s = int(self._Q_buf.shape[1])
+    @property
+    def memory_bytes(self) -> int:
+        q_bytes = sum(int(sl.nbytes) for sl in self._Q_slabs)
+        return q_bytes + int(self._R_buf.nbytes)
+
+    def _ensure_R_capacity(self, need_s: int, need_r: int) -> None:
+        cur_s = int(self._R_buf.shape[1])
         cur_r = int(self._R_buf.shape[2])
-        if need_s > cur_s:
-            new_s = min(max(need_s, cur_s * 2), max(self._n, need_s))
-            new_Q = np.empty((self._n, new_s), dtype=np.complex128, order="F")
-            new_Q[:, : self._s] = self._Q_buf[:, : self._s]
-            self._Q_buf = new_Q
-            new_R = np.zeros((self._n_q, new_s, cur_r), dtype=np.complex128)
+        if need_s > cur_s or need_r > cur_r:
+            new_s = max(cur_s, need_s + self._slab_cols) if need_s > cur_s else cur_s
+            new_r = max(cur_r, need_r + 16) if need_r > cur_r else cur_r
+            new_R = np.zeros((self._n_q, new_s, new_r), dtype=np.complex128)
             new_R[:, : self._s, : self._r] = self._R_buf[:, : self._s, : self._r]
             self._R_buf = new_R
-        if need_r > cur_r:
-            new_r = max(need_r, cur_r * 2)
-            new_R2 = np.zeros((self._n_q, self._R_buf.shape[1], new_r), dtype=np.complex128)
-            new_R2[:, : self._s, : self._r] = self._R_buf[:, : self._s, : self._r]
-            self._R_buf = new_R2
+
+    def _store_new_Q(self, Q_new: np.ndarray) -> None:
+        """Append `(n, k)` columns into bounded Fortran-contiguous slabs with zero reallocation."""
+        k = int(Q_new.shape[1])
+        if k == 0:
+            return
+        pos = 0
+        while pos < k:
+            slab_idx = self._s // self._slab_cols
+            offset = self._s % self._slab_cols
+            if slab_idx >= len(self._Q_slabs):
+                cap = min(self._slab_cols, max(self._n, self._slab_cols))
+                self._Q_slabs.append(np.empty((self._n, cap), dtype=np.complex128, order="F"))
+            slab = self._Q_slabs[slab_idx]
+            take = min(k - pos, int(slab.shape[1]) - offset)
+            slab[:, offset : offset + take] = Q_new[:, pos : pos + take]
+            self._s += take
+            pos += take
+        self._Q_flat_cache = None
+
+    def iter_Q_slices(self, start_col: int = 0) -> list[np.ndarray]:
+        """Yield Fortran-contiguous active slices from `start_col` to `self._s` (zero copy)."""
+        out: list[np.ndarray] = []
+        base = 0
+        for slab in self._Q_slabs:
+            used = min(int(slab.shape[1]), self._s - base)
+            if used <= 0:
+                break
+            if base + used > start_col:
+                lo = max(0, start_col - base)
+                out.append(slab[:, lo:used])
+            base += used
+        return out
+
+    def _project_subtract_slabs(self, X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Slab-by-slab BLAS-3 CGS2 `X <- X - Q (Q^H X)` with ZERO full-`Q` materialization."""
+        X_f = np.asfortranarray(X, dtype=np.complex128)
+        slices = self.iter_Q_slices(0)
+        if not slices:
+            return np.empty((0, int(X_f.shape[1])), dtype=np.complex128), X_f
+        h1_parts = [np.asarray(blas.zgemm(1.0, sl, X_f, trans_a=2)) for sl in slices]
+        for sl, h1 in zip(slices, h1_parts, strict=True):
+            X_f = blas.zgemm(-1.0, sl, h1, beta=1.0, c=X_f, overwrite_c=True)
+        h2_parts = [np.asarray(blas.zgemm(1.0, sl, X_f, trans_a=2)) for sl in slices]
+        for sl, h2 in zip(slices, h2_parts, strict=True):
+            X_f = blas.zgemm(-1.0, sl, h2, beta=1.0, c=X_f, overwrite_c=True)
+        H = np.vstack([h1 + h2 for h1, h2 in zip(h1_parts, h2_parts, strict=True)])
+        return np.asarray(H, dtype=np.complex128), np.asarray(X_f, dtype=np.complex128)
+
+    def _herm_dot_slabs(self, X: np.ndarray, start_col: int = 0) -> np.ndarray:
+        """Compute `Q[:, start_col:]^H X` slab-by-slab with ZERO full-`Q` copy."""
+        X_f = X if X.flags.f_contiguous else np.asfortranarray(X, dtype=np.complex128)
+        slices = self.iter_Q_slices(start_col)
+        if not slices:
+            return np.empty((0, int(X_f.shape[1])), dtype=np.complex128)
+        parts = [np.asarray(blas.zgemm(1.0, sl, X_f, trans_a=2)) for sl in slices]
+        return np.vstack(parts) if len(parts) > 1 else parts[0]
+
+    def _residual_perp_sq_slabs(self, X: np.ndarray, coords: np.ndarray) -> np.ndarray:
+        """Exact slab-by-slab `||X - Q coords||_2^2` (avoids cancellation & `get_Q()` copy)."""
+        R = np.array(X, dtype=np.complex128, order="F", copy=True)
+        row_off = 0
+        for sl in self.iter_Q_slices(0):
+            k = int(sl.shape[1])
+            c_blk = np.asfortranarray(coords[row_off : row_off + k, :], dtype=np.complex128)
+            R = blas.zgemm(-1.0, sl, c_blk, beta=1.0, c=R, overwrite_c=True)
+            row_off += k
+        return np.asarray(np.sum(np.abs(R) ** 2, axis=0), dtype=np.float64)
 
     def get_Q(self) -> np.ndarray:
-        return self._Q_buf[:, : self._s]
+        """Return contiguous `(N, s)` basis (zero-copy when `s <= slab_cols`)."""
+        if self._s == 0:
+            return np.empty((self._n, 0), dtype=np.complex128, order="F")
+        if self._s <= self._slab_cols and self._Q_slabs:
+            return self._Q_slabs[0][:, : self._s]
+        if self._Q_flat_cache is not None and int(self._Q_flat_cache.shape[1]) == self._s:
+            return self._Q_flat_cache
+        slices = self.iter_Q_slices(0)
+        self._Q_flat_cache = np.asfortranarray(np.hstack(slices), dtype=np.complex128)
+        return self._Q_flat_cache
 
     def get_R(self) -> np.ndarray:
         return self._R_buf[:, : self._s, : self._r]
 
+    def seed_basis(self, B: np.ndarray) -> int:
+        """Seed excitation/observation orthonormal basis columns before first snapshot."""
+        if self._s > 0 or B.size == 0:
+            return 0
+        Q_b = _rank_trunc_orthonormalize(np.asarray(B, dtype=np.complex128), rel_tol=1e-13)
+        s_add = int(Q_b.shape[1])
+        if s_add > 0:
+            self._ensure_R_capacity(s_add, self._r)
+            self._store_new_Q(Q_b)
+        return s_add
+
     def append_block(self, U_deltas: list[np.ndarray]) -> int:
-        """Append `[U_0_del, ..., U_{Q-1}_del]` incrementally with column scaling + CGS2 QR."""
+        """Append `[U_0_del, ..., U_{Q-1}_del]` incrementally with exact rank truncation."""
         delta = int(U_deltas[0].shape[1])
         if delta == 0:
             return 0
         old_r = self._r
         new_r = old_r + delta
-        self._ensure_capacity(self._s + self._n_q * delta, new_r)
+        self._ensure_R_capacity(self._s, new_r)
 
         U_cat = np.hstack(U_deltas)  # (N, Q * delta)
-        n_cols = int(U_cat.shape[1])
         col_norms = np.linalg.norm(U_cat, axis=0)
-        # Filter exact zero columns safely
         nonzero = col_norms > 1e-30
         if not np.any(nonzero):
             self._r = new_r
@@ -163,44 +269,37 @@ class _IncrementalQRBasis:
         scales = np.where(nonzero, col_norms, 1.0)
         W = U_cat / scales[np.newaxis, :]
 
-        # Project & subtract against existing Q_buf[:, :s] using zero-copy BLAS-3 CGS2
+        # Project & subtract against existing slab basis using BLAS-3 CGS2
         s_old = self._s
         H_old: np.ndarray | None = None
         if s_old > 0:
-            Q_cur = self._Q_buf[:, :s_old]
-            H_old, W = _blas3_cgs2_project_subtract(Q_cur, W)
+            H_old, W = self._project_subtract_slabs(W)
 
-        # Keep linearly independent residual directions (avoid rank-deficient Cholesky failures)
         res_norms = np.linalg.norm(W, axis=0)
-        keep_mask = nonzero & (res_norms > 1e-12)
-        del n_cols
+        keep_mask = nonzero & (res_norms > 1e-13)
         if np.any(keep_mask):
             W_keep = W[:, keep_mask] / res_norms[keep_mask][np.newaxis, :]
-            # Orthonormalize new directions cleanly with adaptive CholeskyQR -> Householder
-            Q_new, R_loc, _ = adaptive_cholesky_qr(W_keep)
-            # One extra re-orthogonalization pass against Q_cur keeps orthogonality ~1e-15
-            if s_old > 0:
-                Q_cur = self._Q_buf[:, :s_old]
-                _, Q_new = _blas3_cgs2_project_subtract(Q_cur, Q_new)
+            Q_new = _rank_trunc_orthonormalize(W_keep, rel_tol=1e-13)
+            # Re-orthogonalize once against existing slabs to guarantee ~1e-15 orthogonality
+            if s_old > 0 and Q_new.shape[1] > 0:
+                _, Q_new = self._project_subtract_slabs(Q_new)
                 rn2 = np.linalg.norm(Q_new, axis=0)
                 k2 = rn2 > 1e-10
                 if np.any(k2):
-                    Q_new, _, _ = adaptive_cholesky_qr(Q_new[:, k2] / rn2[k2][np.newaxis, :])
+                    Q_new = _rank_trunc_orthonormalize(
+                        Q_new[:, k2] / rn2[k2][np.newaxis, :], rel_tol=1e-13
+                    )
                 else:
-                    Q_new = np.empty((self._n, 0), dtype=np.complex128)
+                    Q_new = np.empty((self._n, 0), dtype=np.complex128, order="F")
             s_add = int(Q_new.shape[1])
             if s_add > 0:
-                self._ensure_capacity(s_old + s_add, new_r)
-                self._Q_buf[:, s_old : s_old + s_add] = Q_new
-                # Re-project all existing Q_old? No: for new cols, compute exact Q_new^H U_cat!
+                self._ensure_R_capacity(s_old + s_add, new_r)
+                self._store_new_Q(Q_new)
                 H_new_cols = _blas3_herm_dot(Q_new, U_cat)
-                # Existing columns live strictly in span(Q_cur), so their Q_new coord is 0!
                 for q in range(self._n_q):
                     self._R_buf[q, s_old : s_old + s_add, old_r:new_r] = H_new_cols[
                         :, q * delta : (q + 1) * delta
                     ]
-                self._s = s_old + s_add
-                del R_loc
 
         if H_old is not None and s_old > 0:
             H_scaled = H_old * scales[np.newaxis, :]
@@ -235,10 +334,12 @@ class SemiAffineReducedBasis:
                 np.ascontiguousarray(c.indptr, dtype=np.int64),
                 np.ascontiguousarray(c.indices, dtype=np.int64),
                 np.ascontiguousarray(c.data.real, dtype=np.float64),
-                np.ascontiguousarray(c.data.imag, dtype=np.float64),
+                (
+                    np.ascontiguousarray(c.data.imag, dtype=np.float64)
+                    if np.iscomplexobj(c.data)
+                    else np.zeros(c.nnz, dtype=np.float64)
+                ),
             )
-            if (np.iscomplexobj(c.data) and bool(np.any(np.asarray(c.data).imag != 0.0)))
-            else None
             for c in self._components
         ]
         self._soa_adj: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = (
@@ -249,10 +350,12 @@ class SemiAffineReducedBasis:
                     np.ascontiguousarray(c.indptr, dtype=np.int64),
                     np.ascontiguousarray(c.indices, dtype=np.int64),
                     np.ascontiguousarray(c.data.real, dtype=np.float64),
-                    np.ascontiguousarray(c.data.imag, dtype=np.float64),
+                    (
+                        np.ascontiguousarray(c.data.imag, dtype=np.float64)
+                        if np.iscomplexobj(c.data)
+                        else np.zeros(c.nnz, dtype=np.float64)
+                    ),
                 )
-                if (np.iscomplexobj(c.data) and bool(np.any(np.asarray(c.data).imag != 0.0)))
-                else None
                 for c in self._components_t
             ]
         )
@@ -270,31 +373,80 @@ class SemiAffineReducedBasis:
         self._reset_storage()
 
     def _reset_storage(self) -> None:
-        self._V_arena = np.empty((self._n, self._max_basis), dtype=np.complex128, order="F")
-        self._W_arena = (
-            self._V_arena
-            if self._is_sym
-            else np.empty((self._n, self._max_basis), dtype=np.complex128, order="F")
-        )
+        self._slab_cols = 64
+        self._V_slabs: list[np.ndarray] = []
+        self._W_slabs: list[np.ndarray] = self._V_slabs if self._is_sym else []
+        self._V_flat_cache: np.ndarray | None = None
+        self._W_flat_cache: np.ndarray | None = None
         self._r = 0
         self._Aq_red: list[np.ndarray] = [
             np.empty((0, 0), dtype=np.complex128) for _ in range(self._n_q)
         ]
         self._Aq_red_stack: np.ndarray = np.empty((self._n_q, 0, 0), dtype=np.complex128)
-        self._qr_fwd = _IncrementalQRBasis(self._n, self._n_q, self._max_basis)
+        self._qr_fwd = _IncrementalQRBasis(self._n, self._n_q, self._max_basis, slab_cols=64)
         self._qr_adj = self._qr_fwd if self._is_sym else _IncrementalQRBasis(
-            self._n, self._n_q, self._max_basis
+            self._n, self._n_q, self._max_basis, slab_cols=64
         )
         self._AqV_keep: list[np.ndarray] | None = (
             None
             if self._mla_latent
             else [np.empty((self._n, 0), dtype=np.complex128) for _ in range(self._n_q)]
         )
+        self._last_inv_norm_est: np.ndarray | None = None
+        self._last_coeffs_hash: bytes | None = None
         self._invalidate_rhs_caches()
 
+    def _store_basis_cols(self, slabs: list[np.ndarray], cur_r: int, new_cols: np.ndarray) -> None:
+        k = int(new_cols.shape[1])
+        pos = 0
+        r_ptr = cur_r
+        while pos < k:
+            s_idx = r_ptr // self._slab_cols
+            off = r_ptr % self._slab_cols
+            if s_idx >= len(slabs):
+                slabs.append(np.empty((self._n, self._slab_cols), dtype=np.complex128, order="F"))
+            sl = slabs[s_idx]
+            take = min(k - pos, int(sl.shape[1]) - off)
+            sl[:, off : off + take] = new_cols[:, pos : pos + take]
+            r_ptr += take
+            pos += take
+
+    def _get_basis_view(self, slabs: list[np.ndarray], *, is_fwd: bool) -> np.ndarray:
+        if self._r == 0 or not slabs:
+            return np.empty((self._n, 0), dtype=np.complex128, order="F")
+        if self._r <= self._slab_cols:
+            return slabs[0][:, : self._r]
+        cache = self._V_flat_cache if is_fwd else self._W_flat_cache
+        if cache is not None and int(cache.shape[1]) == self._r:
+            return cache
+        parts: list[np.ndarray] = []
+        base = 0
+        for sl in slabs:
+            used = min(int(sl.shape[1]), self._r - base)
+            if used <= 0:
+                break
+            parts.append(sl[:, :used])
+            base += used
+        mat = np.asfortranarray(np.hstack(parts), dtype=np.complex128)
+        if is_fwd:
+            self._V_flat_cache = mat
+        else:
+            self._W_flat_cache = mat
+        return mat
+
+    @property
+    def _V_arena(self) -> np.ndarray:
+        return self._get_basis_view(self._V_slabs, is_fwd=True)
+
+    @property
+    def _W_arena(self) -> np.ndarray:
+        return self._V_arena if self._is_sym else self._get_basis_view(self._W_slabs, is_fwd=False)
+
     def _invalidate_rhs_caches(self) -> None:
-        self._cached_B_key: tuple[bytes, tuple[int, ...], int] | None = None
-        self._cached_C_key: tuple[bytes, tuple[int, ...], int] | None = None
+        self._cached_B_key: tuple[bytes, tuple[int, ...]] | None = None
+        self._cached_B_s: int = 0
+        self._cached_C_key: tuple[bytes, tuple[int, ...]] | None = None
+        self._cached_C_s: int = 0
         self._WTB: np.ndarray | None = None
         self._VTC: np.ndarray | None = None
         self._B_qr_coords: np.ndarray | None = None
@@ -368,16 +520,16 @@ class SemiAffineReducedBasis:
 
     @property
     def _V(self) -> np.ndarray:
-        return self._V_arena[:, : self._r]
+        return self._get_basis_view(self._V_slabs, is_fwd=True)
 
     @property
     def _W(self) -> np.ndarray:
-        return self._W_arena[:, : self._r]
+        return self._V if self._is_sym else self._get_basis_view(self._W_slabs, is_fwd=False)
 
     @property
     def latent_memory_bytes(self) -> int:
         """Report bytes held in reduced residual basis (for MLA compression accounting)."""
-        return int(self._qr_fwd.get_Q().nbytes + self._qr_fwd.get_R().nbytes)
+        return int(self._qr_fwd.memory_bytes)
 
     def _apply_comp(self, q: int, X: np.ndarray, *, transpose: bool = False) -> np.ndarray:
         soa_item = self._soa_adj[q] if transpose else self._soa_fwd[q]
@@ -446,19 +598,18 @@ class SemiAffineReducedBasis:
         target = max(self._max_basis, 4 * max(int(n_ports), 1))
         if target <= self._max_basis:
             return
-        new_V = np.empty((self._n, target), dtype=np.complex128, order="F")
-        new_V[:, : self._r] = self._V_arena[:, : self._r]
-        self._V_arena = new_V
-        if self._is_sym:
-            self._W_arena = self._V_arena
-        else:
-            new_W = np.empty((self._n, target), dtype=np.complex128, order="F")
-            new_W[:, : self._r] = self._W_arena[:, : self._r]
-            self._W_arena = new_W
+        # Slab-based storage grows on demand: no eager reallocation copy needed!
         self._max_basis = target
         self._qr_fwd._max_r = max(self._qr_fwd._max_r, target)
         if not self._is_sym:
             self._qr_adj._max_r = max(self._qr_adj._max_r, target)
+
+    def seed_excitation_basis(self, B_exc: np.ndarray, obs_C: np.ndarray | None = None) -> None:
+        """Seed orthonormal excitation (and optional observation) basis into QR storage once."""
+        if self._qr_fwd.s == 0:
+            self._qr_fwd.seed_basis(B_exc)
+        if not self._is_sym and obs_C is not None and self._qr_adj.s == 0:
+            self._qr_adj.seed_basis(obs_C)
 
     def add_snapshots(
         self,
@@ -470,11 +621,13 @@ class SemiAffineReducedBasis:
             # Dynamic SVD compression prevents silent anchor loss on dense wideband sweeps (S2)
             self.compress_basis(max(self._max_basis // 2, 12))
         old_r = self._r
-        V_add = self._project_new_cols(self._V_arena, old_r, X_fwd)
+        V_old = self._get_basis_view(self._V_slabs, is_fwd=True)
+        W_old = V_old if self._is_sym else self._get_basis_view(self._W_slabs, is_fwd=False)
+        V_add = self._project_new_cols(V_old, old_r, X_fwd)
         if self._is_sym:
             W_add = V_add
         elif X_adj is not None:
-            W_add = self._project_new_cols(self._W_arena, old_r, X_adj)
+            W_add = self._project_new_cols(W_old, old_r, X_adj)
             V_add, W_add = self._pair_non_sym_bases(old_r, V_add, W_add)
         else:
             W_add = V_add
@@ -485,11 +638,13 @@ class SemiAffineReducedBasis:
         if old_r + delta > self._max_basis:
             self.compress_basis(max(self._max_basis - delta - 2, 8))
             old_r = self._r
-            V_add = self._project_new_cols(self._V_arena, old_r, X_fwd)
+            V_old = self._get_basis_view(self._V_slabs, is_fwd=True)
+            W_old = V_old if self._is_sym else self._get_basis_view(self._W_slabs, is_fwd=False)
+            V_add = self._project_new_cols(V_old, old_r, X_fwd)
             W_add = (
                 V_add
                 if (self._is_sym or X_adj is None)
-                else self._project_new_cols(self._W_arena, old_r, X_adj)
+                else self._project_new_cols(W_old, old_r, X_adj)
             )
             if not self._is_sym and X_adj is not None:
                 V_add, W_add = self._pair_non_sym_bases(old_r, V_add, W_add)
@@ -497,13 +652,12 @@ class SemiAffineReducedBasis:
             if delta == 0:
                 return 0
         new_r = old_r + delta
-        self._V_arena[:, old_r:new_r] = V_add
+        self._store_basis_cols(self._V_slabs, old_r, V_add)
+        self._V_flat_cache = None
         if not self._is_sym:
-            self._W_arena[:, old_r:new_r] = W_add
+            self._store_basis_cols(self._W_slabs, old_r, W_add)
+            self._W_flat_cache = None
         self._r = new_r
-
-        V_old = self._V_arena[:, :old_r]
-        W_old = self._W_arena[:, :old_r]
 
         U_deltas: list[np.ndarray] = []
         for q in range(self._n_q):
@@ -539,7 +693,12 @@ class SemiAffineReducedBasis:
                 )
 
         self._rebuild_stack()
-        self._invalidate_rhs_caches()
+        # Incrementally update cached W^T B / V^T C and QR coords instead of full invalidation!
+        if self._cached_B_key is not None and self._WTB is not None:
+            self._srht_signs = None
+            self._srht_idx = None
+        else:
+            self._invalidate_rhs_caches()
         return delta
 
     def compress_basis(
@@ -596,30 +755,83 @@ class SemiAffineReducedBasis:
 
     def _ensure_rhs_cache(self, B: np.ndarray, obs_C: np.ndarray | None = None) -> None:
         s_fwd = self._qr_fwd.s
+        r_cur = self._r
         # P0-9: Content-hashed cache key (immune to in-place array mutation or id() reuse)
-        b_key = (self._array_fingerprint(B), B.shape, s_fwd)
-        if self._cached_B_key != b_key or self._WTB is None:
-            Q_f = self._qr_fwd.get_Q()
-            b_hat = _blas3_herm_dot(Q_f, B)
-            b_perp = B - Q_f @ b_hat
-            self._B_qr_coords = b_hat
-            self._B_perp_sq = np.sum(np.abs(b_perp) ** 2, axis=0)
-            self._B_norms = np.maximum(np.linalg.norm(B, axis=0), 1e-30)
+        b_key = (self._array_fingerprint(B), B.shape)
+        if (
+            self._cached_B_key != b_key
+            or self._WTB is None
+            or self._B_qr_coords is None
+            or self._B_perp_sq is None
+            or self._B_norms is None
+            or self._cached_B_s > s_fwd
+        ):
+            self._B_qr_coords = self._qr_fwd._herm_dot_slabs(B, 0)
+            b_norms_sq = np.sum(np.abs(B) ** 2, axis=0)
+            self._B_norms = np.maximum(np.sqrt(b_norms_sq), 1e-30)
+            b_perp_est = b_norms_sq - np.sum(np.abs(self._B_qr_coords) ** 2, axis=0)
+            if bool(np.any(b_perp_est <= 1e-4 * (self._B_norms**2))):
+                self._B_perp_sq = self._qr_fwd._residual_perp_sq_slabs(B, self._B_qr_coords)
+            else:
+                self._B_perp_sq = np.maximum(b_perp_est, 0.0)
             self._WTB = self._W.T @ B  # Decoupled full-precision non-conjugate port projection
             self._cached_B_key = b_key
+            self._cached_B_s = s_fwd
+        else:
+            if s_fwd > self._cached_B_s:
+                b_hat_add = self._qr_fwd._herm_dot_slabs(B, self._cached_B_s)
+                self._B_qr_coords = np.vstack([self._B_qr_coords, b_hat_add])
+                b_perp_new = self._B_perp_sq - np.sum(np.abs(b_hat_add) ** 2, axis=0)
+                if bool(np.any(b_perp_new <= 1e-4 * (self._B_norms**2))):
+                    self._B_perp_sq = self._qr_fwd._residual_perp_sq_slabs(B, self._B_qr_coords)
+                else:
+                    self._B_perp_sq = np.maximum(b_perp_new, 0.0)
+                self._cached_B_s = s_fwd
+            old_wr = int(self._WTB.shape[0])
+            if r_cur > old_wr:
+                w_tail = self._W[:, old_wr:r_cur]
+                self._WTB = np.vstack([self._WTB, w_tail.T @ B])
 
         if obs_C is not None:
             s_adj = self._qr_adj.s
-            c_key = (self._array_fingerprint(obs_C), obs_C.shape, s_adj)
-            if self._cached_C_key != c_key or self._VTC is None:
-                Q_a = self._qr_adj.get_Q()
-                c_hat = _blas3_herm_dot(Q_a, obs_C)
-                c_perp = obs_C - Q_a @ c_hat
-                self._C_qr_coords = c_hat
-                self._C_perp_sq = np.sum(np.abs(c_perp) ** 2, axis=0)
-                self._C_norms = np.maximum(np.linalg.norm(obs_C, axis=0), 1e-30)
+            c_key = (self._array_fingerprint(obs_C), obs_C.shape)
+            if (
+                self._cached_C_key != c_key
+                or self._VTC is None
+                or self._C_qr_coords is None
+                or self._C_perp_sq is None
+                or self._C_norms is None
+                or self._cached_C_s > s_adj
+            ):
+                self._C_qr_coords = self._qr_adj._herm_dot_slabs(obs_C, 0)
+                c_norms_sq = np.sum(np.abs(obs_C) ** 2, axis=0)
+                self._C_norms = np.maximum(np.sqrt(c_norms_sq), 1e-30)
+                c_perp_est = c_norms_sq - np.sum(np.abs(self._C_qr_coords) ** 2, axis=0)
+                if bool(np.any(c_perp_est <= 1e-4 * (self._C_norms**2))):
+                    self._C_perp_sq = self._qr_adj._residual_perp_sq_slabs(
+                        obs_C, self._C_qr_coords
+                    )
+                else:
+                    self._C_perp_sq = np.maximum(c_perp_est, 0.0)
                 self._VTC = self._V.T @ obs_C  # Decoupled full-precision non-conjugate projection
                 self._cached_C_key = c_key
+                self._cached_C_s = s_adj
+            else:
+                if s_adj > self._cached_C_s:
+                    c_hat_add = self._qr_adj._herm_dot_slabs(obs_C, self._cached_C_s)
+                    self._C_qr_coords = np.vstack([self._C_qr_coords, c_hat_add])
+                    c_perp_new = self._C_perp_sq - np.sum(np.abs(c_hat_add) ** 2, axis=0)
+                    if bool(np.any(c_perp_new <= 1e-4 * (self._C_norms**2))):
+                        self._C_perp_sq = self._qr_adj._residual_perp_sq_slabs(
+                            obs_C, self._C_qr_coords
+                        )
+                    else:
+                        self._C_perp_sq = np.maximum(c_perp_new, 0.0)
+                    self._cached_C_s = s_adj
+                old_vr = int(self._VTC.shape[0])
+                if r_cur > old_vr:
+                    v_tail = self._V[:, old_vr:r_cur]
+                    self._VTC = np.vstack([self._VTC, v_tail.T @ obs_C])
 
     def _srht_prescreen_rel_res(
         self,
@@ -694,7 +906,7 @@ class SemiAffineReducedBasis:
 
                 if hasattr(_helm_core, "batch_roussopoulos_r2_qr_complex128"):
                     if not need_obs:
-                        sr, si, rel_out, var_out, val_out = (
+                        sr, si, rel_out, var_out, val_out, inv_out = (
                             _helm_core.batch_roussopoulos_r2_qr_complex128(
                                 np.ascontiguousarray(C_mat.real),
                                 np.ascontiguousarray(C_mat.imag),
@@ -723,7 +935,7 @@ class SemiAffineReducedBasis:
                         assert self._VTC is not None and self._C_qr_coords is not None
                         assert self._C_perp_sq is not None and self._C_norms is not None
                         R_a = self._qr_adj.get_R()
-                        sr, si, rel_out, var_out, val_out = (
+                        sr, si, rel_out, var_out, val_out, inv_out = (
                             _helm_core.batch_roussopoulos_r2_qr_complex128(
                                 np.ascontiguousarray(C_mat.real),
                                 np.ascontiguousarray(C_mat.imag),
@@ -748,6 +960,8 @@ class SemiAffineReducedBasis:
                                 np.ascontiguousarray(self._C_norms),
                             )
                         )
+                    self._last_inv_norm_est = np.asarray(inv_out, dtype=np.float64)
+                    self._last_coeffs_hash = self._array_fingerprint(C_mat)
                     return sr + 1j * si, rel_out, var_out, val_out
             except ImportError:
                 pass
@@ -829,6 +1043,8 @@ class SemiAffineReducedBasis:
             except linalg.LinAlgError:
                 pass
             inv_norm_est[m] = est_m
+        self._last_inv_norm_est = inv_norm_est.copy()
+        self._last_coeffs_hash = self._array_fingerprint(C_mat)
 
         if not need_obs:
             s_direct = np.einsum("ij,mip->mjp", self._WTB, Y_safe, optimize=True)
@@ -979,11 +1195,14 @@ class SemiAffineReducedBasis:
         self,
         freqs_hz: np.ndarray,
         coeff_fn: Callable[[float], Sequence[complex]],
+        *,
+        inv_norm_hint: np.ndarray | None = None,
+        hint_freqs_hz: np.ndarray | None = None,
     ) -> np.ndarray:
-        """Fast resonance pole hint from the `r x r` reduced pencil or AAA/Loewner scan.
+        """Fast resonance pole hint from cached `inv_norm_est` or reduced-pencil eigensolve.
 
-        Handles BOTH 2-term cavity pencils (`n_q == 2`) AND arbitrary 3D port/SIBC/PML/dispersive
-        systems (`n_q >= 3`, fixing S2).
+        Eliminates 96 dense SVDs per greedy iteration when `inv_norm_hint` from
+        `batch_roussopoulos_r2_qr_complex128` is available!
         """
         r = self._r
         if r < 2 or freqs_hz.size < 2:
@@ -1009,12 +1228,40 @@ class SemiAffineReducedBasis:
                     except linalg.LinAlgError:
                         pass
 
-        # General n_q >= 3 path: compact O(r^2) reduced-resolvent AAA/Loewner pole scan
+        # Fast path: detect local peaks directly from `inv_norm_est` (0 extra SVDs!)
+        if (
+            inv_norm_hint is not None
+            and hint_freqs_hz is not None
+            and inv_norm_hint.size >= 3
+            and inv_norm_hint.size == hint_freqs_hz.size
+        ):
+            inv_arr = np.asarray(inv_norm_hint, dtype=np.float64)
+            f_arr = np.asarray(hint_freqs_hz, dtype=np.float64)
+            finite_m = np.isfinite(inv_arr) & (inv_arr > 0.0)
+            if int(np.count_nonzero(finite_m)) >= 3:
+                order = np.argsort(f_arr[finite_m])
+                f_s = f_arr[finite_m][order]
+                inv_s = inv_arr[finite_m][order]
+                med = float(np.median(inv_s))
+                poles_fast: list[complex] = []
+                for m in range(1, inv_s.size - 1):
+                    if (
+                        inv_s[m] > inv_s[m - 1]
+                        and inv_s[m] > inv_s[m + 1]
+                        and inv_s[m] > 1.8 * med
+                    ):
+                        poles_fast.append(complex(f_s[m], 0.0))
+                return (
+                    np.asarray(poles_fast, dtype=np.complex128)
+                    if poles_fast
+                    else np.empty(0, dtype=np.complex128)
+                )
+
+        # Fallback path when invoked standalone without cached `inv_norm_est`
         m_probe = min(max(3 * r, 32), 96)
         f_probe = np.linspace(f0, f1, m_probe, dtype=np.float64)
         c_probe = np.asarray([list(coeff_fn(float(f))) for f in f_probe], dtype=np.complex128)
         A_p = np.einsum("mq,qij->mij", c_probe, self._Aq_red_stack, optimize=True)
-        # Track minimum singular value peaks of A_r(f) (resolvent poles)
         s_min = np.empty(m_probe, dtype=np.float64)
         for m in range(m_probe):
             try:
@@ -1022,7 +1269,6 @@ class SemiAffineReducedBasis:
                 s_min[m] = float(sv[-1]) if sv.size > 0 else np.inf
             except linalg.LinAlgError:
                 s_min[m] = np.inf
-        # Also detect sharp local dips in sigma_min(A_r(f)) as high-Q pole hints
         poles: list[complex] = []
         inv_s = 1.0 / np.maximum(s_min, 1e-30)
         med = float(np.median(inv_s)) if inv_s.size > 0 else 0.0

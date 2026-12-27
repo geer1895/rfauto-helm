@@ -16,7 +16,7 @@ from typing import Any
 
 import numpy as np
 
-from rfauto_helm.config import GateConfig, SolverConfig
+from rfauto_helm.config import GateConfig, SolverConfig, coerce_bool
 from rfauto_helm.io.text_io import read_text_bom_safe
 from rfauto_helm.plugins_registry import PLUGIN_REGISTRY
 
@@ -309,8 +309,10 @@ def load_solver_hints(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str, 
 
     return {
         "schema_version": str(raw.get("schema_version", "1.0")),
-        "derived": bool(raw.get("derived", True)),
-        "not_a_solver_result": bool(raw.get("not_a_solver_result", True)),
+        "derived": coerce_bool(raw.get("derived", True), field="solver_hints.derived"),
+        "not_a_solver_result": coerce_bool(
+            raw.get("not_a_solver_result", True), field="solver_hints.not_a_solver_result"
+        ),
         "template": str(raw.get("template", "")),
         "recommended_plugins": [str(x) for x in raw.get("recommended_plugins", [])],
         "seed_anchors_hz": merged_anchors,

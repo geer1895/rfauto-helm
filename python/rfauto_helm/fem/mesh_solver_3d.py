@@ -327,13 +327,15 @@ def _fit_port_dispersion_from_assembly(
         return specs_h
 
     if port_freq_range_hz is not None and port_freq_range_hz[1] > port_freq_range_hz[0]:
-        f_lo = float(port_freq_range_hz[0])
         f_hi = float(port_freq_range_hz[1])
+        f_lo = max(float(port_freq_range_hz[0]), 1.0e-3 * f_hi, 1.0e6)
+        if f_lo >= f_hi:
+            f_lo = 0.5 * f_hi
         f_mid = 0.5 * (f_lo + f_hi)
     else:
-        f_lo = 0.75 * float(mode_freq_hz)
-        f_mid = float(mode_freq_hz)
-        f_hi = 1.25 * float(mode_freq_hz)
+        f_hi = max(1.25 * float(mode_freq_hz), 1.0e6)
+        f_lo = max(0.75 * float(mode_freq_hz), 1.0e-3 * f_hi, 1.0e6)
+        f_mid = 0.5 * (f_lo + f_hi)
 
     # 5-point Chebyshev sampling for smooth wideband dispersion + modal impedance (P3 fix)
     cheb_x = np.cos(np.pi * (np.arange(5, dtype=np.float64) + 0.5) / 5.0)[::-1]
