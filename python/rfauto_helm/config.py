@@ -6,8 +6,6 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from rfauto_helm.plugins_registry import AccelerationFlags
-
 
 def coerce_bool(val: Any, *, field: str = "") -> bool:
     """Strictly parse boolean flags from external JSON/YAML dicts (rejects `'false'`->`True`!)."""
@@ -104,7 +102,6 @@ class SolverConfig:
     deterministic: bool = False
     gate: GateConfig = field(default_factory=GateConfig)
     roofline: RooflineConfig = field(default_factory=RooflineConfig)
-    plugins: AccelerationFlags = field(default_factory=AccelerationFlags)
 
     def __post_init__(self) -> None:
         validate_numerical_redcard(self.backend, context="SolverConfig.backend")

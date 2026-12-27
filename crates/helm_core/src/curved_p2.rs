@@ -1,9 +1,9 @@
 //! GIL-free `rayon`-parallel Rust 10-node isoparametric curved quadratic (`P2`) `p=2` Nedelec
-//! volume & curved 6-node surface assemblers (11-pt Keast degree-4 volume / 7-pt Dunavant surface).
+//! volume & curved 6-node surface assemblers (24-pt order-6 positive Keast/Shunn-Ham volume / 12-pt Dunavant degree-6 surface).
 //!
 //! Strictly non-conjugate complex-symmetric bilinear forms (zero conjugation, zero OpenMP,
 //! zero atomics) matching `curved_tet_p2.py` to `<= 1e-13`. Checks Jacobian non-degeneracy and
-//! sign consistency (`det(J) * det(J_lin) > 0`, plus optional strict `det(J) > 0`) at all 11
+//! sign consistency (`det(J) * det(J_lin) > 0`, plus optional strict `det(J) > 0`) at all 24
 //! Keast quadrature points.
 
 use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2};
@@ -22,61 +22,96 @@ const G_REF: [[f64; 3]; 4] = [
     [0.0, 0.0, 1.0],
 ];
 
-// Exact 7-point Dunavant degree-5 rule on reference triangle
-const DUNAVANT_7_PTS: [[f64; 3]; 7] = [
-    [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
-    [0.059715871789770, 0.470142064105115, 0.470142064105115],
-    [0.470142064105115, 0.059715871789770, 0.470142064105115],
-    [0.470142064105115, 0.470142064105115, 0.059715871789770],
-    [0.797426985353087, 0.101286507323456, 0.101286507323456],
-    [0.101286507323456, 0.797426985353087, 0.101286507323456],
-    [0.101286507323456, 0.101286507323456, 0.797426985353087],
+// Exact 12-point Dunavant degree-6 rule on reference triangle (matches surface_asm.rs)
+const DUNAVANT_12_PTS: [[f64; 3]; 12] = [
+    [0.873821971016996, 0.063089014491502, 0.063089014491502],
+    [0.063089014491502, 0.873821971016996, 0.063089014491502],
+    [0.063089014491502, 0.063089014491502, 0.873821971016996],
+    [0.501426509658179, 0.249286745170910, 0.249286745170910],
+    [0.249286745170910, 0.501426509658179, 0.249286745170910],
+    [0.249286745170910, 0.249286745170910, 0.501426509658179],
+    [0.636502499121399, 0.310352451033785, 0.053145049844816],
+    [0.636502499121399, 0.053145049844816, 0.310352451033785],
+    [0.310352451033785, 0.636502499121399, 0.053145049844816],
+    [0.310352451033785, 0.053145049844816, 0.636502499121399],
+    [0.053145049844816, 0.636502499121399, 0.310352451033785],
+    [0.053145049844816, 0.310352451033785, 0.636502499121399],
 ];
 
-const DUNAVANT_7_WTS: [f64; 7] = [
-    0.225000000000000,
-    0.132394152788506,
-    0.132394152788506,
-    0.132394152788506,
-    0.125939180544827,
-    0.125939180544827,
-    0.125939180544827,
+const DUNAVANT_12_WTS: [f64; 12] = [
+    0.050844906370207, 0.050844906370207, 0.050844906370207,
+    0.116786275726379, 0.116786275726379, 0.116786275726379,
+    0.082851075618374, 0.082851075618374, 0.082851075618374,
+    0.082851075618374, 0.082851075618374, 0.082851075618374,
 ];
 
-struct Keast11Ref {
-    pts: [[f64; 4]; 11],
-    wts: [f64; 11],
-    dn: [[[f64; 3]; 10]; 11],
+// Exact positive-weight 24-point degree-6 symmetric quadrature rule on reference tet
+// (3 x 4-pt orbits + 1 x 12-pt orbit; all weights > 0, sum == 1.0, monomial err <= 7e-16).
+struct Keast24Ref {
+    pts: [[f64; 4]; 24],
+    wts: [f64; 24],
+    dn: [[[f64; 3]; 10]; 24],
 }
 
-static KEAST_11_REF: OnceLock<Keast11Ref> = OnceLock::new();
+static KEAST_24_REF: OnceLock<Keast24Ref> = OnceLock::new();
 
-fn build_keast11_ref() -> Keast11Ref {
-    let s = (5.0_f64 / 14.0_f64).sqrt();
-    let p_hi = 0.25 * (1.0 + s);
-    let p_lo = 0.25 * (1.0 - s);
-    let a1 = 11.0 / 14.0;
-    let b1 = 1.0 / 14.0;
-    let pts: [[f64; 4]; 11] = [
-        [0.25, 0.25, 0.25, 0.25],
-        [a1, b1, b1, b1],
-        [b1, a1, b1, b1],
-        [b1, b1, a1, b1],
-        [b1, b1, b1, a1],
-        [p_hi, p_hi, p_lo, p_lo],
-        [p_hi, p_lo, p_hi, p_lo],
-        [p_hi, p_lo, p_lo, p_hi],
-        [p_lo, p_hi, p_hi, p_lo],
-        [p_lo, p_hi, p_lo, p_hi],
-        [p_lo, p_lo, p_hi, p_hi],
+#[allow(clippy::excessive_precision)]
+fn build_keast24_ref() -> Keast24Ref {
+    let pts: [[f64; 4]; 24] = [
+        [0.04067395853462546, 0.04067395853462546, 0.04067395853462546, 0.87797812439612366],
+        [0.04067395853462546, 0.04067395853462546, 0.87797812439612366, 0.04067395853462546],
+        [0.04067395853462546, 0.87797812439612366, 0.04067395853462546, 0.04067395853462546],
+        [0.87797812439612366, 0.04067395853462546, 0.04067395853462546, 0.04067395853462546],
+        [0.21460287125912297, 0.21460287125912297, 0.21460287125912297, 0.35619138622263113],
+        [0.21460287125912297, 0.21460287125912297, 0.35619138622263113, 0.21460287125912297],
+        [0.21460287125912297, 0.35619138622263113, 0.21460287125912297, 0.21460287125912297],
+        [0.35619138622263113, 0.21460287125912297, 0.21460287125912297, 0.21460287125912297],
+        [0.32233789014228414, 0.32233789014228414, 0.32233789014228414, 0.03298632957314762],
+        [0.32233789014228414, 0.32233789014228414, 0.03298632957314762, 0.32233789014228414],
+        [0.32233789014228414, 0.03298632957314762, 0.32233789014228414, 0.32233789014228414],
+        [0.03298632957314762, 0.32233789014228414, 0.32233789014228414, 0.32233789014228414],
+        [0.06366100187501685, 0.06366100187501685, 0.26967233145832575, 0.60300566479164064],
+        [0.06366100187501685, 0.06366100187501685, 0.60300566479164064, 0.26967233145832575],
+        [0.06366100187501685, 0.26967233145832575, 0.06366100187501685, 0.60300566479164064],
+        [0.06366100187501685, 0.26967233145832575, 0.60300566479164064, 0.06366100187501685],
+        [0.06366100187501685, 0.60300566479164064, 0.06366100187501685, 0.26967233145832575],
+        [0.06366100187501685, 0.60300566479164064, 0.26967233145832575, 0.06366100187501685],
+        [0.26967233145832575, 0.06366100187501685, 0.06366100187501685, 0.60300566479164064],
+        [0.26967233145832575, 0.06366100187501685, 0.60300566479164064, 0.06366100187501685],
+        [0.26967233145832575, 0.60300566479164064, 0.06366100187501685, 0.06366100187501685],
+        [0.60300566479164064, 0.06366100187501685, 0.06366100187501685, 0.26967233145832575],
+        [0.60300566479164064, 0.06366100187501685, 0.26967233145832575, 0.06366100187501685],
+        [0.60300566479164064, 0.26967233145832575, 0.06366100187501685, 0.06366100187501685],
     ];
-    let w0 = 6.0 * (-74.0 / 5625.0);
-    let w1 = 6.0 * (343.0 / 45000.0);
-    let w2 = 6.0 * (56.0 / 2250.0);
-    let wts = [w0, w1, w1, w1, w1, w2, w2, w2, w2, w2, w2];
+    let wts: [f64; 24] = [
+        0.01007721105532501,
+        0.01007721105532501,
+        0.01007721105532501,
+        0.01007721105532501,
+        0.03992275025819470,
+        0.03992275025819470,
+        0.03992275025819470,
+        0.03992275025819470,
+        0.05535718154363248,
+        0.05535718154363248,
+        0.05535718154363248,
+        0.05535718154363248,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+        0.04821428571428253,
+    ];
 
-    let mut dn = [[[0.0f64; 3]; 10]; 11];
-    for q in 0..11 {
+    let mut dn = [[[0.0f64; 3]; 10]; 24];
+    for q in 0..24 {
         let l = pts[q];
         for k in 0..4 {
             let fac = 4.0 * l[k] - 1.0;
@@ -90,12 +125,12 @@ fn build_keast11_ref() -> Keast11Ref {
             }
         }
     }
-    Keast11Ref { pts, wts, dn }
+    Keast24Ref { pts, wts, dn }
 }
 
 #[inline]
-fn keast11_ref() -> &'static Keast11Ref {
-    KEAST_11_REF.get_or_init(build_keast11_ref)
+fn keast24_ref() -> &'static Keast24Ref {
+    KEAST_24_REF.get_or_init(build_keast24_ref)
 }
 
 #[inline]
@@ -268,7 +303,7 @@ type CurvedElemRes = ([f64; 400], [f64; 400], [f64; 400], [f64; 400], f64, f64);
 type CurvedFaceLocal = ([i64; 8], [[f64; 8]; 8], Option<[f64; 8]>);
 
 /// Pure-Rust `rayon`-parallel 10-node isoparametric curved quadratic (`P2`) `p=2` Nedelec
-/// volume assembler using exact 11-point Keast degree-4 quadrature and covariant Piola mapping.
+/// volume assembler using exact 24-point order-6 positive Keast/Shunn-Ham quadrature and covariant Piola mapping.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (verts10, tets10, elem_dofs, elem_signs, n_dofs, eps_re, eps_im, imu_re, imu_im, strict_positive_det = false))]
@@ -353,7 +388,7 @@ pub fn assemble_curved_nedelec_p2_csr<'py>(
         .collect();
 
     let res = py.allow_threads(|| -> Result<_, String> {
-        let kref = keast11_ref();
+        let kref = keast24_ref();
 
         let elem_results: Result<Vec<CurvedElemRes>, String> =
             (0..n_t)
@@ -399,7 +434,7 @@ pub fn assemble_curved_nedelec_p2_csr<'py>(
                     let mut min_det_e = f64::INFINITY;
                     let mut min_ratio_e = f64::INFINITY;
 
-                    for q in 0..11 {
+                    for q in 0..24 {
                         // J[i][j] = sum_k coords[k][i] * dN[q][k][j]
                         let mut jmat = [[0.0f64; 3]; 3];
                         for k in 0..10 {
@@ -759,7 +794,7 @@ pub fn assemble_curved_nedelec_p2_full_tensor_csr<'py>(
 
     let res = py
         .allow_threads(|| -> Result<_, String> {
-            let kref = keast11_ref();
+            let kref = keast24_ref();
             type CurvedFullElem = (
                 [f64; 400],
                 [f64; 400],
@@ -834,7 +869,7 @@ pub fn assemble_curved_nedelec_p2_full_tensor_csr<'py>(
                     let mut min_det_e = f64::INFINITY;
                     let mut min_ratio_e = f64::INFINITY;
 
-                    for q in 0..11 {
+                    for q in 0..24 {
                         let mut jmat = [[0.0f64; 3]; 3];
                         for k in 0..10 {
                             let ck = coords[k];
@@ -954,7 +989,7 @@ pub fn assemble_curved_nedelec_p2_full_tensor_csr<'py>(
 /// Assemble tangential 3D `p=2` surface mass `M_s` (ABC / Huray SIBC / lumped ports / curved ports)
 /// on curved 6-node quadratic boundary triangles extracted from 10-node `P2` tetrahedra.
 ///
-/// Uses exact 7-pt Dunavant quadrature with spatially varying quadratic surface Jacobian
+/// Uses exact 12-pt Dunavant degree-6 quadrature with spatially varying quadratic surface Jacobian
 /// `dS = 0.5 * ||dX/du x dX/dv||` and volume covariant Piola map `J^{-T}`.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
@@ -1110,9 +1145,9 @@ pub fn assemble_curved_surface_mass_p2_rs<'py>(
                     verts_v[nd[4 + fe[2]] as usize],
                 ];
                 let mut a_sum = 0.0;
-                for q in 0..7 {
-                    let (_, ds) = eval_surf_jac(p6, DUNAVANT_7_PTS[q]);
-                    a_sum += DUNAVANT_7_WTS[q] * ds;
+                for q in 0..12 {
+                    let (_, ds) = eval_surf_jac(p6, DUNAVANT_12_PTS[q]);
+                    a_sum += DUNAVANT_12_WTS[q] * ds;
                 }
                 a_sum
             })
@@ -1187,8 +1222,8 @@ pub fn assemble_curved_surface_mass_p2_rs<'py>(
 
                 let mut m8 = [[0.0f64; 8]; 8];
                 let mut b8 = [0.0f64; 8];
-                for q in 0..7 {
-                    let qp = DUNAVANT_7_PTS[q];
+                for q in 0..12 {
+                    let qp = DUNAVANT_12_PTS[q];
                     let (nrm, ds_half) = eval_surf_jac(p6, qp);
                     if ds_half <= 1e-24 {
                         continue;
@@ -1240,7 +1275,7 @@ pub fn assemble_curved_surface_mass_p2_rs<'py>(
                         ];
                     }
 
-                    let w_area = DUNAVANT_7_WTS[q] * ds_half;
+                    let w_area = DUNAVANT_12_WTS[q] * ds_half;
                     let wq = w_area * weight_scalar * tw;
                     if let Some(pu) = pol_u {
                         let dp = dot3(pu, nrm);
@@ -1365,11 +1400,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_keast11_weights_and_curved_volume_exactness() {
-        let kref = keast11_ref();
+    fn test_keast24_weights_and_curved_volume_exactness() {
+        let kref = keast24_ref();
         // Normalized Keast weights sum to 1.0 (integrated over unit tet of volume 1/6)
         let wsum: f64 = kref.wts.iter().sum();
-        assert!((wsum - 1.0).abs() <= 1e-14, "Keast 11 weight sum {wsum}");
+        assert!((wsum - 1.0).abs() <= 1e-14, "Keast 24 weight sum {wsum}");
         // Verify exact Jacobian on reference unit tet with exact midpoints
         let mut coords = [
             [0.0, 0.0, 0.0],

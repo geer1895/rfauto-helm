@@ -12,7 +12,6 @@ use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
-use std::collections::HashMap;
 use std::f64::consts::PI;
 
 const LOCAL_EDGES: [(usize, usize); 6] = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)];
@@ -389,7 +388,8 @@ pub fn compute_hcurl_error_indicators_rs_ex(
         total_energy += energy_per_tet[e];
     }
 
-    let mut face_map: HashMap<[i64; 3], Vec<FaceSample>> = HashMap::with_capacity(n_tets * 2);
+    let mut face_map: std::collections::BTreeMap<[i64; 3], Vec<FaceSample>> =
+        std::collections::BTreeMap::new();
     for recs in face_records {
         for (key, samp) in recs {
             face_map.entry(key).or_default().push(samp);

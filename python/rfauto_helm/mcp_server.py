@@ -408,9 +408,18 @@ def helm_solve_hb(
     t_amb_c: float | None = None,
     cth_j_per_k: float | None = None,
     thermal_topology: str = "foster",
+    autonomous: bool = False,
+    xparam_out: str | None = None,
+    ndf_out: str | None = None,
+    hb_noise_out: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
-    """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI)."""
+    """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI).
+
+    Supports `case` in `{diode_mixer_match, hemt_pa_match, doherty_pa_match, balanced_pa_match}`,
+    `autonomous=True` oscillator mode, and optional `xparam_out`, `ndf_out`, `hb_noise_out` exports.
+    """
+    import json
     import math
 
     from rfauto_helm.solver.piecewise_hb import run_hb_case
@@ -420,6 +429,40 @@ def helm_solve_hb(
         raise ValueError("f0_ghz must be finite and > 0")
     if n_harmonics is not None and n_harmonics < 1:
         raise ValueError("n_harmonics must be >= 1")
+
+    if autonomous:
+        from rfauto_helm.io.text_io import read_text_bom_safe
+        from rfauto_helm.solver.piecewise_hb import solve_autonomous_oscillator_hb
+
+        spec_d: dict[str, Any] = (
+            json.loads(read_text_bom_safe(spec_path)) if spec_path is not None else {}
+        )
+        osc_out = solve_autonomous_oscillator_hb(
+            topology=str(spec_d.get("topology", "vdp_rlc")),
+            r_ohm=float(spec_d.get("r_ohm", 100.0)),
+            l_h=float(spec_d.get("l_h", 1.0e-9)),
+            c_f=float(spec_d.get("c_f", 1.0e-12)),
+            g_neg_s=float(spec_d.get("g_neg_s", 0.02)),
+            g_cubic_s_per_v2=float(spec_d.get("g_cubic_s_per_v2", 0.01)),
+            g_quad_s_per_v=float(spec_d.get("g_quad_s_per_v", 0.0)),
+            n_harmonics=int(n_harmonics)
+            if n_harmonics is not None
+            else int(spec_d.get("n_harmonics", 7)),
+            temp_k=float(spec_d.get("temp_k", 290.0)),
+            flicker_kf=float(spec_d.get("flicker_kf", 0.0)),
+            flicker_af=float(spec_d.get("flicker_af", 2.0)),
+            c1_f=float(spec_d.get("c1_f", 2.0e-12)),
+            c2_f=float(spec_d.get("c2_f", 2.0e-12)),
+            r_esr_ohm=float(spec_d.get("r_esr_ohm", 2.0)),
+            r_gg_ohm=float(spec_d.get("r_gg_ohm", 1000.0)),
+            r_dd_ohm=float(spec_d.get("r_dd_ohm", 10.0)),
+            v_gg_v=float(spec_d.get("v_gg_v", -0.35)),
+            v_dd_v=float(spec_d.get("v_dd_v", 3.0)),
+            device_params=spec_d.get("device_params"),
+        )
+        osc_out["ok"] = bool(osc_out.get("converged", False))
+        osc_out["engine_version"] = __version__
+        return osc_out
 
     df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
@@ -484,6 +527,62 @@ def helm_solve_hb(
         )
         rfp_written = str(export_rfpack(out_rfpack, rec, hb_receipt=hb_receipt))
 
+    hb_noise_written: str | None = None
+    if hb_noise_out is not None and res.get("result") is not None:
+        from rfauto_helm.solver.piecewise_hb import compute_hb_cyclostationary_noise
+
+        hb_noise_res = compute_hb_cyclostationary_noise(res, temp_k=290.0)
+        hn_path = Path(hb_noise_out)
+        hn_path.parent.mkdir(parents=True, exist_ok=True)
+        hn_path.write_text(
+            json.dumps(hb_noise_res, allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
+        hb_noise_written = str(hn_path)
+
+    ndf_written: str | None = None
+    if ndf_out is not None and res.get("x_vec") is not None and res.get("y_em") is not None:
+        from rfauto_helm.solver.piecewise_hb import (
+            compute_hb_conversion_matrix,
+            export_ndf_stability_json,
+        )
+
+        f0_ndf = float(res["f0_hz"])
+        h_ndf = int(res["n_harmonics"])
+        n_sb_ndf = 2 * h_ndf + 1
+        y_nom = np.asarray(res["y_em"][0], dtype=np.complex128)
+        n_p_ndf = int(y_nom.shape[0])
+        f_ss_grid = np.geomspace(1.0e7, max(20.0 * f0_ndf, 50.0e9), 32)
+        y_ss = np.broadcast_to(
+            y_nom[np.newaxis, :, :], (f_ss_grid.size * n_sb_ndf, n_p_ndf, n_p_ndf)
+        ).copy()
+        conv_res = compute_hb_conversion_matrix(
+            f0_ndf,
+            h_ndf,
+            np.asarray(res["x_vec"], dtype=np.float64),
+            f_ss_grid,
+            y_ss,
+            device_kind=str(res["device_kind"]),
+            device_params=res.get("device_params"),
+            n_ext_ports=n_p_ndf,
+            osdi_lib=osdi_lib,
+            osdi_model=osdi_model,
+        )
+        ndf_written = str(
+            export_ndf_stability_json(conv_res["freqs_hz"], conv_res["ndf"], ndf_out)
+        )
+
+    xparam_written: str | None = None
+    if xparam_out is not None and res.get("result") is not None:
+        from rfauto_helm.solver.piecewise_hb import extract_phd_x_parameters
+
+        xp_res = extract_phd_x_parameters(res["result"], z0_ohm=float(res.get("z0_ohm", 50.0)))
+        xp_path = Path(xparam_out)
+        xp_path.parent.mkdir(parents=True, exist_ok=True)
+        xp_path.write_text(
+            json.dumps(xp_res.to_dict(), allow_nan=False, indent=2) + "\n", encoding="utf-8"
+        )
+        xparam_written = str(xp_path)
+
     return {
         "ok": bool(res["converged"]),
         "engine_version": __version__,
@@ -506,6 +605,9 @@ def helm_solve_hb(
         "two_tone": res.get("two_tone"),
         "hb_receipt": hb_receipt,
         "rfpack_path": rfp_written,
+        "xparam_out": xparam_written,
+        "ndf_out": ndf_written,
+        "hb_noise_out": hb_noise_written,
     }
 
 
@@ -842,6 +944,68 @@ def helm_verify_cam_equiv(
     return res
 
 
+def helm_deembed(
+    input_snp: str,
+    delay_ps: str | float,
+    out_snp: str,
+    *,
+    alpha_db_per_m: float = 0.0,
+    eps_eff: float = 1.0,
+) -> dict[str, Any]:
+    """Deterministic per-port phase & optional lossy dispersive de-embedding (no passivity clip)."""
+    import math
+
+    from rfauto_helm.io.neutral_contract import read_touchstone, write_touchstone
+    from rfauto_helm.spi import SParamData
+
+    sp = read_touchstone(input_snp)
+    if isinstance(delay_ps, (int, float)):
+        delay_parts = [float(delay_ps)]
+    else:
+        delay_parts = [float(x.strip()) for x in str(delay_ps).split(",") if x.strip()]
+    if not delay_parts or not all(math.isfinite(v) for v in delay_parts):
+        raise ValueError("delay_ps must contain finite numeric value(s)")
+    n_ports = int(sp.s_matrix.shape[1])
+    if len(delay_parts) == 1:
+        delays_s = np.full(n_ports, delay_parts[0] * 1e-12, dtype=np.float64)
+    elif len(delay_parts) == n_ports:
+        delays_s = np.asarray(delay_parts, dtype=np.float64) * 1e-12
+    else:
+        raise ValueError(f"Expected 1 or {n_ports} comma-separated delays, got {len(delay_parts)}")
+    if not math.isfinite(float(alpha_db_per_m)) or float(alpha_db_per_m) < 0.0:
+        raise ValueError("alpha_db_per_m must be finite and >= 0")
+    if not math.isfinite(float(eps_eff)) or float(eps_eff) <= 0.0:
+        raise ValueError("eps_eff must be finite and > 0")
+
+    alpha_np_per_m = float(alpha_db_per_m) / 8.685889638065035
+    v_p = 299_792_458.0 / math.sqrt(float(eps_eff))
+    lengths_m = delays_s * v_p
+    omega = 2.0 * np.pi * sp.freqs_hz[:, np.newaxis]
+    d_vec = np.exp(
+        (alpha_np_per_m * lengths_m)[np.newaxis, :] + 1j * omega * delays_s[np.newaxis, :]
+    )
+    s_new = (d_vec[:, :, np.newaxis] * sp.s_matrix) * d_vec[:, np.newaxis, :]
+    sp_out = SParamData(
+        freqs_hz=sp.freqs_hz,
+        s_matrix=s_new,
+        port_z=sp.port_z,
+        source=f"rfauto-helm:{__version__}:deembed:{Path(input_snp).name}",
+    )
+    out_path = write_touchstone(out_snp, sp_out)
+    max_sv = float(np.max(np.linalg.svd(s_new, compute_uv=False))) if s_new.size > 0 else 0.0
+    return {
+        "ok": True,
+        "engine_version": __version__,
+        "input": str(input_snp),
+        "out": str(out_path),
+        "delay_ps": [float(d * 1e12) for d in delays_s],
+        "alpha_db_per_m": float(alpha_db_per_m),
+        "eps_eff": float(eps_eff),
+        "passivity_max_sv": max_sv,
+        "zero_silent_passivity_enforcement": True,
+    }
+
+
 def run_stdio_server() -> None:
     """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
     try:
@@ -865,11 +1029,13 @@ def run_stdio_server() -> None:
     server.tool()(helm_mesh_gen)
     server.tool()(helm_solve_geom)
     server.tool()(helm_verify_cam_equiv)
+    server.tool()(helm_deembed)
     server.run(transport="stdio")
 
 
 __all__ = [
     "helm_audit_snp",
+    "helm_deembed",
     "helm_export_rfpack",
     "helm_extract_poles_q",
     "helm_info",

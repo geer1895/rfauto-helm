@@ -1531,6 +1531,26 @@ impl HMatrixStorage {
         y
     }
 
+    fn diagonal(&self, n_edges: usize) -> Vec<Complex64> {
+        let mut d = vec![Complex64::new(0.0, 0.0); n_edges];
+        for blk in &self.dense_blocks {
+            if !blk.is_diag {
+                continue;
+            }
+            let m = blk.rows.len();
+            let n = blk.cols.len();
+            for i in 0..m {
+                let ri = blk.rows[i];
+                for j in 0..n {
+                    if ri == blk.cols[j] {
+                        d[ri] += blk.data[i * n + j];
+                    }
+                }
+            }
+        }
+        d
+    }
+
     fn to_dense(&self, n_edges: usize) -> Vec<Complex64> {
         let mut z = vec![Complex64::new(0.0, 0.0); n_edges * n_edges];
         for blk in &self.dense_blocks {
@@ -1771,6 +1791,18 @@ impl RwgFebiAcaOperatorRs {
         Ok((
             PyArray1::from_vec(py, re).reshape([n, n])?.unbind(),
             PyArray1::from_vec(py, im).reshape([n, n])?.unbind(),
+        ))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn diagonal_l<'py>(&self, py: Python<'py>) -> PyResult<(Py<PyArray1<f64>>, Py<PyArray1<f64>>)> {
+        let n = self.n_edges;
+        let d = self.op_l.diagonal(n);
+        let re: Vec<f64> = d.iter().map(|v| v.re).collect();
+        let im: Vec<f64> = d.iter().map(|v| v.im).collect();
+        Ok((
+            PyArray1::from_vec(py, re).unbind(),
+            PyArray1::from_vec(py, im).unbind(),
         ))
     }
 

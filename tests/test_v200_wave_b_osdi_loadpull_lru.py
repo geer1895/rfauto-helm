@@ -41,21 +41,16 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy import sparse
 
-from rfauto_helm import _helm_core, cli
-from rfauto_helm.backends.faer_sparse_backend import FaerSymbolicPool
-from rfauto_helm.config import SolverConfig
+from rfauto_helm import cli
 from rfauto_helm.fem.prism_board_solver import (
     build_prism_coupled_filter,
-    build_prism_microstrip_50ohm,
     build_prism_stripline_50ohm,
 )
 from rfauto_helm.io.neutral_contract import write_touchstone
 from rfauto_helm.io.rfpack import load_rfpack
 from rfauto_helm.mcp_server import helm_load_pull, helm_solve_hb
 from rfauto_helm.report_html import render_load_pull_report_html
-from rfauto_helm.solver.parametric_session import ParametricSweepSession
 from rfauto_helm.solver.piecewise_hb import (
     DEFAULT_ANGELOV_HEMT_PARAMS,
     DEFAULT_SHOCKLEY_DIODE_PARAMS,
@@ -606,136 +601,3 @@ def test_v202_batched_smith_load_pull_gamma_090_cli_mcp_rfpack_and_html(
 # ---------------------------------------------------------------------------
 # 3. V2-10: FAER In-RAM LRU Slot Eviction & Ruiz Symbolic/Numeric Factor Reuse
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.rust_ext
-def test_v210_faer_lru_eviction_parametric_cleanup_and_ruiz_reuse() -> None:
-    # 1. FaerSymbolicPool bounded LRU (max_live_slots=2) with lazy refactorization
-    rng = np.random.default_rng(210)
-    n = 40
-    base = sparse.diags(
-        [-0.4 * np.ones(n - 1), 3.0 * np.ones(n), -0.4 * np.ones(n - 1)],
-        offsets=[-1, 0, 1],
-        format="csc",
-        dtype=np.complex128,
-    )
-    rhs = np.asfortranarray(rng.standard_normal((n, 2)) + 1j * rng.standard_normal((n, 2)))
-    mats: list[sparse.csc_matrix] = []
-    slots = []
-    with FaerSymbolicPool(
-        n, n, base.indptr, base.indices, precision="complex128", max_live_slots=2
-    ) as pool:
-        for k in range(6):
-            mk = (base + sparse.eye(n, format="csc") * (0.25 * k + 0.1j * (k + 1))).tocsc()
-            mats.append(mk)
-            slots.append(pool.factorize_values(mk.data))
-            assert pool.n_live_slots <= 2
-        assert pool.n_slots == 6
-        assert pool.n_live_slots == 2
-        assert pool.n_evictions == 4
-        assert pool.n_refactorizations == 0
-
-        # Revisit evicted slot 0 (both primal and non-conjugate transpose A^T!)
-        x0 = slots[0].solve(rhs, transpose=False)
-        x0_t = slots[0].solve(rhs, transpose=True)
-        assert pool.n_live_slots == 2
-        assert pool.n_refactorizations == 1
-        assert float(np.linalg.norm(mats[0] @ x0 - rhs) / np.linalg.norm(rhs)) < 1.0e-12
-        assert float(np.linalg.norm(mats[0].T @ x0_t - rhs) / np.linalg.norm(rhs)) < 1.0e-12
-
-    # 2. ParametricSweepSession clears per-round numeric slots while keeping SymbolicLu
-    comp0 = base.tocsr()
-    comp1 = sparse.eye(n, format="csr", dtype=np.complex128)
-    rhs_s = np.zeros((n, 1), dtype=np.complex128)
-    rhs_s[0, 0] = 1.0
-    cfg = SolverConfig(
-        backend="faer_sparse", anchor_precision="complex128", enable_symmetry_folding=False
-    )
-    sess = ParametricSweepSession([comp0, comp1], rhs_s, config=cfg)
-    try:
-        freqs = np.linspace(1.0e9, 5.0e9, 15, dtype=np.float64)
-        for rnd in range(3):
-            shift = 0.2 * rnd
-            rec, _acc = sess.sweep(freqs, lambda f, sh=shift: [1.0, (f / 5e9) + 0.1j + sh])
-            assert rec.s_params.s_matrix.shape == (15, 1, 1)
-            for st in sess._subspaces:
-                for p in st.pools:
-                    if isinstance(p, FaerSymbolicPool):
-                        assert p.n_live_slots == 0
-    finally:
-        sess.close()
-
-    # 3. RuizFaerSymbolicPool factor reuse: 1 SymbolicLu, 1 numeric Lu per anchor across (x, dx)
-    m_ms = build_prism_microstrip_50ohm()
-    freqs_ms = np.linspace(0.0, 10.0e9, 11, dtype=np.float64)
-    sw = m_ms.sweep_affine_krylov(freqs_ms, max_anchors=5, min_anchors=3)
-    assert sw.has_dc_anchor is True
-    assert sw.s_matrices.shape == (11, 2, 2)
-    # Cross-check against independent direct solve at f = 5 GHz
-    s_ref = m_ms.solve_direct_ruiz(5.0e9, precision="c64_direct")["s"]
-    idx5 = int(np.argmin(np.abs(freqs_ms - 5.0e9)))
-    err_ms = float(np.max(np.abs(sw.s_matrices[idx5] - s_ref)))
-    assert err_ms < 1.0e-4, f"Microstrip Ruiz-pool sweep error={err_ms:.3e}"
-
-    # Direct RuizFaerSymbolicPool counter check: 1 factorization -> 2 solves (x, dx)
-    a_mat, da_mat = m_ms.assemble_at(5.0e9)
-    b_mat = m_ms.port_rhs_at(5.0e9)
-    from rfauto_helm.fem.prism_board_solver import _full_sym_csr_to_upper_csc
-
-    cp, ri, vals = _full_sym_csr_to_upper_csc(a_mat)
-    rpool = _helm_core.RuizFaerSymbolicPool(m_ms.n_free, cp, ri, "c64_direct", 8, 1.0e-11, 8)
-    rpool.factorize_anchor(
-        np.ascontiguousarray(vals.real, dtype=np.float64),
-        np.ascontiguousarray(vals.imag, dtype=np.float64),
-    )
-    r1 = rpool.solve_rhs(
-        np.ascontiguousarray(b_mat.real, dtype=np.float64),
-        np.ascontiguousarray(b_mat.imag, dtype=np.float64),
-    )
-    x_sol = np.asarray(r1["x_re"]) + 1j * np.asarray(r1["x_im"])
-    rhs_d = -(da_mat @ x_sol)
-    r2 = rpool.solve_rhs(
-        np.ascontiguousarray(rhs_d.real, dtype=np.float64),
-        np.ascontiguousarray(rhs_d.imag, dtype=np.float64),
-    )
-    assert rpool.n_factorizations == 1
-    assert rpool.n_solves == 2
-    assert float(r1["rel_backward_error_inf"]) < 1.0e-11
-    assert float(r2["rel_backward_error_inf"]) < 1.0e-11
-    rpool.clear()
-
-    # 4. Sweep engine c32 -> c128 auto-promotion closes stale c32 FaerSymbolicPool cleanly
-    # Build an equilibration-resistant ill-conditioned 20x20 block-diagonal system (diag=1,
-    # off-diag = 1 - 1e-8 -> cond ~ 2e8 > 1/eps_fp32) so complex64 LU fails IR and promotes!
-    n_ill = 20
-    a0_dense = np.eye(n_ill, dtype=np.complex128)
-    for k_blk in range(0, n_ill, 2):
-        a0_dense[k_blk, k_blk + 1] = 1.0 - 1.0e-8
-        a0_dense[k_blk + 1, k_blk] = 1.0 - 1.0e-8
-    a0_ill = sparse.csr_matrix(a0_dense)
-    a1_ill = sparse.eye(n_ill, format="csr", dtype=np.complex128) * (1.0e-9 + 1.0e-9j)
-    rhs_ill = np.ones((n_ill, 1), dtype=np.complex128)
-    rhs_ill[1::2, 0] = -1.0
-    freqs_ill = np.linspace(1.0e9, 2.0e9, 5, dtype=np.float64)
-    cfg_auto = SolverConfig(
-        backend="faer_sparse",
-        anchor_precision="complex64",
-        outer_tol=1.0e-12,
-        enable_symmetry_folding=False,
-    )
-    sess_ill = ParametricSweepSession([a0_ill, a1_ill], rhs_ill, config=cfg_auto)
-    try:
-        with pytest.warns(RuntimeWarning, match="promoting to complex128"):
-            rec_ill, _acc_ill = sess_ill.sweep(
-                freqs_ill, lambda f: [1.0, float(f / 2.0e9)]
-            )
-        assert rec_ill.s_params.s_matrix.shape == (5, 1, 1)
-        assert np.all(np.isfinite(rec_ill.s_params.s_matrix))
-        # Verify NO stale complex64 FaerSymbolicPool remains after promotion!
-        for st in sess_ill._subspaces:
-            faer_pools = [p for p in st.pools if isinstance(p, FaerSymbolicPool)]
-            assert len(faer_pools) >= 1
-            assert all(p.precision == "complex128" for p in faer_pools)
-            assert all(p.n_live_slots == 0 for p in faer_pools)
-    finally:
-        sess_ill.close()

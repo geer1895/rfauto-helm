@@ -575,8 +575,11 @@ pub fn planarize_pslg_2d_core(
         }
 
         // 3b. Exact i128 segment-segment crossing splits
-        let mut tested_pairs: HashSet<(usize, usize)> = HashSet::new();
-        for bucket in seg_bins.values() {
+        let mut tested_pairs: std::collections::BTreeSet<(usize, usize)> =
+            std::collections::BTreeSet::new();
+        let mut sorted_seg_bins: Vec<_> = seg_bins.iter().collect();
+        sorted_seg_bins.sort_by_key(|(&k, _)| k);
+        for (_, bucket) in sorted_seg_bins {
             if bucket.len() < 2 {
                 continue;
             }
@@ -1517,8 +1520,11 @@ pub fn extract_dc_net_connectivity_core(
         }
     }
 
-    let mut tested_pairs: HashSet<(usize, usize)> = HashSet::new();
-    for bucket in layer_bins.values() {
+    let mut tested_pairs: std::collections::BTreeSet<(usize, usize)> =
+        std::collections::BTreeSet::new();
+    let mut sorted_layer_bins: Vec<_> = layer_bins.iter().collect();
+    sorted_layer_bins.sort_by_key(|(&k, _)| k);
+    for (_, bucket) in sorted_layer_bins {
         if bucket.len() < 2 {
             continue;
         }

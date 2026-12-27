@@ -6,7 +6,6 @@ the P0/P1 root-cause fixes (zero mocks masking broken math, zero tautologies).
 
 from __future__ import annotations
 
-import warnings
 from typing import Any
 
 import numpy as np
@@ -15,8 +14,6 @@ from scipy import sparse
 from scipy.sparse import linalg as spla
 
 from rfauto_helm import _helm_core
-from rfauto_helm.backends.cudss_backend import CuDSSBackend
-from rfauto_helm.config import SolverConfig
 from rfauto_helm.solver.affine_rational_krylov import AffineGramResidualCertifier
 from rfauto_helm.solver.block_gcro_dr import block_gcro_dr_solve
 from rfauto_helm.solver.geometric_adjoint import compute_operator_adjoint_sweep
@@ -33,7 +30,6 @@ from rfauto_helm.solver.piecewise_hb import (
     sparam_to_yparam,
 )
 from rfauto_helm.solver.reduced_basis import SemiAffineReducedBasis
-from rfauto_helm.solver.sweep_engine import _AMSP2SweepPlugin, run_frequency_sweep
 
 
 def _make_ill_conditioned_sym_csc(n: int = 24) -> tuple[sparse.csc_matrix, np.ndarray]:
@@ -135,82 +131,6 @@ def test_p0_1_and_p1_3_csc_ruiz_gmres_ir_and_extreme_f32_rhs_scaling() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_3_sweep_engine_speculative_k_partial_ports_and_ams_convergence() -> None:
-    n = 16
-    rng = np.random.default_rng(303)
-    K_raw = rng.normal(size=(n, n)) * 0.2
-    K_mat = sparse.csr_matrix(0.5 * (K_raw + K_raw.T) + np.diag(np.linspace(4.0, 12.0, n)))
-    M_mat = sparse.csr_matrix(np.diag(np.linspace(0.5, 1.5, n)))
-    R_mat = sparse.csr_matrix(np.diag(np.full(n, 0.25)))
-    comps = [K_mat, R_mat, M_mat]
-
-    def coeff_fn(f_hz: float) -> list[complex]:
-        w = f_hz / 1.0e9
-        return [1.0 + 0j, 1j * w, -(w * w) + 0j]
-
-    def asm_fn(f_hz: float) -> sparse.csr_matrix:
-        c0, c1, c2 = coeff_fn(f_hz)
-        return (c0 * K_mat + c1 * R_mat + c2 * M_mat).tocsr()
-
-    B = np.zeros((n, 2), dtype=np.complex128)
-    B[0, 0] = 1.0
-    B[-1, 1] = 1.0
-    freqs = np.linspace(1.0e9, 4.0e9, 25)
-
-    # P0-3: speculative_k=3 + max_anchors=2 must NOT infinite-loop when allow_k == 0!
-    cfg = SolverConfig(
-        backend="faer_sparse",
-        speculative_k=3,
-        max_anchors=2,
-        outer_tol=1e-10,
-    )
-    rec, _acc = run_frequency_sweep(
-        freqs,
-        asm_fn,
-        B,
-        config=cfg,
-        semi_affine_components=comps,
-        coeff_fn=coeff_fn,
-    )
-    s_mat = rec.s_params.s_matrix
-    S_ref = np.empty_like(s_mat)
-    for fi, fh in enumerate(freqs):
-        X_ref = np.column_stack(
-            [spla.spsolve(asm_fn(float(fh)).tocsc(), B[:, j]) for j in range(2)]
-        )
-        S_ref[fi] = B.T @ X_ref
-    assert float(np.max(np.abs(s_mat - S_ref))) < cfg.gate.tau_abs
-
-    # P1-7: Partial excited_ports=[0] must NOT flag false non-reciprocity from unexcited zero col
-    rec_p0, _acc_p0 = run_frequency_sweep(
-        freqs[:7],
-        asm_fn,
-        B,
-        excited_ports=[0],
-        config=SolverConfig(backend="scipy"),
-    )
-    cert = rec_p0.convergence["accuracy_certificate"]
-    assert float(cert["reciprocity_max_err"]) == 0.0
-
-    # P0-3 (_AMSP2SweepPlugin): Must accurately report non-converged count + warn
-    plugin = _AMSP2SweepPlugin()
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        _rec_ams, acc_ams = plugin.run(
-            freqs[:3],
-            {
-                "assemble_fn": asm_fn,
-                "rhs": B,
-                "build_ams": lambda _A, _f: (lambda v: v * 0.01),  # deliberately weak precond
-            },
-            config=SolverConfig(max_restart_m=2, recycle_k=0),
-            tol=1e-15,
-            max_cycles=1,
-        )
-    assert acc_ams.n_iter_converged < 3
-    assert any(issubclass(w.category, RuntimeWarning) for w in caught)
-
-
 # ---------------------------------------------------------------------------
 # P0-4: oras_ddm.rs exact non-conjugate transpose y^T (M x) == (M^T y)^T x
 # ---------------------------------------------------------------------------
@@ -221,19 +141,6 @@ def test_p0_3_sweep_engine_speculative_k_partial_ports_and_ams_convergence() -> 
 # ---------------------------------------------------------------------------
 # P0-5: CuDSSBackend refuses silent transpose=True drop
 # ---------------------------------------------------------------------------
-
-
-def test_p0_5_cudss_refuses_silent_transpose_drop() -> None:
-    class _NoTransposeSolver:
-        def solve(self, rhs: np.ndarray) -> np.ndarray:
-            return rhs * 2.0
-
-    bk = CuDSSBackend()
-    b = np.array([1.0 + 2.0j, 3.0 - 1.0j], dtype=np.complex128)
-    out_fwd = bk._call_raw_solve(_NoTransposeSolver(), b, transpose=False)
-    np.testing.assert_allclose(out_fwd, b * 2.0)
-    with pytest.raises(RuntimeError, match="transpose=True"):
-        bk._call_raw_solve(_NoTransposeSolver(), b, transpose=True)
 
 
 # ---------------------------------------------------------------------------

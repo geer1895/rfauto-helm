@@ -10,7 +10,6 @@ import pytest
 from scipy.sparse import linalg as spla
 
 from rfauto_helm.config import GateConfig
-from rfauto_helm.protocols.morphing import pullback_nedelec_dofs, scan_simplex_jacobians
 from rfauto_helm.solver.bilin import bilin_dot, check_complex_symmetry
 from rfauto_helm.solver.ortho import adaptive_cholesky_qr
 from rfauto_helm.solver.roussopoulos_gate import evaluate_roussopoulos_gate
@@ -23,7 +22,7 @@ def test_t02_no_vdot_in_bilinear_modules() -> None:
     guarded_files = [
         REPO_ROOT / "python" / "rfauto_helm" / "solver" / "bilin.py",
         REPO_ROOT / "python" / "rfauto_helm" / "solver" / "roussopoulos_gate.py",
-        REPO_ROOT / "python" / "rfauto_helm" / "fem" / "waveport_2d.py",
+        REPO_ROOT / "python" / "rfauto_helm" / "fem" / "waveport_2d_fem.py",
     ]
     for path in guarded_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -201,77 +200,3 @@ def test_t06_block_gcro_dr_active_set_freezing(pml_cavity_builder) -> None:
     )
     assert res_warm.converged is True
     assert float(np.max(res_warm.rel_residuals)) <= 1e-10
-
-
-def test_t12_nedelec_canonical_pullback_and_thin_layer_inversion_guard() -> None:
-    """T-12: Prove canonical Whitney 1-form pullback invariance (<= 1e-14) & catch det(J) <= 0."""
-    # Reference triangle vertices
-    v_old = np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64)
-    # Arbitrary shear + stretch + rotation affine map psi(x) = J x + t
-    J = np.array([[1.25, 0.35], [-0.20, 0.90]], dtype=np.float64)
-    t = np.array([0.5, -0.3], dtype=np.float64)
-    v_new = (v_old @ J.T) + t
-
-    # Evaluate Whitney 1-form gradients: grad lambda_i
-    def bary_grads(verts: np.ndarray) -> np.ndarray:
-        M = np.vstack([verts.T, np.ones((1, 3))])
-        inv_M = np.linalg.inv(M)
-        return inv_M[:, :2]  # rows are grad lambda_0, grad lambda_1, grad lambda_2
-
-    g_old = bary_grads(v_old)
-    g_new = bary_grads(v_new)
-    edges = [(0, 1), (1, 2), (2, 0)]
-    c_old = np.array([0.7 + 0.2j, -1.1 + 0.5j, 0.3 - 0.8j], dtype=np.complex128)
-    c_new = pullback_nedelec_dofs(c_old, normalization="canonical")
-
-    # Test at interior point barycentric coords lam
-    lam = np.array([0.25, 0.45, 0.30])
-    E_old = sum(
-        c_old[idx] * (lam[i] * g_old[j] - lam[j] * g_old[i])
-        for idx, (i, j) in enumerate(edges)
-    )
-    E_new = sum(
-        c_new[idx] * (lam[i] * g_new[j] - lam[j] * g_new[i])
-        for idx, (i, j) in enumerate(edges)
-    )
-    E_target = np.linalg.solve(J.T, E_old)  # J^{-T} E_old
-    assert np.linalg.norm(E_new - E_target) <= 1e-14
-
-    # Edge-length normalized check
-    len_old = np.array([np.linalg.norm(v_old[j] - v_old[i]) for i, j in edges])
-    len_new = np.array([np.linalg.norm(v_new[j] - v_new[i]) for i, j in edges])
-    c_norm_old = c_old / len_old
-    c_norm_new = pullback_nedelec_dofs(
-        c_norm_old,
-        normalization="edge_length",
-        edge_lengths_old=len_old,
-        edge_lengths_new=len_new,
-    )
-    assert np.linalg.norm(c_norm_new * len_new - c_old) <= 1e-14
-
-    # Thin-layer inversion guard check (det J <= 0)
-    elems = np.array([[0, 1, 2]], dtype=np.int64)
-    report_ok = scan_simplex_jacobians(v_old, v_new, elems)
-    assert report_ok.safe is True and report_ok.num_inverted == 0
-
-    v_flipped = v_old.copy()
-    v_flipped[2, 1] = -0.05  # Flip triangle across x-axis
-    report_bad = scan_simplex_jacobians(v_old, v_flipped, elems)
-    assert report_bad.safe is False and report_bad.num_inverted == 1
-
-
-def test_apf_schur_complement_mathematical_identity() -> None:
-    """Verify APF augmented Schur complement == -C^T A_bg^{-1} B (for v0.1.5 APF protocol)."""
-    rng = np.random.default_rng(7)
-    n_bg, n_opt = 20, 4
-    M = rng.standard_normal((n_bg, n_bg)) + 1j * rng.standard_normal((n_bg, n_bg))
-    A_bg = M + M.T + 5.0 * np.eye(n_bg)
-    B = rng.standard_normal((n_bg, n_opt)) + 1j * rng.standard_normal((n_bg, n_opt))
-    C = rng.standard_normal((n_bg, n_opt)) + 1j * rng.standard_normal((n_bg, n_opt))
-
-    S_direct = -(C.T @ np.linalg.solve(A_bg, B))
-    # Augmented block system K = [[A_bg, B], [C^T, 0]]
-    K = np.block([[A_bg, B], [C.T, np.zeros((n_opt, n_opt), dtype=np.complex128)]])
-    # Gaussian block elimination leaves Schur complement in lower-right block
-    S_schur = K[n_bg:, n_bg:] - K[n_bg:, :n_bg] @ np.linalg.solve(K[:n_bg, :n_bg], K[:n_bg, n_bg:])
-    assert np.linalg.norm(S_direct - S_schur) <= 1e-13

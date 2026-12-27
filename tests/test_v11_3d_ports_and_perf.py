@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from rfauto_helm.config import GateConfig, SolverConfig
-from rfauto_helm.fem.fdfd_2p5d import build_parametric_iris_cavity_2p5d
 from rfauto_helm.fem.waveguide_3d_ports import (
     build_parallel_plate_3d_fem,
     build_wr90_waveguide_3d_fem,
@@ -14,8 +13,6 @@ from rfauto_helm.fem.waveguide_3d_ports import (
     wr90_te10_matched_analytical,
     wr90_te10_modal_analytical,
 )
-from rfauto_helm.plugin import rfauto_helm_solver
-from rfauto_helm.solver.parametric_session import ParametricSweepSession
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 from rfauto_helm.spi import SParamData
 
@@ -122,38 +119,3 @@ def test_t31_real_3d_p2_parallel_plate_tem_mismatched() -> None:
     net_g, _ = network_from_rfauto(sp_g_pp)
     arb = arbitrate_solvers(net, net_g, max_mag_diff_db=0.5, max_complex_rel_err=0.05)
     assert arb.status == CheckStatus.PASS, f"Parallel-plate arbitration failed: {arb.message}"
-
-
-def test_t31_plugin_spi_slots_and_persistent_executor_session() -> None:
-    """T-31c: Plugin return_fields/return_gradients SPI slots + persistent executor session."""
-    freqs = np.linspace(8.2e9, 12.4e9, 21, dtype=np.float64)
-    rec = rfauto_helm_solver.solve(
-        {
-            "case": "wr90_3d_fem",
-            "freqs_hz": freqs,
-            "return_fields": True,
-            "return_gradients": True,
-        }
-    )
-    assert "fields" in rec.artifacts
-    assert "gradients" in rec.artifacts and "dS_df_max_abs" in rec.artifacts["gradients"]
-
-    # Persistent ThreadPoolExecutor across multiple rounds inside ParametricSweepSession
-    psys = build_parametric_iris_cavity_2p5d(nz=80, nx=12, pml_cells=20, pml_strength=5.0)
-    cfg = SolverConfig(hermite_order=1, gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
-    with ParametricSweepSession(
-        (psys.K, psys.M_cavity, psys.M_iris),
-        psys.B,
-        config=cfg,
-        symmetry_perms_signs=psys.symmetry_pair,
-        max_basis=40,
-    ) as sess:
-        for ie in (13.0, 14.0, 15.0):
-            r_i, _ = sess.sweep(
-                freqs,
-                psys.make_coeff_fn(ie),
-                s_postprocess_fn=psys.s_postprocess,
-                s_error_scale_fn=psys.s_error_scale,
-            )
-            assert r_i.s_params.s_matrix.shape == (21, 2, 2)
-    assert sess._executor is None

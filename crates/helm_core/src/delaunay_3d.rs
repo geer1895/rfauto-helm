@@ -682,10 +682,13 @@ fn run_parallel_bucket(
     }
 
     delta.killed_global = local_killed_global.into_iter().collect();
-    delta.global_opp_patches = global_opp_override
+    delta.killed_global.sort_unstable();
+    let mut opp_patches: Vec<(u32, usize, u32)> = global_opp_override
         .into_iter()
         .map(|((gid, gf), val)| (gid, gf, val))
         .collect();
+    opp_patches.sort_unstable_by_key(|&(gid, gf, _)| (gid, gf));
+    delta.global_opp_patches = opp_patches;
     delta
 }
 
@@ -1767,7 +1770,8 @@ pub fn tetrahedralize_3d_delaunay_core(
                     present_edges.insert(sort2_u32(t.v[ea], t.v[eb]));
                 }
             }
-            let mut missing_edges: HashSet<(u32, u32)> = HashSet::new();
+            let mut missing_edges: std::collections::BTreeSet<(u32, u32)> =
+                std::collections::BTreeSet::new();
             for &([a, b, c], _) in &c_tris {
                 for &(u, v) in &[(a, b), (b, c), (c, a)] {
                     let ek = sort2_u32(u, v);

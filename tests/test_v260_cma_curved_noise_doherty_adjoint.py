@@ -12,7 +12,6 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from scipy import sparse
 
 from rfauto_helm import __version__
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
@@ -22,10 +21,6 @@ from rfauto_helm.fem.curved_tet_p2 import (
     curve_p2_mesh_analytic_cylinders,
 )
 from rfauto_helm.fem.harmonic_ale import HarmonicALEMorpher, resolve_3d_adjoint_modes
-from rfauto_helm.fem.prism_board_solver import (
-    PrismLayerSpec,
-    build_prism_microstrip_50ohm,
-)
 from rfauto_helm.fem.rf_geometry import CoaxOGridSpec, RectPatchAntennaSpec
 from rfauto_helm.fem.rf_mesher import build_rf_system_from_spec
 from rfauto_helm.io.layout_ir import (
@@ -42,15 +37,6 @@ from rfauto_helm.radiation.cma_rwg import (
     run_rwg_cma_sweep,
 )
 from rfauto_helm.radiation.febi_aca import FEBIBoundaryCoupler
-from rfauto_helm.signoff.thermal_noise import (
-    K_BOLTZMANN_J_PER_K,
-    compute_cascaded_lna_noise_figure,
-    compute_twiss_bosma_noise_correlation,
-)
-from rfauto_helm.solver.affine_rational_krylov import (
-    _tangential_compress_svd,
-    run_affine_rational_krylov_sweep,
-)
 from rfauto_helm.solver.piecewise_hb import (
     build_single_tone_grid,
     compute_hb_cyclostationary_noise,
@@ -85,7 +71,7 @@ def _make_rect_plate_mesh(
 
 @pytest.mark.rust_ext
 def test_v260_febi_bounded_lru_and_bordered_schur_parity() -> None:
-    assert __version__ == "2.10.0"
+    assert __version__ == "2.11.0"
     spec = RectPatchAntennaSpec(enclosure_kind="febi", n_patch_x=2, n_patch_y=2)
     sys_em, _mesh = build_rf_system_from_spec(spec, mode_freq_hz=3.5e9)
     cplr: FEBIBoundaryCoupler = sys_em.febi_coupler
@@ -300,127 +286,6 @@ def test_v260_analytic_curved_p2_coax_and_via_layout(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # A5: N13 Multi-port Krylov/TIMOR & N17 Twiss-Bosma Noise + LNA d(NF)/dp
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.rust_ext
-def test_v260_timor_tangential_and_twiss_bosma_lna_noise(tmp_path: Path) -> None:
-    # Deterministic SVD tangential compression check (zero randomness, RC-08 compliant)
-    rng = np.random.default_rng(2605)
-    m_snap = rng.standard_normal((80, 12)) + 1j * rng.standard_normal((80, 12))
-    c1 = _tangential_compress_svd(m_snap, max_dirs=5)
-    c2 = _tangential_compress_svd(m_snap, max_dirs=5)
-    assert c1.shape == (80, 5)
-    assert np.array_equal(c1, c2)
-
-    # Multi-port (12-port) diagonal affine rational Krylov sweep triggering tangential path
-    n_p = 12
-    n_dof = 24
-    k_blk = sparse.diags(np.linspace(1.0, 4.0, n_dof), format="csr")
-    m_blk = sparse.eye(n_dof, format="csr")
-    p_blk = sparse.eye(n_dof, format="csr")
-    b_rhs = np.eye(n_dof, n_p, dtype=np.complex128)
-    freqs = np.linspace(1e9, 5e9, 9)
-
-    def _cf(f_hz: float) -> tuple[np.ndarray, np.ndarray]:
-        w = 2.0 * math.pi * f_hz / 1e9
-        c = np.array([1.0, -0.05 * w * w, 0.2j * w], dtype=np.complex128)
-        dc = np.array([0.0, -0.1 * w, 0.2j], dtype=np.complex128) * (2.0 * math.pi / 1e9)
-        return c, dc
-
-    res_k = run_affine_rational_krylov_sweep(
-        freqs,
-        [k_blk, m_blk, p_blk],
-        _cf,
-        [True, True, False],
-        lambda _f: b_rhs,
-        lambda _f, x: np.eye(n_p, dtype=np.complex128) - 2.0 * (b_rhs.T @ x),
-        max_anchors=6,
-        min_anchors=3,
-        tangential_ports_threshold=8,
-        max_tangential_dirs=6,
-    )
-    assert res_k.s_matrices.shape == (9, 12, 12)
-    assert np.all(np.isfinite(res_k.s_matrices))
-
-    # PrismLayerSpec temp_k field & Twiss-Bosma isothermal match k_B T0 (I - S S^H)
-    ly = PrismLayerSpec(z_bot_m=0.0, z_top_m=0.0005, eps_r=3.5, tan_delta=0.01, temp_k=320.0)
-    assert ly.temp_k == 320.0
-    m_ms = build_prism_microstrip_50ohm(board_width_m=0.006, length_m=0.008)
-    assert len(m_ms.block_temps_k) == len(m_ms.affine_blocks)
-
-    freqs_n = np.array([2e9, 5e9, 10e9], dtype=np.float64)
-    s_lossy = np.array(
-        [
-            [[0.05, 0.85 * np.exp(-0.4j)], [0.85 * np.exp(-0.4j), 0.05]],
-            [[0.08, 0.80 * np.exp(-1.0j)], [0.80 * np.exp(-1.0j), 0.08]],
-            [[0.12, 0.72 * np.exp(-2.0j)], [0.72 * np.exp(-2.0j), 0.12]],
-        ],
-        dtype=np.complex128,
-    )
-    t0 = 290.0
-    tb_iso = compute_twiss_bosma_noise_correlation(freqs_n, s_lossy, t0_k=t0)
-    assert tb_iso["is_psd"] is True
-    for fi in range(freqs_n.size):
-        ref = K_BOLTZMANN_J_PER_K * t0 * (np.eye(2) - s_lossy[fi] @ s_lossy[fi].conj().T)
-        assert np.allclose(tb_iso["cs_w_per_hz"][fi], ref, rtol=1e-13, atol=1e-30)
-
-    # Regional non-isothermal Twiss-Bosma: non-reciprocal guard (Iron Rule 1)
-    with pytest.raises(ValueError, match="Non-reciprocal"):
-        compute_twiss_bosma_noise_correlation(
-            freqs_n,
-            s_lossy,
-            x_hat_batch=np.ones((3, 2, 2), dtype=np.complex128),
-            a_hat_blocks=[np.array([[1.0, 2.0], [0.0, 1.0]])],
-            coeff_fn=lambda _f: np.array([1.0j]),
-            non_port_mask=[True],
-            block_temps_k=[350.0],
-        )
-
-    # Cascaded LNA NF + exact analytical d(NF_dB)/dp verified against central FD
-    active = {"nf_min_db": 0.9, "rn_ohm": 18.0, "gamma_opt": 0.28 + 0.12j, "z0_ohm": 50.0}
-    ds = np.zeros_like(s_lossy)
-    ds[:, 1, 0] = 0.04 - 0.02j
-    ds[:, 1, 1] = -0.05 + 0.03j
-    dcs = np.zeros_like(tb_iso["cs_w_per_hz"])
-    for fi in range(freqs_n.size):
-        sk = s_lossy[fi]
-        dsk = ds[fi]
-        dcs[fi] = -K_BOLTZMANN_J_PER_K * t0 * (dsk @ sk.conj().T + sk @ dsk.conj().T)
-    nf_ana = compute_cascaded_lna_noise_figure(
-        freqs_n, s_lossy, tb_iso["cs_w_per_hz"], active, ds_mn_dp=ds, dcs_mn_dp=dcs, t0_k=t0
-    )
-    h = 1e-6
-    sp = s_lossy + h * ds
-    sm = s_lossy - h * ds
-    csp = compute_twiss_bosma_noise_correlation(freqs_n, sp, t0_k=t0)["cs_w_per_hz"]
-    csm = compute_twiss_bosma_noise_correlation(freqs_n, sm, t0_k=t0)["cs_w_per_hz"]
-    nfp = compute_cascaded_lna_noise_figure(freqs_n, sp, csp, active, t0_k=t0)["nf_db"]
-    nfm = compute_cascaded_lna_noise_figure(freqs_n, sm, csm, active, t0_k=t0)["nf_db"]
-    dnf_fd = (np.asarray(nfp) - np.asarray(nfm)) / (2.0 * h)
-    assert np.allclose(nf_ana["d_nf_db_dp"], dnf_fd, rtol=1e-6, atol=1e-8)
-
-    # CLI solve-board --noise-out check
-    noise_json = tmp_path / "board_noise.json"
-    rc = cli_main(
-        [
-            "solve-board",
-            "--case",
-            "microstrip_50ohm",
-            "--f-start",
-            "1e9",
-            "--f-stop",
-            "5e9",
-            "--n-freqs",
-            "5",
-            "--noise-out",
-            str(noise_json),
-            "--json",
-        ]
-    )
-    assert rc == 0
-    assert noise_json.exists()
-    n_doc = json.loads(noise_json.read_text(encoding="utf-8"))
-    assert n_doc["is_psd"] is True
 
 
 # ---------------------------------------------------------------------------

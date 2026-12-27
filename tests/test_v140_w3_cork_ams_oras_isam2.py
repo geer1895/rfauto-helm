@@ -17,20 +17,12 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from scipy import sparse
-from scipy.sparse import linalg as spla
 
 from rfauto_helm.fem.analytical_gold import C0_M_PER_S
 from rfauto_helm.fem.harmonic_ale import HarmonicALEMorpher, ParametricMorphSession
 from rfauto_helm.fem.mesh_solver_3d import build_general_3d_fem_from_tagged_mesh
-from rfauto_helm.fem.nedelec_p2_ref import extract_tet_p2_dofs
-from rfauto_helm.fem.nedelec_ref import build_structured_tet_box
 from rfauto_helm.fem.rf_geometry import RectWaveguideIrisSpec
 from rfauto_helm.fem.rf_mesher import mesh_rect_waveguide_iris
-from rfauto_helm.solver.ams_precond import (
-    AlgebraicAMGVcycle,
-    HierarchicalP2AMSPreconditioner,
-)
-from rfauto_helm.solver.block_gcro_dr import block_gcro_dr_solve
 from rfauto_helm.solver.nonlinear_eigen import (
     solve_nonlinear_eigen_cork,
     solve_nonlinear_eigen_feast,
@@ -125,88 +117,6 @@ def test_sparse_cork_and_feast_small_and_100k_dof_lossy_dispersive() -> None:
     mb0 = modes_big[0]
     assert abs(mb0.freq_real_hz - f_big_ex.real) / f_big_ex.real < 1e-6
     assert abs(mb0.q_unloaded - q_big_ex) / q_big_ex < 1e-6
-
-
-def test_p2_hierarchical_ams_amg_wired_into_block_gcro_dr() -> None:
-    """True p=2 hierarchical Hiptmair-Xu AMS + pure-algebraic AMG accelerates Block-GCRO-DR."""
-    from rfauto_helm import _helm_core
-
-    verts, tets = build_structured_tet_box(4, 3, 4, 0.020, 0.015, 0.020, mirror_symmetric=True)
-    edges, _, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(tets)
-    n_t = int(tets.shape[0])
-    eps_re = np.full((n_t, 3), 2.2, dtype=np.float64)
-    eps_im = np.full((n_t, 3), -0.04, dtype=np.float64)
-    imu_re = np.ones((n_t, 3), dtype=np.float64)
-    imu_im = np.zeros((n_t, 3), dtype=np.float64)
-    out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
-        verts, tets, elem_dofs, elem_signs, n_dofs, eps_re, eps_im, imu_re, imu_im
-    )
-    K = sparse.csr_matrix(
-        (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]), shape=(n_dofs, n_dofs)
-    )
-    M = sparse.csr_matrix(
-        (out["m_re"] + 1j * out["m_im"], out["indices"], out["indptr"]), shape=(n_dofs, n_dofs)
-    )
-    # Regularized lossy low-frequency H(curl) operator where curl-curl nullspace dominates
-    # (exact target regime of Hiptmair-Xu AMS: K + alpha*M with large curl-free kernel)
-    k0 = 2.0 * np.pi * 2.0e9 / C0_M_PER_S
-    A = (K + (k0**2) * (1.0 + 0.15j) * M).tocsr()
-
-    # Check multi-level pure-algebraic aggregation AMG V-cycle directly
-    ams = HierarchicalP2AMSPreconditioner(
-        A,
-        verts,
-        edges,
-        np.arange(n_dofs, dtype=np.int64),
-        coarse_solver="amg",
-        amg_coarse_limit=64,
-        use_rust_smoother=True,
-    )
-    assert ams.n_p1_dofs > 0 and ams.n_ho_dofs > 0
-    assert isinstance(ams._p1_ams._solver_g, AlgebraicAMGVcycle)
-    assert ams.amg_levels_g >= 2 or ams.amg_levels_pi >= 2
-
-    rng = np.random.default_rng(1402)
-    B = rng.normal(size=(n_dofs, 2)) + 1j * rng.normal(size=(n_dofs, 2))
-    X_ref = spla.spsolve(A.tocsc(), B)
-
-    # Solve with diagonal Jacobi vs opt-in `preconditioner="ams_p2"` inside Block-GCRO-DR!
-    diag = A.diagonal()
-    inv_d = np.where(np.abs(diag) > 1e-30, 1.0 / diag, 1.0)
-    res_jac = block_gcro_dr_solve(
-        A,
-        B,
-        precond=lambda v: inv_d[:, None] * v,
-        tol=1e-9,
-        max_restart_m=32,
-        recycle_k=8,
-        max_cycles=6,
-        async_ritz=False,
-    )
-    res_ams = block_gcro_dr_solve(
-        A,
-        B,
-        preconditioner="ams_p2",
-        ams_context={
-            "vertices": verts,
-            "edges": edges,
-            "free_dofs": np.arange(n_dofs, dtype=np.int64),
-            "coarse_solver": "amg",
-            "amg_coarse_limit": 64,
-        },
-        tol=1e-9,
-        max_restart_m=32,
-        recycle_k=8,
-        max_cycles=6,
-        async_ritz=False,
-    )
-    assert res_ams.converged is True
-    assert float(np.max(res_ams.rel_residuals)) <= 1e-9
-    sol_err = float(np.linalg.norm(res_ams.x - X_ref)) / max(float(np.linalg.norm(X_ref)), 1e-30)
-    assert sol_err <= 1e-8
-    assert res_ams.iterations < res_jac.iterations, (
-        f"Expected AMS p=2 ({res_ams.iterations}) < Jacobi ({res_jac.iterations})"
-    )
 
 
 

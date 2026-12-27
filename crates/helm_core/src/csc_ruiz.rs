@@ -4,8 +4,7 @@
 //!
 //! Strictly `f64` / `Complex64` (plus `c32` for inner mixed-precision factorizations):
 //! zero `HyperDual` generics, zero OpenMP, zero fake GPU stubs.
-//! `BackendKind::StrumpackRocm` and `BackendKind::CuDss` remain clean interface-only
-//! declarations until tested on real AMD RX 9070 XT / NVIDIA GPU hardware.
+//! `BackendKind::CuDss` remains an interface-only declaration until tested on real NVIDIA GPU hardware.
 
 use faer::linalg::solvers::SolveCore;
 use faer::sparse::linalg::solvers::{Lu, SymbolicLu};
@@ -29,8 +28,6 @@ pub enum BackendKind {
     FaerSparsePureRust,
     /// Dynamic runtime `libloading` Intel oneMKL `pardiso_64` (`mtype = 6` + `iparm[35]` Schur).
     MklPardisoDynamicPlugin,
-    /// Interface-only declaration for BSD-3 STRUMPACK (CPU / AMD RX 9070 XT ROCm-HIP).
-    StrumpackRocm,
     /// Interface-only declaration for runtime `dlopen` NVIDIA cuDSS.
     CuDss,
 }
@@ -40,7 +37,6 @@ impl BackendKind {
         match self {
             Self::FaerSparsePureRust => "faer_sparse",
             Self::MklPardisoDynamicPlugin => "mkl_pardiso",
-            Self::StrumpackRocm => "strumpack_rocm",
             Self::CuDss => "cudss",
         }
     }
@@ -863,7 +859,7 @@ pub fn ruiz_equilibrate_and_solve_sym_csc_rs<'py>(
 }
 
 /// Return honest capability metadata for all declared `SparseDirectBackend` targets.
-/// Explicitly flags `strumpack_rocm` and `cudss` as interface-only declarations (never faked on CPU).
+/// Explicitly flags `cudss` as an interface-only declaration (never faked on CPU).
 #[pyfunction]
 pub fn list_sparse_direct_backends_rs<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
@@ -881,18 +877,6 @@ pub fn list_sparse_direct_backends_rs<'py>(py: Python<'py>) -> PyResult<Bound<'p
     d_mkl.set_item("supports_native_schur", true)?;
     d_mkl.set_item("license", "runtime_dlopen")?;
     out.set_item(BackendKind::MklPardisoDynamicPlugin.as_str(), d_mkl)?;
-
-    let d_strum = PyDict::new(py);
-    d_strum.set_item("available", false)?;
-    d_strum.set_item("interface_only", true)?;
-    d_strum.set_item("supports_native_schur", true)?;
-    d_strum.set_item("license", "BSD-3-Clause")?;
-    d_strum.set_item("library_path", py.None())?;
-    d_strum.set_item(
-        "target_hardware",
-        "CPU / AMD ROCm-HIP (interface-only declaration; runtime bridge removed in v2.10.0)",
-    )?;
-    out.set_item(BackendKind::StrumpackRocm.as_str(), d_strum)?;
 
     let d_cudss = PyDict::new(py);
     d_cudss.set_item("available", false)?;

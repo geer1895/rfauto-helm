@@ -11,12 +11,6 @@ from scipy.sparse import linalg as spla
 from rfauto_helm import _helm_core
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
 from rfauto_helm.config import SolverConfig
-from rfauto_helm.fem.amr_protocol import run_external_amr_loop
-from rfauto_helm.fem.error_estimator import (
-    assess_mesh_fidelity_p2,
-    compute_hcurl_error_indicators_p2_ref,
-    export_gmsh_pos_size_field,
-)
 from rfauto_helm.fem.mesh_solver_3d import (
     BoundarySpec,
     MaterialSpec,
@@ -233,61 +227,6 @@ def test_t33d_general_3d_upml_abc_sibc_passivity() -> None:
     )
     S = rec.s_params.s_matrix
     assert float(np.max(np.abs(S))) <= 1.0 + 1e-4
-
-
-def test_t33e_error_estimator_and_amr_protocol(tmp_path: Path) -> None:
-    """T-33e: Rust error estimator matches golden ref <= 1e-12, warns on coarse mesh, drives AMR."""
-    sisl, _ = build_sisl_line_3d_fem(
-        nx_side=1, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=3, mode_freq_hz=28.0e9
-    )
-    A = sisl.assemble(28.0e9)
-    x_free = _direct_solve_fp64(A, sisl.B)[:, 0]
-    x_full = sisl.expand_full_field(x_free)
-    k0 = 2.0 * np.pi * 28.0e9 / 299792458.0
-
-    rep = assess_mesh_fidelity_p2(
-        sisl.vertices,
-        sisl.tets,
-        sisl.elem_dofs,
-        sisl.elem_signs,
-        sisl.eps_diag,
-        sisl.inv_mu_diag,
-        x_full,
-        28.0e9,
-        h_lambda_warn=0.25,
-    )
-    eta_ref, hm_ref, hl_ref, _, rel_ref = compute_hcurl_error_indicators_p2_ref(
-        sisl.vertices,
-        sisl.tets,
-        sisl.elem_dofs,
-        sisl.elem_signs,
-        sisl.eps_diag,
-        sisl.inv_mu_diag,
-        x_full,
-        k0,
-    )
-    assert np.allclose(rep.eta_tet, eta_ref, rtol=1e-12, atol=1e-14)
-    assert np.allclose(rep.h_max, hm_ref, rtol=1e-12, atol=1e-14)
-    assert np.allclose(rep.h_over_lambda, hl_ref, rtol=1e-12, atol=1e-14)
-    assert abs(rep.rel_global_eta - rel_ref) <= 1e-12
-    assert rep.under_resolved_tet_count > 0
-    assert any("UNDER_RESOLVED_WAVELENGTH" in w for w in rep.warnings)
-
-    pos_file = export_gmsh_pos_size_field(rep.centroids, rep.target_h_per_tet, tmp_path / "m.pos")
-    assert pos_file.exists() and "View" in pos_file.read_text(encoding="utf-8")
-
-    # Mock external AMR loop convergence check
-    def _remesh(p: int, prev_pos: Path | None) -> int:
-        if p > 1:
-            assert prev_pos is not None and prev_pos.exists()
-        return p
-
-    def _solve_p(p: int):
-        s_val = np.array([[[0.5 + 0.01 / (p**3)]]], dtype=np.complex128)
-        return s_val, rep, rep.n_tets, 100 * p, 0.01
-
-    res = run_external_amr_loop(_remesh, _solve_p, work_dir=tmp_path / "amr", max_delta_s=0.005)
-    assert res.converged and len(res.passes) == 3
 
 
 

@@ -17,7 +17,7 @@ Zero `.vdot` calls anywhere. Zero silent passivity enforcement.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -228,114 +228,7 @@ def compute_twiss_bosma_noise_correlation(
     }
 
 
-def compute_cascaded_lna_noise_figure(
-    freqs_hz: np.ndarray | Sequence[float],
-    s_mn: np.ndarray,
-    cs_mn_w_per_hz: np.ndarray,
-    active_stage: Mapping[str, Any],
-    *,
-    ds_mn_dp: np.ndarray | None = None,
-    dcs_mn_dp: np.ndarray | None = None,
-    t0_k: float = 290.0,
-) -> dict[str, Any]:
-    """Compute cascaded passive 2-port MN + active-stage LNA Noise Figure `NF(f)` [dB]
-    and exact analytical derivative `d(NF_dB)/dp`.
-
-    `active_stage` mapping keys:
-    - `nf_min_db` (or `f_min_linear`): minimum noise figure of the active device
-    - `rn_ohm`: equivalent noise resistance [Ohm]
-    - `gamma_opt`: complex optimum source reflection coefficient
-    - `z0_ohm`: reference impedance (default `50.0` Ohm)
-    """
-    freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
-    s_arr = np.asarray(s_mn, dtype=np.complex128)
-    cs_arr = np.asarray(cs_mn_w_per_hz, dtype=np.complex128)
-    n_f = int(freqs.size)
-    if s_arr.shape != (n_f, 2, 2) or cs_arr.shape != (n_f, 2, 2):
-        raise ValueError(
-            f"Expected 2-port shapes ({n_f}, 2, 2), got s_mn={s_arr.shape}, cs={cs_arr.shape}"
-        )
-
-    z0 = float(active_stage.get("z0_ohm", 50.0))
-    if "f_min_linear" in active_stage:
-        f_min = float(active_stage["f_min_linear"])
-    else:
-        f_min = 10.0 ** (float(active_stage.get("nf_min_db", 0.8)) / 10.0)
-    rn = float(active_stage.get("rn_ohm", 15.0))
-    g_opt = complex(active_stage.get("gamma_opt", 0.25 + 0.1j))
-    k_r = 4.0 * (rn / z0) / max(abs(1.0 + g_opt) ** 2, 1e-30)
-
-    t0 = float(t0_k)
-    kb_t0 = K_BOLTZMANN_J_PER_K * t0
-
-    nf_lin = np.empty(n_f, dtype=np.float64)
-    nf_db = np.empty(n_f, dtype=np.float64)
-    mn_nf_db = np.empty(n_f, dtype=np.float64)
-    stage_nf_db = np.empty(n_f, dtype=np.float64)
-    ga_mn = np.empty(n_f, dtype=np.float64)
-    dnf_db_dp: np.ndarray | None = np.empty(n_f, dtype=np.float64) if ds_mn_dp is not None else None
-
-    for k in range(n_f):
-        sk = s_arr[k]
-        s21 = sk[1, 0]
-        s22 = sk[1, 1]
-        s21_sq = float(abs(s21) ** 2)
-        s22_sq = float(abs(s22) ** 2)
-        one_minus_s22 = max(1.0 - s22_sq, 1e-18)
-        g_av = s21_sq / one_minus_s22
-        ga_mn[k] = g_av
-
-        # Matching-network noise factor from C_s[1,1] / (k_B T_0 |S_21|^2)
-        c22 = float(np.real(cs_arr[k, 1, 1]))
-        f_mn = 1.0 + max(c22, 0.0) / max(kb_t0 * s21_sq, 1e-30)
-        mn_nf_db[k] = 10.0 * math.log10(max(f_mn, 1e-30))
-
-        # Active stage noise factor presented with source reflection Gamma_s = S_22
-        dg = s22 - g_opt
-        dg_sq = float(dg.real * dg.real + dg.imag * dg.imag)
-        f_stage = f_min + k_r * (dg_sq / one_minus_s22)
-        stage_nf_db[k] = 10.0 * math.log10(max(f_stage, 1e-30))
-
-        # Friis cascade: F_tot = F_mn + (F_stage - 1) / G_av_mn
-        f_tot = f_mn + (f_stage - 1.0) / max(g_av, 1e-30)
-        nf_lin[k] = f_tot
-        nf_db[k] = 10.0 * math.log10(max(f_tot, 1e-30))
-
-        if dnf_db_dp is not None and ds_mn_dp is not None:
-            ds = np.asarray(ds_mn_dp[k], dtype=np.complex128)
-            ds21 = ds[1, 0]
-            ds22 = ds[1, 1]
-            dc22 = float(np.real(dcs_mn_dp[k, 1, 1])) if dcs_mn_dp is not None else 0.0
-
-            d_s21_sq = 2.0 * float(s21.real * ds21.real + s21.imag * ds21.imag)
-            d_s22_sq = 2.0 * float(s22.real * ds22.real + s22.imag * ds22.imag)
-            d_denom = -d_s22_sq
-
-            df_mn = (dc22 * s21_sq - max(c22, 0.0) * d_s21_sq) / max(kb_t0 * s21_sq * s21_sq, 1e-60)
-            d_dg_sq = 2.0 * float(dg.real * ds22.real + dg.imag * ds22.imag)
-            df_stage = k_r * (d_dg_sq * one_minus_s22 - dg_sq * d_denom) / (
-                one_minus_s22 * one_minus_s22
-            )
-            d_inv_gav = (d_denom * s21_sq - one_minus_s22 * d_s21_sq) / max(s21_sq * s21_sq, 1e-60)
-            df_tot = df_mn + df_stage / max(g_av, 1e-30) + (f_stage - 1.0) * d_inv_gav
-            dnf_db_dp[k] = (10.0 / LN10) * (df_tot / max(f_tot, 1e-30))
-
-    return {
-        "schema_version": "1.0",
-        "freqs_hz": freqs.tolist(),
-        "t0_k": t0,
-        "nf_linear": nf_lin.tolist(),
-        "nf_db": nf_db.tolist(),
-        "mn_nf_db": mn_nf_db.tolist(),
-        "stage_nf_db": stage_nf_db.tolist(),
-        "mn_available_gain": ga_mn.tolist(),
-        "d_nf_db_dp": dnf_db_dp.tolist() if dnf_db_dp is not None else None,
-        "nf_min_db": float(10.0 * math.log10(max(f_min, 1e-30))),
-    }
-
-
 __all__ = [
     "K_BOLTZMANN_J_PER_K",
-    "compute_cascaded_lna_noise_figure",
     "compute_twiss_bosma_noise_correlation",
 ]

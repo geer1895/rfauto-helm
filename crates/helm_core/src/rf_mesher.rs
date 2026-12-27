@@ -1595,7 +1595,8 @@ pub fn audit_tet_mesh_quality_rs<'py>(
         let mean_ar = sum_ar / (n_t as f64);
 
         // Face-sharing counts
-        let mut face_cnt: HashMap<(i64, i64, i64), usize> = HashMap::with_capacity(n_t * 2 + 16);
+        let mut face_cnt: std::collections::BTreeMap<(i64, i64, i64), usize> =
+            std::collections::BTreeMap::new();
         for &nd in &tets_v {
             for &(a, b, c) in &LOCAL_FACES {
                 let key = sort3(nd[a], nd[b], nd[c]);
@@ -1613,7 +1614,7 @@ pub fn audit_tet_mesh_quality_rs<'py>(
         }
 
         // Hanging-node check across boundary faces (parallel over boundary faces)
-        let mut bvert_set: HashSet<i64> = HashSet::with_capacity(bfaces.len());
+        let mut bvert_set: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
         for &(a, b, c) in &bfaces {
             bvert_set.insert(a);
             bvert_set.insert(b);

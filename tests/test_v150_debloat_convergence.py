@@ -28,27 +28,22 @@ Verifies:
 from __future__ import annotations
 
 import ast
-import gc
 import hashlib
 import json
 import re
-import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 import scipy.sparse as sp
+from _gds_oasis_test_writers import write_gdsii_hierarchical
 
 import rfauto_helm
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardiso64Backend
 from rfauto_helm.cli import _normalize_version_pep440
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.fem.materials import GradientRoughnessConductor
-from rfauto_helm.io.layout_importers import write_gdsii_hierarchical
-from rfauto_helm.io.rfpack import RFPACK_ALL_REGISTERED_KEYS, export_rfpack, load_rfpack
-from rfauto_helm.plugin import rfauto_helm_solver
-from rfauto_helm.plugins_registry import PLUGIN_REGISTRY, load_plugin
-from rfauto_helm.solver.sweep_engine import list_sweep_methods
+from rfauto_helm.io.rfpack import load_rfpack
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PKG_ROOT = REPO_ROOT / "python" / "rfauto_helm"
@@ -191,15 +186,15 @@ def test_cli_mesh_gen_kicad_layout_file_and_bad_suffix(
 
 @pytest.mark.rust_ext
 def test_v150_version_parity_and_self_test(capsys: pytest.CaptureFixture[str]) -> None:
-    assert rfauto_helm.__version__ == "2.10.0"
+    assert rfauto_helm.__version__ == "2.11.0"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     cargo_text = (REPO_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
     m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.M)
     m_rs = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.M)
     assert m_py is not None and m_rs is not None
-    assert m_py.group(1) == "2.10.0"
-    assert _normalize_version_pep440(m_rs.group(1)) == "2.10.0"
+    assert m_py.group(1) == "2.11.0"
+    assert _normalize_version_pep440(m_rs.group(1)) == "2.11.0"
 
     for removed_extra in ("gpu-triton", "gpu-wgpu", "mpi =", "diff =", "data =", "warp-lang"):
         assert removed_extra not in pyproject_text
@@ -208,71 +203,9 @@ def test_v150_version_parity_and_self_test(capsys: pytest.CaptureFixture[str]) -
     assert rc == 0
     st = json.loads(capsys.readouterr().out)
     assert st["ok"] is True
-    assert st["version"] == "2.10.0"
-    assert st["checks"]["rust_core"]["version"] == "2.10.0"
+    assert st["version"] == "2.11.0"
+    assert st["checks"]["rust_core"]["version"] == "2.11.0"
     assert st["checks"]["rust_core"]["version_match"] is True
-
-
-def test_v150_plugins_sweep_methods_session_api_and_rfpack(tmp_path: Path) -> None:
-    # 21 authentic plugins (6 universal + 15 specialized), all lazily loadable
-    assert len(PLUGIN_REGISTRY) == 21
-    n_univ = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "universal")
-    n_spec = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "specialized")
-    assert n_univ == 6 and n_spec == 15
-    for pname in PLUGIN_REGISTRY:
-        loaded = load_plugin(pname)
-        assert isinstance(loaded, dict) and len(loaded) >= 1
-
-    # Lazy session API loader
-    api = rfauto_helm.load_session_api()
-    for sym in (
-        "APFSchurEngine",
-        "BroadbandAPFEngine",
-        "BroadbandOptimizerBridge",
-        "CertifiedOptimizationGuard",
-        "ParametricSweepSession",
-        "RadixOperatorTree",
-        "fsi_early_kill_screen",
-        "get_global_radix_cache",
-    ):
-        assert sym in api
-
-    # 5 surviving sweep methods (oras_ddm removed in v2.10.0)
-    methods = sorted(list_sweep_methods())
-    assert methods == ["ams", "direct_anchor", "ephi_low_freq", "febi", "prism_krylov"]
-
-    # 19 authentic v1/v2 .rfpack.zip payloads (nominal touchstone + 18 optional JSON keys)
-    assert len(RFPACK_ALL_REGISTERED_KEYS) == 18
-    receipt = rfauto_helm_solver.solve(
-        {
-            "case": "cavity_2p5d",
-            "freqs_hz": np.linspace(9.0e9, 10.0e9, 5),
-            "nz": 100,
-            "nx": 8,
-            "pml_cells": 20,
-        }
-    )
-    assert receipt.convergence["accuracy_certificate"]["schema_version"] == "3.0"
-
-    pack = tmp_path / "authentic_v150.rfpack.zip"
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always", ResourceWarning)
-        export_rfpack(
-            pack,
-            receipt,
-            mesh_quality={"n_tets": 12, "n_inverted": 0},
-            geometry_spec={"archetype": "cavity_2p5d"},
-            farfield={"directivity_dbi": 7.1},
-            thermal_drift={"delta_t_c": 4.2},
-            causal_receipt={"kk_corr": 0.999},
-        )
-        data = load_rfpack(pack)
-        assert data["manifest"]["schema_version"] == "1.0"
-        assert data["files"]["mesh_quality"]["n_inverted"] == 0
-        assert data["files"]["causal_receipt"]["kk_corr"] == 0.999
-        pack.unlink()
-        gc.collect()
-    assert not [w for w in caught if issubclass(w.category, ResourceWarning)]
 
 
 def test_v150_mkl_pardiso_ooc_gradient_roughness_and_pd_pool_zero_leak(tmp_path: Path) -> None:

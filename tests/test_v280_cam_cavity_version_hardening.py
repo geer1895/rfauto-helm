@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import math
-import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -31,12 +30,7 @@ from rfauto_helm.io.layout_ir import (
     build_layout_3d_system,
     extrude_layout_ir_to_3d_tagged_mesh,
 )
-from rfauto_helm.io.neutral_contract import read_touchstone
-from rfauto_helm.io.rfpack import RFPACK_ALL_REGISTERED_KEYS, export_rfpack, load_rfpack
-from rfauto_helm.io.text_io import decode_text_bytes
 from rfauto_helm.solver.piecewise_hb import PHDXParamsResult, export_ndf_stability_json
-from rfauto_helm.solver.radix_cache import RadixOperatorTree
-from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
 
 def _dxf_lwpoly_rect(
@@ -91,8 +85,8 @@ def _minimal_rect_gerber(x0_mm: float, y0_mm: float, x1_mm: float, y1_mm: float)
 
 
 def test_v280_version_and_dxf_gerber_layer_filtering(tmp_path: Path) -> None:
-    assert __version__ == "2.10.0"
-    assert rfauto_helm.__version__ == "2.10.0"
+    assert __version__ == "2.11.0"
+    assert rfauto_helm.__version__ == "2.11.0"
 
     # NPTH must be checked BEFORE PTH!
     for nm in ("NPTH", "SLOT_NPTH", "NONPLATED_HOLE", "UNPLATED_DRILL"):
@@ -421,92 +415,3 @@ def test_v280_dielectric_cutout_and_octagonal_vias() -> None:
     sys_em, _ = build_layout_3d_system(ir_rt, nx=4, nz=5, ny_per_layer=1, mode_freq_hz=5.0e9)
     assert sys_em.n_free_dofs > 0
     assert math.isfinite(float(np.abs(sys_em.B).max()))
-
-
-def test_v280_bom_and_non_utf8_io_hardening(tmp_path: Path) -> None:
-    # 1. decode_text_bytes GB18030 & CP1252 fallback when errors="replace"
-    gbk_name = "顶层铜"
-    assert decode_text_bytes(gbk_name.encode("gb18030"), errors="replace") == gbk_name
-    cp_str = "µm 50 Ohm café"
-    assert decode_text_bytes(cp_str.encode("cp1252"), errors="replace") == cp_str
-
-    # 2. Touchstone with Latin-1 comment
-    snp = tmp_path / "latin1.s1p"
-    snp.write_bytes(
-        b"! Measurement temp: 25 \xb0C, trace width: 100 \xb5m\n"
-        b"# GHz S RI R 50\n"
-        b"1.0 0.1 -0.2\n"
-        b"2.0 0.2 -0.3\n"
-    )
-    sp = read_touchstone(snp)
-    assert sp.s_matrix.shape == (2, 1, 1)
-
-    # 3. rfpack solver_hints key + UTF-8 BOM manifest loading
-    assert "solver_hints" in RFPACK_ALL_REGISTERED_KEYS
-    rec = SolveReceipt(
-        engine_identity=EngineIdentity(
-            name="rfauto-helm", version=__version__, engine="test"
-        ),
-        ir_hash="deadbeef",
-        s_params=SParamData(
-            freqs_hz=np.array([1.0e9, 2.0e9]),
-            s_matrix=np.zeros((2, 2, 2), dtype=np.complex128),
-            port_z=np.array([50.0, 50.0]),
-            source="test",
-        ),
-    )
-    rp = tmp_path / "plain.rfpack.zip"
-    export_rfpack(rp, rec, extra_payloads={"solver_hints": {"anchor_count": 3}})
-    import hashlib
-
-    rp_bom = tmp_path / "bom.rfpack.zip"
-    with zipfile.ZipFile(rp, "r") as zin, zipfile.ZipFile(rp_bom, "w") as zout:
-        manifest_obj = json.loads(zin.read("manifest.json").decode("utf-8"))
-        for nm in zin.namelist():
-            if nm == "manifest.json":
-                continue
-            data = zin.read(nm)
-            if nm.endswith(".json"):
-                data = b"\xef\xbb\xbf" + data
-                for fkey, mname in manifest_obj.get("files", {}).items():
-                    if mname == nm:
-                        manifest_obj["files_sha256"][fkey] = hashlib.sha256(data).hexdigest()
-            zout.writestr(nm, data)
-        bom_manifest = b"\xef\xbb\xbf" + json.dumps(manifest_obj, indent=2).encode("utf-8")
-        zout.writestr("manifest.json", bom_manifest)
-    loaded = load_rfpack(rp_bom)
-    assert loaded["files"]["solver_hints"] == {"anchor_count": 3}
-
-    # 4. RadixOperatorTree reads UTF-8 BOM metadata
-    rdir = tmp_path / "radix"
-    tree = RadixOperatorTree()
-    tree.put(["a", "b"], {"v": 42})
-    assert tree.save_disk(rdir) == 1
-    for jp in rdir.glob("*.json"):
-        jp.write_bytes(b"\xef\xbb\xbf" + jp.read_bytes())
-    tree2 = RadixOperatorTree()
-    assert tree2.load_disk(rdir) == 1
-    assert tree2.get(["a", "b"]) == {"v": 42}
-
-    # 5. Rust mesh_io.rs decodes UTF-8 BOM, UTF-16 LE BOM, UTF-16 BE BOM
-    from rfauto_helm import _helm_core
-
-    msh_txt = (
-        "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n"
-        "$PhysicalNames\n2\n2 10 \"pec\"\n3 1 \"air\"\n$EndPhysicalNames\n"
-        "$Entities\n0 0 1 1\n10 0 0 0 1 1 1 1 10 0\n1 0 0 0 1 1 1 1 1 0\n$EndEntities\n"
-        "$Nodes\n1 4 1 4\n3 1 0 4\n1\n2\n3\n4\n"
-        "0 0 0\n1 0 0\n0 1 0\n0 0 1\n$EndNodes\n"
-        "$Elements\n2 2 1 2\n2 10 2 1\n1 1 2 3\n3 1 4 1\n2 1 2 3 4\n$EndElements\n"
-    )
-    for label, payload in (
-        ("utf8_bom", b"\xef\xbb\xbf" + msh_txt.encode("utf-8")),
-        ("utf16_le", b"\xff\xfe" + msh_txt.encode("utf-16-le")),
-        ("utf16_be", b"\xfe\xff" + msh_txt.encode("utf-16-be")),
-    ):
-        mp = tmp_path / f"mesh_{label}.msh"
-        mp.write_bytes(payload)
-        out = _helm_core.read_gmsh_v41_tagged_mesh(str(mp))
-        assert out["tets"].shape == (1, 4)
-        v_arr, t_arr, _ = _helm_core.read_gmsh_v41_tet_mesh(str(mp))
-        assert v_arr.shape == (4, 3) and t_arr.shape == (1, 4)

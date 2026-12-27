@@ -10,16 +10,16 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _gds_oasis_test_writers import (
+    write_gdsii_polygons,
+)
 
-from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
-from rfauto_helm.fem.mesh_gold_ref import design_rect_patch_cavity
 from rfauto_helm.fem.mesh_solver_3d import _assemble_surface_mass_on_tris
-from rfauto_helm.fem.rf_geometry import CoaxOGridSpec, RectPatchAntennaSpec
+from rfauto_helm.fem.rf_geometry import CoaxOGridSpec
 from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, build_rf_system_from_spec
 from rfauto_helm.io.layout_importers import (
     import_gdsii_to_layout_ir,
     import_kicad_pcb_to_layout_ir,
-    write_gdsii_polygons,
 )
 from rfauto_helm.io.layout_ir import (
     CircularAntipad,
@@ -31,10 +31,6 @@ from rfauto_helm.io.layout_ir import (
     extrude_layout_ir_to_3d_tagged_mesh,
 )
 from rfauto_helm.io.rfpack import export_rfpack, load_rfpack
-from rfauto_helm.radiation.huygens_ntff_3d import (
-    compute_epr_and_dielectric_q,
-    extract_huygens_currents_p2,
-)
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
 pytestmark = pytest.mark.rust_ext
@@ -125,110 +121,6 @@ def test_v120_waveport_rhs_rust_matches_python_golden_ref() -> None:
     b_diff = float(np.linalg.norm(b_rs - b_py)) / max(float(np.linalg.norm(b_py)), 1e-30)
     assert m_diff <= 1e-12, f"Surface mass Rust vs Python mismatch: {m_diff:.3e}"
     assert b_diff <= 1e-12, f"Waveport RHS Rust vs Python mismatch: {b_diff:.3e}"
-
-
-def test_v120_huygens_and_epr_rust_match_python_golden_ref() -> None:
-    """`extract_huygens_currents_p2_rs` and `compute_epr_p2_rs` match Python FP64 to `<= 1e-12`."""
-    des = design_rect_patch_cavity(10.0e9, eps_r=3.48, sub_height_m=0.000762, z_target_ohm=50.0)
-    spec = RectPatchAntennaSpec(
-        patch_length_m=des.patch_length_m,
-        patch_width_m=des.patch_width_m,
-        sub_h_m=0.000762,
-        eps_r=3.48,
-        tan_delta=0.0037,
-        sub_margin_m=0.0030,
-        air_margin_xy_m=0.0060,
-        air_top_m=0.0070,
-        air_bot_m=0.0030,
-        feed_inset_from_edge_m=0.28 * des.patch_length_m,
-        feed_width_m=0.0008,
-        n_patch_x=4,
-        n_patch_y=4,
-        n_sub_z=1,
-        n_air_xy=1,
-        n_air_top=2,
-        n_air_bot=1,
-    )
-    sys_em, mesh = build_rf_system_from_spec(spec, mode_freq_hz=10.0e9)
-    f_eval = 9.8e9
-    bk = FaerSparseBackend()
-    bk.factorize(sys_em.assemble(f_eval), is_complex_symmetric=True, precision="complex128")
-    x_free = np.asarray(bk.solve(sys_em.B[:, 0]), dtype=np.complex128)
-    bk.close()
-    sol_full = sys_em.expand_full_field(x_free)
-    h_tris = np.asarray(mesh["huygens_tris"], dtype=np.int64)
-    h_cen = mesh.get("huygens_box_center")
-
-    # 1. Huygens surface current extraction parity (both 7-pt Dunavant and 1-pt centroid)
-    for q_ord in (7, 1):
-        pos_r, nrm_r, wts_r, et_r, ht_r = extract_huygens_currents_p2(
-            sys_em.vertices,
-            sys_em.tets,
-            sys_em.elem_dofs,
-            sys_em.elem_signs,
-            sys_em.inv_mu_diag,
-            sol_full,
-            h_tris,
-            f_eval,
-            quadrature_order=q_ord,
-            outward_center=h_cen,
-            use_rust=True,
-        )
-        pos_p, nrm_p, wts_p, et_p, ht_p = extract_huygens_currents_p2(
-            sys_em.vertices,
-            sys_em.tets,
-            sys_em.elem_dofs,
-            sys_em.elem_signs,
-            sys_em.inv_mu_diag,
-            sol_full,
-            h_tris,
-            f_eval,
-            quadrature_order=q_ord,
-            outward_center=h_cen,
-            use_rust=False,
-        )
-        assert float(np.max(np.abs(pos_r - pos_p))) <= 1e-14
-        assert float(np.max(np.abs(nrm_r - nrm_p))) <= 1e-14
-        assert float(np.max(np.abs(wts_r - wts_p))) <= 1e-14
-        et_err = float(np.linalg.norm(et_r - et_p)) / max(float(np.linalg.norm(et_p)), 1e-30)
-        ht_err = float(np.linalg.norm(ht_r - ht_p)) / max(float(np.linalg.norm(ht_p)), 1e-30)
-        assert et_err <= 1e-12, f"Huygens E_tan parity failed (q={q_ord}): {et_err:.3e}"
-        assert ht_err <= 1e-12, f"Huygens H_tan parity failed (q={q_ord}): {ht_err:.3e}"
-
-    # 2. Multi-tag dielectric EPR & Q_diel parity
-    tan_d = {1: 0.0, 2: 0.0037}
-    epr_rs = compute_epr_and_dielectric_q(
-        sys_em.vertices,
-        sys_em.tets,
-        mesh["tet_tags"],
-        sys_em.elem_dofs,
-        sys_em.elem_signs,
-        sys_em.eps_diag,
-        sol_full,
-        tan_delta_by_tag=tan_d,
-        use_rust=True,
-    )
-    epr_py = compute_epr_and_dielectric_q(
-        sys_em.vertices,
-        sys_em.tets,
-        mesh["tet_tags"],
-        sys_em.elem_dofs,
-        sys_em.elem_signs,
-        sys_em.eps_diag,
-        sol_full,
-        tan_delta_by_tag=tan_d,
-        use_rust=False,
-    )
-    tot_err = abs(epr_rs["total_electric_energy"] - epr_py["total_electric_energy"]) / max(
-        epr_py["total_electric_energy"], 1e-30
-    )
-    assert tot_err <= 1e-12, f"EPR total energy mismatch: {tot_err:.3e}"
-    assert set(epr_rs["epr_by_tag"].keys()) == set(epr_py["epr_by_tag"].keys())
-    for tg, val_p in epr_py["epr_by_tag"].items():
-        assert abs(epr_rs["epr_by_tag"][tg] - val_p) <= 1e-12
-    q_den = max(epr_py["q_dielectric"], 1e-30)
-    q_err = abs(epr_rs["q_dielectric"] - epr_py["q_dielectric"]) / q_den
-    assert q_err <= 1e-12, f"Q_diel mismatch: {q_err:.3e}"
 
 
 def test_v120_spade_cdt_45deg_trace_antipad_and_cylindrical_via_3d_solve() -> None:

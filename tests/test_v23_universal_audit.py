@@ -20,8 +20,6 @@ from scipy import sparse
 
 from rfauto_helm import _helm_core
 from rfauto_helm.config import GateConfig, SolverConfig
-from rfauto_helm.fem.error_estimator import compute_p2_hierarchical_energy_ratio
-from rfauto_helm.fem.mesh_solver_3d import build_sisl_line_3d_fem
 from rfauto_helm.fem.nedelec_p2_ref import (
     LOCAL_FACES,
     assemble_nedelec_p2_ref,
@@ -36,7 +34,6 @@ from rfauto_helm.fem.symmetry_p2 import (
     detect_valid_p2_mirror_involutions,
     verify_involution_invariance,
 )
-from rfauto_helm.hardware import HardwareProfile, resolve_runtime_plan
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
 
@@ -203,139 +200,6 @@ def test_t38c_p2_folding_auto_skips_asymmetric_ferrite_and_unstructured() -> Non
     v_pert = verts.copy()
     v_pert[0, 0] += 1.23e-4
     assert build_p2_mirror_involution(v_pert, tets, free, 0, 0.005) is None
-
-
-def test_t38d_sisl_symmetry_folding_and_router_and_energy_audit() -> None:
-    """Real 3D SISL line folds cleanly (`<= 1e-12`), router threshold & p=2 self-audit work."""
-    sys_sisl, _ = build_sisl_line_3d_fem(
-        nx_side=1, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=4
-    )
-    invs = sys_sisl.detect_symmetry_involutions()
-    assert len(invs) == 2  # Both x and z mirror planes unlocked by dual-vector S_field.T fix!
-
-    freqs = np.linspace(10.0e9, 30.0e9, 7)
-    cfg = SolverConfig(gate=GateConfig(tau_abs=1e-4, tau_res=1e-2))
-    rec_u, _ = run_frequency_sweep(
-        freqs,
-        sys_sisl.assemble,
-        sys_sisl.B,
-        config=cfg,
-        semi_affine_components=sys_sisl.semi_affine_components,
-        coeff_fn=sys_sisl.coeff_fn,
-        s_postprocess_fn=sys_sisl.s_postprocess,
-        s_error_scale_fn=sys_sisl.s_error_scale,
-    )
-    rec_f, acc_f = run_frequency_sweep(
-        freqs,
-        sys_sisl.assemble,
-        sys_sisl.B,
-        config=cfg,
-        semi_affine_components=sys_sisl.semi_affine_components,
-        coeff_fn=sys_sisl.coeff_fn,
-        general_symmetry_involutions=invs,
-        s_postprocess_fn=sys_sisl.s_postprocess,
-        s_error_scale_fn=sys_sisl.s_error_scale,
-    )
-    assert acc_f.n_subspaces == 4
-    max_ds = float(np.max(np.abs(rec_f.s_params.s_matrix - rec_u.s_params.s_matrix)))
-    assert max_ds <= 1e-11
-
-    # WR-90 dielectric slab unlocks all 3 mirror planes (8 subspaces; only 2 active!)
-    from rfauto_helm.fem.waveguide_3d_ports import build_wr90_dielectric_slab_3d_fem
-
-    slab = build_wr90_dielectric_slab_3d_fem(nx=2, ny=2, nz_air=2, nz_slab=2, order=2)
-    invs_sl = slab.detect_symmetry_involutions()
-    assert len(invs_sl) == 3
-    f_sl = np.linspace(8.2e9, 12.4e9, 5)
-    rec_slu, _ = run_frequency_sweep(
-        f_sl,
-        slab.assemble,
-        slab.B,
-        config=cfg,
-        semi_affine_components=slab.semi_affine_components,
-        coeff_fn=slab.coeff_fn,
-        s_postprocess_fn=slab.s_postprocess,
-        s_error_scale_fn=slab.s_error_scale,
-    )
-    rec_slf, acc_slf = run_frequency_sweep(
-        f_sl,
-        slab.assemble,
-        slab.B,
-        config=cfg,
-        semi_affine_components=slab.semi_affine_components,
-        coeff_fn=slab.coeff_fn,
-        general_symmetry_involutions=invs_sl,
-        s_postprocess_fn=slab.s_postprocess,
-        s_error_scale_fn=slab.s_error_scale,
-    )
-    assert acc_slf.n_subspaces == 8
-    # Verify exact symmetry folding parity against unfolded solve using tight direct tolerance
-    cfg_exact = SolverConfig(gate=GateConfig(tau_abs=1e-12, tau_res=1e-12))
-    rec_slu_ex, _ = run_frequency_sweep(
-        f_sl,
-        slab.assemble,
-        slab.B,
-        config=cfg_exact,
-        semi_affine_components=slab.semi_affine_components,
-        coeff_fn=slab.coeff_fn,
-        s_postprocess_fn=slab.s_postprocess,
-        s_error_scale_fn=slab.s_error_scale,
-    )
-    rec_slf_ex, _ = run_frequency_sweep(
-        f_sl,
-        slab.assemble,
-        slab.B,
-        config=cfg_exact,
-        semi_affine_components=slab.semi_affine_components,
-        coeff_fn=slab.coeff_fn,
-        general_symmetry_involutions=invs_sl,
-        s_postprocess_fn=slab.s_postprocess,
-        s_error_scale_fn=slab.s_error_scale,
-    )
-    ex_diff = float(np.max(np.abs(rec_slf_ex.s_params.s_matrix - rec_slu_ex.s_params.s_matrix)))
-    assert ex_diff <= 1e-11
-    assert float(np.max(np.abs(rec_slf.s_params.s_matrix - rec_slu.s_params.s_matrix))) <= 1e-4
-
-    # Router engages guarded auto FP32 at >= 40k DOFs on CPU
-    fake_prof = HardwareProfile(
-        os_name="test",
-        arch="x86_64",
-        cpu_vendor="AMD",
-        cpu_brand="TestCPU",
-        physical_cores=8,
-        logical_cores=16,
-        isa_tier="avx2",
-        avx512f=False,
-        avx2=True,
-        neon=False,
-        nvidia_gpu=None,
-        amd_rocm_gpu=False,
-        apple_silicon=False,
-        available_backends=("mkl_pardiso", "faer_sparse", "scipy_superlu"),
-        recommended_backend="mkl_pardiso",
-        recommended_precision="complex128",
-        recommended_subspace_workers=4,
-    )
-    plan_small = resolve_runtime_plan(SolverConfig(), n_dof=20_000, profile=fake_prof)
-    plan_large = resolve_runtime_plan(SolverConfig(), n_dof=45_000, profile=fake_prof)
-    assert plan_small.anchor_precision == "complex128"
-    assert plan_large.anchor_precision == "complex64"
-
-    # Zero-extra-solve hierarchical energy ratio self-audit
-    A_mid = sys_sisl.assemble(20.0e9).tocsc()
-    from scipy.sparse import linalg as spla
-
-    x_sol = spla.spsolve(A_mid, sys_sisl.B[:, 0])
-    sol_full = sys_sisl.expand_full_field(x_sol)
-    ratio = compute_p2_hierarchical_energy_ratio(
-        sys_sisl.vertices,
-        sys_sisl.tets,
-        sys_sisl.elem_dofs,
-        sys_sisl.elem_signs,
-        sys_sisl.eps_diag,
-        sol_full,
-    )
-    assert 0.0 <= ratio <= 2.0
 
 
 def test_t38e_guarded_fp32_to_fp64_auto_promotion(monkeypatch) -> None:

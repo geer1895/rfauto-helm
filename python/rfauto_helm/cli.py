@@ -782,7 +782,15 @@ def _cmd_corners(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     n_freqs = int(args.n_freqs)
-    freqs = np.linspace(8.2e9, 12.4e9, n_freqs, dtype=np.float64)
+    if args.f_start is not None or args.f_stop is not None:
+        f_lo = float(args.f_start) if args.f_start is not None else 8.2e9
+        f_hi = float(args.f_stop) if args.f_stop is not None else 12.4e9
+        if not math.isfinite(f_lo) or not math.isfinite(f_hi) or f_lo < 0.0 or f_hi <= f_lo:
+            print("Error: require finite 0 <= --f-start < --f-stop", file=sys.stderr)
+            return 2
+        freqs = np.linspace(f_lo, f_hi, n_freqs, dtype=np.float64)
+    else:
+        freqs = np.linspace(8.2e9, 12.4e9, n_freqs, dtype=np.float64)
     rng = np.random.default_rng(int(args.seed))
     sigma = float(args.sigma_frac)
     case = str(args.case)
@@ -902,9 +910,23 @@ def _cmd_deembed(args: argparse.Namespace) -> int:
         )
         return 2
 
-    # Deterministic per-port phase de-embedding: S'(f) = D(f) @ S(f) @ D(f), NO passivity clip!
+    # Deterministic per-port phase + optional lossy dispersive attenuation de-embedding:
+    # S'(f) = D(f) @ S(f) @ D(f), where D_p(f) = exp((alpha_Np_m + j*omega*sqrt(eps_eff)/c0)*L_p)
+    # ZERO silent passivity enforcement!
     omega = 2.0 * np.pi * sp.freqs_hz[:, np.newaxis]  # (F, 1)
-    d_vec = np.exp(1j * omega * delays_s[np.newaxis, :])  # (F, P)
+    alpha_db_per_m = float(getattr(args, "alpha_db_per_m", 0.0) or 0.0)
+    eps_eff = float(getattr(args, "eps_eff", 1.0) or 1.0)
+    if not math.isfinite(alpha_db_per_m) or alpha_db_per_m < 0.0:
+        print("Error: --alpha-db-per-m must be finite and >= 0", file=sys.stderr)
+        return 2
+    if not math.isfinite(eps_eff) or eps_eff <= 0.0:
+        print("Error: --eps-eff must be finite and > 0", file=sys.stderr)
+        return 2
+    alpha_np_per_m = alpha_db_per_m / 8.685889638065035
+    v_p = 299_792_458.0 / math.sqrt(eps_eff)
+    lengths_m = delays_s * v_p
+    prop_arg = (alpha_np_per_m * lengths_m)[np.newaxis, :] + 1j * omega * delays_s[np.newaxis, :]
+    d_vec = np.exp(prop_arg)  # (F, P)
     s_new = (d_vec[:, :, np.newaxis] * sp.s_matrix) * d_vec[:, np.newaxis, :]
     sp_out = SParamData(
         freqs_hz=sp.freqs_hz,
@@ -921,6 +943,8 @@ def _cmd_deembed(args: argparse.Namespace) -> int:
         "out": str(out_path),
         **ts_meta,
         "delay_ps": [float(d * 1e12) for d in delays_s],
+        "alpha_db_per_m": alpha_db_per_m,
+        "eps_eff": eps_eff,
         "passivity_max_sv": max_sv,
         "zero_silent_passivity_enforcement": True,
     }
@@ -3028,15 +3052,35 @@ def _cmd_eigen(args: argparse.Namespace) -> int:
         return 2
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
-    closed_cavity_labels = {"cavity_2p5d", "combline_cavity"}
-    is_loaded_q = label not in closed_cavity_labels
-    if label == "patch_antenna" and args.spec:
+    # Derive loaded vs unloaded Q directly from actual operator boundary flags
+    is_loaded_q: bool
+    if args.archetype is not None or getattr(args, "layout_file", None) is not None or (
+        args.case is None and args.spec is not None
+    ):
+        is_loaded_q = True
         try:
-            sp_check = json.loads(read_text_bom_safe(args.spec))
-            if isinstance(sp_check, dict) and sp_check.get("enclosure_kind") == "cavity":
-                is_loaded_q = False
+            from rfauto_helm.io.layout_ir import LayoutDesignIR
+
+            arch_q, target_q, _, _ = _load_geometry_target(
+                args.archetype, args.spec, getattr(args, "layout_file", None)
+            )
+            if arch_q == "layout_ir" and isinstance(target_q, LayoutDesignIR):
+                enc_q = str(getattr(target_q, "enclosure_kind", "pec") or "pec").lower()
+                is_loaded_q = bool(target_q.ports) or enc_q in ("abc", "febi", "pml", "upml")
+            else:
+                enc_q = str(getattr(target_q, "enclosure_kind", "") or "").lower()
+                if enc_q in ("cavity", "pec"):
+                    is_loaded_q = False
+                elif enc_q in ("abc", "febi", "pml", "upml"):
+                    is_loaded_q = True
+                else:
+                    has_p = bool(getattr(target_q, "has_ports", True))
+                    is_loaded_q = arch_q != "coax_ogrid" or has_p
         except Exception:  # noqa: BLE001
-            pass
+            is_loaded_q = True
+    else:
+        closed_cavity_labels = {"cavity_2p5d", "combline_cavity"}
+        is_loaded_q = label not in closed_cavity_labels
     q_kind = "loaded" if is_loaded_q else "unloaded"
 
     mode_items: list[dict[str, Any]] = []
@@ -3458,8 +3502,34 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "name": {"type": "string"},
             "case": {
                 "type": "string",
-                "enum": ["diode_mixer_match", "hemt_pa_match"],
+                "enum": [
+                    "diode_mixer_match",
+                    "hemt_pa_match",
+                    "doherty_pa_match",
+                    "balanced_pa_match",
+                ],
                 "description": "Built-in PrismBoardModel case when y_em_re/s_em_re are omitted.",
+            },
+            "autonomous": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Run autonomous oscillator HB + Kurokawa/Barkhausen stability audit."
+                ),
+            },
+            "xparam_out": {
+                "type": "string",
+                "description": "Optional output JSON path for PHD / X-parameter export.",
+            },
+            "ndf_out": {
+                "type": "string",
+                "description": "Optional output JSON path for Platzker NDF loop-stability export.",
+            },
+            "hb_noise_out": {
+                "type": "string",
+                "description": (
+                    "Optional output JSON path for conversion-matrix HB phase-noise export."
+                ),
             },
             "device_kind": {
                 "type": "string",
@@ -4203,14 +4273,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_cn.add_argument("--sigma-frac", type=float, default=0.02)
     p_cn.add_argument("--n-freqs", type=int, default=21)
     p_cn.add_argument("--seed", type=int, default=0)
+    p_cn.add_argument("--f-start", type=float, default=None, help="Optional start frequency [Hz]")
+    p_cn.add_argument("--f-stop", type=float, default=None, help="Optional stop frequency [Hz]")
     p_cn.add_argument("--out-dir", type=str, required=True)
+    p_cn.add_argument("--deterministic", action="store_true")
     p_cn.add_argument("--json", action="store_true")
 
     p_de = sub.add_parser(
-        "deembed", help="Deterministic per-port phase de-embedding (zero passivity enforcement)"
+        "deembed",
+        help="Deterministic phase/lossy dispersive de-embedding (zero passivity enforcement)",
     )
     p_de.add_argument("input", type=str)
     p_de.add_argument("--delay-ps", type=str, required=True)
+    p_de.add_argument(
+        "--alpha-db-per-m",
+        type=float,
+        default=0.0,
+        help="Optional conductor/dielectric attenuation [dB/m] for lossy dispersive de-embedding",
+    )
+    p_de.add_argument(
+        "--eps-eff",
+        type=float,
+        default=1.0,
+        help="Effective permittivity to convert delay-ps to length for alpha",
+    )
     p_de.add_argument("--out", type=str, required=True)
     p_de.add_argument("--json", action="store_true")
 
@@ -4258,6 +4344,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Project cylindrical coax/via edge midpoints onto exact P2 analytic arcs",
     )
+    p_mg.add_argument("--deterministic", action="store_true")
     p_mg.add_argument("--json", action="store_true")
 
     p_sg = sub.add_parser(
@@ -4723,6 +4810,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eig.add_argument("--copper-thickness-um", type=float, default=17.0)
     p_eig.add_argument("--seed", type=int, default=42)
     p_eig.add_argument("--out", type=str, default=None, help="Optional JSON output path")
+    p_eig.add_argument("--deterministic", action="store_true")
     p_eig.add_argument("--json", action="store_true")
 
     p_cam = sub.add_parser(
@@ -4914,7 +5002,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     print(json.dumps({"ok": False, "error": msg, "exit_code": code}))
                     return code
                 try:
-                    rc = _dispatch_command(args)
+                    from rfauto_helm.backends.determinism import deterministic_execution
+
+                    det_flag = bool(getattr(args, "deterministic", False)) or (
+                        "--deterministic" in (norm_argv or ())
+                    )
+                    with deterministic_execution(det_flag):
+                        rc = _dispatch_command(args)
                 except Exception as exc:  # noqa: BLE001
                     sys.stderr = real_err
                     sys.stdout = real_out
@@ -4941,7 +5035,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         if not getattr(args, "command", None):
             parser.error("the following arguments are required: command")
-        return _dispatch_command(args)
+        from rfauto_helm.backends.determinism import deterministic_execution
+
+        det_flag = bool(getattr(args, "deterministic", False)) or (
+            "--deterministic" in (norm_argv or ())
+        )
+        with deterministic_execution(det_flag):
+            return _dispatch_command(args)
     finally:
         if _prev_det_env is not None:
             for _k, _v in _prev_det_env.items():

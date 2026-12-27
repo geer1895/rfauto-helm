@@ -1,13 +1,13 @@
 # AGENTS.md — rfauto-helm 架构宪法与工程铁律
 
 ## AI Coding Agent 快速入口
-- **定位**：RFAuto 开源家族的物理算力层（`v2.10.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
+- **定位**：RFAuto 开源家族的物理算力层（`v2.11.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
 - **常用命令（建议优先带 `--json`）**：
 
 | 任务 | 命令 |
 | :--- | :--- |
 | 探测环境、ISA 与可用后端 | `rfauto-helm info --json` |
-| 查看通用默认（6）与专属按需（15）插件 | `rfauto-helm plugins --json` |
+| 查看通用默认（5）与专属按需（11）插件 | `rfauto-helm plugins --json` |
 | 导出 CLI `--spec` 的 JSON Schema 与最小可运行样例（含 `examples/specs/` 模板） | `rfauto-helm schema --target {board,hb,geom,mesh,all} [--out spec_schema.json]` |
 | 运行数学与物理内置自检 | `rfauto-helm self-test --json` |
 | 审计 Touchstone `.sNp` 无源/互易/因果 | `rfauto-helm audit-snp out.s2p --json` |
@@ -21,9 +21,9 @@
 | 求解外部标签化 Gmsh v4.1 网格（支持 `--deterministic`） | `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p [--deterministic] --json` |
 | 生成名义 + 高斯角点 `.s2p` 与 `corner_manifest.json` | `rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json` |
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
-| 可选零 LLM stdio MCP 服务（12 项工具，含 `helm_solve_hb`、`helm_load_pull`、`helm_extract_poles_q`、`helm_mesh_gen`、`helm_solve_geom`、`helm_verify_cam_equiv`） | `rfauto-helm mcp` |
+| 可选零 LLM stdio MCP 服务（13 项工具，含 `helm_solve_hb`、`helm_load_pull`、`helm_extract_poles_q`、`helm_mesh_gen`、`helm_solve_geom`、`helm_verify_cam_equiv`、`helm_deembed`） | `rfauto-helm mcp` |
 | 60 秒公开擂台基准 / 进程外沙盒 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.10.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
+| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.11.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples scripts`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。

@@ -30,6 +30,7 @@ _THREAD_ENV_KEYS: tuple[str, ...] = (
     "MKL_NUM_THREADS",
     "OMP_NUM_THREADS",
     "BLIS_NUM_THREADS",
+    "RAYON_NUM_THREADS",
 )
 
 _OPENBLAS_SYM_PAIRS: tuple[tuple[str, str], ...] = (
@@ -140,8 +141,8 @@ def _restore_all_openblas_threads(saved: list[tuple[Any, int]]) -> None:
             set_fn(int(max(1, prev_count)))
 
 
-def _set_mkl_cbwr_compatible() -> tuple[Any, int] | None:
-    """Best-effort lock Intel oneMKL Conditional Numerical Reproducibility to COMPATIBLE."""
+def _set_mkl_global_threads_and_cbwr() -> tuple[Any, int, Any, int, Any, int] | None:
+    """Best-effort lock Intel oneMKL global threads=1, dynamic=0, and CBWR=COMPATIBLE."""
     try:
         from rfauto_helm.backends.mkl_pardiso_backend import _load_mkl_rt
 
@@ -150,19 +151,86 @@ def _set_mkl_cbwr_compatible() -> tuple[Any, int] | None:
         return None
     if lib is None:
         return None
-    get_fn = getattr(lib, "MKL_CBWR_Get", None) or getattr(lib, "mkl_cbwr_get", None)
-    set_fn = getattr(lib, "MKL_CBWR_Set", None) or getattr(lib, "mkl_cbwr_set", None)
-    if get_fn is None or set_fn is None:
+    saved_cbwr: tuple[Any, int] | None = None
+    saved_thr: tuple[Any, int] | None = None
+    saved_dyn: tuple[Any, int] | None = None
+
+    get_cbwr = getattr(lib, "MKL_CBWR_Get", None) or getattr(lib, "mkl_cbwr_get", None)
+    set_cbwr = getattr(lib, "MKL_CBWR_Set", None) or getattr(lib, "mkl_cbwr_set", None)
+    if get_cbwr is not None and set_cbwr is not None:
+        with contextlib.suppress(Exception):
+            get_cbwr.argtypes = [ctypes.c_int32]
+            get_cbwr.restype = ctypes.c_int32
+            set_cbwr.argtypes = [ctypes.c_int32]
+            set_cbwr.restype = ctypes.c_int32
+            prev_cbwr = int(get_cbwr(_MKL_CBWR_BRANCH))
+            if int(set_cbwr(_MKL_CBWR_COMPATIBLE)) == 0 and prev_cbwr >= 0:
+                saved_cbwr = (set_cbwr, prev_cbwr)
+
+    get_thr = getattr(lib, "MKL_Get_Max_Threads", None) or getattr(lib, "mkl_get_max_threads", None)
+    set_thr = getattr(lib, "MKL_Set_Num_Threads", None) or getattr(lib, "mkl_set_num_threads", None)
+    if set_thr is not None:
+        with contextlib.suppress(Exception):
+            prev_thr = 0
+            if get_thr is not None:
+                get_thr.restype = ctypes.c_int32
+                prev_thr = int(get_thr())
+            set_thr.argtypes = [ctypes.c_int32]
+            set_thr.restype = None
+            set_thr(1)
+            if prev_thr > 0:
+                saved_thr = (set_thr, prev_thr)
+
+    get_dyn = getattr(lib, "MKL_Get_Dynamic", None) or getattr(lib, "mkl_get_dynamic", None)
+    set_dyn = getattr(lib, "MKL_Set_Dynamic", None) or getattr(lib, "mkl_set_dynamic", None)
+    if set_dyn is not None:
+        with contextlib.suppress(Exception):
+            prev_dyn = -1
+            if get_dyn is not None:
+                get_dyn.restype = ctypes.c_int32
+                prev_dyn = int(get_dyn())
+            set_dyn.argtypes = [ctypes.c_int32]
+            set_dyn.restype = None
+            set_dyn(0)
+            if prev_dyn >= 0:
+                saved_dyn = (set_dyn, prev_dyn)
+
+    if saved_cbwr is None and saved_thr is None and saved_dyn is None:
+        return None
+    return (
+        saved_cbwr[0] if saved_cbwr else None,
+        saved_cbwr[1] if saved_cbwr else 0,
+        saved_thr[0] if saved_thr else None,
+        saved_thr[1] if saved_thr else 0,
+        saved_dyn[0] if saved_dyn else None,
+        saved_dyn[1] if saved_dyn else 0,
+    )
+
+
+def _set_macos_accelerate_single_thread() -> tuple[Any, int] | None:
+    """Lock macOS Accelerate.framework BLAS threading to 1 via runtime `BLASSetThreading`."""
+    if sys.platform != "darwin":
         return None
     try:
-        get_fn.argtypes = [ctypes.c_int32]
-        get_fn.restype = ctypes.c_int32
-        set_fn.argtypes = [ctypes.c_int32]
-        set_fn.restype = ctypes.c_int32
-        prev_cbwr = int(get_fn(_MKL_CBWR_BRANCH))
-        rc = int(set_fn(_MKL_CBWR_COMPATIBLE))
-        if rc == 0 and prev_cbwr >= 0:
-            return (set_fn, prev_cbwr)
+        acc = ctypes.CDLL("/System/Library/Frameworks/Accelerate.framework/Accelerate")
+    except OSError:
+        return None
+    set_fn = getattr(acc, "BLASSetThreading", None)
+    if set_fn is None:
+        return None
+    get_fn = getattr(acc, "BLASGetThreading", None)
+    prev = 0
+    if get_fn is not None:
+        with contextlib.suppress(Exception):
+            get_fn.argtypes = []
+            get_fn.restype = ctypes.c_int
+            prev = int(get_fn())
+    try:
+        set_fn.argtypes = [ctypes.c_int]
+        set_fn.restype = ctypes.c_int
+        rc = int(set_fn(1))
+        if rc == 0:
+            return (set_fn, prev)
     except Exception:
         return None
     return None
@@ -196,15 +264,27 @@ def deterministic_execution(enabled: bool = True) -> Iterator[bool]:
             set_rust = None
 
         saved_oblas = _set_all_openblas_threads(1)
-        saved_cbwr = _set_mkl_cbwr_compatible()
+        saved_mkl = _set_mkl_global_threads_and_cbwr()
+        saved_acc = _set_macos_accelerate_single_thread()
         try:
             with mkl_local_threads(1):
                 yield True
         finally:
-            if saved_cbwr is not None:
-                set_cbwr_fn, prev_cbwr = saved_cbwr
+            if saved_acc is not None:
+                set_acc_fn, prev_acc = saved_acc
                 with contextlib.suppress(Exception):
-                    set_cbwr_fn(int(prev_cbwr))
+                    set_acc_fn(int(prev_acc))
+            if saved_mkl is not None:
+                s_cbwr, p_cbwr, s_thr, p_thr, s_dyn, p_dyn = saved_mkl
+                if s_dyn is not None:
+                    with contextlib.suppress(Exception):
+                        s_dyn(int(p_dyn))
+                if s_thr is not None:
+                    with contextlib.suppress(Exception):
+                        s_thr(int(p_thr))
+                if s_cbwr is not None:
+                    with contextlib.suppress(Exception):
+                        s_cbwr(int(p_cbwr))
             _restore_all_openblas_threads(saved_oblas)
             if set_rust is not None and prev_rust is not None:
                 with contextlib.suppress(Exception):

@@ -10,7 +10,6 @@ from scipy import sparse
 from scipy.sparse import linalg as spla
 
 from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend, FaerSymbolicPool
-from rfauto_helm.backends.rocm_backend import ROCmBackend
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.config import SolverConfig
 from rfauto_helm.fem.fdfd_2p5d import build_high_q_iris_cavity_2p5d
@@ -102,19 +101,3 @@ def test_t20_faer_sparse_lu_pool_and_nonreciprocal_transpose() -> None:
     assert float(np.linalg.norm(X_t - X_t_ref) / np.linalg.norm(X_t_ref)) <= 1e-12
     assert float(np.linalg.norm(X_t - X_h_wrong) / np.linalg.norm(X_h_wrong)) > 1e-2
     bk_nr.close()
-
-
-def test_t20_rocm_backend_contract_and_batched_fallback() -> None:
-    rocm = ROCmBackend()
-    rng = np.random.default_rng(3)
-    A_b = rng.standard_normal((8, 4, 4)) + 1j * rng.standard_normal((8, 4, 4))
-    B_b = rng.standard_normal((8, 4, 2)) + 1j * rng.standard_normal((8, 4, 2))
-    X_b = rocm.batched_dense_solve(A_b, B_b)
-    assert np.max(np.abs(X_b - np.linalg.solve(A_b, B_b))) <= 1e-12
-
-    if not ROCmBackend.is_available():
-        with pytest.raises(RuntimeError, match="ROCm"):
-            rocm.factorize(sparse.eye(4, format="csr"), is_complex_symmetric=True)
-    # Iron Rule 4: reject C-order 2D RHS before solving
-    with pytest.raises(ValueError, match="Fortran"):
-        rocm.solve(np.zeros((4, 2), dtype=np.complex128, order="C"))

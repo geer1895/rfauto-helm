@@ -331,45 +331,6 @@ def extract_huygens_currents_p2(
     return pos, nrm, areas, e_tan, h_tan
 
 
-class ArrayTileBeamformer:
-    """Phased-array active scan reflection coefficient & RIS beam-steering helper."""
-
-    @staticmethod
-    def steering_weights(
-        elem_positions_m: np.ndarray,
-        scan_theta_rad: float,
-        scan_phi_rad: float,
-        freq_hz: float,
-    ) -> np.ndarray:
-        """Compute unit-norm progressive phase weights ``a_m`` steering toward ``(theta, phi)``."""
-        pos = np.asarray(elem_positions_m, dtype=np.float64)
-        k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
-        r_hat = np.array(
-            [
-                np.sin(scan_theta_rad) * np.cos(scan_phi_rad),
-                np.sin(scan_theta_rad) * np.sin(scan_phi_rad),
-                np.cos(scan_theta_rad),
-            ],
-            dtype=np.float64,
-        )
-        w = np.exp(-1j * k0 * (pos @ r_hat))
-        return w / max(float(np.linalg.norm(w)), 1e-30)
-
-    @classmethod
-    def active_scan_reflection(
-        cls,
-        s_array: np.ndarray,
-        elem_positions_m: np.ndarray,
-        scan_theta_rad: float,
-        scan_phi_rad: float,
-        freq_hz: float,
-    ) -> np.ndarray:
-        """Compute per-element active reflection ``Gamma_m^act = (S a)_m / a_m``."""
-        S = np.asarray(s_array, dtype=np.complex128)
-        a = cls.steering_weights(elem_positions_m, scan_theta_rad, scan_phi_rad, freq_hz)
-        return (S @ a) / np.where(np.abs(a) > 1e-30, a, 1.0)
-
-
 def compute_radiation_efficiency_and_gain(
     ff: FarFieldResult,
     accepted_power_w: float,
@@ -538,111 +499,6 @@ def compute_antenna_farfield_metrics(
     }
 
 
-def compute_epr_and_dielectric_q(
-    vertices: np.ndarray,
-    tets: np.ndarray,
-    tet_tags: np.ndarray,
-    elem_dofs: np.ndarray,
-    elem_signs: np.ndarray,
-    eps_diag: np.ndarray,
-    sol_full: np.ndarray,
-    *,
-    tan_delta_by_tag: dict[int, float] | None = None,
-    use_rust: bool = True,
-) -> dict[str, Any]:
-    """AWS Palace-style Energy Participation Ratio (EPR) & loss-limited dielectric `Q_diel`."""
-    from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES as _LF
-    from rfauto_helm.fem.nedelec_ref import LOCAL_EDGES as _LE
-
-    verts = np.asarray(vertices, dtype=np.float64)
-    tets_a = np.asarray(tets, dtype=np.int64)
-    tags = np.asarray(tet_tags, dtype=np.int64)
-    eps = np.asarray(eps_diag, dtype=np.complex128)
-    sol_c = np.asarray(sol_full, dtype=np.complex128).ravel()
-
-    e_by_tag: dict[int, float] = {}
-    used_rust = False
-    if use_rust and tets_a.shape[0] > 0:
-        try:
-            from rfauto_helm import _helm_core
-
-            rs_fn = getattr(_helm_core, "compute_epr_p2_rs", None)
-            if rs_fn is not None:
-                eps_re_3 = (
-                    np.broadcast_to(eps.real[:, np.newaxis], (tets_a.shape[0], 3))
-                    if eps.ndim == 1
-                    else eps.real
-                )
-                out_rs = rs_fn(
-                    np.ascontiguousarray(verts, dtype=np.float64),
-                    np.ascontiguousarray(tets_a, dtype=np.int64),
-                    np.ascontiguousarray(tags, dtype=np.int64),
-                    np.ascontiguousarray(elem_dofs, dtype=np.int64),
-                    np.ascontiguousarray(elem_signs, dtype=np.float64),
-                    np.ascontiguousarray(eps_re_3, dtype=np.float64),
-                    np.ascontiguousarray(sol_c.real, dtype=np.float64),
-                    np.ascontiguousarray(sol_c.imag, dtype=np.float64),
-                )
-                e_by_tag = {int(k): float(v) for k, v in out_rs["energy_by_tag"].items()}
-                used_rust = True
-        except ImportError:
-            pass
-
-    if not used_rust:
-        # 4-point symmetric Keast rule (exact for quadratic electric energy)
-        a_k = (5.0 + 3.0 * np.sqrt(5.0)) / 20.0
-        b_k = (5.0 - np.sqrt(5.0)) / 20.0
-        pts_b = np.array(
-            [
-                [a_k, b_k, b_k, b_k],
-                [b_k, a_k, b_k, b_k],
-                [b_k, b_k, a_k, b_k],
-                [b_k, b_k, b_k, a_k],
-            ],
-            dtype=np.float64,
-        )
-        for e in range(tets_a.shape[0]):
-            nd = tets_a[e]
-            vs = verts[nd]
-            mat = np.ones((4, 4), dtype=np.float64)
-            mat[:, 1:] = vs
-            vol = abs(float(np.linalg.det(mat))) / 6.0
-            grad_l = np.linalg.inv(mat)[1:, :].T
-            w = sol_c[elem_dofs[e]]
-            en_e = 0.0
-            eps_re_e = np.maximum(np.real(eps[e]), 0.0)
-            for q in range(4):
-                bary = pts_b[q]
-                ev = np.zeros(3, dtype=np.complex128)
-                for loc, (a, b) in enumerate(_LE):
-                    s = float(elem_signs[e, loc])
-                    ev += w[loc] * s * (bary[a] * grad_l[b] - bary[b] * grad_l[a])
-                    i0, i1 = (a, b) if int(nd[a]) < int(nd[b]) else (b, a)
-                    ev += w[6 + loc] * (bary[i0] * grad_l[i1] + bary[i1] * grad_l[i0])
-                for fl, (a, b, c) in enumerate(_LF):
-                    i0, i1, i2 = sorted((a, b, c), key=lambda k: int(nd[k]))
-                    l0, l1, l2 = bary[i0], bary[i1], bary[i2]
-                    g0, g1, g2 = grad_l[i0], grad_l[i1], grad_l[i2]
-                    ev += w[12 + 2 * fl] * (l0 * (l1 * g2 - l2 * g1))
-                    ev += w[12 + 2 * fl + 1] * (l1 * (l2 * g0 - l0 * g2))
-                en_e += 0.25 * vol * float(np.sum(eps_re_e * (np.abs(ev) ** 2)))
-            tg = int(tags[e])
-            e_by_tag[tg] = e_by_tag.get(tg, 0.0) + en_e
-
-    tot_e = sum(e_by_tag.values())
-    epr = {tg: (val / tot_e if tot_e > 1e-30 else 0.0) for tg, val in sorted(e_by_tag.items())}
-    loss_sum = 0.0
-    if tan_delta_by_tag is not None:
-        for tg, p_m in epr.items():
-            loss_sum += p_m * max(float(tan_delta_by_tag.get(tg, 0.0)), 0.0)
-    q_diel = (1.0 / loss_sum) if loss_sum > 1e-30 else float("inf")
-    return {
-        "total_electric_energy": tot_e,
-        "epr_by_tag": epr,
-        "q_dielectric": q_diel,
-    }
-
-
 _DUN3_BARY_CMA = np.array(
     [
         [2.0 / 3.0, 1.0 / 6.0, 1.0 / 6.0],
@@ -787,10 +643,8 @@ def evaluate_rwg_modal_farfield(
 
 
 __all__ = [
-    "ArrayTileBeamformer",
     "FarFieldResult",
     "compute_antenna_farfield_metrics",
-    "compute_epr_and_dielectric_q",
     "compute_radiation_efficiency_and_gain",
     "compute_spherical_farfield_inner_product",
     "evaluate_huygens_farfield",

@@ -140,7 +140,11 @@ class _MklSymPoolAdapter:
         return v
 
     def factorize_anchor(self, val_re: np.ndarray, val_im: np.ndarray) -> dict[str, Any]:
-        if self._used_slots >= self._maxfct:
+        # Release prior slot before allocating next so peak RSS stays strictly bounded
+        if self._last_mnum is not None:
+            self.release_factor()
+        if not self._pool.has_capacity():
+            self._pool.close()
             self._pool = _helm_core.RustMklSymbolicPool64(
                 self._mkl_path,
                 self.dim,
@@ -177,14 +181,44 @@ class _MklSymPoolAdapter:
         b_bal_i = np.ascontiguousarray(np.asarray(b_im, dtype=np.float64) * d, dtype=np.float64)
         y_r, y_i = self._pool.solve_slot_f(self._last_mnum, b_bal_r, b_bal_i, False)
         y_c = np.asarray(y_r, dtype=np.float64) + 1j * np.asarray(y_i, dtype=np.float64)
-        x_c = y_c * d
-        # One-pass residual check in original scaled coordinates
-        a_u = sparse.csr_matrix((self._vals_scaled, self._ja, self._ia), shape=(self.dim, self.dim))
+
+        # Zero-copy symmetric upper-triangle matvec: CSC(data, ja, ia) IS CSR^T (Iron Rule 1)
+        a_u = sparse.csr_matrix(
+            (self._vals_scaled, self._ja, self._ia), shape=(self.dim, self.dim)
+        )
+        a_u_t = sparse.csc_matrix(
+            (self._vals_scaled, self._ja, self._ia), shape=(self.dim, self.dim)
+        )
         diag_v = a_u.diagonal()[:, np.newaxis]
-        ay = (a_u @ y_c) + (a_u.T @ y_c) - (diag_v * y_c)
+        ay = (a_u @ y_c) + (a_u_t @ y_c) - (diag_v * y_c)
         b_bal = b_bal_r + 1j * b_bal_i
         denom = max(float(np.max(np.abs(b_bal))), 1.0e-30)
         rel_err = float(np.max(np.abs(b_bal - ay)) / denom)
+
+        # Outer FP64 iterative refinement for c32_gmres_ir (Iron Rule 5)
+        if self._precision == "complex64" and rel_err > 1.0e-12:
+            for _ in range(4):
+                res_bal = b_bal - ay
+                dy_r, dy_i = self._pool.solve_slot_f(
+                    self._last_mnum,
+                    np.ascontiguousarray(res_bal.real, dtype=np.float64),
+                    np.ascontiguousarray(res_bal.imag, dtype=np.float64),
+                    False,
+                )
+                y_cand = y_c + (
+                    np.asarray(dy_r, dtype=np.float64) + 1j * np.asarray(dy_i, dtype=np.float64)
+                )
+                ay_cand = (a_u @ y_cand) + (a_u_t @ y_cand) - (diag_v * y_cand)
+                err_cand = float(np.max(np.abs(b_bal - ay_cand)) / denom)
+                if not np.isfinite(err_cand) or err_cand >= rel_err * 0.99:
+                    break
+                y_c = y_cand
+                ay = ay_cand
+                rel_err = err_cand
+                if rel_err <= 1.0e-12:
+                    break
+
+        x_c = y_c * d
         return {
             "x_re": np.ascontiguousarray(x_c.real, dtype=np.float64),
             "x_im": np.ascontiguousarray(x_c.imag, dtype=np.float64),
@@ -194,10 +228,20 @@ class _MklSymPoolAdapter:
         }
 
     def release_factor(self) -> None:
-        self._last_mnum = None
+        import contextlib
+
+        if self._last_mnum is not None:
+            with contextlib.suppress(Exception):
+                self._pool.release_slot(self._last_mnum)
+            self._last_mnum = None
 
     def clear(self) -> None:
+        import contextlib
+
         self._last_mnum = None
+        with contextlib.suppress(Exception):
+            self._pool.close()
+        self._used_slots = 0
 
 
 def _build_sym_anchor_pool(
@@ -1859,6 +1903,7 @@ class PrismBoardModel:
                 }
 
         ruiz_pool: Any = None
+        full_fell_back: bool = False
         full_bundle: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
         ir_tol = eff_ir_tol
         if sym_subspaces:
@@ -1911,6 +1956,7 @@ class PrismBoardModel:
         def _solve_anchor_core(
             f_hz: float, *, need_deriv: bool
         ) -> tuple[np.ndarray, np.ndarray | None]:
+            nonlocal ruiz_pool, full_fell_back
             b_mat = self.port_rhs_at(f_hz)
             c_vec, dc_vec = self.eval_affine_coeffs(f_hz)
             d_arr = (
@@ -1975,7 +2021,10 @@ class PrismBoardModel:
                     vals_im = np.ascontiguousarray(ci @ u_s, dtype=np.float64)
                     pool_s.factorize_anchor(vals_re, vals_im)
 
-                    sub_state: dict[str, Any] = {"pool": pool_s, "fell_back": False}
+                    sub_state: dict[str, Any] = {
+                        "pool": pool_s,
+                        "fell_back": bool(sub.get("fell_back", False)),
+                    }
 
                     def _solve_sub_checked(
                         br_in: np.ndarray,
@@ -2004,6 +2053,8 @@ class PrismBoardModel:
                             fb_s.factorize_anchor(_vr, _vi)
                             _st["pool"] = fb_s
                             _st["fell_back"] = True
+                            _sub["pool"] = fb_s
+                            _sub["fell_back"] = True
                             return dict(fb_s.solve_rhs(br_in, bi_in))
                         return dict(res_loc)
 
@@ -2092,12 +2143,7 @@ class PrismBoardModel:
                             )[:n_red, :]
                         dx_full[vi, :] += vs * dxs[vr, :]
                     # Preserve lightweight SymbolicLu across anchors; release heavy numeric factor
-                    if sub_state["fell_back"]:
-                        sub_state["pool"].clear()
-                        sub["pool"] = None
-                        del pool_s
-                    else:
-                        sub_state["pool"].release_factor()
+                    sub_state["pool"].release_factor()
                 return x_full, dx_full
 
             assert full_bundle is not None and ruiz_pool is not None
@@ -2107,7 +2153,7 @@ class PrismBoardModel:
             ruiz_pool.factorize_anchor(vals_re, vals_im)
             z_pad_f = np.zeros((self.n_ports, self.n_ports), dtype=np.float64)
 
-            full_state: dict[str, Any] = {"pool": ruiz_pool, "fell_back": False}
+            full_state: dict[str, Any] = {"pool": ruiz_pool, "fell_back": full_fell_back}
 
             def _solve_pool_checked(br_in: np.ndarray, bi_in: np.ndarray) -> dict[str, Any]:
                 res_loc = full_state["pool"].solve_rhs(br_in, bi_in)
@@ -2195,7 +2241,10 @@ class PrismBoardModel:
                     np.asarray(res_d["x_re"], dtype=np.float64)
                     + 1j * np.asarray(res_d["x_im"], dtype=np.float64)
                 )[: self.n_free, :]
-            full_state["pool"].clear()
+            # Persist fallback pool across anchors & release numeric factor (keep symbolic!)
+            ruiz_pool = full_state["pool"]
+            full_fell_back = bool(full_state["fell_back"])
+            full_state["pool"].release_factor()
             return x, dx
 
         def _solve_anchor(f_hz: float) -> tuple[np.ndarray, np.ndarray]:

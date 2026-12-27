@@ -36,15 +36,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 from scipy import sparse
-from scipy.sparse.linalg import eigsh
 
-from rfauto_helm import _helm_core, cli
-from rfauto_helm.fem.curved_tet_p2 import (
-    assemble_curved_p2_nedelec_csr,
-    build_p2_curved_geometry_nodes,
-    curve_p2_mesh_boundary_cylinders_and_planes,
-    fit_boundary_planes_and_cylinders,
-)
+from rfauto_helm import cli
 from rfauto_helm.fem.mesh_solver_3d import (
     BoundarySpec,
     MaterialSpec,
@@ -359,126 +352,6 @@ def test_v206_parallel_delaunay_3d_cdt_quality_audit_and_wr90_em_accuracy() -> N
 # ---------------------------------------------------------------------------
 # 3. V2-07: Boundary-Only Cylinder/Plane P2 (>= 10x Eigenfrequency Error Drop)
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.rust_ext
-def test_v207_boundary_only_cylinder_p2_10x_cavity_error_drop() -> None:
-    """Verify boundary-only curved P2 on a circular cylindrical cavity (TM010 mode) achieves
-    `>= 10x` eigenfrequency error drop vs flat straight-edge mesh with 0 interior direct
-    projections and `det(J) > 0` at all 11 Keast points."""
-    r_cav = 0.015  # 15 mm radius -> exact TM010: f = c0 * j01 / (2*pi*R) = 7.649496 GHz
-    h_cav = 0.010  # 10 mm height
-    n_theta = 8  # Coarse octagon -> large polygonal area error (~9.9% circumference/area error!)
-    n_z = 2
-
-    # Build 2D coarse 8-gon disc with center vertex -> Dompierre extrude along z
-    uv = [[0.0, 0.0]]
-    for k in range(n_theta):
-        th = 2.0 * math.pi * k / n_theta
-        uv.append([r_cav * math.cos(th), r_cav * math.sin(th)])
-    base_tris = [[0, 1 + k, 1 + ((k + 1) % n_theta)] for k in range(n_theta)]
-    z_lvls = np.linspace(0.0, h_cav, n_z + 1, dtype=np.float64)
-    ext = _helm_core.extrude_tri_mesh_dompierre_rs(
-        np.asarray(uv, dtype=np.float64),
-        np.asarray(base_tris, dtype=np.int64),
-        z_lvls,
-        None,
-        2,
-    )
-    verts = np.asarray(ext["vertices"], dtype=np.float64)
-    tets = np.asarray(ext["tets"], dtype=np.int64)
-
-    # Extract exterior boundary faces and tag: 10=cylindrical wall, 11=bottom cap, 12=top cap
-    face_cnt: dict[tuple[int, int, int], list[tuple[int, int, int]]] = {}
-    for row in tets:
-        for a, b, c in ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3)):
-            tri = (int(row[a]), int(row[b]), int(row[c]))
-            key = tuple(sorted(tri))
-            face_cnt.setdefault(key, []).append(tri)
-    b_tris: list[tuple[int, int, int]] = []
-    b_tags: list[int] = []
-    for entries in face_cnt.values():
-        if len(entries) != 1:
-            continue
-        tri = entries[0]
-        zs_t = verts[list(tri), 2]
-        if np.all(np.abs(zs_t) < 1e-9):
-            b_tris.append(tri)
-            b_tags.append(11)
-        elif np.all(np.abs(zs_t - h_cav) < 1e-9):
-            b_tris.append(tri)
-            b_tags.append(12)
-        else:
-            b_tris.append(tri)
-            b_tags.append(10)
-    b_tris_a = np.asarray(b_tris, dtype=np.int64)
-    b_tags_a = np.asarray(b_tags, dtype=np.int64)
-
-    # 1. Patch fitting must classify tag 10 as cylinder (R = 0.015) and tags 11/12 as planes!
-    patches = fit_boundary_planes_and_cylinders(verts, b_tris_a, b_tags_a)
-    assert patches[10]["kind"] == "cylinder"
-    assert patches[10]["radius_m"] == pytest.approx(r_cav, rel=1e-4)
-    assert patches[11]["kind"] == "plane"
-    assert patches[12]["kind"] == "plane"
-
-    # 2. Boundary-only curved P2 with strict 11-pt Keast det(J) > 0 verification
-    curved = curve_p2_mesh_boundary_cylinders_and_planes(
-        verts, tets, b_tris_a, b_tags_a, strict_positive_det=True
-    )
-    assert curved["n_interior_midedges_projected"] == 0
-    assert curved["n_curved_boundary_midedges"] >= n_theta * (n_z + 1)
-    assert curved["all_keast_positive"] is True
-    assert curved["min_keast_det_ratio"] > 0.25
-
-    # 3. Solve PEC cavity eigenproblem K x = k0^2 M x (flat vs boundary-only curved P2)
-    def _tm010_freq_ghz(v10: np.ndarray, t10: np.ndarray) -> float:
-        K, M, elem_dofs, _es, n_dofs = assemble_curved_p2_nedelec_csr(
-            v10, t10, strict_positive_det=True, use_rust=True
-        )
-        # Collect boundary tangential PEC DOFs (edges & faces lying on exterior boundary faces)
-        from rfauto_helm.fem.nedelec_p2_ref import extract_tet_p2_dofs
-
-        edges_all, faces_all, _, _, _ = extract_tet_p2_dofs(t10[:, :4])
-        n_e = int(edges_all.shape[0])
-        b_edge_set: set[tuple[int, int]] = set()
-        b_face_set: set[tuple[int, int, int]] = set()
-        for row in b_tris_a:
-            a, b, c = sorted((int(row[0]), int(row[1]), int(row[2])))
-            b_face_set.add((a, b, c))
-            b_edge_set.update({(a, b), (b, c), (a, c)})
-        pec_dofs: list[int] = []
-        for ei, (u, v) in enumerate(edges_all):
-            ek = (int(u), int(v)) if u < v else (int(v), int(u))
-            if ek in b_edge_set:
-                pec_dofs.extend([ei, n_e + ei])
-        for fi, (fa, fb, fc) in enumerate(faces_all):
-            fk = tuple(sorted((int(fa), int(fb), int(fc))))
-            if fk in b_face_set:
-                pec_dofs.extend([2 * n_e + 2 * fi, 2 * n_e + 2 * fi + 1])
-        free = np.ones(n_dofs, dtype=bool)
-        free[pec_dofs] = False
-        idx = np.flatnonzero(free)
-        Kf = K[idx, :][:, idx].real.tocsc()
-        Mf = M[idx, :][:, idx].real.tocsc()
-        # Shift-invert around exact TM010 k0^2 = (2.4048255577 / r_cav)^2
-        k0_sq_exact = (2.404825557695773 / r_cav) ** 2
-        vals, _ = eigsh(Kf, k=3, M=Mf, sigma=k0_sq_exact * 0.95, which="LM")
-        phys = [float(v) for v in vals if v > 100.0]
-        k0_best = min(phys, key=lambda v: abs(v - k0_sq_exact))
-        return math.sqrt(k0_best) * 299_792_458.0 / (2.0 * math.pi * 1.0e9)
-
-    v10_flat, t10_flat = build_p2_curved_geometry_nodes(verts, tets)
-    f_exact_ghz = 2.404825557695773 * 299_792_458.0 / (2.0 * math.pi * r_cav * 1.0e9)
-    f_flat_ghz = _tm010_freq_ghz(v10_flat, t10_flat)
-    f_curved_ghz = _tm010_freq_ghz(curved["verts10"], curved["tets10"])
-
-    err_flat = abs(f_flat_ghz - f_exact_ghz) / f_exact_ghz
-    err_curved = abs(f_curved_ghz - f_exact_ghz) / f_exact_ghz
-    drop_ratio = err_flat / max(err_curved, 1e-12)
-    assert drop_ratio >= 10.0, (
-        f"Expected >= 10x error drop on cylindrical cavity: "
-        f"flat={err_flat:.4e}, curved={err_curved:.4e}, ratio={drop_ratio:.2f}x"
-    )
 
 
 # ---------------------------------------------------------------------------

@@ -1056,8 +1056,16 @@ class General3DPortSystem:
                         return Q_rec @ coeff_g + ctx.apply_Ka_inv(v - W_rec @ coeff_g)
                     return ctx.apply_Ka_inv(v)
 
-                K_op = LinearOperator((n1, n1), matvec=_K_matvec, dtype=np.complex128)
-                P_op = LinearOperator((n1, n1), matvec=_P_mv, dtype=np.complex128)
+                def _KP_matvec(y: np.ndarray) -> np.ndarray:
+                    return _K_matvec(_P_mv(y))
+
+                # Right-preconditioned GMRES: solves K(P y) = u0 - K(u_init) so stopping norm
+                # is strictly the TRUE UNPRECONDITIONED residual ||u0 - K u|| / ||u0|| <= tol!
+                KP_op = LinearOperator((n1, n1), matvec=_KP_matvec, dtype=np.complex128)
+                exact_anchor_match = (
+                    ctx.f_anchor_hz is not None
+                    and abs(f - ctx.f_anchor_hz) <= 1.0e-6 * max(f, 1.0)
+                )
 
                 X_sol = np.empty((n, self.n_ports), dtype=np.complex128, order="F")
                 U_sol = np.empty((n1, self.n_ports), dtype=np.complex128, order="F")
@@ -1067,36 +1075,53 @@ class General3DPortSystem:
                     rhs = np.asarray(self.B[:, p], dtype=np.complex128)
                     x0_abc = ctx.solve(rhs)
                     u0 = coupler.apply_U_T(x0_abc)
-                    if Q_rec is not None and W_rec is not None and lu_Gw is not None:
-                        c0 = linalg.lu_solve(lu_Gw, W_rec.conj().T @ u0, check_finite=False)
-                        u_init = Q_rec @ c0
-                    elif x0_guess is not None and x0_guess.shape == (n, self.n_ports):
-                        u_init = coupler.apply_U_T(np.asarray(x0_guess[:, p], dtype=np.complex128))
-                    elif (
-                        ctx.last_u_sol is not None
-                        and ctx.last_u_sol.shape == (n1, self.n_ports)
-                    ):
-                        u_init = np.asarray(ctx.last_u_sol[:, p], dtype=np.complex128)
-                    else:
-                        u_init = _P_mv(u0)
+                    u0_norm = max(float(np.linalg.norm(u0)), 1.0e-30)
 
                     it_cnt = [0]
 
                     def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
                         _c[0] += 1
 
-                    u_p, _ = gmres(
-                        K_op,
-                        u0,
-                        x0=u_init,
-                        M=P_op,
-                        rtol=float(tol),
-                        atol=0.0,
-                        restart=min(50, max(20, n1)),
-                        maxiter=int(maxiter),
-                        callback=_cb,
-                        callback_type="pr_norm",
-                    )
+                    if exact_anchor_match:
+                        # Direct anchor solve + 1 refinement step when K_a == K(f)
+                        u_p = ctx.apply_Ka_inv(u0)
+                        r_u = u0 - _K_matvec(u_p)
+                        if float(np.linalg.norm(r_u)) / u0_norm > float(tol):
+                            u_p = u_p + ctx.apply_Ka_inv(r_u)
+                            it_cnt[0] = 1
+                    else:
+                        if Q_rec is not None and W_rec is not None and lu_Gw is not None:
+                            c0 = linalg.lu_solve(lu_Gw, W_rec.conj().T @ u0, check_finite=False)
+                            u_init = Q_rec @ c0
+                        elif x0_guess is not None and x0_guess.shape == (n, self.n_ports):
+                            u_init = coupler.apply_U_T(
+                                np.asarray(x0_guess[:, p], dtype=np.complex128)
+                            )
+                        elif (
+                            ctx.last_u_sol is not None
+                            and ctx.last_u_sol.shape == (n1, self.n_ports)
+                        ):
+                            u_init = np.asarray(ctx.last_u_sol[:, p], dtype=np.complex128)
+                        else:
+                            u_init = _P_mv(u0)
+                        r_init = u0 - _K_matvec(u_init)
+                        r_init_norm = float(np.linalg.norm(r_init))
+                        if r_init_norm / u0_norm <= float(tol):
+                            u_p = u_init
+                        else:
+                            scaled_rtol = float(tol) * (u0_norm / max(r_init_norm, 1.0e-30))
+                            y_p, _ = gmres(
+                                KP_op,
+                                r_init,
+                                rtol=min(max(scaled_rtol, 1.0e-14), 1.0),
+                                atol=0.0,
+                                restart=min(50, max(20, n1)),
+                                maxiter=int(maxiter),
+                                callback=_cb,
+                                callback_type="pr_norm",
+                            )
+                            u_p = u_init + _P_mv(y_p)
+
                     dy_p = coupler.apply_delta_y11(f, u_p)
                     sol_p = x0_abc - ctx.solve(coupler.apply_U(dy_p))
                     res_p = float(
@@ -1106,24 +1131,14 @@ class General3DPortSystem:
                         )
                         / max(float(np.linalg.norm(rhs)), 1e-30)
                     )
-                    # Auto re-anchor & refine once if residual exceeds safety margin
+                    # Auto re-anchor & refine once if true residual still exceeds safety margin
                     if res_p > max(float(tol) * 10.0, 1e-9):
                         ctx.ensure_anchor(self, f, exact_c128=True, reuse_current_slot=True)
+                        exact_anchor_match = True
                         Q_rec = None
                         W_rec = None
                         lu_Gw = None
-                        u_p_ref, _ = gmres(
-                            K_op,
-                            u0,
-                            x0=u_p,
-                            M=P_op,
-                            rtol=float(tol),
-                            atol=0.0,
-                            restart=min(50, max(20, n1)),
-                            maxiter=int(maxiter),
-                            callback=_cb,
-                            callback_type="pr_norm",
-                        )
+                        u_p_ref = u_p + ctx.apply_Ka_inv(u0 - _K_matvec(u_p))
                         dy_p = coupler.apply_delta_y11(f, u_p_ref)
                         sol_p = x0_abc - ctx.solve(coupler.apply_U(dy_p))
                         u_p = u_p_ref

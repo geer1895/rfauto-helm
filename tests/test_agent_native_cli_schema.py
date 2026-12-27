@@ -159,4 +159,4 @@ def test_agent_native_docs_classifier_skills_and_mcp_parity() -> None:
 
     # Verify 12 MCP tools (incl. helm_mesh_gen, helm_solve_geom, helm_verify_cam_equiv)
     mcp_tools = [name for name in mcp_server.__all__ if name.startswith("helm_")]
-    assert len(mcp_tools) == 12
+    assert len(mcp_tools) == 13

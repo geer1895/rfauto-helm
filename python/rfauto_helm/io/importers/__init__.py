@@ -12,10 +12,6 @@ from rfauto_helm.io.importers.dxf import (
 from rfauto_helm.io.importers.gds_oasis import (
     import_gdsii_to_layout_ir,
     import_oasis_to_layout_ir,
-    write_gdsii_hierarchical,
-    write_gdsii_polygons,
-    write_gdsii_rectangles,
-    write_oasis_subset,
 )
 from rfauto_helm.io.importers.gerber import (
     import_gerber_cam_job_to_layout_ir,
@@ -44,8 +40,4 @@ __all__ = [
     "parse_gerber_rs274x_layer",
     "parse_kicad_sexpr",
     "verify_cam_layout_equivalence",
-    "write_gdsii_hierarchical",
-    "write_gdsii_polygons",
-    "write_gdsii_rectangles",
-    "write_oasis_subset",
 ]

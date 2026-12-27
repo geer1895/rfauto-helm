@@ -163,7 +163,7 @@ def _simulate_standard_spice_subckt_mna(
 @pytest.mark.rust_ext
 def test_v230_h1_kurokawa_port_renorm_95ohm_mismatch_and_dc_continuity(tmp_path: Path) -> None:
     """H-1: ~95-Ohm microstrip referenced to 50 Ohm reports |S11| ~ -9.8 dB & DC continuity."""
-    assert __version__ == "2.10.0"
+    assert __version__ == "2.11.0"
     model_95 = build_prism_microstrip_50ohm(
         board_width_m=0.006,
         trace_width_m=0.00022,
@@ -734,7 +734,7 @@ def test_v230_cam_equiv_cli_and_5_redteam_fault_detectors(
 def test_v230_12_mcp_tools_parity_and_pyo3_exports(tmp_path: Path) -> None:
     """Verify all 12 MCP tools (`helm_mesh_gen`, `helm_solve_geom`, `helm_verify_cam_equiv`)."""
     helm_tools = sorted(nm for nm in mcp_all if nm.startswith("helm_"))
-    assert len(helm_tools) == 12
+    assert len(helm_tools) == 13
     assert "helm_mesh_gen" in helm_tools
     assert "helm_solve_geom" in helm_tools
     assert "helm_verify_cam_equiv" in helm_tools
@@ -800,15 +800,15 @@ def test_v230_oasis_iso25434_gdelta_form1_form2_and_xy_modes(tmp_path: Path) -> 
     """Verify ISO/IEC 25434 §7.4/§7.6 OASIS Type-4 g-delta (Form 1 & Form 2) & Record 15/16."""
     import importlib.util
 
-    from rfauto_helm.io.layout_importers import (
-        _OasisReader,
+    from _gds_oasis_test_writers import (
         _write_oasis_gdelta,
         _write_oasis_point_list,
         _write_oasis_sint,
         _write_oasis_uint,
-        import_oasis_to_layout_ir,
         write_oasis_subset,
     )
+
+    from rfauto_helm.io.layout_importers import _OasisReader, import_oasis_to_layout_ir
     from rfauto_helm.io.layout_ir import StackupLayer
 
     # 1. Verify Form-1 1-delta (bit 0 == 0) across all 8 octilinear directions (E,N,W,S,NE,NW,SW,SE)

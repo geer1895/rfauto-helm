@@ -220,6 +220,7 @@ pub struct RustMklSymbolicPool64 {
     ja: Vec<i64>,
     perm: Vec<i64>,
     next_slot: i64,
+    free_slots: Vec<i64>,
     slot_vals_c64: Vec<Vec<[f64; 2]>>,
     slot_vals_c32: Vec<Vec<[f32; 2]>>,
     ooc_cfg_path: Option<PathBuf>,
@@ -266,6 +267,7 @@ impl RustMklSymbolicPool64 {
         }
         self.slot_vals_c64.clear();
         self.slot_vals_c32.clear();
+        self.free_slots.clear();
         restore_ooc_env(
             &mut self.ooc_cfg_path,
             &mut self.prev_ooc_cfg_path,
@@ -584,6 +586,7 @@ impl RustMklSymbolicPool64 {
             ja,
             perm,
             next_slot: 1,
+            free_slots: Vec::new(),
             slot_vals_c64: Vec::new(),
             slot_vals_c32: Vec::new(),
             ooc_cfg_path,
@@ -594,7 +597,7 @@ impl RustMklSymbolicPool64 {
     }
 
     pub fn has_capacity(&self) -> bool {
-        !self.closed && self.next_slot <= self.maxfct
+        !self.closed && (!self.free_slots.is_empty() || self.next_slot <= self.maxfct)
     }
 
     pub fn uses_i64(&self) -> bool {
@@ -605,19 +608,92 @@ impl RustMklSymbolicPool64 {
         self.ooc_mode
     }
 
+    pub fn active_slot_count(&self) -> usize {
+        let total = if self.is_c32 {
+            self.slot_vals_c32.iter().filter(|v| !v.is_empty()).count()
+        } else {
+            self.slot_vals_c64.iter().filter(|v| !v.is_empty()).count()
+        };
+        total
+    }
+
+    /// Release numerical factor memory for slot `mnum` via `pardiso_64(phase=0)` while
+    /// preserving the `phase=11` symbolic analysis, clearing stored matrix values and
+    /// returning `mnum` to the free-slot pool for zero-leak reuse.
+    pub fn release_slot(&mut self, mnum: i64) -> PyResult<()> {
+        if self.closed {
+            return Ok(());
+        }
+        if mnum < 1 || mnum >= self.next_slot {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "Invalid mnum={mnum}: must satisfy 1 <= mnum < {}",
+                self.next_slot
+            )));
+        }
+        let idx = (mnum - 1) as usize;
+        let already_free = if self.is_c32 {
+            idx >= self.slot_vals_c32.len() || self.slot_vals_c32[idx].is_empty()
+        } else {
+            idx >= self.slot_vals_c64.len() || self.slot_vals_c64[idx].is_empty()
+        };
+        if already_free {
+            return Ok(());
+        }
+        let phase = 0i64;
+        let nrhs = 0i64;
+        let msglvl = 0i64;
+        let mut err = 0i64;
+        unsafe {
+            (self.pardiso_64)(
+                self.pt.as_mut_ptr() as *mut *mut c_void,
+                &self.maxfct,
+                &mnum,
+                &self.mtype,
+                &phase,
+                &self.n,
+                std::ptr::null(),
+                self.ia.as_ptr(),
+                self.ja.as_ptr(),
+                self.perm.as_mut_ptr(),
+                &nrhs,
+                self.iparm.as_mut_ptr(),
+                &msglvl,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut err,
+            );
+        }
+        if self.is_c32 {
+            self.slot_vals_c32[idx].clear();
+            self.slot_vals_c32[idx].shrink_to_fit();
+        } else {
+            self.slot_vals_c64[idx].clear();
+            self.slot_vals_c64[idx].shrink_to_fit();
+        }
+        if !self.free_slots.contains(&mnum) {
+            self.free_slots.push(mnum);
+        }
+        if err != 0 {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "RustMkl64 phase=0 release_slot({mnum}) failed err={err}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn peak_mem_kb(&self) -> i64 {
         // iparm[14] = peak analysis memory (KB), iparm[16] = factor memory (KB)
         self.iparm[14].max(self.iparm[15] + self.iparm[16])
     }
 
-    /// Factorize CSR values into the next 64-bit slot (`phase=22` ONLY, GIL-free).
+    /// Factorize CSR values into a free or new 64-bit slot (`phase=22` ONLY, GIL-free).
     pub fn factorize_values(
         &mut self,
         py: Python<'_>,
         val_re: PyReadonlyArray1<'_, f64>,
         val_im: PyReadonlyArray1<'_, f64>,
     ) -> PyResult<i64> {
-        if self.closed || self.next_slot > self.maxfct {
+        if self.closed || (self.free_slots.is_empty() && self.next_slot > self.maxfct) {
             return Err(pyo3::exceptions::PyRuntimeError::new_err(
                 "Pool64 closed or full",
             ));
@@ -632,7 +708,8 @@ impl RustMklSymbolicPool64 {
                 self.ja.len()
             )));
         }
-        let mnum = self.next_slot;
+        let reused = self.free_slots.pop();
+        let mnum = reused.unwrap_or(self.next_slot);
         let phase = 22i64;
         let nrhs = 0i64;
         let msglvl = 0i64;
@@ -665,11 +742,19 @@ impl RustMklSymbolicPool64 {
                 );
             });
             if err != 0 {
+                if reused.is_some() {
+                    self.free_slots.push(mnum);
+                }
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                     "RustMkl64 phase=22 failed err={err}"
                 )));
             }
-            self.slot_vals_c32.push(buf);
+            if reused.is_some() {
+                self.slot_vals_c32[(mnum - 1) as usize] = buf;
+            } else {
+                self.slot_vals_c32.push(buf);
+                self.next_slot += 1;
+            }
         } else {
             let buf: Vec<[f64; 2]> = vr.iter().zip(vi.iter()).map(|(&r, &i)| [r, i]).collect();
             py.allow_threads(|| unsafe {
@@ -693,13 +778,20 @@ impl RustMklSymbolicPool64 {
                 );
             });
             if err != 0 {
+                if reused.is_some() {
+                    self.free_slots.push(mnum);
+                }
                 return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                     "RustMkl64 phase=22 failed err={err}"
                 )));
             }
-            self.slot_vals_c64.push(buf);
+            if reused.is_some() {
+                self.slot_vals_c64[(mnum - 1) as usize] = buf;
+            } else {
+                self.slot_vals_c64.push(buf);
+                self.next_slot += 1;
+            }
         }
-        self.next_slot += 1;
         Ok(mnum)
     }
 

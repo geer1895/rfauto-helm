@@ -1,4 +1,4 @@
-"""Universal 4-device RF benchmark zoo for `rfauto-helm`."""
+"""RF benchmark devices for `rfauto-helm`."""
 
 from rfauto_helm.fem.devices.combline_cavity import (
     ComblineCavitySystem,
@@ -8,21 +8,10 @@ from rfauto_helm.fem.devices.microstrip_filter import (
     MicrostripFilterSystem,
     build_microstrip_filter_ds,
 )
-from rfauto_helm.fem.devices.package_via_diff import (
-    DifferentialViaSystem,
-    build_differential_via_4port,
-    single_ended_to_mixed_mode,
-)
-from rfauto_helm.fem.devices.waveguide_3d import Waveguide3DSystem, build_wr90_cavity_3d
 
 __all__ = [
     "ComblineCavitySystem",
-    "DifferentialViaSystem",
     "MicrostripFilterSystem",
-    "Waveguide3DSystem",
     "build_combline_cavity_filter",
-    "build_differential_via_4port",
     "build_microstrip_filter_ds",
-    "build_wr90_cavity_3d",
-    "single_ended_to_mixed_mode",
 ]

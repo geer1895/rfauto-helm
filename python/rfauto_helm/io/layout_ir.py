@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -565,6 +564,9 @@ class AutoPortSpec:
     layer_name: str = ""
     width_m: float | None = None
     orientation_deg: float | None = None
+    port_kind: str = "auto"  # "auto" | "waveport" | "lumped"
+    orientation: str = "vertical"  # "vertical" | "horizontal"
+    ref_y_m: float | None = None
 
 
 @dataclass(slots=True)
@@ -817,6 +819,13 @@ def _use_waveport_pair(ir: LayoutDesignIR) -> bool:
     """Return True iff `ir` uses the classic 0/2 opposite-wall 2D-FEM waveport path."""
     if len(ir.ports) == 0:
         return True
+    if any(str(getattr(p, "port_kind", "auto")).strip().lower() == "lumped" for p in ir.ports):
+        return False
+    if any(
+        str(getattr(p, "orientation", "vertical")).strip().lower() == "horizontal"
+        for p in ir.ports
+    ):
+        return False
     if len(ir.ports) != 2:
         return False
     x_span = float(ir.x_span_m)
@@ -825,25 +834,58 @@ def _use_waveport_pair(ir: LayoutDesignIR) -> bool:
     tol_z = max(1.0e-5, 0.02 * z_span)
     x0, z0 = float(ir.ports[0].signal_xz_m[0]), float(ir.ports[0].signal_xz_m[1])
     x1, z1 = float(ir.ports[1].signal_xz_m[0]), float(ir.ports[1].signal_xz_m[1])
-    return (
+    on_opp = (
         (abs(z0) <= tol_z and abs(z1 - z_span) <= tol_z)
         or (abs(z0 - z_span) <= tol_z and abs(z1) <= tol_z)
         or (abs(x0) <= tol_x and abs(x1 - x_span) <= tol_x)
         or (abs(x0 - x_span) <= tol_x and abs(x1) <= tol_x)
     )
+    if any(str(getattr(p, "port_kind", "auto")).strip().lower() == "waveport" for p in ir.ports):
+        if not on_opp:
+            raise ValueError(
+                "AutoPortSpec.port_kind='waveport' requires 2 ports on opposite outer walls"
+            )
+        return True
+    return on_opp
+
+
+def _nearest_ref_ground_y(ir: LayoutDesignIR, py: float, y_board_lo: float) -> float:
+    """Select the nearest adjacent reference ground layer elevation instead of bottom `y_lo`.
+
+    Prevents shorting internal layers on 4+ layer boards while preserving `y_board_lo` for
+    standard 2-layer microstrip stackups.
+    """
+    if len(ir.layers) <= 2:
+        return y_board_lo
+    # Collect dielectric layer interfaces strictly distinct from py
+    iface_ys = sorted(
+        {
+            float(val)
+            for ly in ir.layers
+            for val in (ly.y_bot_m, ly.y_top_m)
+            if abs(float(val) - py) > 1.0e-9
+        }
+    )
+    # Prefer closest interface strictly below py (adjacent return plane under signal layer)
+    below = [y for y in iface_ys if y < py - 1.0e-9]
+    if below:
+        return float(below[-1])
+    if iface_ys:
+        return float(min(iface_ys, key=lambda y: abs(y - py)))
+    return y_board_lo
 
 
 def _compute_lumped_port_sheets(ir: LayoutDesignIR) -> list[dict[str, Any]]:
-    """Compute vertical lumped-port sheet descriptors for arbitrary 1/2/3/4/N-port 3D layouts."""
+    """Compute vertical or horizontal in-plane lumped-port sheet descriptors for N-port layouts."""
     if _use_waveport_pair(ir) or not ir.ports:
         return []
     x_span = float(ir.x_span_m)
     z_span = float(ir.z_span_m)
-    y_lo = min(float(ly.y_bot_m) for ly in ir.layers)
+    y_board_lo = min(float(ly.y_bot_m) for ly in ir.layers)
     tol_x = max(1.0e-5, 0.02 * x_span)
     tol_z = max(1.0e-5, 0.02 * z_span)
     h_sub_est = max(
-        (float(p.y_m) - y_lo for p in ir.ports if float(p.y_m) > y_lo),
+        (float(p.y_m) - y_board_lo for p in ir.ports if float(p.y_m) > y_board_lo),
         default=0.5e-3,
     )
     out: list[dict[str, Any]] = []
@@ -851,7 +893,50 @@ def _compute_lumped_port_sheets(ir: LayoutDesignIR) -> list[dict[str, Any]]:
         px = min(max(float(p.signal_xz_m[0]), 0.0), x_span)
         pz = min(max(float(p.signal_xz_m[1]), 0.0), z_span)
         py = float(p.y_m)
-        hp = max(abs(py - y_lo), 1e-6)
+        orient = str(getattr(p, "orientation", "vertical")).strip().lower()
+        if orient == "horizontal":
+            # In-plane gap lumped port from signal_xz_m to ref_gnd_xz_m on layer y = py
+            gx = min(max(float(p.ref_gnd_xz_m[0]), 0.0), x_span)
+            gz = min(max(float(p.ref_gnd_xz_m[1]), 0.0), z_span)
+            dx_g, dz_g = gx - px, gz - pz
+            gap_len = float(np.hypot(dx_g, dz_g))
+            if gap_len <= 1.0e-9:
+                raise ValueError(
+                    f"Horizontal lumped port {p.name!r} needs distinct signal_xz_m & ref_gnd_xz_m"
+                )
+            ux, uz = dx_g / gap_len, dz_g / gap_len
+            w_port = (
+                float(p.width_m)
+                if p.width_m is not None and float(p.width_m) > 1.0e-6
+                else max(0.5 * h_sub_est, 0.4e-3)
+            )
+            out.append(
+                {
+                    "port_index": idx,
+                    "tag": 100 + idx,
+                    "p0": (px, pz),
+                    "p1": (gx, gz),
+                    "y_lo": py,
+                    "y_hi": py,
+                    "height_m": gap_len,
+                    "width_m": w_port,
+                    "z0_ohm": float(p.z0_ohm) if float(p.z0_ohm) > 0.0 else 50.0,
+                    "wall": "horizontal",
+                    "orientation": "horizontal",
+                    "axis_dir": (ux, 0.0, uz),
+                }
+            )
+            continue
+
+        ref_y_opt = getattr(p, "ref_y_m", None)
+        y_ref = (
+            float(ref_y_opt)
+            if ref_y_opt is not None
+            else _nearest_ref_ground_y(ir, py, y_board_lo)
+        )
+        y_lo_p = min(y_ref, py)
+        y_hi_p = max(y_ref, py)
+        hp = max(y_hi_p - y_lo_p, 1e-6)
         on_x_lo = abs(px) <= tol_x
         on_x_hi = abs(px - x_span) <= tol_x
         on_z_lo = abs(pz) <= tol_z
@@ -915,12 +1000,14 @@ def _compute_lumped_port_sheets(ir: LayoutDesignIR) -> list[dict[str, Any]]:
                 "tag": 100 + idx,
                 "p0": p0,
                 "p1": p1,
-                "y_lo": y_lo,
-                "y_hi": py,
+                "y_lo": y_lo_p,
+                "y_hi": y_hi_p,
                 "height_m": hp,
                 "width_m": eff_w,
                 "z0_ohm": float(p.z0_ohm) if float(p.z0_ohm) > 0.0 else 50.0,
                 "wall": wall,
+                "orientation": "vertical",
+                "axis_dir": (0.0, 1.0, 0.0),
             }
         )
     return out
@@ -1330,6 +1417,25 @@ def _mesh_layout_ir_unified(
         fc_x = float(np.mean(pt[:, 0]))
         fc_z = float(np.mean(pt[:, 2]))
         for lp in lumped_port_sheets:
+            if lp.get("orientation") == "horizontal":
+                if not np.all(np.abs(pt[:, 1] - float(lp["y_lo"])) <= max(tol, 1e-6)):
+                    continue
+                p0x, p0z = lp["p0"]
+                p1x, p1z = lp["p1"]
+                dx, dz = p1x - p0x, p1z - p0z
+                slen = float(np.hypot(dx, dz))
+                if slen <= 1e-12:
+                    continue
+                ux, uz = dx / slen, dz / slen
+                nx_s, nz_s = -uz, ux
+                proj_l = (fc_x - p0x) * ux + (fc_z - p0z) * uz
+                proj_n = abs((fc_x - p0x) * nx_s + (fc_z - p0z) * nz_s)
+                if (
+                    -0.02 * slen <= proj_l <= 1.02 * slen
+                    and proj_n <= 0.5 * float(lp["width_m"]) + tol
+                ):
+                    return int(lp["tag"])
+                continue
             if not (lp["y_lo"] - tol <= fc_y <= lp["y_hi"] + tol):
                 continue
             p0x, p0z = lp["p0"]
@@ -1562,136 +1668,6 @@ def _mesh_layout_ir_unified(
     if hilbert_order:
         mesh = apply_hilbert_tet_order(mesh)
     return mesh
-
-
-def build_tagged_mesh_from_layout_ir(
-    ir: LayoutDesignIR,
-    *,
-    nx: int = 4,
-    nz: int = 6,
-    ny_per_layer: int = 1,
-) -> dict[str, Any]:
-    """Build a conforming Dompierre 3D mesh (with `ViaCyl` metal walls) from `LayoutDesignIR`."""
-    return _mesh_layout_ir_unified(
-        ir, copper_thickness_m=0.0, nx=nx, nz=nz, ny_per_layer=ny_per_layer
-    )
-
-
-def export_layout_ir_to_gmsh_geo(ir: LayoutDesignIR, out_path: str | Path) -> Path:
-    """Export a neutral OpenCASCADE Gmsh ``.geo`` script without importing ``gmsh``."""
-    lines = [
-        f'// Neutral Gmsh .geo exported by rfauto-helm LayoutDesignIR: {ir.name}',
-        'SetFactory("OpenCASCADE");',
-    ]
-    for idx, ly in enumerate(ir.layers, start=1):
-        dy = ly.y_top_m - ly.y_bot_m
-        lines.append(
-            f"Box({idx}) = {{0, {ly.y_bot_m:.12g}, 0, {ir.x_span_m:.12g}, {dy:.12g}, "
-            f"{ir.z_span_m:.12g}}};"
-        )
-        lines.append(f'Physical Volume("{ly.name}", {ly.tag}) = {{{idx}}};')
-    for idx, tr in enumerate(ir.traces, start=1):
-        dx = tr.x_max_m - tr.x_min_m
-        dz = tr.z_max_m - tr.z_min_m
-        sid = 100 + idx
-        lines.append(
-            f"Rectangle({sid}) = {{{tr.x_min_m:.12g}, {tr.y_m:.12g}, {tr.z_min_m:.12g}, "
-            f"{dx:.12g}, {dz:.12g}}};"
-        )
-        # Rotate default OpenCASCADE X-Y Rectangle by +Pi/2 around +X into horizontal X-Z plane
-        lines.append(
-            f"Rotate {{{{1, 0, 0}}, {{{tr.x_min_m:.12g}, {tr.y_m:.12g}, {tr.z_min_m:.12g}}}, "
-            f"Pi/2}} {{ Surface{{{sid}}}; }}"
-        )
-    for idx, v in enumerate(ir.vias, start=1):
-        dy = v.y_top_m - v.y_bot_m
-        lines.append(
-            f"Cylinder({200 + idx}) = {{{v.x_m:.12g}, {v.y_bot_m:.12g}, {v.z_m:.12g}, "
-            f"0, {dy:.12g}, 0, {v.radius_m:.12g}}};"
-        )
-    pt_id = 1000
-    line_id = 2000
-    for idx, tp in enumerate(ir.trace_polys, start=1):
-        if len(tp.vertices_xz_m) >= 3:
-            p_ids: list[int] = []
-            for vx, vz in tp.vertices_xz_m:
-                pt_id += 1
-                lines.append(f"Point({pt_id}) = {{{vx:.12g}, {tp.y_m:.12g}, {vz:.12g}}};")
-                p_ids.append(pt_id)
-            l_ids: list[int] = []
-            for k in range(len(p_ids)):
-                line_id += 1
-                lines.append(f"Line({line_id}) = {{{p_ids[k]}, {p_ids[(k + 1) % len(p_ids)]}}};")
-                l_ids.append(line_id)
-            lines.append(f"Curve Loop({300 + idx}) = {{{', '.join(map(str, l_ids))}}};")
-            lines.append(f"Plane Surface({300 + idx}) = {{{300 + idx}}};")
-    for idx, ap in enumerate(ir.antipads, start=1):
-        did = 400 + idx
-        lines.append(
-            f"Disk({did}) = {{{ap.x_m:.12g}, {ap.y_m:.12g}, {ap.z_m:.12g}, "
-            f"{ap.radius_m:.12g}, {ap.radius_m:.12g}}};"
-        )
-        # Rotate default OpenCASCADE X-Y Disk by +Pi/2 around +X into horizontal X-Z plane
-        lines.append(
-            f"Rotate {{{{1, 0, 0}}, {{{ap.x_m:.12g}, {ap.y_m:.12g}, {ap.z_m:.12g}}}, "
-            f"Pi/2}} {{ Surface{{{did}}}; }}"
-        )
-    p = Path(out_path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return p
-
-
-def gdsfactory_stackup_to_layout_ir(
-    stackup: dict[str, Any],
-    *,
-    name: str = "gdsfactory_import",
-) -> LayoutDesignIR:
-    """Convert a gdsfactory-compatible layer-stackup JSON dict into neutral `LayoutDesignIR`."""
-    layers: list[StackupLayer] = []
-    for idx, raw_ly in enumerate(stackup.get("layers", []), start=1):
-        zmin = float(raw_ly.get("zmin_m", float(raw_ly.get("zmin_um", 0.0)) * 1e-6))
-        thick = float(raw_ly.get("thickness_m", float(raw_ly.get("thickness_um", 0.0)) * 1e-6))
-        layers.append(
-            StackupLayer(
-                name=str(raw_ly.get("name", f"layer_{idx}")),
-                y_bot_m=zmin,
-                y_top_m=zmin + max(thick, 1e-9),
-                eps_r=float(raw_ly.get("eps_r", 1.0)),
-                tan_delta=float(raw_ly.get("tan_delta", 0.0)),
-                tag=int(raw_ly.get("tag", idx)),
-            )
-        )
-    traces = [
-        TraceRect(
-            name=str(tr.get("name", f"tr_{i}")),
-            x_min_m=float(tr["x_min_m"]),
-            x_max_m=float(tr["x_max_m"]),
-            z_min_m=float(tr["z_min_m"]),
-            z_max_m=float(tr["z_max_m"]),
-            y_m=float(tr["y_m"]),
-        )
-        for i, tr in enumerate(stackup.get("traces", []))
-    ]
-    vias = [
-        ViaCyl(
-            name=str(v.get("name", f"via_{i}")),
-            x_m=float(v["x_m"]),
-            z_m=float(v["z_m"]),
-            y_bot_m=float(v["y_bot_m"]),
-            y_top_m=float(v["y_top_m"]),
-            radius_m=float(v["radius_m"]),
-        )
-        for i, v in enumerate(stackup.get("vias", []))
-    ]
-    return LayoutDesignIR(
-        name=name,
-        x_span_m=float(stackup["x_span_m"]),
-        z_span_m=float(stackup["z_span_m"]),
-        layers=layers,
-        traces=traces,
-        vias=vias,
-    )
 
 
 def extrude_layout_ir_to_3d_tagged_mesh(
@@ -1934,15 +1910,20 @@ def build_layout_3d_system(
         bcs[16] = BoundarySpec(kind="pmc")
     for lp in _compute_lumped_port_sheets(ir_eff):
         lp_tag = int(lp["tag"])
-        if bool(np.any(tri_tags == lp_tag)):
-            bcs[lp_tag] = BoundarySpec(
-                kind="lumped_port",
-                port_index=int(lp["port_index"]),
-                z_ref_ohm=float(lp["z0_ohm"]),
-                lumped_width_m=float(lp["width_m"]),
-                lumped_height_m=float(lp["height_m"]),
-                port_axis_dir=(0.0, 1.0, 0.0),
+        if not bool(np.any(tri_tags == lp_tag)):
+            raise ValueError(
+                f"Lumped port index {int(lp['port_index'])} (surface tag {lp_tag}, "
+                f"wall={lp.get('wall')}, orientation={lp.get('orientation', 'vertical')}) "
+                "matched zero mesh triangles; refine mesh or adjust port position/width."
             )
+        bcs[lp_tag] = BoundarySpec(
+            kind="lumped_port",
+            port_index=int(lp["port_index"]),
+            z_ref_ohm=float(lp["z0_ohm"]),
+            lumped_width_m=float(lp["width_m"]),
+            lumped_height_m=float(lp["height_m"]),
+            port_axis_dir=tuple(lp.get("axis_dir", (0.0, 1.0, 0.0))),
+        )
     for rlc_idx, le in enumerate(ir_eff.lumped_elements):
         st = _compute_lumped_rlc_strip(le)
         if st is None:
@@ -2034,8 +2015,5 @@ __all__ = [
     "TraceRect",
     "ViaCyl",
     "build_layout_3d_system",
-    "build_tagged_mesh_from_layout_ir",
-    "export_layout_ir_to_gmsh_geo",
     "extrude_layout_ir_to_3d_tagged_mesh",
-    "gdsfactory_stackup_to_layout_ir",
 ]

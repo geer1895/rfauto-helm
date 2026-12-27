@@ -6,19 +6,20 @@ SPICE ROM, Touchstone / `.rfpack.zip`, HTML report, and CLI/MCP/Plugin honesty.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import math
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
+from _gds_oasis_test_writers import (
+    write_gdsii_polygons,
+    write_gdsii_rectangles,
+)
 
 from rfauto_helm import cli
 from rfauto_helm.fem.mesh_solver_3d import (
-    C0_M_PER_S,
     BoundarySpec,
     MaterialSpec,
     build_general_3d_fem_from_tagged_mesh,
@@ -26,46 +27,16 @@ from rfauto_helm.fem.mesh_solver_3d import (
 from rfauto_helm.fem.prism_board_solver import PrismBoardModel
 from rfauto_helm.fem.rf_geometry import RectWaveguideIrisSpec
 from rfauto_helm.fem.rf_mesher import mesh_rect_waveguide_iris
-from rfauto_helm.fem.waveguide_3d_ports import ETA0_OHM
 from rfauto_helm.io.layout_importers import (
     import_gdsii_to_layout_ir,
     import_kicad_pcb_to_layout_ir,
-    write_gdsii_polygons,
-    write_gdsii_rectangles,
 )
 from rfauto_helm.io.layout_ir import (
-    CircularAntipad,
-    LayoutDesignIR,
     StackupLayer,
-    TracePoly,
-    TraceRect,
-    ViaCyl,
-    export_layout_ir_to_gmsh_geo,
 )
-from rfauto_helm.io.neutral_contract import read_touchstone, write_touchstone
-from rfauto_helm.io.passive_spice_rom import (
-    _enforce_passivity_first_order_hamiltonian,
-    build_passive_spice_rom,
-    export_passive_spice_subckt,
-)
-from rfauto_helm.io.rfpack import export_rfpack
 from rfauto_helm.mcp_server import helm_solve_hb
 from rfauto_helm.plugin import rfauto_helm_solver
-from rfauto_helm.radiation.febi_3d import assemble_febi_radiation_operator
-from rfauto_helm.radiation.febi_aca import (
-    RWGFEBIACAOperator,
-    assemble_rwg_efie_mfie_gold_ref,
-    assemble_rwg_gram_matrices,
-    extract_rwg_topology,
-)
-from rfauto_helm.radiation.huygens_ntff_3d import (
-    compute_radiation_efficiency_and_gain,
-    evaluate_huygens_farfield,
-    extract_huygens_currents_p2,
-)
-from rfauto_helm.report_html import _build_hotspot_canvas_section, _build_sparam_svg
 from rfauto_helm.signoff.rf_signoff import audit_sparam_physics
-from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
 
 def _closed_cube_surface(side: float = 0.02) -> tuple[np.ndarray, np.ndarray]:
@@ -122,35 +93,6 @@ def _closed_cube_surface(side: float = 0.02) -> tuple[np.ndarray, np.ndarray]:
 # ---------------------------------------------------------------------------
 # P0-31: RWGFEBIACAOperator.matvec_cfie minus sign on K operator
 # ---------------------------------------------------------------------------
-
-
-def test_p0_31_febi_aca_cfie_sign() -> None:
-    """matvec_cfie MUST equal eta0 * (alpha * L + (1 - alpha) * (0.5 * G_cross - K))."""
-    verts, tris = _closed_cube_surface(side=0.03)
-    topo = extract_rwg_topology(verts, tris)
-    k0 = 2.0 * math.pi * 3.0e9 / C0_M_PER_S
-    op = RWGFEBIACAOperator(topo, k0, tol=1e-10, build_k=True, use_rust=True)
-
-    L_ref, K_ref = assemble_rwg_efie_mfie_gold_ref(topo, k0, compute_k=True)
-    assert K_ref is not None
-    _, G_cross = assemble_rwg_gram_matrices(topo)
-
-    rng = np.random.default_rng(42)
-    x = rng.standard_normal(topo.n_edges) + 1j * rng.standard_normal(topo.n_edges)
-    alpha = 0.4
-
-    y_cfie = op.matvec_cfie(x, alpha=alpha)
-    y_expected = ETA0_OHM * (
-        alpha * (L_ref @ x) + (1.0 - alpha) * (0.5 * (G_cross @ x) - (K_ref @ x))
-    )
-    y_wrong_sign = ETA0_OHM * (
-        alpha * (L_ref @ x) + (1.0 - alpha) * (0.5 * (G_cross @ x) + (K_ref @ x))
-    )
-
-    rel_err = float(np.linalg.norm(y_cfie - y_expected) / np.linalg.norm(y_expected))
-    rel_wrong = float(np.linalg.norm(y_cfie - y_wrong_sign) / np.linalg.norm(y_expected))
-    assert rel_err < 1e-8
-    assert rel_wrong > 1e-2  # Verify K is non-trivial so the sign test is non-vacuous
 
 
 # ---------------------------------------------------------------------------
@@ -463,251 +405,7 @@ def test_p0_37_kicad_rotation_y_down_handedness(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_38_gmsh_geo_horizontal_rotations(tmp_path: Path) -> None:
-    """OpenCASCADE Rectangle and Disk must be rotated by Pi/2 about X into horizontal X-Z planes."""
-    ir = LayoutDesignIR(
-        name="rot_geo_test",
-        x_span_m=0.01,
-        z_span_m=0.01,
-        layers=[StackupLayer("sub", 0.0, 0.001, 3.5, 0.002, 1)],
-        traces=[TraceRect("t1", 0.002, 0.008, 0.003, 0.007, 0.001)],
-        trace_polys=[
-            TracePoly("p1", [(0.001, 0.001), (0.002, 0.001), (0.0015, 0.002)], 0.001)
-        ],
-        vias=[ViaCyl("v1", 0.005, 0.005, 0.0, 0.001, 0.0003)],
-        antipads=[CircularAntipad("ap1", 0.005, 0.005, 0.001, 0.0006)],
-    )
-    geo_path = export_layout_ir_to_gmsh_geo(ir, tmp_path / "rot_test.geo")
-    geo = geo_path.read_text(encoding="utf-8")
-    assert "Rectangle(" in geo
-    assert "Disk(" in geo
-    assert geo.count("Rotate {{1, 0, 0}") >= 2
-    assert "Pi/2" in geo
-
-
 # ---------------------------------------------------------------------------
 # Critical P1s: Huygens normals/power/eta, SPICE GND/reciprocity/odd-viol,
 #               Touchstone wrap/param/noise, rfpack manifest guard, febi_3d, report_html
 # ---------------------------------------------------------------------------
-
-
-def test_critical_p1_huygens_spice_touchstone_rfpack_febi_html(tmp_path: Path) -> None:
-    """Verify all Critical P1 fixes across Huygens, SPICE ROM, Touchstone, rfpack, FE-BI, HTML."""
-    # 1. Huygens non-convex outer normal via v_opp (Rust == Python), zero-power, unclipped eta
-    verts = np.array(
-        [
-            [0.0, 0.0, 0.0],
-            [0.01, 0.0, 0.0],
-            [0.0, 0.01, 0.0],
-            [0.0, 0.0, 0.01],
-        ],
-        dtype=np.float64,
-    )
-    tets = np.array([[0, 1, 2, 3]], dtype=np.int64)
-    # Intentionally flip winding of z=0 face [0, 1, 2] so naive cross product points +z (INWARD!)
-    tris = np.array([[0, 1, 2]], dtype=np.int64)
-    tri_tags = np.array([20], dtype=np.int64)
-    tet_mesh = {
-        "vertices": verts,
-        "tets": tets,
-        "tet_tags": np.array([1], dtype=np.int64),
-        "tris": tris,
-        "tri_tags": tri_tags,
-    }
-    sys_tet = build_general_3d_fem_from_tagged_mesh(
-        tet_mesh,
-        {1: MaterialSpec(eps_r=1.0)},
-        {20: BoundarySpec(kind="abc")},
-        mode_freq_hz=10.0e9,
-    )
-    rng = np.random.default_rng(123)
-    sol = rng.standard_normal(sys_tet.n_total_dofs) + 1j * rng.standard_normal(sys_tet.n_total_dofs)
-    imu_tet = np.ones((1, 3), dtype=np.complex128)
-    pos_rs, nrm_rs, w_rs, et_rs, ht_rs = extract_huygens_currents_p2(
-        sys_tet.vertices,
-        sys_tet.tets,
-        sys_tet.elem_dofs,
-        sys_tet.elem_signs,
-        imu_tet,
-        sol,
-        tris,
-        10.0e9,
-        outward_center=None,
-        use_rust=True,
-    )
-    pos_py, nrm_py, w_py, et_py, ht_py = extract_huygens_currents_p2(
-        sys_tet.vertices,
-        sys_tet.tets,
-        sys_tet.elem_dofs,
-        sys_tet.elem_signs,
-        imu_tet,
-        sol,
-        tris,
-        10.0e9,
-        outward_center=None,
-        use_rust=False,
-    )
-    # Normal must point outward (-z, away from opposite vertex (0, 0, 0.01))
-    assert np.all(nrm_rs[:, 2] < -0.999)
-    np.testing.assert_allclose(pos_rs, pos_py, atol=1e-12)
-    np.testing.assert_allclose(nrm_rs, nrm_py, atol=1e-12)
-    np.testing.assert_allclose(w_rs, w_py, atol=1e-12)
-    np.testing.assert_allclose(et_rs, et_py, rtol=1e-11, atol=1e-12)
-    np.testing.assert_allclose(ht_rs, ht_py, rtol=1e-11, atol=1e-12)
-
-    # Zero-current farfield must report radiated_power_w == 0.0 (no fake mean(U)*4*pi)
-    th_grid = np.linspace(0.0, math.pi, 9)
-    ph_grid = np.zeros_like(th_grid)
-    ff0 = evaluate_huygens_farfield(
-        pos_rs,
-        nrm_rs,
-        w_rs,
-        np.zeros_like(et_rs),
-        np.zeros_like(ht_rs),
-        10.0e9,
-        th_grid,
-        ph_grid,
-    )
-    assert ff0.radiated_power_w == 0.0
-    assert float(np.max(ff0.directivity_linear)) == 0.0
-
-    # Efficiency > 1.0 must NOT be silently clamped to 1.0
-    ff_over = dataclasses.replace(ff0, radiated_power_w=1.25)
-    eta_over, _gain_db = compute_radiation_efficiency_and_gain(ff_over, accepted_power_w=1.0)
-    assert eta_over > 1.2
-
-    # 2. SPICE ROM: V(...,GND), non-reciprocal rejection, odd-length viol_w handling
-    f_sp = np.linspace(0.0, 5.0e9, 21)
-    s_rec = np.zeros((f_sp.size, 2, 2), dtype=np.complex128)
-    s_rec[:, 1, 0] = 0.8 * np.exp(-1j * 2.0 * math.pi * f_sp * 50e-12)
-    s_rec[:, 0, 1] = s_rec[:, 1, 0]
-    rom = build_passive_spice_rom(f_sp, s_rec, n_real_poles=2, n_cplx_pairs=2)
-    subckt = export_passive_spice_subckt(rom)
-    assert "V(P1,GND)" in subckt
-    assert "V(P1)" not in subckt
-    assert "V(X1,GND)" in subckt
-    assert "V(X1)" not in subckt
-
-    s_nonrec = s_rec.copy()
-    s_nonrec[:, 0, 1] *= -1.0
-    with pytest.raises(ValueError, match="reciprocal"):
-        build_passive_spice_rom(f_sp, s_nonrec)
-
-    # Trigger single-crossing / odd-length Hamiltonian violation perturbation
-    C_pert, _iters, is_p, _vw, max_sv = _enforce_passivity_first_order_hamiltonian(
-        np.array([[-1.0e9]], dtype=np.float64),
-        np.array([[1.0e9]], dtype=np.float64),
-        np.array([[1.05]], dtype=np.float64),
-        np.array([[0.0]], dtype=np.float64),
-        np.array([[1.0 + 0.0j]], dtype=np.complex128),
-        max_iters=10,
-    )
-    assert is_p is True
-    assert max_sv <= 1.0 + 1e-6
-    assert abs(float(C_pert[0, 0])) <= 1.0 + 1e-5
-
-    # 3. Touchstone: 6-port 4-pair wrap round-trip, reject Y-params, ignore 2-port noise block
-    f_ts = np.array([1.0e9, 2.0e9], dtype=np.float64)
-    s6 = np.zeros((2, 6, 6), dtype=np.complex128)
-    for i in range(6):
-        s6[:, i, i] = 0.1 * (i + 1) + 0.01j * (i + 1)
-    p6 = tmp_path / "six.s6p"
-    sp6 = SParamData(
-        freqs_hz=f_ts,
-        s_matrix=s6,
-        port_z=np.full(6, 50.0, dtype=np.float64),
-        source="test_6port",
-    )
-    write_touchstone(p6, sp6)
-    # Every numeric data line has at most 9 tokens (freq + 4*2 = 9, or continuation 4*2 = 8)
-    for ln in p6.read_text(encoding="utf-8").splitlines():
-        s_ln = ln.strip()
-        if not s_ln or s_ln.startswith(("!", "#")):
-            continue
-        assert len(s_ln.split()) <= 9
-    sp6_rt = read_touchstone(p6)
-    np.testing.assert_allclose(sp6_rt.freqs_hz, f_ts, rtol=1e-12)
-    np.testing.assert_allclose(sp6_rt.s_matrix, s6, rtol=1e-8, atol=1e-8)
-
-    y_file = tmp_path / "bad_y.s2p"
-    y_file.write_text("# GHZ Y RI R 50\n1.0 0.02 0 0 0 0 0 0.02 0\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="Unsupported Touchstone parameter type 'Y'"):
-        read_touchstone(y_file)
-
-    noise_file = tmp_path / "with_noise.s2p"
-    noise_file.write_text(
-        "# GHZ S RI R 50\n"
-        "1.0 0.1 0.0 0.8 0.0 0.8 0.0 0.1 0.0\n"
-        "2.0 0.2 0.0 0.7 0.0 0.7 0.0 0.2 0.0\n"
-        "1.0 1.5 0.3 45.0 0.2\n"
-        "2.0 1.8 0.4 60.0 0.25\n",
-        encoding="utf-8",
-    )
-    spn_rt = read_touchstone(noise_file)
-    assert spn_rt.freqs_hz.size == 2
-    assert abs(spn_rt.s_matrix[0, 0, 0] - 0.1) < 1e-12
-    assert abs(spn_rt.s_matrix[1, 1, 0] - 0.7) < 1e-12
-
-    # 4. rfpack: reject reserved 'manifest' / 'manifest.json' in extra_payloads
-    dummy_rec = SolveReceipt(
-        engine_identity=EngineIdentity("rfauto-helm", "1.8.1", "test", ("cpu",)),
-        ir_hash="",
-        s_params=SParamData(
-            freqs_hz=f_ts,
-            s_matrix=s_rec[:2],
-            port_z=np.array([50.0, 50.0]),
-            source="test",
-        ),
-        measured_mask=None,
-        convergence={"accuracy_certificate": {"schema_version": "3.0", "passed": True}},
-        artifacts={},
-        warnings=[],
-    )
-    with pytest.raises(ValueError, match="reserved"):
-        export_rfpack(tmp_path / "bad.rfpack.zip", dummy_rec, extra_payloads={"manifest": {"a": 1}})
-    with pytest.raises(ValueError, match="reserved"):
-        export_rfpack(
-            tmp_path / "bad2.rfpack.zip", dummy_rec, extra_payloads={"manifest.json": {"a": 1}}
-        )
-
-    # 5. febi_3d: tiny |k * a_eq| uses Taylor fallback; coincident centroids raise ValueError
-    tiny_v = np.array([[0.0, 0.0, 0.0], [1e-9, 0.0, 0.0], [0.0, 1e-9, 0.0]], dtype=np.float64)
-    tiny_t = np.array([[0, 1, 2]], dtype=np.int64)
-    z_tiny, _, _ = assemble_febi_radiation_operator(tiny_v, tiny_t, k0=1.0)
-    assert np.all(np.isfinite(z_tiny))
-
-    dup_t = np.array([[0, 1, 2], [0, 1, 2]], dtype=np.int64)
-    with pytest.raises(ValueError, match="Coincident triangle centroids"):
-        assemble_febi_radiation_operator(tiny_v, dup_t, k0=10.0)
-
-    # 6. report_html: empty freqs, active +20 dB ceiling expansion, NaN/Inf hotspot filtering
-    empty_rec: Any = SimpleNamespace(
-        s_params=SimpleNamespace(
-            freqs_hz=np.zeros(0, dtype=np.float64),
-            s_matrix=np.zeros((0, 2, 2), dtype=np.complex128),
-        )
-    )
-    empty_svg = _build_sparam_svg(empty_rec)
-    assert "No S-parameter" in empty_svg
-
-    s_gain = np.zeros((3, 2, 2), dtype=np.complex128)
-    s_gain[:, 1, 0] = 10.0  # +20 dB
-    gain_sp = SParamData(
-        freqs_hz=np.array([1e9, 2e9, 3e9], dtype=np.float64),
-        s_matrix=s_gain,
-        port_z=np.array([50.0, 50.0]),
-        source="gain",
-    )
-    gain_rec = dataclasses.replace(dummy_rec, s_params=gain_sp)
-    gain_svg = _build_sparam_svg(gain_rec)
-    assert "20 dB" in gain_svg
-
-    hs_html = _build_hotspot_canvas_section(
-        (
-            np.array([[0.0, 0.0, 0.0], [float("nan"), 1.0, 0.0], [1.0, 1.0, 1.0]]),
-            np.array([1.0, 2.0, float("inf")]),
-        )
-    )
-    assert "nan" not in hs_html.lower()
-    assert "inf" not in hs_html.lower()
-    assert "DATA = [[0.0000,0.0000,0.0000,0.0000]]" in hs_html

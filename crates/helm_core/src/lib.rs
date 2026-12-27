@@ -97,13 +97,12 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mkl_bridge::RustMklSymbolicPool64>()?;
     m.add_function(wrap_pyfunction!(mkl_bridge::has_pardiso_64, m)?)?;
 
-    // Fused Rust 2D p=2 waveport (flat + curved 6-node), 3D p=2 surface mass, waveport RHS, Huygens NTFF & EPR
+    // Fused Rust 2D p=2 waveport (flat + curved 6-node), 3D p=2 surface mass, waveport RHS & Huygens NTFF
     m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_curved_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::assemble_surface_mass_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::assemble_waveport_rhs_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::extract_huygens_currents_p2_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(surface_asm::compute_epr_p2_rs, m)?)?;
 
     // Pure-Rust MIT faer sparse LU symbolic pool & runtime CPU ISA probe
     m.add_function(wrap_pyfunction!(sparse_lu_faer::cpu_isa_info, m)?)?;
@@ -120,15 +119,13 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(error_est::compute_hcurl_error_indicators_p2, m)?)?;
     m.add_function(wrap_pyfunction!(ale_cbf::ale_cbf_morph_and_check, m)?)?;
 
-    // Curved 10-node isoparametric p=2 (6-scalar & 9-scalar full) + mixed E-phi stabilization
+    // Curved 10-node isoparametric p=2 (6-scalar & 9-scalar full) + Tree-Cotree cohomology
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_nedelec_p2_csr, m)?)?;
     m.add_function(wrap_pyfunction!(
         curved_p2::assemble_curved_nedelec_p2_full_tensor_csr,
         m
     )?)?;
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_surface_mass_p2_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p1_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(ephi_asm::assemble_ephi_c_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::compute_tree_cotree_gauge_rs, m)?)?;
 
     // Full-vector tangential RWG EFIE/MFIE Wilton+Duffy & rayon octree ACA/H2 operator

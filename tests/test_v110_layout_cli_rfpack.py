@@ -22,6 +22,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _gds_oasis_test_writers import (
+    write_gdsii_rectangles,
+)
 
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.fem.mesh_solver_3d import read_tagged_gmsh_msh
@@ -29,7 +32,6 @@ from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality
 from rfauto_helm.io.layout_importers import (
     import_gdsii_to_layout_ir,
     import_kicad_pcb_to_layout_ir,
-    write_gdsii_rectangles,
 )
 from rfauto_helm.io.layout_ir import (
     LayoutDesignIR,

@@ -5,24 +5,20 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+from _gds_oasis_test_writers import (
+    write_gdsii_rectangles,
+)
 from scipy.sparse import linalg as spla
 
 from rfauto_helm.config import SweepAccounting
 from rfauto_helm.fem.hybrid_p_fem import build_hybrid_p1_p2_subsystem
 from rfauto_helm.fem.mesh_solver_3d import build_sisl_line_3d_fem
-from rfauto_helm.fem.nedelec_ref import assemble_nedelec_tet_reference, build_graded_tet_box
 from rfauto_helm.io.layout_importers import (
     import_gdsii_to_layout_ir,
     import_kicad_pcb_to_layout_ir,
-    write_gdsii_rectangles,
 )
 from rfauto_helm.io.layout_ir import StackupLayer
 from rfauto_helm.report_html import render_sweep_report_html
-from rfauto_helm.solver.ams_precond import (
-    AMSPreconditioner,
-    build_discrete_gradient,
-    build_vector_nodal_interp,
-)
 from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
 
@@ -40,46 +36,6 @@ def test_t40a_hybrid_p1_p2_subsystem() -> None:
     x_h = spla.spsolve(A_h, hyb.B[:, 0])
     rel = float(np.linalg.norm(A_h @ x_h - hyb.B[:, 0])) / float(np.linalg.norm(hyb.B[:, 0]))
     assert rel <= 1e-11
-
-
-def test_t40c_ams_preconditioner_accelerates_gmres() -> None:
-    """Additive Hiptmair-Xu AMS-lite preconditioner dramatically lowers GMRES iteration count."""
-    xs = np.linspace(0.0, 0.02, 4)
-    ys = np.linspace(0.0, 0.02, 4)
-    zs = np.linspace(0.0, 0.02, 4)
-    verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
-    K, M, _, _, edges = assemble_nedelec_tet_reference(verts, tets)
-    n_edges = int(edges.shape[0])
-    # SPD-like shifted curl-curl + small mass term (low-frequency regime where Jacobi stalls!)
-    A = (K + 1e-2 * M).tocsr()
-    G = build_discrete_gradient(edges, verts.shape[0])
-    Pi = build_vector_nodal_interp(verts, edges)
-    ams = AMSPreconditioner(A, G, Pi)
-
-    rng = np.random.default_rng(1)
-    b = rng.standard_normal(n_edges) + 1j * rng.standard_normal(n_edges)
-    iters_no = [0]
-    iters_yes = [0]
-    spla.gmres(
-        A,
-        b,
-        rtol=1e-6,
-        maxiter=80,
-        callback=lambda _r: iters_no.__setitem__(0, iters_no[0] + 1),
-        callback_type="pr_norm",
-    )
-    x_yes, info = spla.gmres(
-        A,
-        b,
-        M=ams.as_linear_operator(),
-        rtol=1e-6,
-        maxiter=80,
-        callback=lambda _r: iters_yes.__setitem__(0, iters_yes[0] + 1),
-        callback_type="pr_norm",
-    )
-    assert info == 0
-    assert float(np.linalg.norm(A @ x_yes - b)) / float(np.linalg.norm(b)) <= 1e-5
-    assert iters_yes[0] < iters_no[0]
 
 
 

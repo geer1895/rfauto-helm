@@ -1,19 +1,16 @@
-"""Modular plugin registry, universal-default feature flags, lazy plugin loader, and detector.
+"""Modular plugin registry and read-only detector matching 1:1 to real wired solver code.
 
 Design contract:
+- Every registered plugin maps directly to live solver code wired into CLI/MCP/runtime paths.
 - Universal optimizations that benefit every EM device default to ``True``.
-- Device-specific or workflow-specific accelerators default to ``False`` (explicit opt-in) so
-  unrelated devices never pay cold-start overhead or risk adverse behavior.
-- ``recommend_plugins(problem)`` is a pure read-only detector: it proposes which opt-in plugins
-  match a described problem without mutating global defaults.
-- ``load_plugin(name)`` lazily imports and returns the concrete runtime module(s) backing a
-  registered plugin (zero eager GPU/MKL import tax at package import time).
+- Device-specific or workflow-specific accelerators default to ``False`` (explicit opt-in).
+- ``recommend_plugins(problem)`` is a pure read-only detector.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import Literal
 
 PluginCategory = Literal["universal", "specialized"]
 
@@ -71,32 +68,16 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Auto-engaged at >= 40k DOFs when anchor_precision='auto'.",
         potential_overhead="Zero below 40k DOFs; promotes to complex128 if 3 IR steps miss tol.",
     ),
-    "p2_hierarchical_self_audit": PluginDescriptor(
-        name="p2_hierarchical_self_audit",
-        category="universal",
-        default_enabled=True,
-        summary="Zero-extra-solve order-2 hierarchical electric-energy ratio self-audit.",
-        when_to_enable="Available after any 3D p=2 solve to check mesh adequacy.",
-        potential_overhead="Sub-millisecond post-solve element loop.",
-    ),
     "goal_oriented_dwr_amr": PluginDescriptor(
         name="goal_oriented_dwr_amr",
         category="specialized",
         default_enabled=False,
         summary=(
             "Conforming 3D NVB mesh refinement guided by cascadic p=1->p=2 reciprocal DWR "
-            "(zero extra LU on A^T=A) and p=2 primal+adjoint DWR indicators."
+            "(zero extra LU on A^T=A)."
         ),
         when_to_enable="Multi-pass adaptive refinement targeting S-parameter accuracy near peaks.",
         potential_overhead="Adds a coarse p=1 screening solve and conforming NVB refinement pass.",
-    ),
-    "low_freq_stabilization": PluginDescriptor(
-        name="low_freq_stabilization",
-        category="specialized",
-        default_enabled=False,
-        summary="Mixed E-phi divergence-constrained FEM stable down to DC/kHz.",
-        when_to_enable="DC-to-GHz packaging, PDN, interconnects, and broadband SI/PI sweeps.",
-        potential_overhead="Adds scalar nodal potential DOFs unnecessary for pure microwave bands.",
     ),
     "huray_conductor_loss": PluginDescriptor(
         name="huray_conductor_loss",
@@ -110,8 +91,8 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         name="radiation_ntff_3d",
         category="specialized",
         default_enabled=False,
-        summary="3D Huygens-box NTFF far-field, directivity, axial ratio, and array active S.",
-        when_to_enable="Antennas, phased arrays, and beam-steering RIS metasurfaces.",
+        summary="3D Huygens-box NTFF far-field, directivity, realized gain, and axial ratio.",
+        when_to_enable="Antennas, phased arrays, and radiating open enclosures.",
         potential_overhead="Surface equivalence extraction and angular grid integration.",
     ),
     "layout_neutral_bridge": PluginDescriptor(
@@ -119,8 +100,8 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         category="specialized",
         default_enabled=False,
         summary=(
-            "Clean-room GDSII/OASIS/KiCad -> LayoutDesignIR -> spade 2D CDT + Voronoi LFS "
-            "Step-0 sizing + Dompierre 3D extrusion."
+            "Clean-room GDSII/OASIS/KiCad/IPC-2581/Gerber/DXF -> LayoutDesignIR -> spade 2D CDT "
+            "+ Dompierre 3D extrusion."
         ),
         when_to_enable="PCB/IC/package stackup import without embedding any CAD/GPL kernel.",
         potential_overhead="IR parsing, Voronoi medial sizing, and conforming 3D extrusion time.",
@@ -133,53 +114,29 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Large 3D models where high field gradients localize in small regions.",
         potential_overhead="Subspace slicing overhead; negligible benefit on tiny meshes.",
     ),
-    "scalable_ams_preconditioner": PluginDescriptor(
-        name="scalable_ams_preconditioner",
-        category="specialized",
-        default_enabled=False,
-        summary="Additive Hiptmair-Xu Auxiliary-Space Maxwell preconditioner (AMS-lite).",
-        when_to_enable="Memory-constrained iterative H(curl) solves where LU fill dominates.",
-        potential_overhead="Builds nodal scalar and vector coarse solves.",
-    ),
     "curved_isoparametric_tet": PluginDescriptor(
         name="curved_isoparametric_tet",
         category="specialized",
         default_enabled=False,
         summary="10-node isoparametric curved quadratic tetrahedra with exact Piola mapping.",
         when_to_enable="Circular vias, coaxial lines, and cylindrical/spherical cavities.",
-        potential_overhead="11-point quadrature and curved Jacobian evaluation per tet.",
+        potential_overhead="Positive-weight 24-pt order-6 quadrature and curved Jacobian per tet.",
     ),
     "febi_radiation_truncation": PluginDescriptor(
         name="febi_radiation_truncation",
         category="specialized",
         default_enabled=False,
-        summary="3D FE-BI exterior free-space Green's function & ACA/H2 radiation truncation.",
+        summary="Full-vector tangential RWG FE-BI & rayon octree ACA/H2 radiation truncation.",
         when_to_enable="Open antennas and radiating packages replacing thick air boxes/PML.",
         potential_overhead="Boundary integral assembly and ACA octree compression.",
-    ),
-    "epr_loss_analysis": PluginDescriptor(
-        name="epr_loss_analysis",
-        category="specialized",
-        default_enabled=False,
-        summary="Energy Participation Ratio (EPR) and loss-limited dielectric Q_diel extraction.",
-        when_to_enable="High-Q dielectric resonators and material loss budget breakdown.",
-        potential_overhead="Post-solve 4-point Keast element quadrature loop.",
     ),
     "nonlinear_dispersive_eigen": PluginDescriptor(
         name="nonlinear_dispersive_eigen",
         category="specialized",
         default_enabled=False,
-        summary="Chebyshev-linearized CORK-style nonlinear dispersive/lossy cavity eigensolver.",
-        when_to_enable="Extracting complex f_0 and unloaded Q_u with dispersive/SIBC operators.",
-        potential_overhead="Block colleague linearization proportional to polynomial degree.",
-    ),
-    "broadband_ephi_p2_gauge": PluginDescriptor(
-        name="broadband_ephi_p2_gauge",
-        category="specialized",
-        default_enabled=False,
-        summary="Order-2 mixed E-phi divergence-stabilized FEM eliminating low-freq breakdown.",
-        when_to_enable="Broadband kHz/MHz-to-GHz packaging, PDN, and SI/PI full-wave sweeps.",
-        potential_overhead="Adds scalar nodal Lagrange multiplier DOFs.",
+        summary="Sparse Krylov-CORK & contour FEAST nonlinear dispersive/lossy eigensolver.",
+        when_to_enable="Extracting complex f_0 and loaded/unloaded Q with dispersive/SIBC ops.",
+        potential_overhead="Rational linearization or contour solves proportional to mode count.",
     ),
     "prism_2p5d_board_solver": PluginDescriptor(
         name="prism_2p5d_board_solver",
@@ -187,8 +144,8 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         default_enabled=False,
         summary=(
             "Board-level 2.5D conforming triangular prism FEM with Snap-Rounding, Voronoi LFS, "
-            "electrostatic prior, dual-sided GSTC copper, Ruiz c32/c64 GMRES-IR, zero-extra-solve "
-            "adjoint attribution, DRC+ALE-CBF guard, homotopy damping, and 3-corner etch Minimax."
+            "dual-sided GSTC copper, Ruiz c32/c64 GMRES-IR, zero-extra-solve adjoint, and etch "
+            "corner sweeps."
         ),
         when_to_enable=(
             "Planar RF/mmWave PCBs, striplines, microstrips, and coupled planar filters."
@@ -201,8 +158,7 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         default_enabled=False,
         summary=(
             "DC-anchored real-orthogonal affine rational Krylov sweep with exact r x r Gram/QR "
-            "full-order residual, Loewner/passivity anchor selection, fixed-topology V_real prefix "
-            "reuse, Complex Poynting audit, and opt-in passive G-C SPICE .subckt export."
+            "full-order residual, Complex Poynting audit, and passive SPICE .subckt export."
         ),
         when_to_enable="0 Hz-to-mmWave dispersive sweeps and opt-in transient SPICE macromodels.",
         potential_overhead=(
@@ -214,146 +170,13 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         category="specialized",
         default_enabled=False,
         summary=(
-            "Clean-room multi-port Piecewise Harmonic Balance (1-tone & 2-tone quasi-periodic) "
-            "coupling DC-anchored Y_EM(k*omega_0) to Shockley diode & Angelov HEMT models via "
-            "Source Stepping + Damped Newton + Guarded Anderson + 1-solve layout adjoint."
+            "Clean-room multi-port Piecewise Harmonic Balance (1-tone & 2-tone quasi-periodic, "
+            "OSDI v0.3/v0.4, Doherty/balanced PA, autonomous OSC) with Load-Pull & adjoint."
         ),
         when_to_enable="Nonlinear RF PAs, mixers, multipliers, P1dB/PAE/IMD3 & layout adjoints.",
         potential_overhead="Evaluates Y_EM(k*omega_0) at k=0..H and runs compact dense HB Newton.",
     ),
 }
-
-
-def load_plugin(name: str) -> dict[str, Any]:
-    """Lazily import and return the runtime API objects implementing plugin ``name``."""
-    if name not in PLUGIN_REGISTRY:
-        raise ValueError(f"Unknown plugin {name!r}; valid={sorted(PLUGIN_REGISTRY)}")
-    if name in ("fast_sparse_waveport", "multimode_bordered_waveport"):
-        from rfauto_helm.fem import mesh_solver_3d, waveport_2d_fem
-
-        return {"waveport_2d_fem": waveport_2d_fem, "mesh_solver_3d": mesh_solver_3d}
-    if name in ("p2_mirror_symmetry_folding", "guarded_fp32_anchor_auto"):
-        from rfauto_helm.solver import sweep_engine
-
-        return {"sweep_engine": sweep_engine}
-    if name == "rust_p2_topology_axpby":
-        from rfauto_helm.fem import nedelec_p2_ref
-
-        return {"nedelec_p2_ref": nedelec_p2_ref}
-    if name in ("p2_hierarchical_self_audit", "goal_oriented_dwr_amr"):
-        from rfauto_helm.fem import amr_nvb_ref, amr_protocol, error_estimator
-
-        return {
-            "amr_nvb_ref": amr_nvb_ref,
-            "amr_protocol": amr_protocol,
-            "error_estimator": error_estimator,
-        }
-    if name in ("low_freq_stabilization", "broadband_ephi_p2_gauge"):
-        from rfauto_helm.fem import low_freq_ephi
-
-        return {"low_freq_ephi": low_freq_ephi}
-    if name == "huray_conductor_loss":
-        from rfauto_helm.fem import materials
-
-        return {"materials": materials}
-    if name in ("radiation_ntff_3d", "epr_loss_analysis"):
-        from rfauto_helm.radiation import huygens_ntff_3d
-
-        return {"huygens_ntff_3d": huygens_ntff_3d}
-    if name == "layout_neutral_bridge":
-        from rfauto_helm.io import layout_importers, layout_ir
-
-        return {"layout_ir": layout_ir, "layout_importers": layout_importers}
-    if name == "adaptive_hp_local":
-        from rfauto_helm.fem import hybrid_p_fem
-
-        return {"hybrid_p_fem": hybrid_p_fem}
-    if name == "scalable_ams_preconditioner":
-        from rfauto_helm.solver import ams_precond
-
-        return {"ams_precond": ams_precond}
-    if name == "curved_isoparametric_tet":
-        from rfauto_helm.fem import curved_tet_p2
-
-        return {"curved_tet_p2": curved_tet_p2}
-    if name == "febi_radiation_truncation":
-        from rfauto_helm.radiation import febi_3d, febi_aca
-
-        return {"febi_3d": febi_3d, "febi_aca": febi_aca}
-    if name == "nonlinear_dispersive_eigen":
-        from rfauto_helm.solver import nonlinear_eigen
-
-        return {"nonlinear_eigen": nonlinear_eigen}
-    if name == "prism_2p5d_board_solver":
-        from rfauto_helm.fem import prism_board_solver
-        from rfauto_helm.signoff import poynting_audit
-
-        return {
-            "prism_board_solver": prism_board_solver,
-            "poynting_audit": poynting_audit,
-        }
-    if name == "affine_rational_krylov_rom":
-        from rfauto_helm.io import passive_spice_rom
-        from rfauto_helm.solver import affine_rational_krylov
-
-        return {
-            "affine_rational_krylov": affine_rational_krylov,
-            "passive_spice_rom": passive_spice_rom,
-        }
-    if name == "piecewise_harmonic_balance":
-        from rfauto_helm.solver import piecewise_hb
-
-        return {"piecewise_hb": piecewise_hb}
-    raise ValueError(f"No loader bound for plugin {name!r}")
-
-
-@dataclass(slots=True)
-class AccelerationFlags:
-    """Feature switches separating universal default-ON engines from opt-in specialized plugins."""
-
-    # Universal defaults (ON for every device)
-    fast_sparse_waveport: bool = True
-    multimode_bordered_waveport: bool = True
-    p2_mirror_symmetry_folding: bool = True
-    rust_p2_topology_axpby: bool = True
-    guarded_fp32_anchor_auto: bool = True
-    p2_hierarchical_self_audit: bool = True
-
-    # Specialized opt-in plugins (strictly OFF by default)
-    goal_oriented_dwr_amr: bool = False
-    low_freq_stabilization: bool = False
-    huray_conductor_loss: bool = False
-    radiation_ntff_3d: bool = False
-    layout_neutral_bridge: bool = False
-    adaptive_hp_local: bool = False
-    scalable_ams_preconditioner: bool = False
-    curved_isoparametric_tet: bool = False
-    febi_radiation_truncation: bool = False
-    epr_loss_analysis: bool = False
-    nonlinear_dispersive_eigen: bool = False
-    broadband_ephi_p2_gauge: bool = False
-    prism_2p5d_board_solver: bool = False
-    affine_rational_krylov_rom: bool = False
-    piecewise_harmonic_balance: bool = False
-
-    def to_dict(self) -> dict[str, bool]:
-        return {f.name: bool(getattr(self, f.name)) for f in fields(self)}
-
-    def enabled_specialized(self) -> list[str]:
-        return [
-            name
-            for name, desc in PLUGIN_REGISTRY.items()
-            if desc.category == "specialized" and bool(getattr(self, name))
-        ]
-
-    def with_enabled(self, *names: str) -> AccelerationFlags:
-        """Return a new ``AccelerationFlags`` copy with the requested plugin names enabled."""
-        data = self.to_dict()
-        for nm in names:
-            if nm not in PLUGIN_REGISTRY:
-                raise ValueError(f"Unknown plugin {nm!r}; valid={sorted(PLUGIN_REGISTRY)}")
-            data[nm] = True
-        return AccelerationFlags(**data)
 
 
 @dataclass(slots=True)
@@ -362,19 +185,14 @@ class ProblemDescriptor:
 
     min_freq_hz: float = 1.0e9
     max_freq_hz: float = 10.0e9
-    has_tunable_pixels: bool = False
     is_radiating_open: bool = False
     has_array_elements: bool = False
     high_power_watts: float = 0.0
     is_multilayer_package: bool = False
-    n_dofs_estimate: int = 0
     has_rough_conductors: bool = False
     needs_amr: bool = False
     needs_local_hp: bool = False
-    needs_ams_precond: bool = False
-    has_repeated_blocks: bool = False
     has_curved_geometry: bool = False
-    needs_ddm_interface_precond: bool = False
     needs_dispersive_eigen: bool = False
     is_planar_board: bool = False
     needs_dc_to_ghz_spice_rom: bool = False
@@ -389,11 +207,6 @@ class PluginRecommendation:
     recommended_specialized: list[str]
     reasons: dict[str, str] = field(default_factory=dict)
 
-    def apply_to_flags(self, base: AccelerationFlags | None = None) -> AccelerationFlags:
-        """Explicitly construct an ``AccelerationFlags`` enabling all recommended plugins."""
-        flags = base if base is not None else AccelerationFlags()
-        return flags.with_enabled(*self.recommended_specialized)
-
 
 def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
     """Inspect a ``ProblemDescriptor`` and suggest opt-in plugins without mutating state."""
@@ -406,11 +219,6 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
     if problem.needs_amr:
         rec.append("goal_oriented_dwr_amr")
         reasons["goal_oriented_dwr_amr"] = "Adaptive mesh refinement requested for target accuracy."
-    if problem.min_freq_hz < 10.0e6:
-        rec.append("low_freq_stabilization")
-        reasons["low_freq_stabilization"] = (
-            f"Low start frequency ({problem.min_freq_hz:.3g} Hz < 10 MHz) benefits from E-phi."
-        )
     if problem.has_rough_conductors or problem.max_freq_hz >= 20.0e9:
         rec.append("huray_conductor_loss")
         reasons["huray_conductor_loss"] = (
@@ -419,7 +227,7 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
     if problem.is_radiating_open or problem.has_array_elements:
         rec.append("radiation_ntff_3d")
         reasons["radiation_ntff_3d"] = (
-            "Open radiating or phased-array/RIS structure needs Huygens NTFF and active scan S."
+            "Open radiating or antenna array structure needs Huygens NTFF far-field evaluation."
         )
     if problem.is_multilayer_package:
         rec.append("layout_neutral_bridge")
@@ -431,11 +239,6 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         reasons["adaptive_hp_local"] = (
             "Localized steep field gradients benefit from conformal hybrid p=1/p=2 slicing."
         )
-    if problem.needs_ams_precond:
-        rec.append("scalable_ams_preconditioner")
-        reasons["scalable_ams_preconditioner"] = (
-            "Memory-bound iterative H(curl) solves benefit from Hiptmair-Xu AMS-lite."
-        )
     if problem.has_curved_geometry:
         rec.append("curved_isoparametric_tet")
         reasons["curved_isoparametric_tet"] = (
@@ -444,22 +247,12 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
     if problem.is_radiating_open:
         rec.append("febi_radiation_truncation")
         reasons["febi_radiation_truncation"] = (
-            "Open radiating enclosure benefits from exact FE-BI Green's boundary truncation."
-        )
-    if problem.is_multilayer_package or problem.max_freq_hz >= 20.0e9:
-        rec.append("epr_loss_analysis")
-        reasons["epr_loss_analysis"] = (
-            "Lossy dielectric cavities benefit from EPR & Q_diel loss budget breakdown."
+            "Open radiating enclosure benefits from exact RWG FE-BI Green's boundary truncation."
         )
     if problem.needs_dispersive_eigen:
         rec.append("nonlinear_dispersive_eigen")
         reasons["nonlinear_dispersive_eigen"] = (
-            "Dispersive or lossy modal extraction uses Chebyshev-linearized CORK eigensolver."
-        )
-    if problem.min_freq_hz < 10.0e6:
-        rec.append("broadband_ephi_p2_gauge")
-        reasons["broadband_ephi_p2_gauge"] = (
-            "Broadband kHz-to-GHz sweeps benefit from order-2 mixed E-phi gauge stabilization."
+            "Dispersive or lossy modal extraction uses sparse Krylov-CORK / FEAST eigensolver."
         )
     if problem.is_planar_board or problem.is_multilayer_package:
         rec.append("prism_2p5d_board_solver")
@@ -486,11 +279,9 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
 
 __all__ = [
     "PLUGIN_REGISTRY",
-    "AccelerationFlags",
     "PluginCategory",
     "PluginDescriptor",
     "PluginRecommendation",
     "ProblemDescriptor",
-    "load_plugin",
     "recommend_plugins",
 ]

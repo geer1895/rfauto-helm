@@ -1888,7 +1888,12 @@ def run_frequency_sweep(
         passivity_max_sv=max_sv,
         reciprocity_max_err=rec_err,
         port_z0_ohm=pz_tuple,
-        active_plugins=tuple(k for k, v in cfg.plugins.to_dict().items() if v),
+        active_plugins=tuple(
+            k for k, v in __import__(
+                "rfauto_helm.plugins_registry", fromlist=["PLUGIN_REGISTRY"]
+            ).PLUGIN_REGISTRY.items()
+            if v.default_enabled
+        ),
         backend=accounting.backend_name or cfg.backend,
         hardware_tier=f"{hw.cpu_vendor}/{hw.isa_tier}",
     )
@@ -1989,7 +1994,12 @@ def _finalize_unified_receipt(
         passivity_max_sv=max_sv,
         reciprocity_max_err=rec_err,
         port_z0_ohm=pz_tuple,
-        active_plugins=tuple(k for k, v in cfg.plugins.to_dict().items() if v),
+        active_plugins=tuple(
+            k for k, v in __import__(
+                "rfauto_helm.plugins_registry", fromlist=["PLUGIN_REGISTRY"]
+            ).PLUGIN_REGISTRY.items()
+            if v.default_enabled
+        ),
         backend=accounting.backend_name or method_name,
         hardware_tier=f"{hw.cpu_vendor}/{hw.isa_tier}",
     )
@@ -2032,51 +2042,6 @@ def _finalize_unified_receipt(
         warnings=[],
     )
     return receipt, accounting
-
-
-class _DirectAnchorSweepPlugin:
-    name = "direct_anchor"
-    description = "Default semi-affine anchor + Hermite + Roussopoulos + Block-GCRO-DR sweep"
-
-    def run(
-        self,
-        freqs_hz: np.ndarray,
-        target: Any,
-        *,
-        config: SolverConfig | None = None,
-        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
-        cancel_token: Any | None = None,
-        **kwargs: Any,
-    ) -> tuple[SolveReceipt, SweepAccounting]:
-        if isinstance(target, Mapping):
-            assemble_fn = target["assemble_fn"]
-            rhs = target["rhs"]
-            extra = {k: v for k, v in target.items() if k not in ("assemble_fn", "rhs")}
-            extra.update(kwargs)
-        else:
-            assemble_fn = target.assemble
-            rhs = target.B
-            extra = dict(kwargs)
-            if "semi_affine_components" not in extra and hasattr(target, "semi_affine_components"):
-                extra["semi_affine_components"] = target.semi_affine_components
-            if "coeff_fn" not in extra and hasattr(target, "coeff_fn"):
-                extra["coeff_fn"] = target.coeff_fn
-            if "s_postprocess_fn" not in extra and hasattr(target, "s_postprocess"):
-                extra["s_postprocess_fn"] = target.s_postprocess
-            if "s_error_scale_fn" not in extra and hasattr(target, "s_error_scale"):
-                extra["s_error_scale_fn"] = target.s_error_scale
-        rec, acc = run_frequency_sweep(
-            freqs_hz,
-            assemble_fn,
-            rhs,
-            config=config,
-            progress_cb=progress_cb,
-            cancel_token=cancel_token,
-            **extra,
-        )
-        rec.convergence["sweep_method"] = self.name
-        rec.artifacts["sweep_method"] = self.name
-        return rec, acc
 
 
 class _FEBISweepPlugin:
@@ -2219,207 +2184,6 @@ class _FEBISweepPlugin:
             ir_hash=str(kwargs.get("ir_hash", "")),
             extra_artifacts={"febi_meta": febi_meta},
             extra_convergence={"febi_meta": febi_meta},
-            progress_cb=progress_cb,
-        )
-
-
-class _AMSP2SweepPlugin:
-    name = "ams"
-    description = "Hierarchical p=2 Hiptmair-Xu AMS + Algebraic AMG Block-GCRO-DR sweep"
-
-    def run(
-        self,
-        freqs_hz: np.ndarray,
-        target: Any,
-        *,
-        config: SolverConfig | None = None,
-        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
-        cancel_token: Any | None = None,
-        **kwargs: Any,
-    ) -> tuple[SolveReceipt, SweepAccounting]:
-        cfg = config or SolverConfig()
-        freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
-        if freqs.size == 0:
-            raise ValueError("freqs_hz must be non-empty")
-
-        if isinstance(target, Mapping):
-            assemble_fn = target["assemble_fn"]
-            build_ams = target.get("build_ams")
-            ams_context = target.get("ams_context")
-            rhs = np.asarray(target["rhs"], dtype=np.complex128)
-            obs = np.asarray(target.get("obs", rhs), dtype=np.complex128)
-            s_post = target.get("s_postprocess_fn")
-            port_z = target.get("port_z", kwargs.get("port_z", 50.0))
-        else:
-            assemble_fn = target.assemble
-            build_ams = getattr(target, "build_ams_preconditioner", None)
-            ams_context = getattr(target, "ams_context", None)
-            rhs = np.asarray(target.B, dtype=np.complex128)
-            obs = np.asarray(getattr(target, "C", rhs), dtype=np.complex128)
-            s_post = getattr(target, "s_postprocess", None)
-            port_z = kwargs.get("port_z", getattr(target, "port_z_refs", 50.0))
-
-        B_all = rhs[:, np.newaxis] if rhs.ndim == 1 else rhs
-        C_all = obs[:, np.newaxis] if obs.ndim == 1 else obs
-        n_ports = int(B_all.shape[1])
-        tol = float(kwargs.get("tol", cfg.outer_tol))
-        max_cycles = int(kwargs.get("max_cycles", 4))
-
-        t0 = time.perf_counter()
-        s_all = np.empty((freqs.size, n_ports, n_ports), dtype=np.complex128)
-        total_iters = 0
-        n_converged = 0
-        max_res = 0.0
-
-        for fi, fh in enumerate(freqs):
-            if _is_cancelled(cancel_token):
-                raise SweepCancelledError(f"AMS sweep cancelled at freq index {fi}.")
-            A_f = assemble_fn(float(fh)).tocsr()
-            if callable(build_ams):
-                ams_p = build_ams(A_f, float(fh))
-                precond_fn = ams_p.apply if hasattr(ams_p, "apply") else ams_p
-                sol = block_gcro_dr_solve(
-                    A_f,
-                    B_all,
-                    precond=precond_fn,
-                    preconditioner="custom",
-                    recycle=None,
-                    tol=tol,
-                    max_restart_m=cfg.max_restart_m,
-                    recycle_k=cfg.recycle_k,
-                    max_cycles=max_cycles,
-                )
-            else:
-                sol = block_gcro_dr_solve(
-                    A_f,
-                    B_all,
-                    preconditioner="ams_p2",
-                    ams_context=ams_context,
-                    recycle=None,
-                    tol=tol,
-                    max_restart_m=cfg.max_restart_m,
-                    recycle_k=cfg.recycle_k,
-                    max_cycles=max_cycles,
-                )
-            total_iters += int(sol.iterations)
-            if sol.converged:
-                n_converged += 1
-            else:
-                import warnings as _warnings
-
-                _warnings.warn(
-                    f"_AMSP2SweepPlugin did not converge at f={float(fh) / 1e9:.4f} GHz "
-                    f"(max rel_res={float(np.max(sol.rel_residuals)):.3e} > tol={tol:.3e}).",
-                    RuntimeWarning,
-                    stacklevel=2,
-                )
-            rel_arr = np.asarray(sol.rel_residuals, dtype=np.float64)
-            if rel_arr.size > 0:
-                max_res = max(max_res, float(np.max(rel_arr)))
-            # Strictly non-conjugate bilinear port reaction (Iron Rule 1!)
-            X_sol = sol.x[:, np.newaxis] if sol.x.ndim == 1 else sol.x
-            s_raw = bilin_batch_dot(C_all, X_sol)
-            s_all[fi] = s_post(float(fh), s_raw) if callable(s_post) else s_raw
-
-        elapsed = time.perf_counter() - t0
-        acc = SweepAccounting(
-            t_iter_s=elapsed,
-            t_total_e2e_s=elapsed,
-            n_freqs=int(freqs.size),
-            n_iter_converged=n_converged,
-            max_rel_residual=max_res,
-            backend_name="ams_p2_block_gcro_dr",
-            is_complex_symmetric=True,
-        )
-        return _finalize_unified_receipt(
-            method_name=self.name,
-            freqs=freqs,
-            s_total=s_all,
-            port_z=port_z,
-            accounting=acc,
-            cfg=cfg,
-            source=kwargs.get("source"),
-            ir_hash=str(kwargs.get("ir_hash", "")),
-            extra_convergence={"total_ams_iters": total_iters},
-            progress_cb=progress_cb,
-        )
-
-
-class _EPhiLowFreqSweepPlugin:
-    name = "ephi_low_freq"
-    description = "Broadband DC/Hz-to-GHz mixed E-phi divergence-stabilized sweep"
-
-    def run(
-        self,
-        freqs_hz: np.ndarray,
-        target: Any,
-        *,
-        config: SolverConfig | None = None,
-        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
-        cancel_token: Any | None = None,
-        **kwargs: Any,
-    ) -> tuple[SolveReceipt, SweepAccounting]:
-        cfg = config or SolverConfig()
-        freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
-        if freqs.size == 0:
-            raise ValueError("freqs_hz must be non-empty")
-
-        method = str(kwargs.get("solver_method", "schur_gmres"))
-        tol = float(kwargs.get("tol", cfg.outer_tol))
-        raw_pz = kwargs.get("port_z", getattr(target, "port_z_refs", None))
-        port_z: np.ndarray | float = 50.0 if raw_pz is None else raw_pz
-        n_ports = int(getattr(target, "n_ports", 1))
-        s_post = kwargs.get("s_postprocess_fn", getattr(target, "s_postprocess", None))
-
-        t0 = time.perf_counter()
-        s_all = np.empty((freqs.size, n_ports, n_ports), dtype=np.complex128)
-        max_res = 0.0
-        total_iters = 0
-        for fi, fh in enumerate(freqs):
-            if _is_cancelled(cancel_token):
-                raise SweepCancelledError(f"E-phi sweep cancelled at freq index {fi}.")
-            out = target.solve_at_freq(float(fh), method=method, tol=tol)
-            if isinstance(out, Mapping):
-                max_res = max(max_res, float(out.get("rel_residual", 0.0)))
-                total_iters += int(out.get("gmres_iters", out.get("n_iters", 0)))
-                if callable(s_post) and "reaction_matrix" in out:
-                    r_mat = np.asarray(out["reaction_matrix"], dtype=np.complex128)
-                    s_mat = s_post(float(fh), r_mat)
-                elif "s_matrix" in out:
-                    s_mat = np.asarray(out["s_matrix"], dtype=np.complex128)
-                else:
-                    s_mat = np.asarray(out["reaction_matrix"], dtype=np.complex128)
-            else:
-                E_sol, _phi_sol, info = out
-                B_e = np.asarray(target.rhs_aug, dtype=np.complex128)
-                B_2d = B_e[:, np.newaxis] if B_e.ndim == 1 else B_e
-                E_2d = E_sol[:, np.newaxis] if E_sol.ndim == 1 else E_sol
-                s_raw = bilin_batch_dot(B_2d, E_2d)
-                max_res = max(max_res, float(info.get("rel_residual", 0.0)))
-                total_iters += int(info.get("gmres_iters", info.get("n_iters", 0)))
-                s_mat = s_post(float(fh), s_raw) if callable(s_post) else s_raw
-            s_all[fi] = s_mat
-
-        elapsed = time.perf_counter() - t0
-        acc = SweepAccounting(
-            t_iter_s=elapsed,
-            t_total_e2e_s=elapsed,
-            n_freqs=int(freqs.size),
-            n_iter_converged=int(freqs.size),
-            max_rel_residual=max_res,
-            backend_name=f"ephi_{method}",
-            is_complex_symmetric=True,
-        )
-        return _finalize_unified_receipt(
-            method_name=self.name,
-            freqs=freqs,
-            s_total=s_all,
-            port_z=port_z,
-            accounting=acc,
-            cfg=cfg,
-            source=kwargs.get("source"),
-            ir_hash=str(kwargs.get("ir_hash", "")),
-            extra_convergence={"total_ephi_iters": total_iters, "ephi_method": method},
             progress_cb=progress_cb,
         )
 
@@ -2568,10 +2332,7 @@ class _PrismKrylovSweepPlugin:
 
 
 SWEEP_DISPATCH_REGISTRY: dict[str, SweepMethodPlugin] = {
-    "direct_anchor": _DirectAnchorSweepPlugin(),
     "febi": _FEBISweepPlugin(),
-    "ams": _AMSP2SweepPlugin(),
-    "ephi_low_freq": _EPhiLowFreqSweepPlugin(),
     "prism_krylov": _PrismKrylovSweepPlugin(),
 }
 
@@ -2596,7 +2357,7 @@ def run_unified_frequency_sweep(
     cancel_token: Any | None = None,
     **kwargs: Any,
 ) -> tuple[SolveReceipt, SweepAccounting]:
-    """Dispatch any EM sweep (`direct_anchor`, `febi`, `ams`, `ephi_low_freq`, `prism_krylov`)
+    """Dispatch an EM sweep (`febi`, `prism_krylov`)
     through the unified plugin hub with shared accounting & certificate.
     """
     plugin = SWEEP_DISPATCH_REGISTRY.get(str(method))

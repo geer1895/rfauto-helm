@@ -15,6 +15,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _gds_oasis_test_writers import (
+    write_gdsii_hierarchical,
+    write_oasis_subset,
+)
 
 from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality
 from rfauto_helm.io.layout_importers import (
@@ -22,11 +26,9 @@ from rfauto_helm.io.layout_importers import (
     import_kicad_pcb_to_layout_ir,
     import_oasis_to_layout_ir,
     parse_kicad_sexpr,
-    write_gdsii_hierarchical,
-    write_oasis_subset,
 )
 from rfauto_helm.io.layout_ir import StackupLayer, build_layout_3d_system
-from rfauto_helm.solver.sweep_engine import run_unified_frequency_sweep
+from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
 pytestmark = pytest.mark.rust_ext
 
@@ -170,7 +172,14 @@ def test_w8_hierarchical_gdsii_sref_aref_path_guards_and_3d_solve(tmp_path: Path
     )
     qa = audit_tet_mesh_quality(mesh, f_max_hz=6.0e9, max_eps_r=3.48)
     assert qa["passed"] and qa["n_inverted"] == 0 and qa["n_hanging_nodes"] == 0
-    rec, _ = run_unified_frequency_sweep("direct_anchor", freqs, sys_em)
+    rec, _ = run_frequency_sweep(
+        freqs,
+        sys_em.assemble,
+        sys_em.B,
+        semi_affine_components=sys_em.semi_affine_components,
+        coeff_fn=sys_em.coeff_fn,
+        s_postprocess_fn=sys_em.s_postprocess,
+    )
     assert _max_singular_value_over_band(rec.s_params.s_matrix) <= 1.0 + 1e-4
 
 
@@ -252,8 +261,13 @@ def test_w8_oasis_subset_roundtrip_and_3d_solve(tmp_path: Path) -> None:
     )
     qa = audit_tet_mesh_quality(mesh, f_max_hz=6.0e9, max_eps_r=3.48)
     assert qa["passed"] and qa["n_inverted"] == 0 and qa["n_hanging_nodes"] == 0
-    rec, _ = run_unified_frequency_sweep(
-        "direct_anchor", np.array([5.0e9], dtype=np.float64), sys_em
+    rec, _ = run_frequency_sweep(
+        np.array([5.0e9], dtype=np.float64),
+        sys_em.assemble,
+        sys_em.B,
+        semi_affine_components=sys_em.semi_affine_components,
+        coeff_fn=sys_em.coeff_fn,
+        s_postprocess_fn=sys_em.s_postprocess,
     )
     assert _max_singular_value_over_band(rec.s_params.s_matrix) <= 1.0 + 1e-4
 
@@ -339,7 +353,12 @@ def test_w8_kicad_sexpr_ast_zones_arcs_pads_blind_buried_vias_and_3d_solve(
     )
     qa = audit_tet_mesh_quality(mesh, f_max_hz=6.0e9, max_eps_r=3.66)
     assert qa["passed"] and qa["n_inverted"] == 0 and qa["n_hanging_nodes"] == 0
-    rec, _ = run_unified_frequency_sweep(
-        "direct_anchor", np.array([5.0e9], dtype=np.float64), sys_em
+    rec, _ = run_frequency_sweep(
+        np.array([5.0e9], dtype=np.float64),
+        sys_em.assemble,
+        sys_em.B,
+        semi_affine_components=sys_em.semi_affine_components,
+        coeff_fn=sys_em.coeff_fn,
+        s_postprocess_fn=sys_em.s_postprocess,
     )
     assert _max_singular_value_over_band(rec.s_params.s_matrix) <= 1.0 + 1e-4

@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.10.0" src="https://img.shields.io/badge/Version-2.10.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.11.0" src="https://img.shields.io/badge/Version-2.11.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -56,7 +56,7 @@ Think of **`rfauto-helm`** as **a fast, license-free frequency-domain EM solver,
 
 - **Semi-affine anchor reuse**: equilibrates and factorizes only ~5–15% anchor frequencies, extracting Hermite order-1/2 derivative snapshots at zero extra LU cost.
 - **High-Q honest gating**: strictly separates non-conjugate bilinear inner products (`bilin_dot`, $A^T = A$) from Hermitian Krylov norms, accepting skips only under Roussopoulos dual-absolute bounds.
-- **Portable Rust core (33 `.rs` modules, 77 PyO3 exports, zero OpenMP)**: Hilbert ordering, Kirby-Logg L1 reference-tensor 3D `p=2` assembly (6-scalar symmetric & 9-scalar non-reciprocal/bianisotropic), 11-pt Keast curved `p=2` tets (boundary-only cylinder/plane fitting), autonomous `spade` + `i_overlay` integer layout boolean cleaning & exact CAD-vs-CAM polygon XOR / boundary Hausdorff / multi-layer plated-via DC LVS (`layout_boolean.rs`) + parallel 3D Delaunay/CDT-3D (`delaunay_3d.rs`) + Voronoi LFS + Dompierre RF mesher, board-level 2.5D conforming prism FEM (exact inhomogeneous 2D QTEM ports with Kurokawa `Z0` renorm, SMD `R`/`L`/`C`, auto-ports) + dual-sided GSTC thin copper + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur hotbox, multi-port 1-tone/2-tone Piecewise Harmonic Balance + clean-room OSDI v0.3/v0.4 dynamic loader (`osdi_ffi.rs`) + Smith-chart Load-Pull (`hb_kernel.rs`), bounded-LRU `faer` symbolic pool (`sparse_lu_faer.rs`), pure-Rust PEC-anchored Tree-Cotree spanning forest & exact relative discrete cohomology `beta_1` cuts (`ephi_asm.rs`), full-vector RWG FE-BI ACA/H², 2-channel Robin ORAS-DDM + GenEO, exact PEC/PMC mirror folding, and runtime dispatch (`cuDSS` → `ROCm`/`STRUMPACK` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → pure-Rust `faer` → `SciPy`).
+- **Portable Rust core (30 `.rs` modules, 61 PyO3 exports, zero OpenMP)**: Hilbert ordering, Kirby-Logg L1 reference-tensor 3D `p=2` assembly (6-scalar symmetric & 9-scalar non-reciprocal/bianisotropic), positive-weight 24-pt order-6 curved `p=2` tets & 12-pt Dunavant degree-6 curved surface mass, autonomous `spade` + `i_overlay` integer layout boolean cleaning & exact CAD-vs-CAM polygon XOR / boundary Hausdorff / multi-layer plated-via DC LVS (`layout_boolean.rs`) + parallel 3D Delaunay/CDT-3D (`delaunay_3d.rs`) + Voronoi LFS + Dompierre RF mesher, board-level 2.5D conforming prism FEM (exact inhomogeneous 2D QTEM ports with Kurokawa `Z0` renorm, SMD `R`/`L`/`C`, auto-ports) + dual-sided GSTC thin copper + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur hotbox, multi-port 1-tone/2-tone Piecewise Harmonic Balance + clean-room OSDI v0.3/v0.4 dynamic loader (`osdi_ffi.rs`) + Smith-chart Load-Pull (`hb_kernel.rs`), bounded-LRU `faer` symbolic pool (`sparse_lu_faer.rs`), pure-Rust PEC-anchored Tree-Cotree spanning forest & exact relative discrete cohomology `beta_1` cuts (`ephi_asm.rs`), full-vector RWG FE-BI ACA/H², exact PEC/PMC mirror folding, MKL `pardiso_64` slot-releasing pool (`mkl_bridge.rs`), and runtime dispatch (`cuDSS` probe → `MKL PARDISO` `i64`/OOC/`iparm[35]` → pure-Rust `faer` → `SciPy`).
 - **Deep dive**: read the illustrated [Technical Overview](docs/TECHNICAL_OVERVIEW.md) (or [MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md) and [FIDELITY.md](docs/FIDELITY.md)).
 
 ---
@@ -119,7 +119,7 @@ All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-
 
 *Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`).
 
-## Universal Default-ON vs Opt-In Specialized Plugins (v2.10.0 — 21 Total)
+## Universal Default-ON vs Opt-In Specialized Plugins (v2.11.0 — 16 Total)
 
 Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `15` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)`, lazily loaded via `load_plugin(name)`, or listed via `rfauto-helm plugins --json`.
 
@@ -147,9 +147,9 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
 | Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (Shockley diode, Angelov HEMT, OSDI v0.3/v0.4 dynamic loader, external `.sNp`, compact electro-thermal HB) + Smith Load-Pull + autonomous Kurokawa/PPV oscillators |
 
-## Key Capabilities in v2.10.0
+## Key Capabilities in v2.11.0
 
-| Pillar (`v2.10.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.11.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
 | **De-Bloat & Zero Dead Islands** | Removed `pd_session_pool.py`, `patch_array_fss.py`, `assemble_curved_coax_tem_rhs_p2`, `strumpack_bridge.rs`, `ddm_3d.py` + `oras_ddm.rs`, `pixel_schur_3d.py`, `diff_pixel_schur.py`, `gsm_brick_cache.py`, `gsm_cascade.py`, and `electro_thermal.py` + `thermal_cpu.rs` (keeping real compact electro-thermal HB in `hb_kernel.rs` / `piecewise_hb.py`). Slimmed `plugins_registry.py` to `21` genuinely wired plugins (`6` universal + `15` specialized) and de-hyped `radix_cache.py`. |
 | **Real Wiring & Physics Upgrades** | Wired `--rfjit-cache-dir` end-to-end in `run_board_case()` (`RfJitSchurCache` persists/mmap-reloads `V_real`); upgraded `solve_autonomous_oscillator_hb()` with `diode_resonator` and `colpitts_hemt` topologies and stopped `plugin.py` from returning fake all-zero `1×1` `SParamData`; replaced constant `s3` in `balanced_pa_match` with an exact frequency-dispersive 4-port 90° branch-line hybrid coupler; added `feed_mode="lumped_probe"` to `BlochFloquetUnitCellSpec`; made `solve-board --noise-out` explicitly emit `bosma_passive_thermal_noise_matrix` (`derived=True`, `passive_thermal_only=True`, rejecting non-passive networks). |

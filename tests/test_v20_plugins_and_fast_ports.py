@@ -6,9 +6,6 @@ import numpy as np
 
 from rfauto_helm.backends import select_backend
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
-from rfauto_helm.cli import main as cli_main
-from rfauto_helm.config import SolverConfig
-from rfauto_helm.fem.error_estimator import assess_mesh_fidelity_p2_dwr
 from rfauto_helm.fem.mesh_solver_3d import (
     BoundarySpec,
     MaterialSpec,
@@ -22,14 +19,6 @@ from rfauto_helm.fem.waveport_2d_fem import (
     compute_port_beta_sq_dk0_sq,
     solve_waveport_2d_fem_multi_freq,
 )
-from rfauto_helm.plugin import rfauto_helm_solver
-from rfauto_helm.plugins_registry import (
-    PLUGIN_REGISTRY,
-    AccelerationFlags,
-    ProblemDescriptor,
-    load_plugin,
-    recommend_plugins,
-)
 
 
 def _direct_solve_fp64(A, B: np.ndarray) -> np.ndarray:
@@ -39,49 +28,6 @@ def _direct_solve_fp64(A, B: np.ndarray) -> np.ndarray:
         return np.asarray(bk.solve(np.asfortranarray(B)), dtype=np.complex128)
     finally:
         bk.close()
-
-
-def test_t34a_plugin_defaults_and_recommendation_detector() -> None:
-    """T-34a: Universal plugins default ON; specialized plugins strictly default OFF."""
-    flags = AccelerationFlags()
-    assert flags.fast_sparse_waveport is True
-    assert flags.multimode_bordered_waveport is True
-    assert flags.enabled_specialized() == []
-
-    # Detector recommends matching opt-in plugins without mutating global defaults
-    prob = ProblemDescriptor(
-        min_freq_hz=1e3,
-        max_freq_hz=40e9,
-        has_tunable_pixels=True,
-        is_radiating_open=True,
-        high_power_watts=10.0,
-        is_multilayer_package=True,
-        n_dofs_estimate=100_000,
-        needs_amr=True,
-        needs_local_hp=True,
-        needs_ams_precond=True,
-        has_repeated_blocks=True,
-        has_curved_geometry=True,
-        needs_ddm_interface_precond=True,
-        needs_dispersive_eigen=True,
-        has_nonlinear_devices=True,
-    )
-    rec = recommend_plugins(prob)
-    assert set(rec.recommended_specialized) == {
-        nm for nm, d in PLUGIN_REGISTRY.items() if d.category == "specialized"
-    }
-    assert AccelerationFlags().enabled_specialized() == []
-    applied = rec.apply_to_flags()
-    assert applied.piecewise_harmonic_balance is True
-    assert applied.febi_radiation_truncation is True
-    for pname in PLUGIN_REGISTRY:
-        loaded = load_plugin(pname)
-        assert isinstance(loaded, dict) and len(loaded) >= 1
-
-    # SolverConfig carries flags and CLI plugins exits 0
-    assert SolverConfig().plugins.enabled_specialized() == []
-    assert "plugins" in rfauto_helm_solver.capabilities()
-    assert cli_main(["plugins", "--json"]) == 0
 
 
 def test_t34b_fast_sparse_waveport_and_hellmann_feynman() -> None:
@@ -157,25 +103,3 @@ def test_t34c_multimode_bordered_waveport_wr90() -> None:
     S = sys_mm.s_postprocess(15.0e9, sys_mm.B.T @ X)
     assert S.shape == (4, 4)
     assert float(np.max(np.abs(S - S.T))) < 1e-11
-
-
-def test_t34d_dwr_amr() -> None:
-    """T-34d: DWR AMR weights jumps on 3D p=2 SISL line primal+adjoint fields."""
-    # DWR error weighting on 3D p=2 SISL line primal+adjoint fields
-    sisl_dwr, _ = build_sisl_line_3d_fem(
-        nx_side=2, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=3
-    )
-    A_s = sisl_dwr.assemble(15.0e9)
-    X_s = _direct_solve_fp64(A_s, sisl_dwr.B)
-    rep_dwr = assess_mesh_fidelity_p2_dwr(
-        sisl_dwr.vertices,
-        sisl_dwr.tets,
-        sisl_dwr.elem_dofs,
-        sisl_dwr.elem_signs,
-        sisl_dwr.eps_diag,
-        sisl_dwr.inv_mu_diag,
-        sisl_dwr.expand_full_field(X_s[:, 0]),
-        sisl_dwr.expand_full_field(X_s[:, 1]),
-        15.0e9,
-    )
-    assert rep_dwr.eta_tet.size == sisl_dwr.n_tets and np.any(rep_dwr.dorfler_marked_tets)

@@ -25,6 +25,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from _gds_oasis_test_writers import write_gdsii_hierarchical
 
 from rfauto_helm.cli import main as cli_main
 from rfauto_helm.fem.error_estimator import run_cascadic_p1_to_p2_dwr
@@ -43,7 +44,6 @@ from rfauto_helm.fem.rf_mesher import (
     mesh_rect_waveguide_iris,
     triangulate_pslg_2d,
 )
-from rfauto_helm.io.layout_importers import write_gdsii_hierarchical
 from rfauto_helm.io.neutral_contract import read_touchstone
 from rfauto_helm.mcp_server import helm_solve_board
 from rfauto_helm.solver.affine_rational_krylov import (

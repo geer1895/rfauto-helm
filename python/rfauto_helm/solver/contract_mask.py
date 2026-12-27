@@ -373,11 +373,7 @@ def apply_solver_hints(
             )
             gate_changed = True
 
-    if valid_plugins or gate_changed:
-        new_flags = config.plugins.with_enabled(*valid_plugins) if valid_plugins else config.plugins
-        new_cfg = replace(config, gate=new_gate, plugins=new_flags)
-    else:
-        new_cfg = config
+    new_cfg = replace(config, gate=new_gate) if gate_changed else config
 
     meta: dict[str, Any] = {
         "applied": True,

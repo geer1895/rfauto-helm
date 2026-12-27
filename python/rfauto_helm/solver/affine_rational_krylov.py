@@ -77,7 +77,7 @@ def solve_dc_conduction_anchor(
     multi-connected DC loop cohomology diagnostics into `topology_out`.
     """
     if topology_mesh is not None and topology_out is not None:
-        from rfauto_helm.fem.low_freq_ephi import compute_tree_cotree_gauge
+        from rfauto_helm.solver.tree_cotree import compute_tree_cotree_gauge
 
         tc = compute_tree_cotree_gauge(
             int(topology_mesh["n_vertices"]),

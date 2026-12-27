@@ -317,8 +317,6 @@ def test_t05_ruiz_equilibration_c32_gmres_ir_and_honest_backends() -> None:
     # Honest backend capability audit: pure-Rust faer available; GPU backends interface-only
     backends = list_sparse_direct_backends()
     assert backends["faer_sparse"]["available"] is True
-    assert backends["strumpack_rocm"]["interface_only"] is True
-    assert backends["strumpack_rocm"]["available"] is False
     assert backends["cudss"]["interface_only"] is True
     assert backends["cudss"]["available"] is False
 

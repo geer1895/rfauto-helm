@@ -249,13 +249,13 @@ def test_contract_mask_fsi_early_kill_and_solver_hints(tmp_path: Path) -> None:
         "derived": True,
         "not_a_solver_result": True,
         "template": "cavity_2p5d",
-        "recommended_plugins": ["epr_loss_analysis", "nonexistent_magic_plugin"],
+        "recommended_plugins": ["curved_isoparametric_tet", "nonexistent_magic_plugin"],
         "seed_anchors_hz": [10.0e9, 99.0e9],
         "source_asset_ids": ["asset_01"],
     }
     seed_ids, new_cfg, hmeta = apply_solver_hints(hints, freqs, SolverConfig())
     assert seed_ids is not None and len(seed_ids) == 2
-    assert new_cfg.plugins.epr_loss_analysis is True
+    assert "curved_isoparametric_tet" in hmeta["enabled_plugins"]
     assert "nonexistent_magic_plugin" in hmeta["ignored_plugins"]
 
     # End-to-end plugin wiring
@@ -489,7 +489,7 @@ def test_mcp_tools_direct_callable_without_mcp_sdk(tmp_path: Path) -> None:
 
     rec_p = helm_recommend_plugins({"has_curved_geometry": True, "min_freq_hz": 1e3})
     assert "curved_isoparametric_tet" in rec_p["recommended_specialized"]
-    assert "broadband_ephi_p2_gauge" in rec_p["recommended_specialized"]
+    assert "curved_isoparametric_tet" in rec_p["recommended_specialized"]
     assert json.dumps(rec_p, allow_nan=False)
 
     ts_path = tmp_path / "mcp_out.s2p"
