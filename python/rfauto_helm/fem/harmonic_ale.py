@@ -556,6 +556,29 @@ class ParametricMorphSession:
     def accounting(self) -> MorphAccounting:
         return self._accounting
 
+    def _build_curved_verts10(self, vertices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Map morphed corner vertices onto curved `verts10` preserving quadratic edge offsets."""
+        assert self.sys.verts10 is not None and self.sys.tets10 is not None
+        v_ref = self.sys.vertices
+        v10_ref = self.sys.verts10
+        t10 = self.sys.tets10
+        n_v = int(v_ref.shape[0])
+        v10_new = v10_ref.copy()
+        disp = np.asarray(vertices, dtype=np.float64) - v_ref
+        v10_new[:n_v] = vertices
+        # Propagate linear corner displacement to edge midpoints while preserving curvature offsets
+        local_edges = ((0, 1, 4), (0, 2, 5), (0, 3, 6), (1, 2, 7), (1, 3, 8), (2, 3, 9))
+        seen: set[int] = set()
+        for row in t10:
+            for a, b, m in local_edges:
+                mid_id = int(row[m])
+                if mid_id not in seen:
+                    seen.add(mid_id)
+                    v10_new[mid_id] = v10_ref[mid_id] + 0.5 * (
+                        disp[int(row[a])] + disp[int(row[b])]
+                    )
+        return v10_new, t10
+
     def _assemble_km_at_vertices(
         self, vertices: np.ndarray
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
@@ -571,17 +594,36 @@ class ParametricMorphSession:
             if self.sys.inv_mu_diag_static is not None
             else self.sys.inv_mu_diag
         )
-        out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
-            np.ascontiguousarray(vertices, dtype=np.float64),
-            np.ascontiguousarray(self.sys.tets, dtype=np.int64),
-            np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
-            np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
-            int(self.sys.n_total_dofs),
-            np.ascontiguousarray(eps_base.real, dtype=np.float64),
-            np.ascontiguousarray(eps_base.imag, dtype=np.float64),
-            np.ascontiguousarray(imu_base.real, dtype=np.float64),
-            np.ascontiguousarray(imu_base.imag, dtype=np.float64),
-        )
+        if (
+            self.sys.curved_geometry
+            and self.sys.verts10 is not None
+            and self.sys.tets10 is not None
+        ):
+            v10_new, t10 = self._build_curved_verts10(vertices)
+            out = _helm_core.assemble_curved_nedelec_p2_csr(
+                np.ascontiguousarray(v10_new, dtype=np.float64),
+                np.ascontiguousarray(t10, dtype=np.int64),
+                np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
+                np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
+                int(self.sys.n_total_dofs),
+                np.ascontiguousarray(eps_base.real, dtype=np.float64),
+                np.ascontiguousarray(eps_base.imag, dtype=np.float64),
+                np.ascontiguousarray(imu_base.real, dtype=np.float64),
+                np.ascontiguousarray(imu_base.imag, dtype=np.float64),
+                True,
+            )
+        else:
+            out = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
+                np.ascontiguousarray(vertices, dtype=np.float64),
+                np.ascontiguousarray(self.sys.tets, dtype=np.int64),
+                np.ascontiguousarray(self.sys.elem_dofs, dtype=np.int64),
+                np.ascontiguousarray(self.sys.elem_signs, dtype=np.float64),
+                int(self.sys.n_total_dofs),
+                np.ascontiguousarray(eps_base.real, dtype=np.float64),
+                np.ascontiguousarray(eps_base.imag, dtype=np.float64),
+                np.ascontiguousarray(imu_base.real, dtype=np.float64),
+                np.ascontiguousarray(imu_base.imag, dtype=np.float64),
+            )
         n_tot = int(self.sys.n_total_dofs)
         K = sparse.csr_matrix(
             (out["k_re"] + 1j * out["k_im"], out["indices"], out["indptr"]), shape=(n_tot, n_tot)
@@ -599,6 +641,18 @@ class ParametricMorphSession:
     def _assemble_dkm_at_vertices(
         self, vertices: np.ndarray, d_vertices: np.ndarray
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        if (
+            self.sys.curved_geometry
+            and self.sys.verts10 is not None
+            and self.sys.tets10 is not None
+        ):
+            # Central finite difference on curved p=2 vertices (strictly unconjugated bilinear)
+            v_norm = max(float(np.max(np.abs(d_vertices))), 1.0e-30)
+            eps_fd = 1.0e-7 * max(float(np.linalg.norm(vertices, ord=np.inf)), 1.0e-3) / v_norm
+            kp, mp = self._assemble_km_at_vertices(vertices + eps_fd * d_vertices)
+            km, mm = self._assemble_km_at_vertices(vertices - eps_fd * d_vertices)
+            inv_2h = 1.0 / (2.0 * eps_fd)
+            return ((kp - km) * inv_2h).tocsr(), ((mp - mm) * inv_2h).tocsr()
         from rfauto_helm import _helm_core
 
         eps_base = (

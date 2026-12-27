@@ -42,15 +42,20 @@ def compute_twiss_bosma_noise_correlation(
     power_norm_scale: float = 1.0,
     rad_temp_k: float = 290.0,
     symmetry_tol: float = 1e-12,
+    y_hat_adj_batch: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute Hermitian PSD port noise-wave correlation `C_s(f)` (`W/Hz`).
 
     When `x_hat_batch`, `a_hat_blocks`, `coeff_fn`, `non_port_mask`, and `block_temps_k` are
     supplied with non-uniform temperatures, evaluates the exact regional Twiss-Bosma integral:
+    - Reciprocal (`A^T == A`):
         `C_s(f) = k_B * P_norm * sum_{q in non_port} T_q * Im(c_q(f)) * (X_hat^H A_hat_q X_hat)^T`
+    - Non-reciprocal (`A^T != A`, requires explicit `y_hat_adj_batch` solving `A^T Y_adj = C`):
+        `C_s(f) = k_B P_norm sum_q T_q Y_adj^T ((c_q A_q)^H - c_q A_q)/(2j) Y_adj^*`
     (with `T_q = rad_temp_k` for blocks flagged in `block_is_radiation`).
 
-    Verifies exact isothermal Bosma match `k_B T_0 (I - S S^H)` when all `T_q == T_0`.
+    Verifies exact isothermal Bosma match `k_B T_0 (I - S S^H)` when all `T_q == T_0`
+    (including non-reciprocal networks where `S^T != S`). Zero `.vdot` calls.
     """
     freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
     s_arr = np.asarray(s_matrices, dtype=np.complex128)
@@ -125,13 +130,19 @@ def compute_twiss_bosma_noise_correlation(
                 non_recip = True
                 break
 
-    if non_recip:
+    if non_recip and y_hat_adj_batch is None:
         raise ValueError(
             "Non-reciprocal operator detected in Twiss-Bosma noise correlation (Iron Rule 1: "
-            "A^T != A). Provide explicit transpose-adjoint noise excitation fields instead of "
-            "the reciprocal X_hat^H A_hat_q X_hat identity."
+            "A^T != A). Provide explicit transpose-adjoint noise excitation fields "
+            "(`y_hat_adj_batch` solving `A^T Y_adj = C`) instead of the reciprocal "
+            "X_hat^H A_hat_q X_hat identity."
         )
 
+    yh_arr = (
+        np.asarray(y_hat_adj_batch, dtype=np.complex128)
+        if y_hat_adj_batch is not None
+        else None
+    )
     cs_reg = np.zeros((n_f, n_p, n_p), dtype=np.complex128)
     p_scale = float(power_norm_scale)
     for k in range(n_f):
@@ -139,19 +150,36 @@ def compute_twiss_bosma_noise_correlation(
         f_eval = f_hz if f_hz > 0.0 else 1.0e-3
         c_raw = coeff_fn(f_eval)
         c_vec = c_raw[0] if isinstance(c_raw, tuple) else c_raw
-        xk = xh_arr[k]
         acc = np.zeros((n_p, n_p), dtype=np.complex128)
-        for q in range(n_q):
-            if not np_mask[q]:
-                continue
-            im_c = float(np.imag(c_vec[q]))
-            if im_c == 0.0:
-                continue
-            tq = float(rad_temp_k) if rad_flags[q] else temps[q]
-            # Reciprocal Twiss-Bosma contribution: T_q * Im(c_q) * (X_hat^H A_hat_q X_hat)^T
-            aq = blocks[q]
-            q_mat = xk.conj().T @ (aq @ xk)
-            acc += (tq * im_c) * q_mat.T
+        if non_recip and yh_arr is not None:
+            # Exact non-reciprocal Twiss-Bosma using explicit transposed adjoint A^T Y_adj = C:
+            #   C_s = k_B * P_norm * sum_q T_q * Y_adj^T * ((c_q A_q)^H - (c_q A_q))/(2j) * Y_adj^*
+            # (Equivalently Y^H M_loss Y where Y = Y_adj^* solves A^H Y = C^*; zero .vdot!)
+            yk = yh_arr[k]
+            yk_conj = yk.conj()
+            for q in range(n_q):
+                if not np_mask[q]:
+                    continue
+                cq = complex(c_vec[q])
+                if cq == 0.0:
+                    continue
+                tq = float(rad_temp_k) if rad_flags[q] else temps[q]
+                mq = cq * blocks[q]
+                m_loss = (mq.conj().T - mq) / (2.0j)
+                acc += tq * (yk.T @ (m_loss @ yk_conj))
+        else:
+            xk = xh_arr[k]
+            for q in range(n_q):
+                if not np_mask[q]:
+                    continue
+                im_c = float(np.imag(c_vec[q]))
+                if im_c == 0.0:
+                    continue
+                tq = float(rad_temp_k) if rad_flags[q] else temps[q]
+                # Reciprocal Twiss-Bosma contribution: T_q * Im(c_q) * (X_hat^H A_hat_q X_hat)^T
+                aq = blocks[q]
+                q_mat = xk.conj().T @ (aq @ xk)
+                acc += (tq * im_c) * q_mat.T
         mat = K_BOLTZMANN_J_PER_K * p_scale * acc
         cs_reg[k] = 0.5 * (mat + mat.conj().T)
 
@@ -163,7 +191,9 @@ def compute_twiss_bosma_noise_correlation(
 
     return {
         "schema_version": "1.0",
-        "mode": "twiss_bosma_non_isothermal",
+        "mode": (
+            "twiss_bosma_non_reciprocal" if non_recip else "twiss_bosma_non_isothermal"
+        ),
         "freqs_hz": freqs.tolist(),
         "t0_k": t0,
         "rad_temp_k": float(rad_temp_k),
@@ -175,7 +205,7 @@ def compute_twiss_bosma_noise_correlation(
         "min_eig_w_per_hz": min_eig,
         "is_psd": bool(min_eig >= -1e-9 * scale_tol),
         "isothermal_max_rel_err": iso_rel_err,
-        "non_reciprocal_detected": False,
+        "non_reciprocal_detected": bool(non_recip),
     }
 
 

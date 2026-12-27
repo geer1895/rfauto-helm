@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from scipy import linalg, sparse
@@ -181,6 +181,369 @@ class _Port2DAssembly:
     pec_edge_flags: np.ndarray
     edge_local_pairs: tuple[tuple[int, int], ...]
     outer_rim_bc: Literal["pec", "pmc", "abc"] = "pec"
+    uv6: np.ndarray | None = None
+    local_tris6: np.ndarray | None = None
+
+
+def extract_curved_port_edge_midpoints(
+    verts10: np.ndarray,
+    tets10: np.ndarray,
+    port_tris: np.ndarray,
+) -> np.ndarray:
+    """Extract 3D curved edge midpoints `(n_pt, 3, 3)` for edges `[(0,1), (1,2), (2,0)]`."""
+    v10 = np.asarray(verts10, dtype=np.float64)
+    t10 = np.asarray(tets10, dtype=np.int64)
+    tris = np.asarray(port_tris, dtype=np.int64)
+    # Standard 10-node tet local edge -> midpoint index (4..9) matching curved_tet_p2.py
+    tet_edges = ((0, 1, 4), (0, 2, 5), (0, 3, 6), (1, 2, 7), (1, 3, 8), (2, 3, 9))
+    edge_mid_id: dict[tuple[int, int], int] = {}
+    for row in t10:
+        for a, b, m in tet_edges:
+            va, vb = int(row[a]), int(row[b])
+            key = (va, vb) if va < vb else (vb, va)
+            if key not in edge_mid_id:
+                edge_mid_id[key] = int(row[m])
+    n_pt = int(tris.shape[0])
+    mids = np.empty((n_pt, 3, 3), dtype=np.float64)
+    for ti in range(n_pt):
+        for loc, (ea, eb) in enumerate(_LOCAL_TRI_EDGES):
+            va, vb = int(tris[ti, ea]), int(tris[ti, eb])
+            key = (va, vb) if va < vb else (vb, va)
+            mid_idx = edge_mid_id.get(key)
+            if mid_idx is not None:
+                mids[ti, loc] = v10[mid_idx]
+            else:
+                mids[ti, loc] = 0.5 * (v10[va] + v10[vb])
+    return mids
+
+
+def coax_bessel_cutoffs(
+    r_inner_m: float,
+    r_outer_m: float,
+    *,
+    eps_r: float = 1.0,
+    mu_r: float = 1.0,
+    max_m: int = 2,
+    max_p: int = 2,
+) -> list[dict[str, Any]]:
+    """Exact analytical coaxial `TE_{m,p}` / `TM_{m,p}` cutoffs via Bessel roots.
+
+    Strictly for external standard coaxial waveports (`T-08`).
+    """
+    from scipy.optimize import brentq
+    from scipy.special import jv, jvp, yv, yvp
+
+    a = float(r_inner_m)
+    b = float(r_outer_m)
+    if a <= 0.0 or b <= a:
+        raise ValueError(f"Coax radii must satisfy 0 < r_inner < r_outer, got a={a}, b={b}")
+    ratio = b / a
+    c_med = C0_M_PER_S / float(np.sqrt(max(float(eps_r) * float(mu_r), 1.0e-12)))
+
+    modes: list[dict[str, Any]] = [
+        {"kind": "TEM", "m": 0, "p": 0, "kc_rad_per_m": 0.0, "fc_hz": 0.0}
+    ]
+
+    def _find_roots(fn: Any, x_max: float, n_roots: int) -> list[float]:
+        xs = np.linspace(1.0e-3, x_max, 2500)
+        vals = fn(xs)
+        roots: list[float] = []
+        for i in range(xs.size - 1):
+            v0, v1 = float(vals[i]), float(vals[i + 1])
+            if not (np.isfinite(v0) and np.isfinite(v1)):
+                continue
+            if v0 * v1 < 0.0:
+                r = float(brentq(fn, float(xs[i]), float(xs[i + 1]), xtol=1.0e-13, rtol=1.0e-13))
+                roots.append(r)
+                if len(roots) >= n_roots:
+                    break
+        return roots
+
+    x_upper = max(12.0, (max_m + max_p + 2.5) * np.pi / max(ratio - 1.0, 0.25))
+    for m in range(0, max_m + 1):
+        # TE_{m,p}: J_m'(x) Y_m'(x*b/a) - J_m'(x*b/a) Y_m'(x) = 0
+        def _te_eq(x: Any, _m: int = m) -> Any:
+            return jvp(_m, x) * yvp(_m, x * ratio) - jvp(_m, x * ratio) * yvp(_m, x)
+
+        for p_idx, x_r in enumerate(_find_roots(_te_eq, x_upper, max_p), start=1):
+            kc = x_r / a
+            modes.append(
+                {
+                    "kind": "TE",
+                    "m": m,
+                    "p": p_idx,
+                    "kc_rad_per_m": float(kc),
+                    "fc_hz": float(kc * c_med / (2.0 * np.pi)),
+                }
+            )
+        # TM_{m,p}: J_m(x) Y_m(x*b/a) - J_m(x*b/a) Y_m(x) = 0
+        def _tm_eq(x: Any, _m: int = m) -> Any:
+            return jv(_m, x) * yv(_m, x * ratio) - jv(_m, x * ratio) * yv(_m, x)
+
+        for p_idx, x_r in enumerate(_find_roots(_tm_eq, x_upper, max_p), start=1):
+            kc = x_r / a
+            modes.append(
+                {
+                    "kind": "TM",
+                    "m": m,
+                    "p": p_idx,
+                    "kc_rad_per_m": float(kc),
+                    "fc_hz": float(kc * c_med / (2.0 * np.pi)),
+                }
+            )
+    modes.sort(key=lambda item: float(item["fc_hz"]))
+    return modes
+
+
+def assemble_curved_coax_tem_rhs_p2(
+    verts10: np.ndarray,
+    tets10: np.ndarray,
+    elem_dofs: np.ndarray,
+    elem_signs: np.ndarray,
+    n_dofs: int,
+    tri_to_tet: dict[tuple[int, int, int], int],
+    port_tris: np.ndarray,
+    *,
+    center_xy: tuple[float, float] = (0.0, 0.0),
+    r_inner_m: float,
+    r_outer_m: float,
+    axis_idx: tuple[int, int] = (0, 1),
+) -> np.ndarray:
+    """Assemble exact curved-`p=2` non-conjugate bilinear RHS `b_p = int_Gamma phi_t . e_TEM dS`.
+
+    Projects the exact analytical power-normalized coaxial TEM field
+    `e_TEM(r) = r_hat / (r * sqrt(2*pi*ln(b/a)))` onto the curved 10-node tet boundary faces
+    using exact 3D surface covariant Piola mapping and 7-point Dunavant quadrature.
+    Strictly zero `.vdot(` (Iron Rule 1).
+    """
+    def _tet10_grad_bary(coords10: np.ndarray, bary: np.ndarray) -> tuple[np.ndarray, float]:
+        l0, l1, l2, l3 = float(bary[0]), float(bary[1]), float(bary[2]), float(bary[3])
+        # Derivatives of 10-node quadratic tet Lagrange functions w.r.t. (l1, l2, l3)
+        # Vertex ordering: 0..3; midpoints: (0,1)=4, (0,2)=5, (0,3)=6, (1,2)=7, (1,3)=8, (2,3)=9
+        d0 = -(4.0 * l0 - 1.0)
+        d_l1 = np.array(
+            [
+                d0,
+                4.0 * l1 - 1.0,
+                0.0,
+                0.0,
+                4.0 * (l0 - l1),
+                -4.0 * l2,
+                -4.0 * l3,
+                4.0 * l2,
+                4.0 * l3,
+                0.0,
+            ],
+            dtype=np.float64,
+        )
+        d_l2 = np.array(
+            [
+                d0,
+                0.0,
+                4.0 * l2 - 1.0,
+                0.0,
+                -4.0 * l1,
+                4.0 * (l0 - l2),
+                -4.0 * l3,
+                4.0 * l1,
+                0.0,
+                4.0 * l3,
+            ],
+            dtype=np.float64,
+        )
+        d_l3 = np.array(
+            [
+                d0,
+                0.0,
+                0.0,
+                4.0 * l3 - 1.0,
+                -4.0 * l1,
+                -4.0 * l2,
+                4.0 * (l0 - l3),
+                0.0,
+                4.0 * l1,
+                4.0 * l2,
+            ],
+            dtype=np.float64,
+        )
+        jac = np.column_stack([d_l1 @ coords10, d_l2 @ coords10, d_l3 @ coords10])
+        det_j = float(np.linalg.det(jac))
+        g123 = np.linalg.solve(jac.T, np.eye(3, dtype=np.float64))
+        grads = np.empty((4, 3), dtype=np.float64)
+        grads[1:] = g123.T
+        grads[0] = -(grads[1] + grads[2] + grads[3])
+        return grads, det_j
+
+    v10 = np.asarray(verts10, dtype=np.float64)
+    t10 = np.asarray(tets10, dtype=np.int64)
+    edofs = np.asarray(elem_dofs, dtype=np.int64)
+    esigns = np.asarray(elem_signs, dtype=np.float64)
+    tris = np.asarray(port_tris, dtype=np.int64)
+
+    a = float(r_inner_m)
+    b = float(r_outer_m)
+    norm_fac = 1.0 / float(np.sqrt(2.0 * np.pi * np.log(b / a)))
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    ax0, ax1 = int(axis_idx[0]), int(axis_idx[1])
+
+    # Local faces of a tet: (a, b, c) with midpoint indices (m_ab, m_ac, m_bc)
+    tet_faces = ((0, 1, 2), (0, 1, 3), (0, 2, 3), (1, 2, 3))
+    tet_face_edges = ((0, 1, 3), (0, 2, 4), (1, 2, 5), (3, 4, 5))
+    tet_edges = ((0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3))
+    face_mid_map = {
+        (0, 1): 4,
+        (0, 2): 5,
+        (0, 3): 6,
+        (1, 2): 7,
+        (1, 3): 8,
+        (2, 3): 9,
+    }
+
+    b_vec = np.zeros(int(n_dofs), dtype=np.complex128)
+    for ti in range(tris.shape[0]):
+        tn = (int(tris[ti, 0]), int(tris[ti, 1]), int(tris[ti, 2]))
+        sg = tuple(sorted(tn))
+        e_idx = tri_to_tet.get((sg[0], sg[1], sg[2]))
+        if e_idx is None:
+            continue
+        row10 = t10[e_idx]
+        coords10 = v10[row10]
+        # Locate local face index matching `sg`
+        fl_found = -1
+        for fl, (fa, fb, fc) in enumerate(tet_faces):
+            fsg = tuple(sorted((int(row10[fa]), int(row10[fb]), int(row10[fc]))))
+            if fsg == sg:
+                fl_found = fl
+                break
+        if fl_found < 0:
+            continue
+        fa, fb, fc = tet_faces[fl_found]
+        f_verts = (fa, fb, fc)
+        m_ab = face_mid_map[(fa, fb)]
+        m_ac = face_mid_map[(fa, fc)]
+        m_bc = face_mid_map[(fb, fc)]
+        p6 = coords10[[fa, fb, fc, m_ab, m_ac, m_bc]]
+        ed = edofs[e_idx]
+        es = esigns[e_idx]
+
+        # Canonical vertex sorting for face bubble modes matching assembly_p2 / curved_p2
+        f_sorted = sorted(f_verts, key=lambda k: int(row10[k]))
+        i0, i1, i2 = f_sorted
+
+        b_loc = np.zeros(20, dtype=np.float64)
+        for qp, wq_raw in zip(_DUNAVANT_12_PTS, _DUNAVANT_12_WTS, strict=True):
+            l0f, l1f, l2f = float(qp[0]), float(qp[1]), float(qp[2])
+            # Curved face tangent vectors dx/d(l1), dx/d(l2) -> exact surface measure dS
+            dn_dxi = np.array(
+                [-(4.0 * l0f - 1.0), 4.0 * l1f - 1.0, 0.0, 4.0 * (l0f - l1f), -4.0 * l2f, 4.0 * l2f]
+            )
+            dn_deta = np.array(
+                [-(4.0 * l0f - 1.0), 0.0, 4.0 * l2f - 1.0, -4.0 * l1f, 4.0 * (l0f - l2f), 4.0 * l1f]
+            )
+            dxi = dn_dxi @ p6
+            deta = dn_deta @ p6
+            n_cross = np.cross(dxi, deta)
+            ds_jac = float(np.linalg.norm(n_cross))
+            if ds_jac <= 1.0e-28:
+                continue
+            unit_n = n_cross / ds_jac
+            wq = float(wq_raw) * 0.5 * ds_jac
+
+            # Exact physical position on the curved quadratic face
+            n6 = np.array(
+                [
+                    l0f * (2.0 * l0f - 1.0),
+                    l1f * (2.0 * l1f - 1.0),
+                    l2f * (2.0 * l2f - 1.0),
+                    4.0 * l0f * l1f,
+                    4.0 * l0f * l2f,
+                    4.0 * l1f * l2f,
+                ]
+            )
+            x_q = n6 @ p6
+            dx = float(x_q[ax0]) - cx
+            dy = float(x_q[ax1]) - cy
+            r2 = dx * dx + dy * dy
+            if r2 <= 1.0e-24:
+                continue
+            e_tem = np.zeros(3, dtype=np.float64)
+            e_tem[ax0] = norm_fac * dx / r2
+            e_tem[ax1] = norm_fac * dy / r2
+            # Project tangentially onto the curved port surface normal
+            e_tem -= float(np.dot(e_tem, unit_n)) * unit_n
+
+            # 3D tet barycentric coords & exact curved covariant Piola gradients
+            bary = np.zeros(4, dtype=np.float64)
+            bary[fa] = l0f
+            bary[fb] = l1f
+            bary[fc] = l2f
+            grad_l, _det_j = _tet10_grad_bary(coords10, bary)
+
+            for fe_loc in tet_face_edges[fl_found]:
+                ea, eb = tet_edges[fe_loc]
+                s = float(es[fe_loc])
+                phi_e = s * (bary[ea] * grad_l[eb] - bary[eb] * grad_l[ea])
+                phi_e -= float(np.dot(phi_e, unit_n)) * unit_n
+                b_loc[fe_loc] += wq * float(np.dot(phi_e, e_tem))
+
+                oa, ob = (ea, eb) if int(row10[ea]) < int(row10[eb]) else (eb, ea)
+                phi_g = bary[oa] * grad_l[ob] + bary[ob] * grad_l[oa]
+                phi_g -= float(np.dot(phi_g, unit_n)) * unit_n
+                b_loc[6 + fe_loc] += wq * float(np.dot(phi_g, e_tem))
+
+            l0, l1, l2 = bary[i0], bary[i1], bary[i2]
+            t1 = l1 * grad_l[i2] - l2 * grad_l[i1]
+            t2 = l2 * grad_l[i0] - l0 * grad_l[i2]
+            phi_f0 = l0 * t1
+            phi_f0 -= float(np.dot(phi_f0, unit_n)) * unit_n
+            phi_f1 = l1 * t2
+            phi_f1 -= float(np.dot(phi_f1, unit_n)) * unit_n
+            b_loc[12 + 2 * fl_found] += wq * float(np.dot(phi_f0, e_tem))
+            b_loc[12 + 2 * fl_found + 1] += wq * float(np.dot(phi_f1, e_tem))
+
+        for loc_i in range(20):
+            if b_loc[loc_i] != 0.0:
+                b_vec[int(ed[loc_i])] += b_loc[loc_i]
+    return b_vec
+
+
+def map_curved_port_rhs_to_global(
+    asm: _Port2DAssembly,
+    mode: PortMode2DFEM,
+    edge_lookup: dict[tuple[int, int], int],
+    face_lookup: dict[tuple[int, int, int], int],
+    n_edges: int,
+    n_dofs: int,
+) -> np.ndarray:
+    """Compute exact curved 6-node `p=2` port RHS `b_p = M_tt_curved @ e_t` in global 3D DOFs.
+
+    Guarantees exact discrete trace consistency between the curved 2D `p=2` waveport
+    eigenmode (`assemble_port_2d_p2_curved_rs`) and the 3D curved `p=2` tetrahedral volume.
+    """
+    b_loc = asm.M_tt @ np.asarray(mode.e_t_full, dtype=np.complex128)
+    b_glob = np.zeros(int(n_dofs), dtype=np.complex128)
+    seen_edges: set[int] = set()
+    seen_faces: set[int] = set()
+    l2g = asm.local_to_global
+    for ti in range(asm.local_tris.shape[0]):
+        ln = asm.local_tris[ti]
+        gn = (int(l2g[int(ln[0])]), int(l2g[int(ln[1])]), int(l2g[int(ln[2])]))
+        vd = asm.tri_vec_dofs[ti]
+        for loc, (ea, eb) in enumerate(_LOCAL_TRI_EDGES):
+            ga, gb = gn[ea], gn[eb]
+            key = (ga, gb) if ga < gb else (gb, ga)
+            eid = edge_lookup[key]
+            if eid not in seen_edges:
+                seen_edges.add(eid)
+                b_glob[eid] = b_loc[int(vd[loc])]
+                b_glob[n_edges + eid] = b_loc[int(vd[3 + loc])]
+        sg = tuple(sorted(gn))
+        fid = face_lookup[(sg[0], sg[1], sg[2])]
+        if fid not in seen_faces:
+            seen_faces.add(fid)
+            b_glob[2 * n_edges + 2 * fid] = b_loc[int(vd[6])]
+            b_glob[2 * n_edges + 2 * fid + 1] = b_loc[int(vd[7])]
+    return b_glob
 
 
 def _build_port_2d_assembly(
@@ -194,6 +557,8 @@ def _build_port_2d_assembly(
     pec_vertex_mask_global: np.ndarray | None = None,
     pec_edge_set_global: set[tuple[int, int]] | None = None,
     outer_rim_bc: Literal["pec", "pmc", "abc"] = "pec",
+    verts10: np.ndarray | None = None,
+    tets10: np.ndarray | None = None,
 ) -> _Port2DAssembly:
     """Assemble frequency-independent 2D `p=2` operators ONCE for any number of frequencies."""
     verts = np.asarray(vertices_3d, dtype=np.float64)
@@ -311,33 +676,86 @@ def _build_port_2d_assembly(
         pv_g = np.asarray(pec_vertex_mask_global, dtype=bool)
         pec_sca[:n_pv] |= pv_g[local_to_global]
 
-    # Fused Rust rayon 2D p=2 port assembler (<= 1e-12 vs Python reference)
+    # Optional curved 6-node quadratic triangle extraction from verts10/tets10
+    uv6_arr: np.ndarray | None = None
+    local_tris6_arr: np.ndarray | None = None
+    if verts10 is not None and tets10 is not None:
+        mids_3d = extract_curved_port_edge_midpoints(verts10, tets10, tris_g)
+        mid_uv_pts: list[np.ndarray] = []
+        mid_id_map: dict[tuple[int, int], int] = {}
+        local_tris6_arr = np.empty((n_pt, 6), dtype=np.int64)
+        local_tris6_arr[:, :3] = local_tris
+        for ti in range(n_pt):
+            for loc, (ea, eb) in enumerate(_LOCAL_TRI_EDGES):
+                ga, gb = int(tris_g[ti, ea]), int(tris_g[ti, eb])
+                key = (ga, gb) if ga < gb else (gb, ga)
+                mid_local = mid_id_map.get(key)
+                if mid_local is None:
+                    mid_local = n_pv + len(mid_uv_pts)
+                    mid_id_map[key] = mid_local
+                    rel_m = mids_3d[ti, loc] - origin
+                    mid_uv_pts.append(
+                        np.array([float(rel_m @ u_hat), float(rel_m @ v_hat)], dtype=np.float64)
+                    )
+                local_tris6_arr[ti, 3 + loc] = mid_local
+        uv6_arr = np.vstack([uv, np.asarray(mid_uv_pts, dtype=np.float64)])
+
+    # Fused Rust rayon 2D p=2 port assembler (curved 6-node when verts10/tets10 supplied)
     try:
         from rfauto_helm import _helm_core
 
-        rs_fn = getattr(_helm_core, "assemble_port_2d_p2_rs", None)
-        if rs_fn is not None and n_pt >= 8:
+        use_curved_rs = (
+            uv6_arr is not None
+            and local_tris6_arr is not None
+            and hasattr(_helm_core, "assemble_port_2d_p2_curved_rs")
+        )
+        rs_fn = (
+            getattr(_helm_core, "assemble_port_2d_p2_curved_rs", None)
+            if use_curved_rs
+            else getattr(_helm_core, "assemble_port_2d_p2_rs", None)
+        )
+        if rs_fn is not None and (use_curved_rs or n_pt >= 8):
             et_c = np.ascontiguousarray(eps_t, dtype=np.complex128)
             ez_c = np.ascontiguousarray(eps_z_t, dtype=np.complex128)
             it_c = np.ascontiguousarray(imu_t, dtype=np.complex128)
             iz_c = np.ascontiguousarray(imu_z_t, dtype=np.complex128)
-            res_rs = rs_fn(
-                np.ascontiguousarray(uv, dtype=np.float64),
-                np.ascontiguousarray(local_tris, dtype=np.int64),
-                np.ascontiguousarray(tri_vec_dofs, dtype=np.int64),
-                np.ascontiguousarray(tri_edge_signs, dtype=np.float64),
-                np.ascontiguousarray(tri_sca_dofs, dtype=np.int64),
-                int(n_vec),
-                int(n_sca),
-                np.ascontiguousarray(et_c.real),
-                np.ascontiguousarray(et_c.imag),
-                np.ascontiguousarray(ez_c.real),
-                np.ascontiguousarray(ez_c.imag),
-                np.ascontiguousarray(it_c.real),
-                np.ascontiguousarray(it_c.imag),
-                np.ascontiguousarray(iz_c.real),
-                np.ascontiguousarray(iz_c.imag),
-            )
+            if use_curved_rs:
+                assert uv6_arr is not None and local_tris6_arr is not None
+                res_rs = rs_fn(
+                    np.ascontiguousarray(uv6_arr, dtype=np.float64),
+                    np.ascontiguousarray(local_tris6_arr, dtype=np.int64),
+                    np.ascontiguousarray(tri_vec_dofs, dtype=np.int64),
+                    np.ascontiguousarray(tri_edge_signs, dtype=np.float64),
+                    np.ascontiguousarray(tri_sca_dofs, dtype=np.int64),
+                    int(n_vec),
+                    int(n_sca),
+                    np.ascontiguousarray(et_c.real),
+                    np.ascontiguousarray(et_c.imag),
+                    np.ascontiguousarray(ez_c.real),
+                    np.ascontiguousarray(ez_c.imag),
+                    np.ascontiguousarray(it_c.real),
+                    np.ascontiguousarray(it_c.imag),
+                    np.ascontiguousarray(iz_c.real),
+                    np.ascontiguousarray(iz_c.imag),
+                )
+            else:
+                res_rs = rs_fn(
+                    np.ascontiguousarray(uv, dtype=np.float64),
+                    np.ascontiguousarray(local_tris, dtype=np.int64),
+                    np.ascontiguousarray(tri_vec_dofs, dtype=np.int64),
+                    np.ascontiguousarray(tri_edge_signs, dtype=np.float64),
+                    np.ascontiguousarray(tri_sca_dofs, dtype=np.int64),
+                    int(n_vec),
+                    int(n_sca),
+                    np.ascontiguousarray(et_c.real),
+                    np.ascontiguousarray(et_c.imag),
+                    np.ascontiguousarray(ez_c.real),
+                    np.ascontiguousarray(ez_c.imag),
+                    np.ascontiguousarray(it_c.real),
+                    np.ascontiguousarray(it_c.imag),
+                    np.ascontiguousarray(iz_c.real),
+                    np.ascontiguousarray(iz_c.imag),
+                )
 
             def _mk_csr(pfx: str, nr: int, nc: int) -> sparse.csr_matrix:
                 return sparse.csr_matrix(
@@ -382,6 +800,8 @@ def _build_port_2d_assembly(
                 pec_edge_flags=pec_edge_flags,
                 edge_local_pairs=tuple(edge_local_pairs),
                 outer_rim_bc=outer_rim_bc,
+                uv6=uv6_arr,
+                local_tris6=local_tris6_arr,
             )
     except ValueError:
         raise
@@ -1225,8 +1645,11 @@ def solve_waveport_2d_fem(
     align_dir: tuple[float, float, float] | np.ndarray | None = None,
     use_fast_sparse: bool = True,
     sigma_eps_hint: float | None = None,
+    verts10: np.ndarray | None = None,
+    tets10: np.ndarray | None = None,
+    outer_rim_bc: Literal["pec", "pmc", "abc"] = "pec",
 ) -> list[tuple[PortMode2DFEM, np.ndarray]]:
-    """Solve exact `p=2` planar 2D `H(curl) x H^1` wave-port eigenproblem."""
+    """Solve 2D `p=2` planar `H(curl) x H^1` wave-port eigenproblem (flat or curved 6-node)."""
     asm = _build_port_2d_assembly(
         vertices_3d,
         port_tris,
@@ -1234,6 +1657,9 @@ def solve_waveport_2d_fem(
         tri_inv_mu_r=tri_inv_mu_r,
         pec_vertex_mask_global=pec_vertex_mask_global,
         pec_edge_set_global=pec_edge_set_global,
+        outer_rim_bc=outer_rim_bc,
+        verts10=verts10,
+        tets10=tets10,
     )
     modes, _ = _solve_port_at_freq(
         asm,

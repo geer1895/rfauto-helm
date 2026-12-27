@@ -162,12 +162,68 @@ class RfAutoHelmSolverPlugin:
             spec.get("compute_adjoint", False), field="compute_adjoint"
         )
         mode_raw = str(spec.get("mode", "")).strip().lower()
-        if mode_raw in {"hb", "hb_load_pull"}:
+        if mode_raw in {"hb", "hb_load_pull", "hb_oscillator"}:
             return self._solve_hb_mode(
                 spec,
                 mode=mode_raw,
                 eff_compute_adjoint=eff_compute_adjoint,
                 ir_hash=str(spec.get("ir_hash", kwargs.get("ir_hash", ""))),
+            )
+        if mode_raw == "floquet_unit_cell":
+            from rfauto_helm.fem.operators.floquet import (
+                BlochFloquetUnitCellSpec,
+                solve_bloch_floquet_unit_cell,
+            )
+
+            freqs_fl = np.asarray(spec["freqs_hz"], dtype=np.float64).ravel()
+            fl_spec = BlochFloquetUnitCellSpec(
+                dx_m=float(spec.get("dx_m", 0.015)),
+                dz_m=float(spec.get("dz_m", 0.015)),
+                length_y_m=float(spec.get("length_y_m", 0.010)),
+                nx=int(spec.get("nx", 2)),
+                ny=int(spec.get("ny", 6)),
+                nz=int(spec.get("nz", 2)),
+                sub_thickness_m=float(spec.get("sub_thickness_m", 0.0)),
+                sub_eps_r=float(spec.get("sub_eps_r", 1.0)),
+                sub_tan_delta=float(spec.get("sub_tan_delta", 0.0)),
+                grounded_slab=bool(spec.get("grounded_slab", False)),
+                patch_wx_m=float(spec.get("patch_wx_m", 0.0)),
+                patch_wz_m=float(spec.get("patch_wz_m", 0.0)),
+                n_harmonics_x=int(spec.get("n_harmonics_x", 1)),
+                n_harmonics_z=int(spec.get("n_harmonics_z", 1)),
+                name=str(spec.get("name", "floquet_unit_cell")),
+            )
+            fl_res = solve_bloch_floquet_unit_cell(
+                fl_spec,
+                freqs_fl,
+                theta_deg=float(spec.get("theta_deg", 0.0)),
+                phi_deg=float(spec.get("phi_deg", 0.0)),
+                detect_scan_blindness=bool(spec.get("detect_scan_blindness", False)),
+            )
+            n_p = int(fl_res["s_matrices"].shape[1])
+            sp_fl = SParamData(
+                freqs_hz=freqs_fl,
+                s_matrix=fl_res["s_matrices"],
+                port_z=np.full(n_p, 376.730_313_668, dtype=np.float64),
+                source=f"{self.name}:{self.version}:floquet_unit_cell",
+            )
+            return SolveReceipt(
+                engine_identity=EngineIdentity(
+                    name=self.name,
+                    version=self.version,
+                    engine="floquet_unit_cell",
+                    backends=tuple(_probe_backends()),
+                ),
+                ir_hash=str(spec.get("ir_hash", kwargs.get("ir_hash", ""))),
+                s_params=sp_fl,
+                convergence={
+                    "mode": "floquet_unit_cell",
+                    "n_dofs_full": int(fl_res["n_dofs_full"]),
+                    "n_dofs_reduced": int(fl_res["n_dofs_reduced"]),
+                    "grating_lobe_present": bool(fl_res["grating_lobe_present"]),
+                    "is_complex_symmetric": bool(fl_res["is_complex_symmetric"]),
+                },
+                artifacts={"floquet": fl_res},
             )
 
         if "freqs_hz" not in spec:
@@ -701,6 +757,47 @@ class RfAutoHelmSolverPlugin:
         artifacts: dict[str, Any] = {}
         conv: dict[str, Any] = {"mode": mode, "case": hb_case}
         warnings: list[str] = []
+
+        if mode == "hb_oscillator":
+            from rfauto_helm.solver.piecewise_hb import solve_autonomous_oscillator_hb
+
+            osc = solve_autonomous_oscillator_hb(
+                r_ohm=float(spec.get("r_ohm", 100.0)),
+                l_h=float(spec.get("l_h", 1.0e-9)),
+                c_f=float(spec.get("c_f", 1.0e-12)),
+                g_neg_s=float(spec.get("g_neg_s", 0.02)),
+                g_cubic_s_per_v2=float(spec.get("g_cubic_s_per_v2", 0.01)),
+                g_quad_s_per_v=float(spec.get("g_quad_s_per_v", 0.0)),
+                n_harmonics=int(n_harm) if n_harm is not None else 7,
+                temp_k=float(spec.get("temp_k", 290.0)),
+                flicker_kf=float(spec.get("flicker_kf", 0.0)),
+                flicker_af=float(spec.get("flicker_af", 2.0)),
+            )
+            f_osc = float(osc["f_osc_hz"])
+            sp_osc = SParamData(
+                freqs_hz=np.array([f_osc], dtype=np.float64),
+                s_matrix=np.zeros((1, 1, 1), dtype=np.complex128),
+                port_z=np.array([float(spec.get("r_ohm", 100.0))], dtype=np.float64),
+                source=f"{self.name}:{self.version}:hb_oscillator",
+            )
+            return SolveReceipt(
+                engine_identity=EngineIdentity(
+                    name=self.name,
+                    version=self.version,
+                    engine="hb_oscillator",
+                    backends=tuple(_probe_backends()),
+                ),
+                ir_hash=ir_hash,
+                s_params=sp_osc,
+                convergence={
+                    "mode": "hb_oscillator",
+                    "converged": bool(osc["converged"]),
+                    "rel_residual": float(osc["rel_residual"]),
+                    "f_osc_hz": f_osc,
+                    "demir_c_white": float(osc["demir_c_white"]),
+                },
+                artifacts={"hb_oscillator": osc},
+            )
 
         if mode == "hb_load_pull":
             lp_out = run_hb_load_pull(

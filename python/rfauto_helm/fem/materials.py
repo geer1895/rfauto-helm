@@ -581,6 +581,98 @@ def build_eim_affine_decomposition(
     )
 
 
+def _rotation_z_to_axis(bias_axis: tuple[float, float, float]) -> np.ndarray:
+    """Build a 3x3 proper orthogonal matrix `R` mapping `+z` onto unit vector `bias_axis`."""
+    b = np.asarray(bias_axis, dtype=np.float64).ravel()
+    norm = float(np.linalg.norm(b))
+    if norm <= 1.0e-15:
+        raise ValueError("bias_axis must be non-zero")
+    b = b / norm
+    z = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    c = float(np.dot(z, b))
+    if c > 1.0 - 1.0e-14:
+        return np.eye(3, dtype=np.float64)
+    if c < -1.0 + 1.0e-14:
+        return np.diag([1.0, -1.0, -1.0])
+    v = np.cross(z, b)
+    s = float(np.linalg.norm(v))
+    vx = np.array(
+        [
+            [0.0, -v[2], v[1]],
+            [v[2], 0.0, -v[0]],
+            [-v[1], v[0], 0.0],
+        ],
+        dtype=np.float64,
+    )
+    return np.eye(3, dtype=np.float64) + vx + (vx @ vx) * ((1.0 - c) / (s * s))
+
+
+def polder_ferrite_mu_tensor(
+    freq_hz: float,
+    h0_a_per_m: float,
+    ms_a_per_m: float,
+    delta_h_a_per_m: float = 0.0,
+    *,
+    bias_axis: tuple[float, float, float] = (0.0, 0.0, 1.0),
+) -> np.ndarray:
+    """Causal magnetized Polder ferrite relative permeability tensor `[mu_r]` (`e^{+j omega t}`).
+
+    Parameters
+    ----------
+    freq_hz : frequency in Hz.
+    h0_a_per_m : internal DC bias magnetic field `H_0` [A/m].
+    ms_a_per_m : saturation magnetization `M_s` [A/m].
+    delta_h_a_per_m : FMR full linewidth `Delta H` [A/m] (`>= 0`, Gilbert loss).
+    bias_axis : unit direction vector of DC bias `H_0` (default `+z`).
+    """
+    gamma_e = 1.758_820_024e11  # rad / (s * T)
+    mu0_gamma = MU0_H_PER_M * gamma_e  # rad * m / (A * s)
+    w = 2.0 * math.pi * max(float(freq_hz), 1.0)
+    w0 = mu0_gamma * float(h0_a_per_m)
+    wm = mu0_gamma * float(ms_a_per_m)
+    # Passive e^{+j omega t} convention: w0_tilde = w0 + j * (mu0 * gamma * dH / 2)
+    w0_t = complex(w0, 0.5 * mu0_gamma * max(float(delta_h_a_per_m), 0.0))
+    denom = w0_t * w0_t - w * w
+    if abs(denom) <= 1.0e-12:
+        denom = complex(denom.real, 1.0e-12)
+    mu = 1.0 + (wm * w0_t) / denom
+    kappa = (wm * w) / denom
+    mu_z = np.array(
+        [
+            [mu, 1j * kappa, 0.0],
+            [-1j * kappa, mu, 0.0],
+            [0.0, 0.0, 1.0 + 0.0j],
+        ],
+        dtype=np.complex128,
+    )
+    rot = _rotation_z_to_axis(bias_axis)
+    return (rot @ mu_z @ rot.T).astype(np.complex128)
+
+
+def polder_ferrite_mu_inv_tensor(
+    freq_hz: float,
+    h0_a_per_m: float,
+    ms_a_per_m: float,
+    delta_h_a_per_m: float = 0.0,
+    *,
+    bias_axis: tuple[float, float, float] = (0.0, 0.0, 1.0),
+) -> np.ndarray:
+    """Exact inverse relative permeability tensor `[mu_r]^{-1}` for magnetized Polder ferrite.
+
+    Designed for direct input into `MaterialSpec.mu_inv_tensor` and Rust 9-scalar full-tensor
+    assemblers (`assemble_nedelec_p2_tet_full_tensor_csr`,
+    `assemble_curved_nedelec_p2_full_tensor_csr`).
+    """
+    mu_mat = polder_ferrite_mu_tensor(
+        freq_hz,
+        h0_a_per_m,
+        ms_a_per_m,
+        delta_h_a_per_m,
+        bias_axis=bias_axis,
+    )
+    return np.asarray(np.linalg.inv(mu_mat), dtype=np.complex128)
+
+
 __all__ = [
     "EPS0_F_PER_M",
     "ETA0_FREE_SPACE_OHM",
@@ -591,6 +683,8 @@ __all__ = [
     "GradientRoughnessConductor",
     "MultiPoleDebyeMaterial",
     "build_eim_affine_decomposition",
+    "polder_ferrite_mu_inv_tensor",
+    "polder_ferrite_mu_tensor",
     "resolve_dispersion_model",
     "resolve_roughness_model",
     "validate_material_passivity_causality",

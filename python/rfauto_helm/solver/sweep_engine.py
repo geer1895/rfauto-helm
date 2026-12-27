@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -922,10 +923,12 @@ def _solve_single_space(
             p22_calibrated = True
         return entry, X_f, X_a
 
-    A_cache: dict[int, sparse.spmatrix] = {}
+    max_cached_mats = 4
+    A_cache: OrderedDict[int, sparse.spmatrix] = OrderedDict()
 
     def get_A(fi: int) -> sparse.spmatrix:
         if fi in A_cache:
+            A_cache.move_to_end(fi)
             return A_cache[fi]
         t_a = time.perf_counter()
         if sa_template is not None and all_coeffs is not None:
@@ -933,11 +936,12 @@ def _solve_single_space(
         else:
             A_f = assemble_at(float(freqs_hz[fi])).tocsr()
         accounting.t_assemble_s += time.perf_counter() - t_a
-        # Skip retaining full A_f copies when fast semi-affine template exists on large systems
-        if n_freqs <= 401 and (
-            (sa_template is None and n_dof <= 50000) or (sa_template is not None and n_dof <= 10000)
-        ):
+        # Bounded LRU cache (max_cached_mats=4) to prevent unbounded CSR retention on long sweeps
+        if (sa_template is None and n_dof <= 50000) or (sa_template is not None and n_dof <= 10000):
             A_cache[fi] = A_f
+            A_cache.move_to_end(fi)
+            while len(A_cache) > max_cached_mats:
+                A_cache.popitem(last=False)
         return A_f
 
     def refit_mri() -> None:

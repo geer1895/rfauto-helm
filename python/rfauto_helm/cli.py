@@ -1365,6 +1365,107 @@ def _execute_solve_geom(
         )
     if out_gradients and not compute_adjoint:
         raise ValueError("--gradients-out requires --adjoint")
+    if archetype == "floquet_unit_cell" or (
+        isinstance(spec, Mapping) and spec.get("archetype") == "floquet_unit_cell"
+    ):
+        from rfauto_helm.fem.operators.floquet import (
+            BlochFloquetUnitCellSpec,
+            solve_bloch_floquet_unit_cell,
+        )
+
+        raw_sp: dict[str, Any] = {}
+        if isinstance(spec, Mapping):
+            raw_sp = dict(spec)
+        elif spec:
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            raw_sp = json.loads(read_text_bom_safe(Path(spec)))
+        f_lo = (
+            float(f_start_hz)
+            if f_start_hz is not None
+            else float(raw_sp.get("f_start_hz", 8.0e9))
+        )
+        f_hi = (
+            float(f_stop_hz)
+            if f_stop_hz is not None
+            else float(raw_sp.get("f_stop_hz", 12.0e9))
+        )
+        freqs_fl = np.linspace(f_lo, f_hi, max(2, int(n_freqs)), dtype=np.float64)
+        fl_spec = BlochFloquetUnitCellSpec(
+            dx_m=float(raw_sp.get("dx_m", 0.015)),
+            dz_m=float(raw_sp.get("dz_m", 0.015)),
+            length_y_m=float(raw_sp.get("length_y_m", 0.010)),
+            nx=int(raw_sp.get("nx", 2)),
+            ny=int(raw_sp.get("ny", 6)),
+            nz=int(raw_sp.get("nz", 2)),
+            sub_thickness_m=float(raw_sp.get("sub_thickness_m", 0.0)),
+            sub_eps_r=float(raw_sp.get("sub_eps_r", 1.0)),
+            sub_tan_delta=float(raw_sp.get("sub_tan_delta", 0.0)),
+            grounded_slab=bool(raw_sp.get("grounded_slab", False)),
+            patch_wx_m=float(raw_sp.get("patch_wx_m", 0.0)),
+            patch_wz_m=float(raw_sp.get("patch_wz_m", 0.0)),
+            n_harmonics_x=int(raw_sp.get("n_harmonics_x", 1)),
+            n_harmonics_z=int(raw_sp.get("n_harmonics_z", 1)),
+            name=str(raw_sp.get("name", "floquet_unit_cell")),
+        )
+        fl_res = solve_bloch_floquet_unit_cell(
+            fl_spec,
+            freqs_fl,
+            theta_deg=float(raw_sp.get("theta_deg", 0.0)),
+            phi_deg=float(raw_sp.get("phi_deg", 0.0)),
+            detect_scan_blindness=bool(raw_sp.get("detect_scan_blindness", False)),
+        )
+        out_fl_str: str | None = None
+        pos_json_str: str | None = None
+        if out_touchstone:
+            from rfauto_helm.spi import SParamData
+
+            n_p = int(fl_res["s_matrices"].shape[1])
+            sp_fl = SParamData(
+                freqs_hz=freqs_fl,
+                s_matrix=fl_res["s_matrices"],
+                port_z=np.full(n_p, 376.730_313_668, dtype=np.float64),
+                source=f"rfauto-helm:{__version__}:floquet_unit_cell",
+            )
+            out_p, _ = _write_touchstone_cli(out_touchstone, sp_fl)
+            out_fl_str = str(out_p)
+            pos_p = out_p.with_name(f"{out_p.stem}_positions.json")
+            pos_p.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "element_positions_m": fl_res["element_positions_m"],
+                        "dx_m": fl_spec.dx_m,
+                        "dz_m": fl_spec.dz_m,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pos_json_str = str(pos_p)
+        t_tot = float(time.perf_counter() - t_cmd_0)
+        return {
+            "schema_version": "1.0",
+            "archetype": "floquet_unit_cell",
+            "n_free_dofs": int(fl_res["n_dofs_reduced"]),
+            "n_dofs_full": int(fl_res["n_dofs_full"]),
+            "n_freqs": int(freqs_fl.size),
+            "theta_deg": float(fl_res["theta_deg"]),
+            "phi_deg": float(fl_res["phi_deg"]),
+            "grating_lobe_present": bool(fl_res["grating_lobe_present"]),
+            "is_complex_symmetric": bool(fl_res["is_complex_symmetric"]),
+            "used_transposed_adjoint_guard": bool(fl_res["used_transposed_adjoint_guard"]),
+            "r_te_mag_db": [
+                float(20.0 * math.log10(max(abs(v), 1.0e-12))) for v in fl_res["r_te"]
+            ],
+            "r_tm_mag_db": [
+                float(20.0 * math.log10(max(abs(v), 1.0e-12))) for v in fl_res["r_tm"]
+            ],
+            "out": out_fl_str,
+            "positions_json": pos_json_str,
+            "t_total_e2e_s": t_tot,
+        }
     arch, target, def_range, max_er = _load_geometry_target(archetype, spec, layout_file)
     eff_renorm = _parse_renorm_ohm(renorm_ohm)
     if eff_renorm is not None:
@@ -2039,6 +2140,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             optimize_homotopy_alpha=opt_alpha,
             etch_corners_um=etch_um,
             etch_out_dir=getattr(args, "etch_out_dir", None),
+            rfjit_cache_dir=getattr(args, "rfjit_cache_dir", None),
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Error running solve-board case {case_name!r}: {exc}", file=sys.stderr)
@@ -2312,7 +2414,45 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
     from rfauto_helm.io.rfpack import export_rfpack
     from rfauto_helm.plugin import _probe_backends
     from rfauto_helm.report_html import write_load_pull_report_html
-    from rfauto_helm.solver.piecewise_hb import run_hb_case, run_hb_load_pull
+    from rfauto_helm.solver.piecewise_hb import (
+        run_hb_case,
+        run_hb_load_pull,
+        solve_autonomous_oscillator_hb,
+    )
+
+    if getattr(args, "autonomous", False):
+        spec_d: dict[str, Any] = {}
+        if args.spec:
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            spec_d = json.loads(read_text_bom_safe(Path(args.spec)))
+        try:
+            osc_out = solve_autonomous_oscillator_hb(
+                r_ohm=float(spec_d.get("r_ohm", 100.0)),
+                l_h=float(spec_d.get("l_h", 1.0e-9)),
+                c_f=float(spec_d.get("c_f", 1.0e-12)),
+                g_neg_s=float(spec_d.get("g_neg_s", 0.02)),
+                g_cubic_s_per_v2=float(spec_d.get("g_cubic_s_per_v2", 0.01)),
+                g_quad_s_per_v=float(spec_d.get("g_quad_s_per_v", 0.0)),
+                n_harmonics=int(args.n_harmonics)
+                if args.n_harmonics is not None
+                else int(spec_d.get("n_harmonics", 7)),
+                temp_k=float(spec_d.get("temp_k", 290.0)),
+                flicker_kf=float(spec_d.get("flicker_kf", 0.0)),
+                flicker_af=float(spec_d.get("flicker_af", 2.0)),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"solve-hb --autonomous error: {exc}", file=sys.stderr)
+            return 2
+        osc_out["t_total_e2e_s"] = float(time.perf_counter() - t_cmd_0)
+        if args.json:
+            print(json.dumps(osc_out, allow_nan=False, indent=2))
+        else:
+            print(
+                f"Autonomous HB: f_osc={osc_out['f_osc_hz'] * 1e-9:.6f} GHz "
+                f"V1={osc_out['v_fund_amp_v']:.4f} V c={osc_out['demir_c_white']:.3e}"
+            )
+        return 0 if osc_out["converged"] else 1
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
     if args.f0_ghz is not None and (
@@ -4105,6 +4245,7 @@ def build_parser() -> argparse.ArgumentParser:
             "coax_ogrid",
             "patch_antenna",
             "layout_ir",
+            "floquet_unit_cell",
         ),
         default=None,
     )
@@ -4305,6 +4446,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional output directory for 3-corner .s2p & corner_manifest.json",
     )
+    p_sb.add_argument(
+        "--rfjit-cache-dir",
+        type=str,
+        default=None,
+        help="Optional content-addressed .rfjit mmap cache directory for background Schur blocks",
+    )
     p_sb.add_argument("--solver-hints", type=str, default=None)
     p_sb.add_argument("--contract-mask", type=str, default=None)
     p_sb.add_argument("--rfpack", type=str, default=None)
@@ -4467,6 +4614,14 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         help="Optional output path for phase-referenced PHD / X-parameters JSON",
+    )
+    p_hb.add_argument(
+        "--autonomous",
+        action="store_true",
+        help=(
+            "Run autonomous oscillator Kurokawa startup + augmented HB + Demir Floquet PPV "
+            "phase noise (1/f^3 & 1/f^2)"
+        ),
     )
     p_hb.add_argument(
         "--noise-out",

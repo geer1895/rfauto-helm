@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.8.0" src="https://img.shields.io/badge/Version-2.8.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.9.0" src="https://img.shields.io/badge/Version-2.9.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -153,9 +153,9 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
 | Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (built-in Shockley diode & Angelov HEMT + clean-room OSDI v0.3/v0.4 dynamic loader + external `.sNp`) + Smith-chart Load-Pull + 1-solve layout/load adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`, `grad_{Gamma_L}`) |
 
-## Key Capabilities in v2.8.0
+## Key Capabilities in v2.9.0
 
-| Pillar (`v2.8.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.9.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
 | **DXF & Gerber Non-Copper Filtering & `--copper-layers`** | `_classify_dxf_layer_role` classifies `npth` (before `pth`), `drill_via` (`CIRCLE`/near-circular `LWPOLYLINE` -> `ViaCyl`, never copper), and word-boundary `non_copper` tokens; skips empty layers unless explicit; hardens `_classify_gerber_cam_file` against `MECH_G1`/`BOARD_L1`/`LEGEND1`; forwards `copper_layers` and `stackup_spec` in `load_any_layout_or_cam_to_ir`, CLI `cam-equiv`, and MCP `helm_verify_cam_equiv`. |
 | **Contract Bridges (`cam-equiv` -> `cam-signoff` & `--xparam-out` -> `large-signal`)** | Adds `geometric_equiv_spec` to `verify_cam_layout_equivalence` and `--emit-cam-signoff` / `out_cam_signoff_manifest` writers; adds fundamental `"points"` list to `PHDXParamsResult.to_dict()` and `allow_nan=False` to `export_ndf_stability_json`. |
@@ -264,4 +264,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.8.0` (Cargo `2.8.0`, local build ahead of published `v2.3.0`) adds DXF/Gerber non-copper layer filtering (`npth` checked before `pth`, `drill_via` circles/polylines mapped to `ViaCyl`, word-boundary Gerber filter) with `--copper-layers` override across importers, CLI `cam-equiv`, and MCP `helm_verify_cam_equiv`; adds `geometric_equiv_spec` / `--emit-cam-signoff` and PHD X-parameter `"points"` interoperability bridges (plus `allow_nan=False` on NDF export); adds 3D `DielectricCutout` cavities (`99` air / `900+k` custom dielectric) in `LayoutDesignIR` and relaxes `_regular_polygon_xz` minimum sides from `12` to `6`; adds top-level `-V`/`--version` (`--version --json`) and fixes `enclosure_kind` / `schema --target geom` drift; and hardens BOM/non-UTF-8 I/O across Rust `mesh_io.rs` (UTF-8/UTF-16 LE/BE BOM), `text_io.py` (`gb18030`/`cp1252` fallback), `rfpack.py` (plus `"solver_hints"`), Touchstone, caches, and CLI stdio. Current version: `v2.8.0`.
+Release Notes: `rfauto-helm v2.9.0` (Cargo `2.9.0`, local build ahead of published `v2.3.0`) delivers real OSDI/multi-device PTV HB noise with `rayon`-parallel offset sweep, deduplicated LU, 2-column AM/PM noise separation, baseband `k=0` `1/f` flicker upconversion, per-diode shot noise, and Doherty/Balanced PA tuning + Load-Pull adjoint gradients (H1); adds optional MKL `pardiso_64` `mtype=6` + preserved `SymbolicLu` + 4-iter `rayon` Ruiz + batched multi-RHS `apply_precond` + bounded LRU `A_cache` + content-addressed `.rfjit` `mmap` background Schur cache (`N26`, `--rfjit-cache-dir`) and deduplicated `a_ii` hotbox solve (H2); adds curved 6-node `P2` 2D waveports (`assemble_port_2d_p2_curved_rs`) + exact analytical cylindrical coaxial TEM & Bessel modal truncation (`T-08`) + curved `ParametricMorphSession` shape adjoints (H3); adds 9-scalar non-reciprocal Polder ferrite tensors (`MaterialSpec.eps_tensor`/`mu_inv_tensor`, `polder_ferrite_mu_inv_tensor`) and non-reciprocal Twiss-Bosma thermal noise via explicit transposed adjoints (H4); adds 3D `p=2` quasi-periodic Bloch-Floquet unit-cell FEM (`BlochFloquetUnitCellSpec`, `solve_bloch_floquet_unit_cell`) with strong algebraic elimination, TE/TM Floquet ports, `ARC(theta, phi)`, and scan-blindness detection (H5); and adds autonomous oscillator Kurokawa HB + Demir Floquet PPV `1/f^3` & `1/f^2` phase noise (`solve_autonomous_oscillator_hb`, `solve-hb --autonomous`, `plugin mode="hb_oscillator"`) (H6). Current version: `v2.9.0`.

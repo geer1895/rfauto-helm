@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.8.0" src="https://img.shields.io/badge/Version-2.8.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.9.0" src="https://img.shields.io/badge/Version-2.9.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -153,9 +153,9 @@
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（内置解析二极管与 Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 + 外部 `.sNp`）+ 史密斯圆图 Load-Pull + 单次求解大信号版图/负载伴随（`dPAE/dp`、`dP1dB/dp`、`dIMD3/dp`、`grad_{Gamma_L}`） |
 
-## v2.8.0 核心能力
+## v2.9.0 核心能力
 
-| 模块（`v2.8.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.9.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
 | **DXF/Gerber 非铜层过滤与 `--copper-layers`** | `_classify_dxf_layer_role` 优先拦截 `npth`（先于 `pth`）、将 `drill_via` 圆/近似圆多段线映射为 `ViaCyl`（不入铜层）、按词边界过滤 `non_copper` 标记；跳过空层；加固 `_classify_gerber_cam_file` 防止 `MECH_G1`/`BOARD_L1`/`LEGEND1` 误判为内层铜；在 `load_any_layout_or_cam_to_ir`、CLI `cam-equiv` 与 MCP `helm_verify_cam_equiv` 透传 `copper_layers` 与 `stackup_spec`。 |
 | **契约桥接（`cam-equiv` -> `cam-signoff`、`--xparam-out` -> `large-signal`）** | `verify_cam_layout_equivalence` 新增 `geometric_equiv_spec` 并提供 `--emit-cam-signoff` / `out_cam_signoff_manifest` 清单导出；`PHDXParamsResult.to_dict()` 新增基波 `"points"` 列表，`export_ndf_stability_json` 增加 `allow_nan=False`。 |
@@ -264,4 +264,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.8.0`（Cargo `2.8.0`，本地迭代领先于线上 `v2.3.0`），新增 DXF/Gerber 非铜层过滤（`npth` 先于 `pth`、`drill_via` 映射为 `ViaCyl`、Gerber 词边界防误判）及 `--copper-layers` 显式覆盖，优化了 `cam-equiv` -> `cam-signoff`（`geometric_equiv_spec` / `--emit-cam-signoff`）与 `--xparam-out` -> `large-signal`（基波 `points` 列表、NDF `allow_nan=False`）桥接，以及 3D 多层 `DielectricCutout` 挖腔（`99`/`900+k`）、`-V`/`--version`（含 `--version --json`）与 Windows BOM/非 UTF-8 读写加固，并对 `_regular_polygon_xz` 最小边数（`12 -> 6`）、`_load_geometry_target` 的 `enclosure_kind` 保留与 `schema --target geom` 文档实现了更改。目前版本 v2.8.0。
+更新日志：本次更新了 `v2.9.0`（Cargo `2.9.0`，本地迭代领先于线上 `v2.3.0`），实现真实 OSDI/多器件 PTV HB 噪声转发、`rayon` 并行频偏扫描、去重 LU、双列 AM/PM 噪声分离、基带 `k=0` `1/f` 上变频、逐二极管散粒噪声及 Doherty/Balanced PA 调谐与 Load-Pull 伴随梯度（H1）；新增可选 MKL `pardiso_64` `mtype=6` 接入、`SymbolicLu` 保留、4 轮 `rayon` Ruiz、多 RHS 批预条件、`sweep_engine` 有界 LRU `A_cache` 与 `.rfjit` `mmap` 内容寻址背景 Schur 缓存（`N26`、`--rfjit-cache-dir`）及热区 `a_ii` 去重分解（H2）；新增 6 节点曲面 `P2` 二维波端口（`assemble_port_2d_p2_curved_rs`）、同轴解析 TEM + Bessel 截断（`T-08`）与曲面 `ParametricMorphSession` 形状伴随（H3）；新增 9 标量非互易 Polder 铁氧体张量管线与显式转置伴随非互易 Twiss-Bosma 热噪声（H4）；新增 3D `p=2` 准周期 Bloch-Floquet 晶胞 FEM、TE/TM Floquet 端口、`ARC(theta, phi)` 与扫描盲点检测（H5）；新增自治振荡器 Kurokawa HB 与 Demir Floquet PPV `1/f^3`/`1/f^2` 相位噪声（`solve_autonomous_oscillator_hb`、`solve-hb --autonomous`）（H6）。目前版本 v2.9.0。

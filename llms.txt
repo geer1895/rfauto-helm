@@ -33,6 +33,6 @@
 - `rfauto-helm audit-snp out.s2p --json`
 - `rfauto-helm mcp` (optional stdio MCP server, 12 tools, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — Local `2.8.0`, Published `v2.3.0`)
+## Installation (GitHub-Only, No PyPI — Local `2.9.0`, Published `v2.3.0`)
 - Published Release wheels (`v2.3.0`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.3.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

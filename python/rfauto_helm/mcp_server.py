@@ -769,7 +769,7 @@ def helm_solve_geom(
     out_manifest: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
-    """Run autonomous 3D RF geometry/layout p=2 sweep, optional DWR, far-field & ALE adjoint."""
+    """Run 3D RF geometry/layout p=2 sweep (`floquet_unit_cell` incl.), DWR, far-field & adjoint."""
     from rfauto_helm.cli import _execute_solve_geom
 
     return _execute_solve_geom(

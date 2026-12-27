@@ -1,6 +1,6 @@
 # `rfauto-helm`：净室频域电磁求解、多器件谐波平衡与 CAM 等价校验技术白皮书
 
-**版本：** `2.8.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
+**版本：** `2.9.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
 
 ## 摘要
 

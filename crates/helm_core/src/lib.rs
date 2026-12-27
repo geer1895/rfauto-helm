@@ -100,8 +100,9 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<mkl_bridge::RustMklSymbolicPool64>()?;
     m.add_function(wrap_pyfunction!(mkl_bridge::has_pardiso_64, m)?)?;
 
-    // Fused Rust 2D p=2 waveport, 3D p=2 surface mass, waveport RHS, Huygens NTFF & EPR
+    // Fused Rust 2D p=2 waveport (flat + curved 6-node), 3D p=2 surface mass, waveport RHS, Huygens NTFF & EPR
     m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(surface_asm::assemble_port_2d_p2_curved_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::assemble_surface_mass_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::assemble_waveport_rhs_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(surface_asm::extract_huygens_currents_p2_rs, m)?)?;

@@ -1175,6 +1175,13 @@ def build_rf_system_from_spec(
             ),
         ]
         curve_p2_mesh_analytic_cylinders(mesh, cyls, min_det_ratio=0.25)
+        mesh["coax_analytic_port"] = {
+            "center_xy": (0.0, 0.0),
+            "r_inner_m": float(spec.r_inner_m),
+            "r_outer_m": float(spec.r_outer_m),
+            "axis_idx": (0, 1),
+            "eps_r": float(spec.eps_r),
+        }
         use_curved = True
 
     sys_em = build_general_3d_fem_from_tagged_mesh(

@@ -14,7 +14,7 @@ Supports:
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -108,6 +108,9 @@ class MaterialSpec:
     # Optional conductor surface-roughness SIBC model
     # (CausalHurayConductor / GradientRoughnessConductor / LeontovichSIBC / HuraySIBC or dict)
     roughness_model: Any | None = None
+    # Optional full 3x3 complex constitutive tensors (e.g., magnetized Polder ferrite, crystals)
+    eps_tensor: np.ndarray | None = None
+    mu_inv_tensor: np.ndarray | None = None
 
     def active_dispersion_model(self) -> Any | None:
         raw = self.dispersion_model if self.dispersion_model is not None else self.dispersive_model
@@ -495,6 +498,9 @@ class General3DPortSystem:
     affine_pod_ports: bool = False
     affine_pod_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
     febi_coupler: Any | None = None
+    curved_geometry: bool = False
+    verts10: np.ndarray | None = None
+    tets10: np.ndarray | None = None
     _has_abc: bool = field(init=False)
     _has_sibc: bool = field(init=False)
     _has_lumped_ports: bool = field(init=False)
@@ -1656,6 +1662,19 @@ def build_general_3d_fem_from_tagged_mesh(
     def_mat = default_material if default_material is not None else MaterialSpec()
     eps_diag = np.empty((n_tets, 3), dtype=np.complex128)
     imu_diag = np.empty((n_tets, 3), dtype=np.complex128)
+    has_full_tensor = False
+    if def_mat.eps_tensor is not None or def_mat.mu_inv_tensor is not None:
+        has_full_tensor = True
+    for _ms in materials_by_tag.values():
+        if _ms.eps_tensor is not None or _ms.mu_inv_tensor is not None:
+            has_full_tensor = True
+            break
+    eps_full: np.ndarray | None = (
+        np.zeros((n_tets, 3, 3), dtype=np.complex128) if has_full_tensor else None
+    )
+    imu_full: np.ndarray | None = (
+        np.zeros((n_tets, 3, 3), dtype=np.complex128) if has_full_tensor else None
+    )
     centroids = verts[tets].mean(axis=1)
     disp_tags: dict[int, Any] = {}
     cfs_pml_tets: list[int] = []
@@ -1682,12 +1701,49 @@ def build_general_3d_fem_from_tagged_mesh(
             ed, imd = _compute_upml_stretch_diag(centroids[e], spec, freq_hz=mode_freq_hz)
             eps_diag[e] = ed
             imu_diag[e] = imd
+        if eps_full is not None and imu_full is not None:
+            if spec.eps_tensor is not None:
+                et = np.asarray(spec.eps_tensor, dtype=np.complex128)
+                eps_full[e] = et
+                eps_diag[e] = np.diag(et)
+            else:
+                eps_full[e] = np.diag(eps_diag[e])
+            if spec.mu_inv_tensor is not None:
+                it = np.asarray(spec.mu_inv_tensor, dtype=np.complex128)
+                imu_full[e] = it
+                imu_diag[e] = np.diag(it)
+            else:
+                imu_full[e] = np.diag(imu_diag[e])
 
     edges, faces, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(tets)
 
     def _assemble_vol_km(
         ed_c: np.ndarray, im_c: np.ndarray
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        if eps_full is not None and imu_full is not None:
+            from rfauto_helm.fem.curved_tet_p2 import (
+                assemble_curved_p2_nedelec_full_tensor_csr,
+            )
+            from rfauto_helm.fem.nedelec_p2_ref import assemble_nedelec_p2_full_tensor_csr
+
+            if curved_geometry and verts10 is not None and tets10 is not None:
+                kc_f, mc_f, _cc_f, _, _, _ = assemble_curved_p2_nedelec_full_tensor_csr(
+                    verts10,
+                    tets10,
+                    eps_tensor=eps_full,
+                    inv_mu_tensor=imu_full,
+                    strict_positive_det=True,
+                    use_rust=True,
+                )
+                return kc_f, mc_f
+            k_f, m_f, _c_f, _ = assemble_nedelec_p2_full_tensor_csr(
+                verts,
+                tets,
+                eps_tensor=eps_full,
+                inv_mu_tensor=imu_full,
+                use_rust=True,
+            )
+            return k_f, m_f
         if curved_geometry and verts10 is not None and tets10 is not None:
             o_c = _helm_core.assemble_curved_nedelec_p2_csr(
                 verts10,
@@ -1920,6 +1976,11 @@ def build_general_3d_fem_from_tagged_mesh(
                     tri_imu[ti] = 1.0
                     tri_eps_d[ti] = 1.0
                     tri_imu_d[ti] = 1.0
+            coax_meta = (
+                mesh.get("coax_analytic_port")
+                if curved_geometry and verts10 is not None and tets10 is not None
+                else None
+            )
             n_m = max(1, int(bspec.n_modes))
             asm_p = _build_port_2d_assembly(
                 verts,
@@ -1931,7 +1992,63 @@ def build_general_3d_fem_from_tagged_mesh(
                 pec_vertex_mask_global=port_cond_vert_mask,
                 pec_edge_set_global=port_cond_edge_set,
                 outer_rim_bc="abc" if has_abc_bc else "pmc",
+                verts10=verts10 if curved_geometry else None,
+                tets10=tets10 if curved_geometry else None,
             )
+            if isinstance(coax_meta, Mapping) and n_m == 1 and asm_p.uv6 is not None:
+                from rfauto_helm.fem.waveport_2d_fem import map_curved_port_rhs_to_global
+
+                r_in_c = float(coax_meta["r_inner_m"])
+                r_out_c = float(coax_meta["r_outer_m"])
+                eps_c = complex(tri_eps[0]) if t_sel.shape[0] > 0 else complex(
+                    float(coax_meta.get("eps_r", 1.0)), 0.0
+                )
+                modes_c, _ = _solve_port_at_freq(
+                    asm_p,
+                    mode_freq_hz,
+                    n_modes=1,
+                    align_dir=bspec.port_axis_dir,
+                    use_fast_sparse=use_fast_sparse_port,
+                    sigma_eps_hint=float(np.real(eps_c)),
+                )
+                mode_c = modes_c[0][0]
+                bp_tem = map_curved_port_rhs_to_global(
+                    asm_p, mode_c, edge_lookup, face_lookup, n_edges, n_dofs
+                )
+                z_tem = float(
+                    bspec.z_ref_ohm
+                    if bspec.z_ref_ohm is not None
+                    else (
+                        ETA0_OHM
+                        / (2.0 * np.pi * float(np.sqrt(max(float(eps_c.real), 1.0e-12))))
+                        * float(np.log(r_out_c / r_in_c))
+                    )
+                )
+                k0_ref = 2.0 * np.pi * float(mode_freq_hz) / C0_M_PER_S
+                beta_tem = complex(k0_ref * np.sqrt(eps_c))
+                dspec_tem = PortDispersionSpec(
+                    kind="waveguide",
+                    eps_asym=eps_c,
+                    kc_sq=0.0 + 0.0j,
+                    z0_sample_ohm=(z_tem,),
+                )
+                pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
+                port_entries.append(
+                    (
+                        pidx,
+                        0,
+                        bp_tem,
+                        beta_tem,
+                        eps_c,
+                        z_tem,
+                        dspec_tem,
+                        False,
+                        float(bspec.deembed_length_m),
+                        False,
+                        ([float(mode_freq_hz)], bp_tem[:, np.newaxis]),
+                    )
+                )
+                continue
             fp_key = (port_cross_section_fingerprint(asm_p), n_m)
             cached = disp_cache.get(fp_key)
             sig_hint = cached[0] if cached is not None else None
@@ -2030,16 +2147,24 @@ def build_general_3d_fem_from_tagged_mesh(
                             z_ref_p = 50.0
                     else:
                         z_ref_p = 50.0
-                _, bp = _assemble_surface_mass_on_tris(
-                    verts,
-                    tets,
-                    elem_dofs,
-                    elem_signs,
-                    n_dofs,
-                    tri_to_tet,
-                    t_sel,
-                    port_mode=(mode, l2g),
-                )
+                bp: np.ndarray | None
+                if curved_geometry and asm_p.uv6 is not None:
+                    from rfauto_helm.fem.waveport_2d_fem import map_curved_port_rhs_to_global
+
+                    bp = map_curved_port_rhs_to_global(
+                        asm_p, mode, edge_lookup, face_lookup, n_edges, n_dofs
+                    )
+                else:
+                    _, bp = _assemble_surface_mass_on_tris(
+                        verts,
+                        tets,
+                        elem_dofs,
+                        elem_signs,
+                        n_dofs,
+                        tri_to_tet,
+                        t_sel,
+                        port_mode=(mode, l2g),
+                    )
                 assert bp is not None
                 if enable_affine_pod_ports and len(s_modes_p) >= 3:
                     b_cols = []
@@ -2531,6 +2656,9 @@ def build_general_3d_fem_from_tagged_mesh(
         affine_pod_ports=use_affine_pod,
         affine_pod_components=tuple(affine_pod_comps),
         febi_coupler=febi_coupler,
+        curved_geometry=bool(curved_geometry and verts10 is not None and tets10 is not None),
+        verts10=verts10 if curved_geometry else None,
+        tets10=tets10 if curved_geometry else None,
     )
 
 

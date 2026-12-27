@@ -1,6 +1,6 @@
 # `rfauto-helm`: A Clean-Room Frequency-Domain EM Solver, Multi-Device Harmonic Balance, and CAM Verification Engine
 
-**Version:** `2.8.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
+**Version:** `2.9.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
 
 ## Abstract
 

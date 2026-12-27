@@ -2072,6 +2072,13 @@ def _run_custom_spec(
     out: dict[str, Any] = {
         "case": str(spec.get("name", "custom_spec")),
         "device_kind": resolved_dev_kind,
+        "device_params": dict(device_params),
+        "osdi_lib": str(eff_osdi_lib) if eff_osdi_lib else None,
+        "osdi_model": str(eff_osdi_model) if eff_osdi_model else None,
+        "osdi_port_terminals": list(eff_p_terms) if eff_p_terms is not None else None,
+        "osdi_grounded_terminals": list(eff_g_terms) if eff_g_terms is not None else None,
+        "osdi_temp_k": float(eff_temp_k),
+        "y_em": y_em,
         "f0_hz": f0_hz,
         "n_harmonics": n_harm,
         "has_dc_anchor": True,
@@ -2637,6 +2644,13 @@ def run_hb_case(
         out_d: dict[str, Any] = {
             "case": eff_case,
             "device_kind": device_kind,
+            "device_params": dict(device_params),
+            "osdi_lib": str(eff_osdi_lib) if eff_osdi_lib else None,
+            "osdi_model": str(eff_osdi_model) if eff_osdi_model else None,
+            "osdi_port_terminals": list(eff_p_terms) if eff_p_terms is not None else None,
+            "osdi_grounded_terminals": list(eff_g_terms) if eff_g_terms is not None else None,
+            "osdi_temp_k": float(eff_temp_k),
+            "y_em": emb_nom["y_em"],
             "f0_hz": eff_f0,
             "n_harmonics": eff_h,
             "has_dc_anchor": True,
@@ -2847,6 +2861,13 @@ def run_hb_case(
     out_h: dict[str, Any] = {
         "case": eff_case,
         "device_kind": device_kind,
+        "device_params": dict(device_params),
+        "osdi_lib": str(eff_osdi_lib) if eff_osdi_lib else None,
+        "osdi_model": str(eff_osdi_model) if eff_osdi_model else None,
+        "osdi_port_terminals": list(eff_p_terms) if eff_p_terms is not None else None,
+        "osdi_grounded_terminals": list(eff_g_terms) if eff_g_terms is not None else None,
+        "osdi_temp_k": float(eff_temp_k),
+        "y_em": emb_nom["y_em"],
         "f0_hz": eff_f0,
         "n_harmonics": eff_h,
         "has_dc_anchor": True,
@@ -4310,6 +4331,70 @@ def _run_dual_pa_hb_case(
     except (np.linalg.LinAlgError, ValueError):
         s_nom = None
 
+    # Exact single-solve multi-device adjoint gradients for Doherty / Balanced PA
+    layout_grads: dict[str, dict[str, float]] = {
+        "d_pae_dp": {},
+        "d_pout_dbm_dp": {},
+        "d_p1db_dp": {},
+        "d_imd3_dp": {},
+    }
+    if res.converged and freqs_hz.size > 1 and abs(res.max_abs_lim_rhs) <= 1.0e-15:
+        k_freqs = int(freqs_hz.size)
+        n_ports = int(res.v_ext.shape[1])
+        n_u = 1 + 2 * (k_freqs - 1)
+        n_tot = int(res.j_hb.shape[0])
+        dg_p1_dv = np.zeros(n_tot, dtype=np.float64)
+        dg_p1_dv[lp * n_u + 1] = g_l * float(v1_out.real)
+        dg_p1_dv[lp * n_u + 2] = g_l * float(v1_out.imag)
+        dg_pdc_dv = np.zeros(n_tot, dtype=np.float64)
+        dg_pdc_dv[1 * n_u] = -v_dd * g_dc
+        dg_pdc_dv[3 * n_u] = -v_dd * g_dc
+        dg_cols_dx = _map_dg_dvext_to_dg_dx(
+            np.column_stack([dg_p1_dv, dg_pdc_dv]), res.j_nl, res.r_series, k_freqs
+        )
+        lam_cols = np.asarray(
+            _helm_core.solve_hb_adjoint_rs(
+                np.ascontiguousarray(res.j_hb, dtype=np.float64),
+                np.ascontiguousarray(dg_cols_dx, dtype=np.float64),
+            ),
+            dtype=np.float64,
+        )
+        lam_p1 = lam_cols[:, 0]
+        lam_pdc = lam_cols[:, 1]
+        g_gate = 1.0 / 50.0
+        zero_y = np.zeros((k_freqs, n_ports, n_ports), dtype=np.complex128)
+        zero_i = np.zeros((k_freqs, n_ports), dtype=np.complex128)
+        d_y_load = np.zeros_like(zero_y)
+        d_y_load[1:, lp, lp] = 1.0
+        d_i_vgg_main = np.zeros_like(zero_i)
+        d_i_vgg_main[0, 0] = g_gate
+        d_i_vgg_aux = np.zeros_like(zero_i)
+        d_i_vgg_aux[0, 2] = g_gate
+        d_i_vdd = np.zeros_like(zero_i)
+        d_i_vdd[0, 1] = g_dc
+        d_i_vdd[0, 3] = g_dc
+        v1_mag2 = float(v1_out.real * v1_out.real + v1_out.imag * v1_out.imag)
+        v_d_sum = float(res.v_ext[0, 1].real + res.v_ext[0, 3].real)
+        param_specs = [
+            ("load_g_s", d_y_load, zero_i, 0.5 * v1_mag2, 0.0),
+            ("v_gg_main_v", zero_y, d_i_vgg_main, 0.0, 0.0),
+            ("v_gg_aux_v", zero_y, d_i_vgg_aux, 0.0, 0.0),
+            ("v_dd_dc_v", zero_y, d_i_vdd, 0.0, float(4.0 * v_dd * g_dc - g_dc * v_d_sum)),
+        ]
+        for pname, dy_p, di_p, exp_p1, exp_pdc in param_specs:
+            df_dp = _pack_df_dp_vec(res.v_ext, dy_p, di_p, n_tot=n_tot)
+            dp1_dp = float(exp_p1 - np.sum(lam_p1 * df_dp))
+            dpdc_dp = float(exp_pdc - np.sum(lam_pdc * df_dp))
+            dpout_dbm = float((10.0 / (LN10 * max(p_out_w, 1.0e-30))) * dp1_dp)
+            layout_grads["d_pout_dbm_dp"][pname] = dpout_dbm
+            if p_dc_w > 1.0e-12:
+                layout_grads["d_pae_dp"][pname] = float(
+                    (100.0 / p_dc_w) * dp1_dp
+                    - (100.0 * (p_out_w - p_in_w) / (p_dc_w * p_dc_w)) * dpdc_dp
+                )
+            else:
+                layout_grads["d_pae_dp"][pname] = 0.0
+
     out: dict[str, Any] = {
         "case": case_name,
         "device_kind": "multi_device:2x_angelov_hemt",
@@ -4334,12 +4419,7 @@ def _run_dual_pa_hb_case(
         "load_port": lp,
         "result": res,
         "metrics": metrics,
-        "layout_adjoint_gradients": {
-            "d_pae_dp": {},
-            "d_pout_dbm_dp": {},
-            "d_p1db_dp": {},
-            "d_imd3_dp": {},
-        },
+        "layout_adjoint_gradients": layout_grads,
         "pin_sweep": pin_sweep_out,
         "two_tone": None,
     }
@@ -4466,6 +4546,12 @@ def _run_dual_pa_or_multi_load_pull(
     v_ext_all = np.asarray(raw["v_ext_re"], dtype=np.float64) + 1j * np.asarray(
         raw["v_ext_im"], dtype=np.float64
     )
+    dv_dre_all = np.asarray(raw["dv_ext_dre_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["dv_ext_dre_im"], dtype=np.float64
+    )
+    dv_dim_all = np.asarray(raw["dv_ext_dim_re"], dtype=np.float64) + 1j * np.asarray(
+        raw["dv_ext_dim_im"], dtype=np.float64
+    )
     conv_all = [bool(c) for c in raw["converged"]]
     rres_all = np.asarray(raw["rel_residual"], dtype=np.float64)
     iters_all = np.asarray(raw["newton_iters"], dtype=np.int64)
@@ -4475,7 +4561,18 @@ def _run_dual_pa_or_multi_load_pull(
         g_val = complex(gamma_arr[idx])
         z_val = gamma_to_impedance(g_val, z0_ohm=z_load_nom)
         v1 = complex(v_ext_all[idx, 1, target_port])
-        p1_w = 0.5 * g_l_arr[idx] * (v1.real * v1.real + v1.imag * v1.imag)
+        dv1_r = complex(dv_dre_all[idx, 1, target_port])
+        dv1_i = complex(dv_dim_all[idx, 1, target_port])
+        v1_sq = v1.real * v1.real + v1.imag * v1.imag
+        p1_w = 0.5 * g_l_arr[idx] * v1_sq
+        dp1_dre = 0.5 * float(dy_dre[idx, 0].real) * v1_sq + g_l_arr[idx] * (
+            v1.real * dv1_r.real + v1.imag * dv1_r.imag
+        )
+        dp1_dim = 0.5 * float(dy_dim[idx, 0].real) * v1_sq + g_l_arr[idx] * (
+            v1.real * dv1_i.real + v1.imag * dv1_i.imag
+        )
+        dpout_dre = float((10.0 / (LN10 * max(p1_w, 1.0e-30))) * dp1_dre)
+        dpout_dim = float((10.0 / (LN10 * max(p1_w, 1.0e-30))) * dp1_dim)
         p_dc_w = (
             float(
                 p_dc_const
@@ -4486,6 +4583,24 @@ def _run_dual_pa_or_multi_load_pull(
             if p_dc_const > 0.0
             else 0.0
         )
+        if p_dc_w > 1.0e-12:
+            dpdc_dre = -v_dd * g_dc * (
+                float(dv_dre_all[idx, 0, 1].real) + float(dv_dre_all[idx, 0, 3].real)
+            )
+            dpdc_dim = -v_dd * g_dc * (
+                float(dv_dim_all[idx, 0, 1].real) + float(dv_dim_all[idx, 0, 3].real)
+            )
+            dpae_dre = float(
+                (100.0 / p_dc_w) * dp1_dre
+                - (100.0 * (p1_w - p_in_w) / (p_dc_w * p_dc_w)) * dpdc_dre
+            )
+            dpae_dim = float(
+                (100.0 / p_dc_w) * dp1_dim
+                - (100.0 * (p1_w - p_in_w) / (p_dc_w * p_dc_w)) * dpdc_dim
+            )
+        else:
+            dpae_dre = 0.0
+            dpae_dim = 0.0
         p_out_dbm = _watts_to_dbm(p1_w)
         pae_pct = 100.0 * (p1_w - p_in_w) / p_dc_w if p_dc_w > 1e-12 else 0.0
         points.append(
@@ -4501,10 +4616,10 @@ def _run_dual_pa_or_multi_load_pull(
                 "gain_db": float(p_out_dbm - pin_dbm),
                 "pae_pct": float(pae_pct),
                 "p_dc_w": float(p_dc_w),
-                "d_pout_dbm_dre": 0.0,
-                "d_pout_dbm_dim": 0.0,
-                "d_pae_dre": 0.0,
-                "d_pae_dim": 0.0,
+                "d_pout_dbm_dre": dpout_dre,
+                "d_pout_dbm_dim": dpout_dim,
+                "d_pae_dre": dpae_dre,
+                "d_pae_dim": dpae_dim,
                 "imd3_dbc": None,
                 "converged": bool(conv_all[idx]),
                 "rel_residual": float(rres_all[idx]),
@@ -4592,11 +4707,27 @@ def compute_hb_cyclostationary_noise(
             y_ss[idx] = np.eye(n_ext, dtype=np.complex128) / z0
 
     dev_kind = str(hb_run_out.get("device_kind", "angelov_hemt"))
+    raw_dev_params = hb_run_out.get("device_params")
+    dev_params_fwd: dict[str, float] = (
+        {str(k): float(v) for k, v in dict(raw_dev_params).items()}
+        if isinstance(raw_dev_params, Mapping)
+        else {}
+    )
+    osdi_lib_fwd = hb_run_out.get("osdi_lib")
+    osdi_model_fwd = hb_run_out.get("osdi_model")
+    osdi_p_terms_fwd = hb_run_out.get("osdi_port_terminals")
+    osdi_g_terms_fwd = hb_run_out.get("osdi_grounded_terminals")
+    osdi_temp_k_fwd = float(hb_run_out.get("osdi_temp_k", 300.15))
+
     if dev_kind.startswith("multi_device"):
         dev_kind_rs = "angelov_hemt"
         devices = hb_run_out.get("devices")
-    elif dev_kind.startswith("osdi"):
-        dev_kind_rs = "angelov_hemt"
+        osdi_lib_fwd = None
+        osdi_model_fwd = None
+        osdi_p_terms_fwd = None
+        osdi_g_terms_fwd = None
+    elif dev_kind.startswith("osdi") or osdi_lib_fwd:
+        dev_kind_rs = "osdi"
         devices = None
     else:
         dev_kind_rs = dev_kind
@@ -4615,13 +4746,13 @@ def compute_hb_cyclostationary_noise(
         np.ascontiguousarray(y_ss.real, dtype=np.float64),
         np.ascontiguousarray(y_ss.imag, dtype=np.float64),
         dev_kind_rs,
-        {},
+        dev_params_fwd,
         n_ext,
-        None,
-        None,
-        None,
-        None,
-        300.15,
+        str(osdi_lib_fwd) if osdi_lib_fwd else None,
+        str(osdi_model_fwd) if osdi_model_fwd else None,
+        [int(x) for x in osdi_p_terms_fwd] if osdi_p_terms_fwd is not None else None,
+        [int(x) for x in osdi_g_terms_fwd] if osdi_g_terms_fwd is not None else None,
+        osdi_temp_k_fwd,
         [dict(d) for d in devices] if devices is not None else None,
         True,
         float(temp_k),
@@ -4635,7 +4766,7 @@ def compute_hb_cyclostationary_noise(
     ndf = np.asarray(raw["ndf_re"], dtype=np.float64) + 1j * np.asarray(
         raw["ndf_im"], dtype=np.float64
     )
-    return {
+    out_noise: dict[str, Any] = {
         "schema_version": "1.0",
         "method": "cyclostationary_ptv_hb_noise",
         "case": str(hb_run_out.get("case", "custom_spec")),
@@ -4655,6 +4786,11 @@ def compute_hb_cyclostationary_noise(
         "ndf_re": ndf.real.tolist(),
         "ndf_im": ndf.imag.tolist(),
     }
+    if "s_pm_out" in raw:
+        out_noise["s_pm_out"] = np.asarray(raw["s_pm_out"], dtype=np.float64).tolist()
+    if "s_am_out" in raw:
+        out_noise["s_am_out"] = np.asarray(raw["s_am_out"], dtype=np.float64).tolist()
+    return out_noise
 
 
 def solve_multi_device_hb(
@@ -4984,6 +5120,288 @@ def export_ndf_stability_json(
     return p
 
 
+def solve_autonomous_oscillator_hb(
+    *,
+    r_ohm: float = 100.0,
+    l_h: float = 1.0e-9,
+    c_f: float = 1.0e-12,
+    g_neg_s: float = 0.02,
+    g_cubic_s_per_v2: float = 0.01,
+    g_quad_s_per_v: float = 0.0,
+    n_harmonics: int = 7,
+    f_offsets_hz: Sequence[float] | np.ndarray | None = None,
+    temp_k: float = 290.0,
+    flicker_kf: float = 0.0,
+    flicker_af: float = 2.0,
+    noise_current_psd_a2_hz: float | None = None,
+    tol_rel: float = 1.0e-11,
+    max_iters: int = 60,
+    f_scan_min_hz: float | None = None,
+    f_scan_max_hz: float | None = None,
+    y_tank_fn: Any | None = None,
+    i_nl_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Autonomous oscillator Kurokawa startup + augmented HB + Demir Floquet PPV phase noise.
+
+    Solves `[F_HB(V, f_osc); Im(V_1)] = 0` to `rel_res <= tol_rel` (default `1e-11`) where:
+    - For default Van der Pol / cubic negative-conductance parallel RLC tank:
+      `Y_tank(f) = 1/R + j*(2*pi*f*C - 1/(2*pi*f*L))` (with DC anchor `Y_tank(0) = 1/R`),
+      `i_nl(v) = -g_neg * v + g_quad * v^2 + g_cubic * v^3`.
+    - Computes the exact Demir-Mehrotra-Roychowdhury Floquet PPV `v_1(t)` (left null vector
+      of the un-gauged autonomous HB Jacobian `J_HB^T w = 0`, normalized by exact
+      biorthogonality `(1/T) int_0^T v_1(t) * (f_osc * dF/df_osc)(t) dt = 1`).
+    - Yields exact white-noise `1/f^2` diffusion constant `c` and SSB phase noise `L(df)`
+      including cyclostationary `1/f^3` baseband flicker upconversion when `g_quad != 0`
+      and `flicker_kf > 0`.
+    """
+    k_b = 1.380_649e-23
+    h = max(1, int(n_harmonics))
+    k_freqs = h + 1
+    n_u = 1 + 2 * h
+    n_t = max(64, 1 << int(math.ceil(math.log2(max(8 * h + 4, 32)))))
+    thetas = 2.0 * math.pi * np.arange(n_t, dtype=np.float64) / float(n_t)
+    cos_mat = np.column_stack([np.cos(k * thetas) for k in range(1, k_freqs)])
+    sin_mat = np.column_stack([np.sin(k * thetas) for k in range(1, k_freqs)])
+    g_tank = 1.0 / max(float(r_ohm), 1.0e-12)
+    l_val = max(float(l_h), 1.0e-18)
+    c_val = max(float(c_f), 1.0e-21)
+    f0_tank = 1.0 / (2.0 * math.pi * math.sqrt(l_val * c_val))
+    g_n = float(g_neg_s)
+    g_q = float(g_quad_s_per_v)
+    g_c = float(g_cubic_s_per_v2)
+
+    def _y_tank(f_hz: float) -> complex:
+        if y_tank_fn is not None:
+            return complex(y_tank_fn(float(f_hz)))
+        if f_hz <= 0.0:
+            return complex(g_tank, 0.0)
+        w = 2.0 * math.pi * float(f_hz)
+        return complex(g_tank, w * c_val - 1.0 / (w * l_val))
+
+    def _dy_tank_df(f_hz: float) -> complex:
+        if f_hz <= 0.0:
+            return 0.0j
+        if y_tank_fn is not None:
+            df = max(1.0e-6 * f_hz, 1.0)
+            return (_y_tank(f_hz + df) - _y_tank(f_hz - df)) / (2.0 * df)
+        w = 2.0 * math.pi * float(f_hz)
+        return complex(0.0, 2.0 * math.pi * (c_val + 1.0 / (w * w * l_val)))
+
+    def _eval_dev(v_t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if i_nl_fn is not None:
+            i_t, g_t = i_nl_fn(v_t)
+            return np.asarray(i_t, dtype=np.float64), np.asarray(g_t, dtype=np.float64)
+        i_t = -g_n * v_t + g_q * (v_t * v_t) + g_c * (v_t * v_t * v_t)
+        g_t = -g_n + 2.0 * g_q * v_t + 3.0 * g_c * (v_t * v_t)
+        return i_t, g_t
+
+    def _idft_real(x_vec: np.ndarray) -> np.ndarray:
+        v = np.full(n_t, float(x_vec[0]), dtype=np.float64)
+        for k in range(1, k_freqs):
+            v += float(x_vec[2 * k - 1]) * cos_mat[:, k - 1]
+            v -= float(x_vec[2 * k]) * sin_mat[:, k - 1]
+        return v
+
+    def _dft_real(sig_t: np.ndarray) -> np.ndarray:
+        out = np.empty(n_u, dtype=np.float64)
+        inv_nt = 1.0 / float(n_t)
+        out[0] = float(np.sum(sig_t)) * inv_nt
+        for k in range(1, k_freqs):
+            out[2 * k - 1] = 2.0 * float(np.sum(sig_t * cos_mat[:, k - 1])) * inv_nt
+            out[2 * k] = -2.0 * float(np.sum(sig_t * sin_mat[:, k - 1])) * inv_nt
+        return out
+
+    # Step 1: Kurokawa auxiliary-probe startup frequency scan
+    f_lo = float(f_scan_min_hz) if f_scan_min_hz is not None else 0.5 * f0_tank
+    f_hi = float(f_scan_max_hz) if f_scan_max_hz is not None else 1.8 * f0_tank
+    scan_fs = np.linspace(f_lo, f_hi, 81)
+    y_im_vals = np.array([_y_tank(float(f)).imag for f in scan_fs], dtype=np.float64)
+    f_start = f0_tank
+    for i in range(scan_fs.size - 1):
+        if y_im_vals[i] * y_im_vals[i + 1] <= 0.0:
+            f_start = float(
+                brentq(
+                    lambda f: float(_y_tank(float(f)).imag),
+                    float(scan_fs[i]),
+                    float(scan_fs[i + 1]),
+                    xtol=1.0e-6,
+                )
+            )
+            break
+    g_load_start = float(_y_tank(f_start).real)
+    # Describing function initial amplitude: Re(Y_tank) + (-g_n + (3/4)*g_c*A^2) = 0
+    if g_n > g_load_start and g_c > 0.0:
+        a_init = math.sqrt(4.0 * (g_n - g_load_start) / (3.0 * g_c))
+    else:
+        raise ValueError(
+            f"Kurokawa oscillation startup condition violated: g_neg={g_n} <= g_tank={g_load_start}"
+        )
+
+    # Basis matrix for analytical time-domain Jacobian assembly
+    basis = np.empty((n_t, n_u), dtype=np.float64)
+    basis[:, 0] = 1.0
+    for k in range(1, k_freqs):
+        basis[:, 2 * k - 1] = cos_mat[:, k - 1]
+        basis[:, 2 * k] = -sin_mat[:, k - 1]
+    dft_w = np.empty((n_u, n_t), dtype=np.float64)
+    dft_w[0, :] = 1.0 / float(n_t)
+    for k in range(1, k_freqs):
+        dft_w[2 * k - 1, :] = 2.0 * cos_mat[:, k - 1] / float(n_t)
+        dft_w[2 * k, :] = -2.0 * sin_mat[:, k - 1] / float(n_t)
+
+    def _assemble_hb_system(
+        x_vec: np.ndarray, f_osc: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        v_t = _idft_real(x_vec)
+        i_t, g_t = _eval_dev(v_t)
+        res = _dft_real(i_t)
+        j_hb = dft_w @ (g_t[:, np.newaxis] * basis)
+        df_dfosc = np.zeros(n_u, dtype=np.float64)
+
+        # DC anchor (k=0)
+        y0 = _y_tank(0.0).real
+        res[0] += y0 * x_vec[0]
+        j_hb[0, 0] += y0
+
+        for k in range(1, k_freqs):
+            fk = float(k) * f_osc
+            yk = _y_tank(fk)
+            dyk = _dy_tank_df(fk) * float(k)
+            vk = complex(x_vec[2 * k - 1], x_vec[2 * k])
+            yk_vk = yk * vk
+            res[2 * k - 1] += yk_vk.real
+            res[2 * k] += yk_vk.imag
+            j_hb[2 * k - 1, 2 * k - 1] += yk.real
+            j_hb[2 * k - 1, 2 * k] -= yk.imag
+            j_hb[2 * k, 2 * k - 1] += yk.imag
+            j_hb[2 * k, 2 * k] += yk.real
+            d_vk = dyk * vk
+            df_dfosc[2 * k - 1] = d_vk.real
+            df_dfosc[2 * k] = d_vk.imag
+        return res, j_hb, df_dfosc, v_t
+
+    # Step 2: Augmented Newton-Raphson on [F_HB(V, f_osc); Im(V_1)] = 0
+    x = np.zeros(n_u, dtype=np.float64)
+    x[1] = a_init
+    f_osc = f_start
+    converged = False
+    iters = 0
+    rel_res = 1.0
+    j_hb_fin = np.zeros((n_u, n_u), dtype=np.float64)
+    df_dfosc_fin = np.zeros(n_u, dtype=np.float64)
+    v_t_fin = np.zeros(n_t, dtype=np.float64)
+
+    for it in range(1, max(1, int(max_iters)) + 1):
+        iters = it
+        res, j_hb, df_dfosc, v_t = _assemble_hb_system(x, f_osc)
+        j_hb_fin = j_hb
+        df_dfosc_fin = df_dfosc
+        v_t_fin = v_t
+        gauge = float(x[2])
+        f_aug = np.concatenate([res, [gauge]])
+        scale = max(g_tank * float(np.linalg.norm(x)), 1.0e-12)
+        rel_res = float(np.linalg.norm(f_aug) / scale)
+        if rel_res <= float(tol_rel):
+            converged = True
+            break
+        # Scale frequency unknown by f_start for well-conditioned augmented Jacobian
+        j_aug = np.zeros((n_u + 1, n_u + 1), dtype=np.float64)
+        j_aug[:n_u, :n_u] = j_hb
+        j_aug[:n_u, n_u] = df_dfosc * f_start
+        j_aug[n_u, 2] = 1.0
+        step = np.linalg.solve(j_aug, -f_aug)
+        dx = step[:n_u]
+        df_step = float(step[n_u]) * f_start
+
+        # Armijo backtracking line search
+        alpha = 1.0
+        cur_nrm = float(np.linalg.norm(f_aug))
+        while alpha > 1.0e-4:
+            x_try = x + alpha * dx
+            f_try = max(0.1 * f0_tank, f_osc + alpha * df_step)
+            r_try, _, _, _ = _assemble_hb_system(x_try, f_try)
+            f_try_aug = np.concatenate([r_try, [float(x_try[2])]])
+            if float(np.linalg.norm(f_try_aug)) < (1.0 - 1.0e-4 * alpha) * cur_nrm:
+                x = x_try
+                f_osc = f_try
+                break
+            alpha *= 0.5
+        else:
+            x = x + 0.25 * dx
+            f_osc = max(0.1 * f0_tank, f_osc + 0.25 * df_step)
+
+    # Step 3: Exact Demir-Mehrotra-Roychowdhury Floquet PPV v_1(t)
+    # Left null vector of un-gauged autonomous HB Jacobian J_HB^T * w = 0
+    u_svd, _s_svd, _vt_svd = np.linalg.svd(j_hb_fin, full_matrices=True)
+    w_ppv_hb = u_svd[:, -1].copy()
+    dq_dt_hb = df_dfosc_fin * f_osc
+    parseval_w = np.full(n_u, 0.5, dtype=np.float64)
+    parseval_w[0] = 1.0
+    v1_hb_raw = w_ppv_hb / parseval_w
+    biortho = float(np.sum(parseval_w * v1_hb_raw * dq_dt_hb))
+    if abs(biortho) <= 1.0e-30:
+        raise RuntimeError("Degenerate autonomous PPV biorthogonality normalization")
+    v1_hb = v1_hb_raw / biortho
+    ppv_t = _idft_real(v1_hb)
+    gamma_rms_sq = float(np.mean(ppv_t * ppv_t))
+    v1_dc = float(np.mean(ppv_t))
+
+    s_i_white = (
+        float(noise_current_psd_a2_hz)
+        if noise_current_psd_a2_hz is not None
+        else 4.0 * k_b * max(float(temp_k), 0.0) * g_tank
+    )
+    c_white = 0.5 * gamma_rms_sq * s_i_white
+
+    f_offs = (
+        np.asarray(f_offsets_hz, dtype=np.float64).ravel()
+        if f_offsets_hz is not None
+        else np.array([1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7], dtype=np.float64)
+    )
+    i_t_fin, _ = _eval_dev(v_t_fin)
+    i_abs_mean = float(np.mean(np.abs(i_t_fin)))
+    l_white_dbc: list[float] = []
+    l_flicker_dbc: list[float] = []
+    l_total_dbc: list[float] = []
+    for df in f_offs:
+        df_safe = max(float(df), 1.0e-3)
+        lw_lin = (c_white * f_osc * f_osc) / (
+            df_safe * df_safe + (math.pi * c_white * f_osc * f_osc) ** 2
+        )
+        lf_lin = 0.0
+        if flicker_kf > 0.0 and abs(v1_dc) > 0.0:
+            s_fl = float(flicker_kf) * (i_abs_mean ** float(flicker_af)) / df_safe
+            lf_lin = 0.5 * (f_osc * f_osc * v1_dc * v1_dc * s_fl) / (df_safe * df_safe)
+        l_white_dbc.append(float(10.0 * math.log10(max(lw_lin, 1.0e-30))))
+        l_flicker_dbc.append(float(10.0 * math.log10(max(lf_lin, 1.0e-30))))
+        l_total_dbc.append(float(10.0 * math.log10(max(lw_lin + lf_lin, 1.0e-30))))
+
+    v_fund_amp = float(math.hypot(x[1], x[2]))
+    return {
+        "schema_version": "1.0",
+        "method": "kurokawa_autonomous_hb_demir_ppv",
+        "converged": bool(converged),
+        "newton_iters": int(iters),
+        "rel_residual": float(rel_res),
+        "f_tank_hz": float(f0_tank),
+        "f_startup_kurokawa_hz": float(f_start),
+        "f_osc_hz": float(f_osc),
+        "v_fund_amp_v": v_fund_amp,
+        "v_harmonics": x.tolist(),
+        "ppv_hb": v1_hb.tolist(),
+        "ppv_time": ppv_t.tolist(),
+        "ppv_dc": v1_dc,
+        "ppv_rms_sq": gamma_rms_sq,
+        "demir_c_white": float(c_white),
+        "s_i_white_a2_hz": float(s_i_white),
+        "f_offsets_hz": f_offs.tolist(),
+        "phase_noise_white_dbc_hz": l_white_dbc,
+        "phase_noise_flicker_dbc_hz": l_flicker_dbc,
+        "phase_noise_total_dbc_hz": l_total_dbc,
+        "svd_null_ratio": float(_s_svd[-1] / max(_s_svd[0], 1.0e-30)),
+    }
+
+
 __all__ = [
     "DEFAULT_ANGELOV_HEMT_PARAMS",
     "DEFAULT_SHOCKLEY_DIODE_PARAMS",
@@ -5016,6 +5434,7 @@ __all__ = [
     "resolve_osdi_terminal_mapping",
     "run_hb_case",
     "run_hb_load_pull",
+    "solve_autonomous_oscillator_hb",
     "solve_multi_device_hb",
     "solve_piecewise_hb",
     "sparam_to_yparam",

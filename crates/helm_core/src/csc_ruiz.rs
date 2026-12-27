@@ -15,6 +15,7 @@ use num_complex::Complex64;
 use numpy::{PyArray1, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rayon::prelude::*;
 
 /// Physical non-dimensionalization reference constants (`L_0 = 1 mm`, vacuum `Z_0`, `c_0`).
 pub const L0_METERS: f64 = 1.0e-3;
@@ -216,12 +217,34 @@ impl CscSymComplex {
                 row_max[k] = step_d;
             }
 
-            for j in 0..n {
-                let dj = row_max[j];
-                for idx in self.col_ptr[j]..self.col_ptr[j + 1] {
-                    let i = self.row_idx[idx];
-                    self.values[idx] *= row_max[i] * dj;
+            let cp_ref = &self.col_ptr;
+            let ri_ref = &self.row_idx;
+            let scale_vec = &row_max;
+            if crate::is_deterministic_mode() || n < 2048 {
+                for j in 0..n {
+                    let dj = scale_vec[j];
+                    for idx in cp_ref[j]..cp_ref[j + 1] {
+                        let i = ri_ref[idx];
+                        self.values[idx] *= scale_vec[i] * dj;
+                    }
                 }
+            } else {
+                // Parallelize across disjoint CSC columns via rayon (zero locks, zero atomics!)
+                let mut col_starts = Vec::with_capacity(n);
+                for j in 0..n {
+                    col_starts.push((j, cp_ref[j], cp_ref[j + 1]));
+                }
+                let val_ptr = self.values.as_mut_ptr() as usize;
+                col_starts.into_par_iter().for_each(|(j, start, end)| {
+                    let dj = scale_vec[j];
+                    let ptr = val_ptr as *mut Complex64;
+                    for (offset, &i) in ri_ref[start..end].iter().enumerate() {
+                        unsafe {
+                            let v = &mut *ptr.add(start + offset);
+                            *v *= scale_vec[i] * dj;
+                        }
+                    }
+                });
             }
         }
 
@@ -348,6 +371,72 @@ impl FaerRuizDirectBackend {
             precision: FactorPrecision::Complex64Direct,
             factor: None,
         }
+    }
+
+    fn apply_precond_batch(
+        &self,
+        rhs_col_major: &[Complex64],
+        out_col_major: &mut [Complex64],
+        nrhs: usize,
+    ) -> Result<(), String> {
+        if nrhs == 0 {
+            return Ok(());
+        }
+        if nrhs == 1 {
+            return self.apply_precond(rhs_col_major, out_col_major);
+        }
+        let n = self.dim;
+        let factor = self
+            .factor
+            .as_ref()
+            .ok_or_else(|| "FaerRuizDirectBackend: factorize() must be called first".to_string())?;
+        match factor {
+            FaerFactor::C32(lu) => {
+                let mut scales = vec![0.0_f64; nrhs];
+                let mut inv_scales = vec![0.0_f64; nrhs];
+                for col in 0..nrhs {
+                    let s = vec_inf_norm(&rhs_col_major[col * n..(col + 1) * n]);
+                    scales[col] = s;
+                    inv_scales[col] = if s > 1e-300 { 1.0 / s } else { 0.0 };
+                }
+                let mut m = Mat::<c32>::from_fn(n, nrhs, |i, col| {
+                    let inv_s = inv_scales[col];
+                    if inv_s == 0.0 {
+                        c32::new(0.0, 0.0)
+                    } else {
+                        let z = rhs_col_major[col * n + i];
+                        c32::new((z.re * inv_s) as f32, (z.im * inv_s) as f32)
+                    }
+                });
+                lu.solve_in_place_with_conj(Conj::No, m.as_mut());
+                for col in 0..nrhs {
+                    let s = scales[col];
+                    if s <= 1e-300 {
+                        out_col_major[col * n..(col + 1) * n].fill(Complex64::new(0.0, 0.0));
+                    } else {
+                        for i in 0..n {
+                            let v = m[(i, col)];
+                            out_col_major[col * n + i] =
+                                Complex64::new((v.re as f64) * s, (v.im as f64) * s);
+                        }
+                    }
+                }
+            }
+            FaerFactor::C64(lu) => {
+                let mut m = Mat::<c64>::from_fn(n, nrhs, |i, col| {
+                    let z = rhs_col_major[col * n + i];
+                    c64::new(z.re, z.im)
+                });
+                lu.solve_in_place_with_conj(Conj::No, m.as_mut());
+                for col in 0..nrhs {
+                    for i in 0..n {
+                        let v = m[(i, col)];
+                        out_col_major[col * n + i] = Complex64::new(v.re, v.im);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn apply_precond(&self, rhs: &[Complex64], out: &mut [Complex64]) -> Result<(), String> {
@@ -528,6 +617,9 @@ impl SparseDirectBackend for FaerRuizDirectBackend {
         let mut r = vec![Complex64::new(0.0, 0.0); n];
         let mut z = vec![Complex64::new(0.0, 0.0); n];
 
+        // Batched initial solve X_0 = M^{-1} B across all RHS columns in one faer call
+        self.apply_precond_batch(rhs_bal_col_major, sol_bal_col_major_out, nrhs)?;
+
         for col in 0..nrhs {
             let b = &rhs_bal_col_major[col * n..(col + 1) * n];
             let b_inf = vec_inf_norm(b);
@@ -536,8 +628,8 @@ impl SparseDirectBackend for FaerRuizDirectBackend {
                 continue;
             }
 
-            // Initial guess x_0 = M^{-1} b in Complex64
-            self.apply_precond(b, &mut x)?;
+            // Use batched initial guess x_0 = M^{-1} b in Complex64
+            x.copy_from_slice(&sol_bal_col_major_out[col * n..(col + 1) * n]);
             matrix_bal.sym_matvec(&x, &mut ax);
             for i in 0..n {
                 r[i] = b[i] - ax[i];
@@ -638,7 +730,7 @@ impl SparseDirectBackend for FaerRuizDirectBackend {
     b_re,
     b_im,
     precision = "c32_gmres_ir",
-    num_ruiz_iters = 8,
+    num_ruiz_iters = 4,
     tol_backward = 1.0e-10,
     max_gmres_iters = 10,
 ))]
@@ -851,7 +943,7 @@ impl RuizFaerSymbolicPool {
         col_ptr,
         row_idx,
         precision = "c64_direct",
-        num_ruiz_iters = 8,
+        num_ruiz_iters = 4,
         tol_backward = 1.0e-11,
         max_gmres_iters = 8
     ))]

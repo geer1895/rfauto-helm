@@ -29,6 +29,7 @@ use numpy::{
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::Path;
@@ -116,6 +117,9 @@ fn tanh_charge_and_cap(v: f64, c0: f64, c1: f64, beta: f64, vp: f64) -> (f64, f6
     (q, c)
 }
 
+const K_BOLTZMANN_HB: f64 = 1.380_649e-23;
+const Q_ELEM_HB: f64 = 1.602_176_634e-19;
+
 /// Extensible nonlinear compact-model evaluator supporting `n_ext_ports + n_internal_nodes`.
 pub trait HbDeviceEvaluator: Send + Sync {
     /// External EM-connected port count (`P_ext`).
@@ -138,6 +142,27 @@ pub trait HbDeviceEvaluator: Send + Sync {
         g_time: Option<&mut [f64]>,
         c_time: Option<&mut [f64]>,
     ) -> Result<f64, String>;
+
+    /// Accumulate per-node cyclostationary white-noise current PSD `S_ii(t)` (`A^2/Hz`)
+    /// into `s_out` of shape `(n_total_nodes, n_t)`.
+    fn eval_noise_psd_time(
+        &self,
+        _v_time: &[f64],
+        _i_time: &[f64],
+        g_time: &[f64],
+        n_t: usize,
+        temp_k: f64,
+        s_out: &mut [f64],
+    ) {
+        let n_nodes = self.n_total_nodes();
+        let t_k = temp_k.max(0.0);
+        for p in 0..n_nodes {
+            for n in 0..n_t {
+                let g_val = g_time[(p * n_nodes + p) * n_t + n].max(0.0);
+                s_out[p * n_t + n] += 4.0 * K_BOLTZMANN_HB * t_k * g_val;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +202,20 @@ impl HbDeviceEvaluator for ShockleyDiodeDevice {
 
     fn n_total_nodes(&self) -> usize {
         1
+    }
+
+    fn eval_noise_psd_time(
+        &self,
+        _v_time: &[f64],
+        i_time: &[f64],
+        _g_time: &[f64],
+        n_t: usize,
+        _temp_k: f64,
+        s_out: &mut [f64],
+    ) {
+        for n in 0..n_t {
+            s_out[n] += 2.0 * Q_ELEM_HB * i_time[n].abs();
+        }
     }
 
     fn eval_batch_time_domain(
@@ -1454,6 +1493,56 @@ impl HbDeviceEvaluator for MultiDeviceEvaluator {
         }
         Ok(max_lim)
     }
+
+    fn eval_noise_psd_time(
+        &self,
+        v_time: &[f64],
+        _i_time: &[f64],
+        _g_time: &[f64],
+        n_t: usize,
+        temp_k: f64,
+        s_out: &mut [f64],
+    ) {
+        for (dev, node_map, int_base) in &self.instances {
+            let p_ext = dev.n_ext_ports();
+            let p_tot = dev.n_total_nodes();
+            let mut l2g = Vec::with_capacity(p_tot);
+            l2g.extend_from_slice(node_map);
+            for li in 0..(p_tot - p_ext) {
+                l2g.push(*int_base + li);
+            }
+            let mut v_loc = vec![0.0_f64; p_tot * n_t];
+            for (li, &gi) in l2g.iter().enumerate() {
+                let src = &v_time[gi * n_t..(gi + 1) * n_t];
+                let dst = &mut v_loc[li * n_t..(li + 1) * n_t];
+                dst.copy_from_slice(src);
+            }
+            let mut i_loc = vec![0.0_f64; p_tot * n_t];
+            let mut q_loc = vec![0.0_f64; p_tot * n_t];
+            let mut g_loc = vec![0.0_f64; p_tot * p_tot * n_t];
+            let mut c_loc = vec![0.0_f64; p_tot * p_tot * n_t];
+            if dev
+                .eval_batch_time_domain(
+                    &v_loc,
+                    n_t,
+                    true,
+                    &mut i_loc,
+                    &mut q_loc,
+                    Some(&mut g_loc),
+                    Some(&mut c_loc),
+                )
+                .is_ok()
+            {
+                let mut s_loc = vec![0.0_f64; p_tot * n_t];
+                dev.eval_noise_psd_time(&v_loc, &i_loc, &g_loc, n_t, temp_k, &mut s_loc);
+                for (li, &gi) in l2g.iter().enumerate() {
+                    for n in 0..n_t {
+                        s_out[gi * n_t + n] += s_loc[li * n_t + n];
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Add diagonal `gmin_s` shunt conductance in-place onto `(res, j_hb)` for safe DC continuation.
@@ -2453,7 +2542,6 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
     use num_complex::Complex64;
 
     const K_BOLTZMANN: f64 = 1.380_649e-23;
-    const Q_ELEM: f64 = 1.602_176_634e-19;
 
     let h = n_harmonics as i32;
     let n_sb = 2 * n_harmonics + 1;
@@ -2551,22 +2639,12 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
         }
     }
 
-    // Complex LU determinant helper via faer c64
-    let det_c64 = |mat_rm: &[Complex64], dim: usize| -> Complex64 {
-        let a = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
-            let z = mat_rm[i * dim + j];
-            faer::c64::new(z.re, z.im)
-        });
-        let lu = a.partial_piv_lu();
+    // Complex determinant from an already-factored faer PartialPivLu (zero duplicate LU!)
+    let det_from_lu = |lu: &faer::linalg::solvers::PartialPivLu<faer::c64>, dim: usize| -> Complex64 {
         let u = lu.U();
         let mut d = faer::c64::new(1.0, 0.0);
         for i in 0..dim {
             d *= u[(i, i)];
-        }
-        // Account for row swap parity from permutation
-        let mut perm = vec![0usize; dim];
-        for (i, p) in perm.iter_mut().enumerate() {
-            *p = i;
         }
         let fwd = lu.P().arrays().0;
         let mut visited = vec![false; dim];
@@ -2590,30 +2668,18 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
     };
 
     let dim = n_nodes * n_sb;
-    let mut ndf_re = vec![0.0_f64; n_fs];
-    let mut ndf_im = vec![0.0_f64; n_fs];
-    let mut det_full_re = vec![0.0_f64; n_fs];
-    let mut det_full_im = vec![0.0_f64; n_fs];
-    let mut y_conv_re = vec![0.0_f64; n_fs * n_sb * n_ext_ports * n_ext_ports];
-    let mut y_conv_im = vec![0.0_f64; n_fs * n_sb * n_ext_ports * n_ext_ports];
 
     // Precompute cyclostationary device noise Fourier coefficients S_m(p) if compute_noise=true
     let mut s_dev_fourier = vec![Complex64::new(0.0, 0.0); n_nodes * m_len];
     let mut i_flicker_rms = vec![0.0_f64; n_nodes];
-    let is_diode_noise = device_kind == "shockley_diode";
     if compute_noise {
+        let mut s_dev_all = vec![0.0_f64; n_nodes * n_t];
+        dev.eval_noise_psd_time(&v_time, &i_time, &g_time, n_t, temp_k, &mut s_dev_all);
         for p in 0..n_nodes {
-            let mut s_t = vec![0.0_f64; n_t];
             let mut i_abs_mean = 0.0_f64;
+            let s_t = &s_dev_all[p * n_t..(p + 1) * n_t];
             for n in 0..n_t {
-                let i_val = i_time[p * n_t + n].abs();
-                i_abs_mean += i_val * inv_nt;
-                let g_val = g_time[(p * n_nodes + p) * n_t + n].max(0.0);
-                s_t[n] = if is_diode_noise {
-                    2.0 * Q_ELEM * i_val
-                } else {
-                    4.0 * K_BOLTZMANN * temp_k.max(0.0) * g_val
-                };
+                i_abs_mean += i_time[p * n_t + n].abs() * inv_nt;
             }
             i_flicker_rms[p] = i_abs_mean;
             for m in -max_m..=max_m {
@@ -2628,27 +2694,27 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
         }
     }
 
-    let mut nf_ssb_db = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
-    let mut nf_dsb_db = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
-    let mut conversion_gain_db = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
-    let mut phase_noise_dbc_hz = vec![-300.0_f64; if compute_noise { n_fs } else { 0 }];
-    let mut am_noise_dbc_hz = vec![-300.0_f64; if compute_noise { n_fs } else { 0 }];
-    let mut s_vv_out_vec = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
-
     let tgt_p_safe = target_port.min(n_ext_ports.saturating_sub(1));
     let in_p_safe = input_port.min(n_ext_ports.saturating_sub(1));
     let tgt_sb_idx = (target_sideband.clamp(-h, h) + h) as usize;
     let in_sb_idx = (input_sideband.clamp(-h, h) + h) as usize;
     let img_sb_idx = ((-input_sideband).clamp(-h, h) + h) as usize;
-    let v_carrier_sq = if n_harmonics >= 1 && tgt_p_safe * n_u + 2 < x_sl.len() {
+    let k0_sb = n_harmonics;
+    let (v_carrier_sq, e_2jphi_conj) = if n_harmonics >= 1 && tgt_p_safe * n_u + 2 < x_sl.len() {
         let vr = x_sl[tgt_p_safe * n_u + 1];
         let vi = x_sl[tgt_p_safe * n_u + 2];
-        vr * vr + vi * vi
+        let v_sq = vr * vr + vi * vi;
+        if v_sq > 1.0e-24 {
+            let v1 = Complex64::new(vr, vi) / v_sq.sqrt();
+            (v_sq, (v1 * v1).conj())
+        } else {
+            (0.0, Complex64::new(1.0, 0.0))
+        }
     } else {
-        0.0
+        (0.0, Complex64::new(1.0, 0.0))
     };
 
-    for fi in 0..n_fs {
+    let solve_one_fi = |fi: usize| {
         let f_s = fss_sl[fi];
         let mut j_act = vec![Complex64::new(0.0, 0.0); dim * dim];
         let mut j_ref = vec![Complex64::new(0.0, 0.0); dim * dim];
@@ -2695,42 +2761,107 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
                 }
             }
         }
-        let d_act = det_c64(&j_act, dim);
-        let d_ref = det_c64(&j_ref, dim);
+
+        // Factor J_act EXACTLY ONCE; reuse LU for det(J_act), Z_conv, target noise & 2-col AM/PM!
+        let a_act = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
+            let z = j_act[i * dim + j];
+            faer::c64::new(z.re, z.im)
+        });
+        let lu = a_act.partial_piv_lu();
+        let d_act = det_from_lu(&lu, dim);
+
+        let a_ref = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
+            let z = j_ref[i * dim + j];
+            faer::c64::new(z.re, z.im)
+        });
+        let lu_ref = a_ref.partial_piv_lu();
+        let d_ref = det_from_lu(&lu_ref, dim);
+
         let ndf = if d_ref.norm() > 1e-300 {
             d_act / d_ref
         } else {
             Complex64::new(1.0, 0.0)
         };
-        ndf_re[fi] = ndf.re;
-        ndf_im[fi] = ndf.im;
-        det_full_re[fi] = d_act.re;
-        det_full_im[fi] = d_act.im;
 
-        // Factor J_act once; reuse LU for both Z_conv and conjugate-transpose PTV noise!
-        let a = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
-            let z = j_act[i * dim + j];
-            faer::c64::new(z.re, z.im)
-        });
-        let lu = a.partial_piv_lu();
         let mut rhs = Mat::<faer::c64>::zeros(dim, n_ext_ports);
-        let k0_sb = n_harmonics;
         for p in 0..n_ext_ports {
             rhs[(k0_sb * n_nodes + p, p)] = faer::c64::new(1.0, 0.0);
         }
         lu.solve_in_place_with_conj(Conj::No, rhs.as_mut());
+        let mut z_loc_re = vec![0.0_f64; n_sb * n_ext_ports * n_ext_ports];
+        let mut z_loc_im = vec![0.0_f64; n_sb * n_ext_ports * n_ext_ports];
         for ks in 0..n_sb {
-            let base = ((fi * n_sb + ks) * n_ext_ports) * n_ext_ports;
+            let base = ks * n_ext_ports * n_ext_ports;
             for r in 0..n_ext_ports {
                 for c in 0..n_ext_ports {
                     let v = rhs[(ks * n_nodes + r, c)];
-                    y_conv_re[base + r * n_ext_ports + c] = v.re;
-                    y_conv_im[base + r * n_ext_ports + c] = v.im;
+                    z_loc_re[base + r * n_ext_ports + c] = v.re;
+                    z_loc_im[base + r * n_ext_ports + c] = v.im;
                 }
             }
         }
 
+        let mut nf_ssb_i = 0.0_f64;
+        let mut nf_dsb_i = 0.0_f64;
+        let mut gain_i = 0.0_f64;
+        let mut pm_dbc_i = -300.0_f64;
+        let mut am_dbc_i = -300.0_f64;
+        let mut s_vv_i = 0.0_f64;
+        let mut s_pm_i = 0.0_f64;
+        let mut s_am_i = 0.0_f64;
+
         if compute_noise {
+            let f_flick = f_s.abs().max(1.0);
+            // Helper: evaluate Hermitian noise covariance entry w_a^H * C_I * w_b
+            // including passive EM thermal noise, device cyclostationary Toeplitz noise,
+            // and baseband (k=0) 1/f flicker noise upconverted via H_{sb, 0}.
+            let eval_noise_cov = |wa: &[Complex64], wb: &[Complex64]| -> Complex64 {
+                let mut acc = Complex64::new(0.0, 0.0);
+                // 1) EM passive thermal noise per sideband: 4 k_B T * 0.5 * (Y_em + Y_em^H)
+                for k_idx in 0..n_sb {
+                    let y_base = (fi * n_sb + k_idx) * n_ext_ports * n_ext_ports;
+                    for r in 0..n_ext_ports {
+                        let wr = wa[k_idx * n_nodes + r];
+                        for c in 0..n_ext_ports {
+                            let wc = wb[k_idx * n_nodes + c];
+                            let y_rc = Complex64::new(
+                                yr_v[y_base + r * n_ext_ports + c],
+                                yi_v[y_base + r * n_ext_ports + c],
+                            );
+                            let y_cr = Complex64::new(
+                                yr_v[y_base + c * n_ext_ports + r],
+                                yi_v[y_base + c * n_ext_ports + r],
+                            );
+                            let g_h = 0.5 * (y_rc + y_cr.conj());
+                            let s_rc = 4.0 * K_BOLTZMANN * temp_k.max(0.0) * g_h;
+                            acc += wr.conj() * s_rc * wc;
+                        }
+                    }
+                }
+                // 2) Device cyclostationary Toeplitz noise + baseband k=0 1/f upconversion
+                for p in 0..n_nodes {
+                    for kr in 0..n_sb {
+                        let k_r = kr as i32 - h;
+                        let wr = wa[kr * n_nodes + p];
+                        for kc in 0..n_sb {
+                            let k_c = kc as i32 - h;
+                            let m = k_r - k_c;
+                            let mi = (m + max_m) as usize;
+                            let s_m = s_dev_fourier[p * m_len + mi];
+                            let wc = wb[kc * n_nodes + p];
+                            acc += wr.conj() * s_m * wc;
+                        }
+                    }
+                    if flicker_kf > 0.0 {
+                        // Baseband k=0 flicker noise upconverted to target/carrier sideband via H_{sb,0}
+                        let idx_k0 = k0_sb * n_nodes + p;
+                        let s_fl = flicker_kf * i_flicker_rms[p].powf(flicker_af) / f_flick;
+                        acc += wa[idx_k0].conj() * s_fl * wb[idx_k0];
+                    }
+                }
+                acc
+            };
+
             // Solve J_act^H * w = e_target reusing the exact same partial_piv_lu!
             let idx_tgt = tgt_sb_idx * n_nodes + tgt_p_safe;
             let mut w_rhs = Mat::<faer::c64>::zeros(dim, 1);
@@ -2740,52 +2871,8 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
                 .map(|i| Complex64::new(w_rhs[(i, 0)].re, w_rhs[(i, 0)].im))
                 .collect();
 
-            let mut s_vv_total = 0.0_f64;
-            // 1) EM passive thermal noise per sideband: 4 k_B T * 0.5 * (Y_em + Y_em^H)
-            for k_idx in 0..n_sb {
-                let y_base = (fi * n_sb + k_idx) * n_ext_ports * n_ext_ports;
-                for r in 0..n_ext_ports {
-                    let wr = w[k_idx * n_nodes + r];
-                    for c in 0..n_ext_ports {
-                        let wc = w[k_idx * n_nodes + c];
-                        let y_rc = Complex64::new(
-                            yr_v[y_base + r * n_ext_ports + c],
-                            yi_v[y_base + r * n_ext_ports + c],
-                        );
-                        let y_cr = Complex64::new(
-                            yr_v[y_base + c * n_ext_ports + r],
-                            yi_v[y_base + c * n_ext_ports + r],
-                        );
-                        let g_h = 0.5 * (y_rc + y_cr.conj());
-                        let s_rc = 4.0 * K_BOLTZMANN * temp_k.max(0.0) * g_h;
-                        s_vv_total += (wr.conj() * s_rc * wc).re;
-                    }
-                }
-            }
-            // 2) Device cyclostationary Toeplitz noise + optional 1/f flicker term
-            let f_flick = f_s.abs().max(1.0);
-            for p in 0..n_nodes {
-                for kr in 0..n_sb {
-                    let k_r = kr as i32 - h;
-                    let wr = w[kr * n_nodes + p];
-                    for kc in 0..n_sb {
-                        let k_c = kc as i32 - h;
-                        let m = k_r - k_c;
-                        let mi = (m + max_m) as usize;
-                        let s_m = s_dev_fourier[p * m_len + mi];
-                        let wc = w[kc * n_nodes + p];
-                        s_vv_total += (wr.conj() * s_m * wc).re;
-                    }
-                }
-                if flicker_kf > 0.0 {
-                    let idx_0 = tgt_sb_idx * n_nodes + p;
-                    let wp = w[idx_0];
-                    let s_fl = flicker_kf * i_flicker_rms[p].powf(flicker_af) / f_flick;
-                    s_vv_total += (wp.norm_sqr()) * s_fl;
-                }
-            }
-            s_vv_total = s_vv_total.max(1.0e-30);
-            s_vv_out_vec[fi] = s_vv_total;
+            let s_vv_total = eval_noise_cov(&w, &w).re.max(1.0e-30);
+            s_vv_i = s_vv_total;
 
             let idx_in = in_sb_idx * n_nodes + in_p_safe;
             let idx_img = img_sb_idx * n_nodes + in_p_safe;
@@ -2800,20 +2887,91 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
             let y_tgt_base = (fi * n_sb + tgt_sb_idx) * n_ext_ports * n_ext_ports;
             let g_l = yr_v[y_tgt_base + tgt_p_safe * n_ext_ports + tgt_p_safe].max(1.0e-12);
             let g_c = (4.0 * g_s * g_l * t_sig).max(1.0e-30);
-            conversion_gain_db[fi] = 10.0 * g_c.log10();
+            gain_i = 10.0 * g_c.log10();
 
             let s_src_sig = (4.0 * K_BOLTZMANN * temp_k.max(1.0e-6) * g_s * t_sig).max(1.0e-60);
             let s_src_img = 4.0 * K_BOLTZMANN * temp_k.max(1.0e-6) * g_s * t_img;
             let f_ssb = (s_vv_total / s_src_sig).max(1.0);
             let f_dsb = (s_vv_total / (s_src_sig + s_src_img).max(1.0e-60)).max(1.0);
-            nf_ssb_db[fi] = 10.0 * f_ssb.log10();
-            nf_dsb_db[fi] = 10.0 * f_dsb.log10();
+            nf_ssb_i = 10.0 * f_ssb.log10();
+            nf_dsb_i = 10.0 * f_dsb.log10();
 
-            if v_carrier_sq > 1.0e-24 {
-                let l_dbc = 10.0 * ((0.5 * s_vv_total) / v_carrier_sq).max(1.0e-30).log10();
-                phase_noise_dbc_hz[fi] = l_dbc;
-                am_noise_dbc_hz[fi] = l_dbc;
+            // Separate PM (quadrature) vs AM (in-phase) noise via 2-column adjoint solve [e_usb, e_lsb]
+            if v_carrier_sq > 1.0e-24 && n_harmonics >= 1 {
+                let idx_usb = (n_harmonics + 1) * n_nodes + tgt_p_safe;
+                let idx_lsb = (n_harmonics - 1) * n_nodes + tgt_p_safe;
+                let mut w2_rhs = Mat::<faer::c64>::zeros(dim, 2);
+                w2_rhs[(idx_usb, 0)] = faer::c64::new(1.0, 0.0);
+                w2_rhs[(idx_lsb, 1)] = faer::c64::new(1.0, 0.0);
+                lu.solve_transpose_in_place_with_conj(Conj::Yes, w2_rhs.as_mut());
+                let w_usb: Vec<Complex64> = (0..dim)
+                    .map(|i| Complex64::new(w2_rhs[(i, 0)].re, w2_rhs[(i, 0)].im))
+                    .collect();
+                let w_lsb: Vec<Complex64> = (0..dim)
+                    .map(|i| Complex64::new(w2_rhs[(i, 1)].re, w2_rhs[(i, 1)].im))
+                    .collect();
+                // 2x2 correlated sideband noise covariance Sigma = [[s_pp, s_pm], [s_mp, s_mm]]
+                let s_pp = eval_noise_cov(&w_usb, &w_usb).re.max(0.0);
+                let s_mm = eval_noise_cov(&w_lsb, &w_lsb).re.max(0.0);
+                let s_pm_cov = eval_noise_cov(&w_usb, &w_lsb);
+                let cross = 2.0 * (e_2jphi_conj * s_pm_cov).re;
+                let s_am = (0.5 * (s_pp + s_mm + cross)).max(1.0e-30);
+                let s_pm = (0.5 * (s_pp + s_mm - cross)).max(1.0e-30);
+                s_am_i = s_am;
+                s_pm_i = s_pm;
+                am_dbc_i = 10.0 * ((0.5 * s_am) / v_carrier_sq).max(1.0e-30).log10();
+                pm_dbc_i = 10.0 * ((0.5 * s_pm) / v_carrier_sq).max(1.0e-30).log10();
             }
+        }
+
+        (
+            ndf, d_act, z_loc_re, z_loc_im, nf_ssb_i, nf_dsb_i, gain_i, pm_dbc_i, am_dbc_i,
+            s_vv_i, s_pm_i, s_am_i,
+        )
+    };
+
+    // Release GIL and parallelize offset-frequency sweep via rayon (deterministic ordered collect)
+    let results: Vec<_> = py.allow_threads(|| {
+        if crate::is_deterministic_mode() || n_fs <= 1 {
+            (0..n_fs).map(solve_one_fi).collect()
+        } else {
+            (0..n_fs).into_par_iter().map(solve_one_fi).collect()
+        }
+    });
+
+    let mut ndf_re = vec![0.0_f64; n_fs];
+    let mut ndf_im = vec![0.0_f64; n_fs];
+    let mut det_full_re = vec![0.0_f64; n_fs];
+    let mut det_full_im = vec![0.0_f64; n_fs];
+    let mut y_conv_re = vec![0.0_f64; n_fs * n_sb * n_ext_ports * n_ext_ports];
+    let mut y_conv_im = vec![0.0_f64; n_fs * n_sb * n_ext_ports * n_ext_ports];
+    let mut nf_ssb_db = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut nf_dsb_db = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut conversion_gain_db = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut phase_noise_dbc_hz = vec![-300.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut am_noise_dbc_hz = vec![-300.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut s_vv_out_vec = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut s_pm_out_vec = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
+    let mut s_am_out_vec = vec![0.0_f64; if compute_noise { n_fs } else { 0 }];
+
+    let stride_z = n_sb * n_ext_ports * n_ext_ports;
+    for (fi, r) in results.into_iter().enumerate() {
+        ndf_re[fi] = r.0.re;
+        ndf_im[fi] = r.0.im;
+        det_full_re[fi] = r.1.re;
+        det_full_im[fi] = r.1.im;
+        let off = fi * stride_z;
+        y_conv_re[off..off + stride_z].copy_from_slice(&r.2);
+        y_conv_im[off..off + stride_z].copy_from_slice(&r.3);
+        if compute_noise {
+            nf_ssb_db[fi] = r.4;
+            nf_dsb_db[fi] = r.5;
+            conversion_gain_db[fi] = r.6;
+            phase_noise_dbc_hz[fi] = r.7;
+            am_noise_dbc_hz[fi] = r.8;
+            s_vv_out_vec[fi] = r.9;
+            s_pm_out_vec[fi] = r.10;
+            s_am_out_vec[fi] = r.11;
         }
     }
 
@@ -2838,6 +2996,8 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
         out.set_item("phase_noise_dbc_hz", PyArray1::from_vec(py, phase_noise_dbc_hz))?;
         out.set_item("am_noise_dbc_hz", PyArray1::from_vec(py, am_noise_dbc_hz))?;
         out.set_item("s_vv_out", PyArray1::from_vec(py, s_vv_out_vec))?;
+        out.set_item("s_pm_out", PyArray1::from_vec(py, s_pm_out_vec))?;
+        out.set_item("s_am_out", PyArray1::from_vec(py, s_am_out_vec))?;
     }
     Ok(out)
 }

@@ -193,15 +193,15 @@ def test_cli_mesh_gen_kicad_layout_file_and_bad_suffix(
 
 @pytest.mark.rust_ext
 def test_v150_version_parity_and_self_test(capsys: pytest.CaptureFixture[str]) -> None:
-    assert rfauto_helm.__version__ == "2.8.0"
+    assert rfauto_helm.__version__ == "2.9.0"
 
     pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     cargo_text = (REPO_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
     m_py = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.M)
     m_rs = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.M)
     assert m_py is not None and m_rs is not None
-    assert m_py.group(1) == "2.8.0"
-    assert _normalize_version_pep440(m_rs.group(1)) == "2.8.0"
+    assert m_py.group(1) == "2.9.0"
+    assert _normalize_version_pep440(m_rs.group(1)) == "2.9.0"
 
     for removed_extra in ("gpu-triton", "gpu-wgpu", "mpi =", "diff =", "data =", "warp-lang"):
         assert removed_extra not in pyproject_text
@@ -210,8 +210,8 @@ def test_v150_version_parity_and_self_test(capsys: pytest.CaptureFixture[str]) -
     assert rc == 0
     st = json.loads(capsys.readouterr().out)
     assert st["ok"] is True
-    assert st["version"] == "2.8.0"
-    assert st["checks"]["rust_core"]["version"] == "2.8.0"
+    assert st["version"] == "2.9.0"
+    assert st["checks"]["rust_core"]["version"] == "2.9.0"
     assert st["checks"]["rust_core"]["version_match"] is True
 
 

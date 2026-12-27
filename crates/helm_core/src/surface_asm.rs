@@ -782,6 +782,339 @@ pub fn assemble_port_2d_p2_rs<'py>(
     Ok(out)
 }
 
+/// Assemble all 6 frequency-independent 2D `p=2` waveport matrices on **curved 6-node quadratic
+/// triangles** (`local_tris6` columns `[v0, v1, v2, m01, m12, m20]`) using exact 2D covariant
+/// Piola mapping and 7-point Dunavant degree-5 quadrature.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyfunction]
+pub fn assemble_port_2d_p2_curved_rs<'py>(
+    py: Python<'py>,
+    uv6: PyReadonlyArray2<'py, f64>,
+    local_tris6: PyReadonlyArray2<'py, i64>,
+    tri_vec_dofs: PyReadonlyArray2<'py, i64>,
+    tri_edge_signs: PyReadonlyArray2<'py, f64>,
+    tri_sca_dofs: PyReadonlyArray2<'py, i64>,
+    n_vec: usize,
+    n_sca: usize,
+    eps_t_re: PyReadonlyArray1<'py, f64>,
+    eps_t_im: PyReadonlyArray1<'py, f64>,
+    eps_z_re: PyReadonlyArray1<'py, f64>,
+    eps_z_im: PyReadonlyArray1<'py, f64>,
+    imu_t_re: PyReadonlyArray1<'py, f64>,
+    imu_t_im: PyReadonlyArray1<'py, f64>,
+    imu_z_re: PyReadonlyArray1<'py, f64>,
+    imu_z_im: PyReadonlyArray1<'py, f64>,
+) -> PyResult<Bound<'py, PyDict>> {
+    let uv_a = uv6.as_array();
+    let lt_a = local_tris6.as_array();
+    let vd_a = tri_vec_dofs.as_array();
+    let es_a = tri_edge_signs.as_array();
+    let sd_a = tri_sca_dofs.as_array();
+    if lt_a.ncols() != 6 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "local_tris6 must have shape (n_tri, 6) with [v0, v1, v2, m01, m12, m20]",
+        ));
+    }
+    let etr = eps_t_re.as_slice()?.to_vec();
+    let eti = eps_t_im.as_slice()?.to_vec();
+    let ezr = eps_z_re.as_slice()?.to_vec();
+    let ezi = eps_z_im.as_slice()?.to_vec();
+    let itr = imu_t_re.as_slice()?.to_vec();
+    let iti = imu_t_im.as_slice()?.to_vec();
+    let izr = imu_z_re.as_slice()?.to_vec();
+    let izi = imu_z_im.as_slice()?.to_vec();
+
+    let n_pt = lt_a.nrows();
+    let uvs: Vec<[f64; 2]> = (0..uv_a.nrows()).map(|i| [uv_a[(i, 0)], uv_a[(i, 1)]]).collect();
+    let lts: Vec<[i64; 6]> = (0..n_pt)
+        .map(|i| {
+            [
+                lt_a[(i, 0)],
+                lt_a[(i, 1)],
+                lt_a[(i, 2)],
+                lt_a[(i, 3)],
+                lt_a[(i, 4)],
+                lt_a[(i, 5)],
+            ]
+        })
+        .collect();
+    let vds: Vec<[i64; 8]> = (0..n_pt)
+        .map(|i| {
+            let mut r = [0i64; 8];
+            for k in 0..8 {
+                r[k] = vd_a[(i, k)];
+            }
+            r
+        })
+        .collect();
+    let ess: Vec<[f64; 3]> = (0..n_pt)
+        .map(|i| [es_a[(i, 0)], es_a[(i, 1)], es_a[(i, 2)]])
+        .collect();
+    let sds: Vec<[i64; 6]> = (0..n_pt)
+        .map(|i| {
+            let mut r = [0i64; 6];
+            for k in 0..6 {
+                r[k] = sd_a[(i, k)];
+            }
+            r
+        })
+        .collect();
+
+    let res = py.allow_threads(|| -> Result<_, String> {
+        let locals_res: Vec<Result<_, String>> = (0..n_pt)
+            .into_par_iter()
+            .map(|ti| {
+                let ln = lts[ti];
+                let pts: [[f64; 2]; 6] = [
+                    uvs[ln[0] as usize],
+                    uvs[ln[1] as usize],
+                    uvs[ln[2] as usize],
+                    uvs[ln[3] as usize],
+                    uvs[ln[4] as usize],
+                    uvs[ln[5] as usize],
+                ];
+                // Reference affine orientation sign from corner vertices
+                let det_lin = cross2(
+                    [pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]],
+                    [pts[2][0] - pts[0][0], pts[2][1] - pts[0][1]],
+                );
+                let sgn_ref = if det_lin >= 0.0 { 1.0 } else { -1.0 };
+
+                let mut s_loc = [[0.0f64; 8]; 8];
+                let mut m_loc = [[0.0f64; 8]; 8];
+                let mut btz_loc = [[0.0f64; 6]; 8];
+                let mut szz_loc = [[0.0f64; 6]; 6];
+                let mut tzz_loc = [[0.0f64; 6]; 6];
+
+                // Sort corner vertices by local triangle id (matches Python `trip = sorted(...)`)
+                let mut trip = [0usize, 1usize, 2usize];
+                trip.sort_by_key(|&k| ln[k]);
+                let (i0, i1, i2) = (trip[0], trip[1], trip[2]);
+
+                // Reference barycentric gradients: grad(l0)=(-1,-1), grad(l1)=(1,0), grad(l2)=(0,1)
+                let g_hat: [[f64; 2]; 3] = [[-1.0, -1.0], [1.0, 0.0], [0.0, 1.0]];
+                // 12-pt Dunavant degree-6 rule (exact for higher-order curved rational Piola Jacobian)
+                const DUNAVANT_12_PTS: [[f64; 3]; 12] = [
+                    [0.873821971016996, 0.063089014491502, 0.063089014491502],
+                    [0.063089014491502, 0.873821971016996, 0.063089014491502],
+                    [0.063089014491502, 0.063089014491502, 0.873821971016996],
+                    [0.501426509658179, 0.249286745170910, 0.249286745170910],
+                    [0.249286745170910, 0.501426509658179, 0.249286745170910],
+                    [0.249286745170910, 0.249286745170910, 0.501426509658179],
+                    [0.636502499121399, 0.310352451033785, 0.053145049844816],
+                    [0.636502499121399, 0.053145049844816, 0.310352451033785],
+                    [0.310352451033785, 0.636502499121399, 0.053145049844816],
+                    [0.310352451033785, 0.053145049844816, 0.636502499121399],
+                    [0.053145049844816, 0.636502499121399, 0.310352451033785],
+                    [0.053145049844816, 0.310352451033785, 0.636502499121399],
+                ];
+                const DUNAVANT_12_WTS: [f64; 12] = [
+                    0.050844906370207, 0.050844906370207, 0.050844906370207,
+                    0.116786275726379, 0.116786275726379, 0.116786275726379,
+                    0.082851075618374, 0.082851075618374, 0.082851075618374,
+                    0.082851075618374, 0.082851075618374, 0.082851075618374,
+                ];
+
+                for q in 0..12 {
+                    let b = DUNAVANT_12_PTS[q];
+                    let (l0r, l1r, l2r) = (b[0], b[1], b[2]);
+                    // Derivatives of quadratic P2 Lagrange shape functions w.r.t. (xi=l1, eta=l2)
+                    let dn_dxi = [
+                        -(4.0 * l0r - 1.0),
+                        4.0 * l1r - 1.0,
+                        0.0,
+                        4.0 * (l0r - l1r),
+                        4.0 * l2r,
+                        -4.0 * l2r,
+                    ];
+                    let dn_deta = [
+                        -(4.0 * l0r - 1.0),
+                        0.0,
+                        4.0 * l2r - 1.0,
+                        -4.0 * l1r,
+                        4.0 * l1r,
+                        4.0 * (l0r - l2r),
+                    ];
+                    let mut j00 = 0.0_f64;
+                    let mut j01 = 0.0_f64;
+                    let mut j10 = 0.0_f64;
+                    let mut j11 = 0.0_f64;
+                    for k in 0..6 {
+                        j00 += pts[k][0] * dn_dxi[k];
+                        j01 += pts[k][0] * dn_deta[k];
+                        j10 += pts[k][1] * dn_dxi[k];
+                        j11 += pts[k][1] * dn_deta[k];
+                    }
+                    let det = j00 * j11 - j01 * j10;
+                    if det.abs() <= 1e-28 {
+                        return Ok(None);
+                    }
+                    if det * sgn_ref <= 0.0 {
+                        return Err(format!(
+                            "Inverted curved 6-node port triangle {ti} at quadrature pt {q} (det={det:.3e}, det_lin={det_lin:.3e})"
+                        ));
+                    }
+                    let inv_det = 1.0 / det;
+                    // Covariant Piola transform: J^{-T} = (1/det) * [[j11, -j10], [-j01, j00]]
+                    let grad_l: [[f64; 2]; 3] = [
+                        [
+                            (j11 * g_hat[0][0] - j10 * g_hat[0][1]) * inv_det,
+                            (-j01 * g_hat[0][0] + j00 * g_hat[0][1]) * inv_det,
+                        ],
+                        [
+                            (j11 * g_hat[1][0] - j10 * g_hat[1][1]) * inv_det,
+                            (-j01 * g_hat[1][0] + j00 * g_hat[1][1]) * inv_det,
+                        ],
+                        [
+                            (j11 * g_hat[2][0] - j10 * g_hat[2][1]) * inv_det,
+                            (-j01 * g_hat[2][0] + j00 * g_hat[2][1]) * inv_det,
+                        ],
+                    ];
+                    let wq = DUNAVANT_12_WTS[q] * 0.5 * det.abs();
+                    let (gr0, gr1, gr2) = (grad_l[i0], grad_l[i1], grad_l[i2]);
+                    let c_g12 = cross2(gr1, gr2);
+                    let c_g20 = cross2(gr2, gr0);
+
+                    let mut phi = [[0.0f64; 2]; 8];
+                    let mut curl_p = [0.0f64; 8];
+                    for (loc, &(ea, eb)) in LOCAL_EDGES_2D.iter().enumerate() {
+                        let sgn = ess[ti][loc];
+                        phi[loc] = [
+                            sgn * (b[ea] * grad_l[eb][0] - b[eb] * grad_l[ea][0]),
+                            sgn * (b[ea] * grad_l[eb][1] - b[eb] * grad_l[ea][1]),
+                        ];
+                        curl_p[loc] = 2.0 * sgn * cross2(grad_l[ea], grad_l[eb]);
+                        let (oa, ob) = if sgn > 0.0 { (ea, eb) } else { (eb, ea) };
+                        phi[3 + loc] = [
+                            b[oa] * grad_l[ob][0] + b[ob] * grad_l[oa][0],
+                            b[oa] * grad_l[ob][1] + b[ob] * grad_l[oa][1],
+                        ];
+                    }
+                    let (l0, l1, l2) = (b[i0], b[i1], b[i2]);
+                    let t1 = [l1 * gr2[0] - l2 * gr1[0], l1 * gr2[1] - l2 * gr1[1]];
+                    let t2 = [l2 * gr0[0] - l0 * gr2[0], l2 * gr0[1] - l0 * gr2[1]];
+                    phi[6] = [l0 * t1[0], l0 * t1[1]];
+                    curl_p[6] = cross2(gr0, t1) + 2.0 * l0 * c_g12;
+                    phi[7] = [l1 * t2[0], l1 * t2[1]];
+                    curl_p[7] = cross2(gr1, t2) + 2.0 * l1 * c_g20;
+
+                    let mut psi = [0.0f64; 6];
+                    let mut gpsi = [[0.0f64; 2]; 6];
+                    for k in 0..3 {
+                        let lk = b[k];
+                        psi[k] = lk * (2.0 * lk - 1.0);
+                        let fac = 4.0 * lk - 1.0;
+                        gpsi[k] = [fac * grad_l[k][0], fac * grad_l[k][1]];
+                    }
+                    for (loc, &(ea, eb)) in LOCAL_EDGES_2D.iter().enumerate() {
+                        psi[3 + loc] = 4.0 * b[ea] * b[eb];
+                        gpsi[3 + loc] = [
+                            4.0 * (b[eb] * grad_l[ea][0] + b[ea] * grad_l[eb][0]),
+                            4.0 * (b[eb] * grad_l[ea][1] + b[ea] * grad_l[eb][1]),
+                        ];
+                    }
+
+                    for i in 0..8 {
+                        let cpi = wq * curl_p[i];
+                        let px = wq * phi[i][0];
+                        let py_v = wq * phi[i][1];
+                        for j in 0..8 {
+                            s_loc[i][j] += cpi * curl_p[j];
+                            m_loc[i][j] += px * phi[j][0] + py_v * phi[j][1];
+                        }
+                        for k in 0..6 {
+                            btz_loc[i][k] += px * gpsi[k][0] + py_v * gpsi[k][1];
+                        }
+                    }
+                    for k in 0..6 {
+                        let gx = wq * gpsi[k][0];
+                        let gy = wq * gpsi[k][1];
+                        let pk = wq * psi[k];
+                        for l in 0..6 {
+                            szz_loc[k][l] += gx * gpsi[l][0] + gy * gpsi[l][1];
+                            tzz_loc[k][l] += pk * psi[l];
+                        }
+                    }
+                }
+                Ok(Some((ti, s_loc, m_loc, btz_loc, szz_loc, tzz_loc)))
+            })
+            .collect();
+
+        let mut locals = Vec::with_capacity(n_pt);
+        for item in locals_res {
+            if let Some(v) = item? {
+                locals.push(v);
+            }
+        }
+
+        let mut stt_t = Vec::with_capacity(locals.len() * 64);
+        let mut ttt_t = Vec::with_capacity(locals.len() * 64);
+        let mut mtt_t = Vec::with_capacity(locals.len() * 64);
+        let mut btz_t = Vec::with_capacity(locals.len() * 48);
+        let mut szz_t = Vec::with_capacity(locals.len() * 36);
+        let mut tzz_t = Vec::with_capacity(locals.len() * 36);
+
+        for (ti, s_loc, m_loc, btz_loc, szz_loc, tzz_loc) in locals {
+            let vd = vds[ti];
+            let sd = sds[ti];
+            let (er, ei) = (etr[ti], eti[ti]);
+            let (ezr_v, ezi_v) = (ezr[ti], ezi[ti]);
+            let (ir, ii) = (itr[ti], iti[ti]);
+            let (izr_v, izi_v) = (izr[ti], izi[ti]);
+            for i in 0..8 {
+                for j in 0..8 {
+                    let sv = s_loc[i][j];
+                    let mv = m_loc[i][j];
+                    stt_t.push((vd[i], vd[j], izr_v * sv, izi_v * sv));
+                    ttt_t.push((vd[i], vd[j], er * mv, ei * mv));
+                    mtt_t.push((vd[i], vd[j], ir * mv, ii * mv));
+                }
+                for k in 0..6 {
+                    let bv = btz_loc[i][k];
+                    btz_t.push((vd[i], sd[k], ir * bv, ii * bv));
+                }
+            }
+            for k in 0..6 {
+                for l in 0..6 {
+                    let sv = szz_loc[k][l];
+                    let tv = tzz_loc[k][l];
+                    szz_t.push((sd[k], sd[l], ir * sv, ii * sv));
+                    tzz_t.push((sd[k], sd[l], ezr_v * tv, ezi_v * tv));
+                }
+            }
+        }
+        Ok((
+            coo_to_csr(n_vec, stt_t),
+            coo_to_csr(n_vec, ttt_t),
+            coo_to_csr(n_vec, mtt_t),
+            coo_to_csr(n_vec, btz_t),
+            coo_to_csr(n_sca, szz_t),
+            coo_to_csr(n_sca, tzz_t),
+        ))
+    })
+    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let (stt, ttt, mtt, btz, szz, tzz) = res;
+    let out = PyDict::new(py);
+    let pack = |d: &Bound<'py, PyDict>,
+                prefix: &str,
+                mat: (Vec<i64>, Vec<i64>, Vec<f64>, Vec<f64>)|
+     -> PyResult<()> {
+        d.set_item(format!("{prefix}_indptr"), PyArray1::from_vec(py, mat.0))?;
+        d.set_item(format!("{prefix}_indices"), PyArray1::from_vec(py, mat.1))?;
+        d.set_item(format!("{prefix}_re"), PyArray1::from_vec(py, mat.2))?;
+        d.set_item(format!("{prefix}_im"), PyArray1::from_vec(py, mat.3))?;
+        Ok(())
+    };
+    pack(&out, "S_tt", stt)?;
+    pack(&out, "T_tt", ttt)?;
+    pack(&out, "M_tt", mtt)?;
+    pack(&out, "B_tz", btz)?;
+    pack(&out, "S_zz", szz)?;
+    pack(&out, "T_zz", tzz)?;
+    Ok(out)
+}
+
 /// Assemble 3D `p=2` waveport modal RHS vector `b_s` in `rayon`-parallel Rust using strictly
 /// non-conjugate bilinear projection `int_Gamma phi_t . g_t dS` (7-pt Dunavant, `<= 1e-13` parity).
 #[allow(clippy::too_many_arguments)]

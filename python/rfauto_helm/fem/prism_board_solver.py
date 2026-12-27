@@ -43,6 +43,189 @@ from rfauto_helm.solver.affine_rational_krylov import (
     AffineRationalKrylovResult,
     run_affine_rational_krylov_sweep,
 )
+from rfauto_helm.solver.rfjit_cache import RfJitSchurCache, compute_rfjit_key
+
+
+class _MklSymPoolAdapter:
+    """Optional Intel oneMKL `pardiso_64` `mtype=6` adapter matching `RuizFaerSymbolicPool` API.
+
+    Converts upper-triangular CSC `(cp, ri)` to upper-triangular CSR `(ia, ja)` ONCE using
+    a precomputed `csc_to_csr_perm` gather index so every anchor calls `phase=22` with zero
+    re-analysis. Automatically falls back to pure-Rust `RuizFaerSymbolicPool` if unavailable.
+    """
+
+    def __init__(
+        self,
+        mkl_path: str,
+        dim: int,
+        cp: np.ndarray,
+        ri: np.ndarray,
+        precision: str = "c64_direct",
+        num_ruiz_iters: int = 4,
+        maxfct: int = 32,
+    ) -> None:
+        self.dim = int(dim)
+        self._mkl_path = str(mkl_path)
+        self._precision = "complex64" if precision == "c32_gmres_ir" else "complex128"
+        self._num_ruiz = int(max(num_ruiz_iters, 0))
+        self._maxfct = int(max(maxfct, 4))
+        self._last_mnum: int | None = None
+        self._used_slots = 0
+
+        # Build exact upper-triangular CSR pattern & gather map from upper-triangular CSC
+        n = self.dim
+        csc_nnz = int(ri.size)
+        csc_pat = sparse.csc_matrix(
+            (np.arange(1, csc_nnz + 1, dtype=np.int64), ri, cp),
+            shape=(n, n),
+        )
+        csr_u = sparse.triu(csc_pat.tocsr(), k=0, format="csr")
+        csr_u.sum_duplicates()
+        csr_u.sort_indices()
+        # Ensure explicit diagonal on every row so MKL mtype=6 accepts the pattern
+        diag_mask = np.zeros(n, dtype=bool)
+        for r in range(n):
+            rs, re = int(csr_u.indptr[r]), int(csr_u.indptr[r + 1])
+            if rs < re and int(csr_u.indices[rs]) == r:
+                diag_mask[r] = True
+        if not bool(np.all(diag_mask)):
+            missing = np.flatnonzero(~diag_mask).astype(np.int64)
+            add_d = sparse.csr_matrix(
+                (np.zeros(missing.size, dtype=np.int64), (missing, missing)),
+                shape=(n, n),
+            )
+            csr_u = (csr_u + add_d).tocsr()
+            csr_u.sort_indices()
+        self._ia = np.ascontiguousarray(csr_u.indptr, dtype=np.int64)
+        self._ja = np.ascontiguousarray(csr_u.indices, dtype=np.int64)
+        src_ids = np.asarray(csr_u.data, dtype=np.int64)
+        self._valid_mask = src_ids > 0
+        self._perm = np.maximum(src_ids - 1, 0)
+        # Store row/col indices of upper-CSR for fast symmetric Ruiz scaling
+        self._rows = np.repeat(np.arange(n, dtype=np.int64), np.diff(self._ia))
+        self._cols = self._ja
+        self._diag = np.ones(n, dtype=np.float64)
+        self._vals_scaled = np.zeros(self._ja.size, dtype=np.complex128)
+        self._pool = _helm_core.RustMklSymbolicPool64(
+            self._mkl_path,
+            n,
+            self._ia,
+            self._ja,
+            True,  # mtype=6 upper-triangle complex symmetric LDL^T
+            self._precision,
+            self._maxfct,
+            0,
+            None,
+            2000,
+        )
+
+    def _ruiz_scale(self, vals: np.ndarray) -> np.ndarray:
+        n = self.dim
+        v = np.array(vals, dtype=np.complex128, copy=True)
+        d = np.ones(n, dtype=np.float64)
+        rows, cols = self._rows, self._cols
+        for _ in range(self._num_ruiz):
+            rmax = np.zeros(n, dtype=np.float64)
+            av = np.abs(v)
+            np.maximum.at(rmax, rows, av)
+            np.maximum.at(rmax, cols, av)
+            step = 1.0 / np.sqrt(np.where(rmax > 1.0e-30, rmax, 1.0))
+            d *= step
+            v *= step[rows] * step[cols]
+        self._diag = d
+        return v
+
+    def factorize_anchor(self, val_re: np.ndarray, val_im: np.ndarray) -> dict[str, Any]:
+        if self._used_slots >= self._maxfct:
+            self._pool = _helm_core.RustMklSymbolicPool64(
+                self._mkl_path,
+                self.dim,
+                self._ia,
+                self._ja,
+                True,
+                self._precision,
+                self._maxfct,
+                0,
+                None,
+                2000,
+            )
+            self._used_slots = 0
+        raw_csc = np.asarray(val_re, dtype=np.float64) + 1j * np.asarray(val_im, dtype=np.float64)
+        v_csr = np.zeros(self._ja.size, dtype=np.complex128)
+        v_csr[self._valid_mask] = raw_csc[self._perm[self._valid_mask]]
+        v_bal = self._ruiz_scale(v_csr)
+        self._vals_scaled = v_bal
+        mnum = int(
+            self._pool.factorize_values(
+                np.ascontiguousarray(v_bal.real, dtype=np.float64),
+                np.ascontiguousarray(v_bal.imag, dtype=np.float64),
+            )
+        )
+        self._last_mnum = mnum
+        self._used_slots += 1
+        return {"n_factorizations": self._used_slots, "backend": "mkl_pardiso_mtype6"}
+
+    def solve_rhs(self, b_re: np.ndarray, b_im: np.ndarray) -> dict[str, Any]:
+        if self._last_mnum is None:
+            raise RuntimeError("factorize_anchor() must be called first")
+        d = self._diag[:, np.newaxis]
+        b_bal_r = np.ascontiguousarray(np.asarray(b_re, dtype=np.float64) * d, dtype=np.float64)
+        b_bal_i = np.ascontiguousarray(np.asarray(b_im, dtype=np.float64) * d, dtype=np.float64)
+        y_r, y_i = self._pool.solve_slot_f(self._last_mnum, b_bal_r, b_bal_i, False)
+        y_c = np.asarray(y_r, dtype=np.float64) + 1j * np.asarray(y_i, dtype=np.float64)
+        x_c = y_c * d
+        # One-pass residual check in original scaled coordinates
+        a_u = sparse.csr_matrix((self._vals_scaled, self._ja, self._ia), shape=(self.dim, self.dim))
+        diag_v = a_u.diagonal()[:, np.newaxis]
+        ay = (a_u @ y_c) + (a_u.T @ y_c) - (diag_v * y_c)
+        b_bal = b_bal_r + 1j * b_bal_i
+        denom = max(float(np.max(np.abs(b_bal))), 1.0e-30)
+        rel_err = float(np.max(np.abs(b_bal - ay)) / denom)
+        return {
+            "x_re": np.ascontiguousarray(x_c.real, dtype=np.float64),
+            "x_im": np.ascontiguousarray(x_c.imag, dtype=np.float64),
+            "rel_backward_error_inf": rel_err,
+            "backend": "mkl_pardiso_mtype6",
+            "precision": self._precision,
+        }
+
+    def release_factor(self) -> None:
+        self._last_mnum = None
+
+    def clear(self) -> None:
+        self._last_mnum = None
+
+
+def _build_sym_anchor_pool(
+    dim: int,
+    cp: np.ndarray,
+    ri: np.ndarray,
+    precision: str,
+    num_ruiz_iters: int,
+    ir_tol: float,
+    max_ir_steps: int,
+    *,
+    use_mkl_if_available: bool = True,
+) -> Any:
+    """Create optional MKL `mtype=6` pool with fallback to `RuizFaerSymbolicPool`."""
+    if use_mkl_if_available and dim >= 64:
+        mkl_path = get_mkl_rt_path()
+        if mkl_path and _helm_core.has_pardiso_64(mkl_path):
+            try:
+                return _MklSymPoolAdapter(
+                    mkl_path,
+                    int(dim),
+                    cp,
+                    ri,
+                    precision="c64_direct" if precision == "c64_direct" else "c32_gmres_ir",
+                    num_ruiz_iters=int(num_ruiz_iters),
+                    maxfct=32,
+                )
+            except (RuntimeError, ValueError, OSError):
+                pass
+    return _helm_core.RuizFaerSymbolicPool(
+        int(dim), cp, ri, precision, int(num_ruiz_iters), float(ir_tol), int(max_ir_steps)
+    )
 
 L0_METERS: float = 1.0e-3
 C0_M_PER_S: float = 299_792_458.0
@@ -1705,8 +1888,8 @@ class PrismBoardModel:
                 n_pool_f = self.n_free
             cp_f, ri_f, u_f = _build_frozen_upper_csc_bundle(aug_full, n_pool_f)
             full_bundle = (cp_f, ri_f, u_f)
-            ruiz_pool = _helm_core.RuizFaerSymbolicPool(
-                n_pool_f, cp_f, ri_f, eff_precision, 1, ir_tol, max_ir_steps
+            ruiz_pool = _build_sym_anchor_pool(
+                n_pool_f, cp_f, ri_f, eff_precision, 4, ir_tol, max_ir_steps
             )
 
         def _woodbury_apply(
@@ -1774,12 +1957,12 @@ class PrismBoardModel:
                     u_s = sub["u_mat"]
                     v_sub = sub["v_port"]
                     if sub["pool"] is None:
-                        sub["pool"] = _helm_core.RuizFaerSymbolicPool(
+                        sub["pool"] = _build_sym_anchor_pool(
                             int(sub["n_pool"]),
                             sub["cp"],
                             sub["ri"],
                             eff_precision,
-                            1,
+                            4,
                             ir_tol,
                             max_ir_steps,
                         )
@@ -1810,7 +1993,7 @@ class PrismBoardModel:
                                 _sub["cp"],
                                 _sub["ri"],
                                 "c64_direct",
-                                1,
+                                4,
                                 1.0e-12,
                                 12,
                             )
@@ -1904,10 +2087,13 @@ class PrismBoardModel:
                                 + 1j * np.asarray(res_d["x_im"], dtype=np.float64)
                             )[:n_red, :]
                         dx_full[vi, :] += vs * dxs[vr, :]
-                    sub_state["pool"].clear()
-                    if sub_state["fell_back"] or len(sym_subspaces) >= 2:
+                    # Preserve lightweight SymbolicLu across anchors; release heavy numeric factor
+                    if sub_state["fell_back"]:
+                        sub_state["pool"].clear()
                         sub["pool"] = None
                         del pool_s
+                    else:
+                        sub_state["pool"].release_factor()
                 return x_full, dx_full
 
             assert full_bundle is not None and ruiz_pool is not None
@@ -1930,7 +2116,7 @@ class PrismBoardModel:
                     cp_f_loc, ri_f_loc, _ = full_bundle
                     full_state["pool"].clear()
                     fb_pool = _helm_core.RuizFaerSymbolicPool(
-                        int(br_in.shape[0]), cp_f_loc, ri_f_loc, "c64_direct", 1, 1.0e-12, 12
+                        int(br_in.shape[0]), cp_f_loc, ri_f_loc, "c64_direct", 4, 1.0e-12, 12
                     )
                     fb_pool.factorize_anchor(vals_re, vals_im)
                     full_state["pool"] = fb_pool
@@ -2754,8 +2940,14 @@ class PrismBoardModel:
         delta_a_hot: np.ndarray,
         *,
         use_mkl_if_available: bool = True,
+        rfjit_cache_dir: str | Path | None = None,
+        cache_metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Dense complex-symmetric Schur hotbox update (`S_bg + S_hot`) via Rust `faer`/MKL."""
+        """Dense complex-symmetric Schur hotbox update (`S_bg + S_hot`) via Rust `faer`/MKL.
+
+        Supports optional content-addressed `.rfjit` `mmap` caching of `S_bg` (`N26`) and
+        factors the interior background block `A_II` strictly once (reused for back-substitution).
+        """
         hot_dofs = np.unique(np.asarray(hotbox_free_dofs, dtype=np.int64))
         m = int(hot_dofs.size)
         is_hot = np.zeros(self.n_free, dtype=bool)
@@ -2769,42 +2961,76 @@ class PrismBoardModel:
         a_perm = a0[perm, :][:, perm].tocsr()
         b_perm = b0[perm, :]
 
-        # Extract static background Schur complement S_bg = A_GG - A_GI A_II^{-1} A_IG
-        cp, ri, vals = _full_sym_csr_to_upper_csc(a_perm)
-        mkl_path = get_mkl_rt_path() if use_mkl_if_available else None
-        schur_res = _helm_core.extract_dense_schur_sym_rs(
-            self.n_free,
-            cp,
-            ri,
-            np.ascontiguousarray(vals.real, dtype=np.float64),
-            np.ascontiguousarray(vals.imag, dtype=np.float64),
-            m,
-            mkl_path,
-        )
-        s_bg = np.asarray(schur_res["s_re"], dtype=np.float64) + 1j * np.asarray(
-            schur_res["s_im"], dtype=np.float64
-        )
+        # Check optional content-addressed .rfjit mmap cache for S_bg
+        rfjit_cache = RfJitSchurCache(rfjit_cache_dir) if rfjit_cache_dir is not None else None
+        cache_key: str | None = None
+        cache_hit = False
+        s_bg: np.ndarray | None = None
+        schur_backend = "faer_sparse"
+        if rfjit_cache is not None:
+            cache_key = compute_rfjit_key(
+                freq_hz=float(freq_hz),
+                n_free=int(self.n_free),
+                bg_dofs=bg_dofs,
+                hot_dofs=hot_dofs,
+                a_bg_csr=a_perm,
+                metadata=cache_metadata,
+            )
+            loaded = rfjit_cache.load(cache_key, expected_shape=(m, m))
+            if loaded is not None:
+                s_bg_mm, manifest = loaded
+                s_bg = np.array(s_bg_mm, dtype=np.complex128, copy=True)
+                del s_bg_mm
+                schur_backend = f"{manifest.get('backend', 'faer_sparse')}+rfjit_mmap"
+                cache_hit = True
+
+        if s_bg is None:
+            # Extract static background Schur complement S_bg = A_GG - A_GI A_II^{-1} A_IG
+            cp, ri, vals = _full_sym_csr_to_upper_csc(a_perm)
+            mkl_path = get_mkl_rt_path() if use_mkl_if_available else None
+            schur_res = _helm_core.extract_dense_schur_sym_rs(
+                self.n_free,
+                cp,
+                ri,
+                np.ascontiguousarray(vals.real, dtype=np.float64),
+                np.ascontiguousarray(vals.imag, dtype=np.float64),
+                m,
+                mkl_path,
+            )
+            s_bg = np.asarray(schur_res["s_re"], dtype=np.float64) + 1j * np.asarray(
+                schur_res["s_im"], dtype=np.float64
+            )
+            schur_backend = str(schur_res["backend"])
+            if rfjit_cache is not None and cache_key is not None:
+                rfjit_cache.save(cache_key, s_bg, backend=schur_backend, freq_hz=float(freq_hz))
+
         s_hot = np.asarray(delta_a_hot, dtype=np.complex128)
 
-        # Condensed RHS: b_gamma = b_G - A_GI A_II^{-1} b_I
+        # Factor A_II EXACTLY ONCE and reuse for both RHS condensation and back-substitution!
         b_bg = b_perm[:n_bg, :]
         b_hot = b_perm[n_bg:, :]
+        pool_ii: Any = None
         if n_bg > 0:
             a_ii = a_perm[:n_bg, :n_bg].tocsr()
             a_gi = a_perm[n_bg:, :n_bg].tocsr()
             cp_ii, ri_ii, v_ii = _full_sym_csr_to_upper_csc(a_ii)
-            res_bg = _helm_core.ruiz_equilibrate_and_solve_sym_csc_rs(
+            pool_ii = _build_sym_anchor_pool(
                 n_bg,
                 cp_ii,
                 ri_ii,
-                np.ascontiguousarray(v_ii.real, dtype=np.float64),
-                np.ascontiguousarray(v_ii.imag, dtype=np.float64),
-                np.ascontiguousarray(b_bg.real, dtype=np.float64),
-                np.ascontiguousarray(b_bg.imag, dtype=np.float64),
                 "c64_direct",
-                8,
+                4,
                 1.0e-12,
                 6,
+                use_mkl_if_available=use_mkl_if_available,
+            )
+            pool_ii.factorize_anchor(
+                np.ascontiguousarray(v_ii.real, dtype=np.float64),
+                np.ascontiguousarray(v_ii.imag, dtype=np.float64),
+            )
+            res_bg = pool_ii.solve_rhs(
+                np.ascontiguousarray(b_bg.real, dtype=np.float64),
+                np.ascontiguousarray(b_bg.imag, dtype=np.float64),
             )
             x_bg_0 = np.asarray(res_bg["x_re"], dtype=np.float64) + 1j * np.asarray(
                 res_bg["x_im"], dtype=np.float64
@@ -2824,25 +3050,17 @@ class PrismBoardModel:
         )
         x_hot = np.asarray(xgr, dtype=np.float64) + 1j * np.asarray(xgi, dtype=np.float64)
 
-        # Back-substitute interior background DOFs: A_II X_I = b_I - A_IG X_G
+        # Back-substitute interior background DOFs reusing the already-factorized A_II pool!
         x_full = np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
         x_full[hot_dofs, :] = x_hot
-        if n_bg > 0:
+        if n_bg > 0 and pool_ii is not None:
             a_ig = a_perm[:n_bg, n_bg:].tocsr()
             rhs_i = b_bg - a_ig @ x_hot
-            res_i = _helm_core.ruiz_equilibrate_and_solve_sym_csc_rs(
-                n_bg,
-                cp_ii,
-                ri_ii,
-                np.ascontiguousarray(v_ii.real, dtype=np.float64),
-                np.ascontiguousarray(v_ii.imag, dtype=np.float64),
+            res_i = pool_ii.solve_rhs(
                 np.ascontiguousarray(rhs_i.real, dtype=np.float64),
                 np.ascontiguousarray(rhs_i.imag, dtype=np.float64),
-                "c64_direct",
-                8,
-                1.0e-12,
-                6,
             )
+            pool_ii.clear()
             x_bg = np.asarray(res_i["x_re"], dtype=np.float64) + 1j * np.asarray(
                 res_i["x_im"], dtype=np.float64
             )
@@ -2851,8 +3069,10 @@ class PrismBoardModel:
         return {
             "x": x_full,
             "s": self.postprocess_s(freq_hz, x_full),
-            "schur_backend": str(schur_res["backend"]),
+            "schur_backend": schur_backend,
             "s_bg": s_bg,
+            "rfjit_cache_hit": cache_hit,
+            "rfjit_key": cache_key,
         }
 
 
@@ -5654,6 +5874,7 @@ def run_board_case(
     optimize_homotopy_alpha: float | None = None,
     etch_corners_um: float | None = None,
     etch_out_dir: str | Path | None = None,
+    rfjit_cache_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """High-level entry point executing a canonical or layout-imported 2.5D board prism sweep."""
     t_rbc_start = time.perf_counter()
@@ -6141,6 +6362,7 @@ def run_board_case(
         "spice_rom": spice_info,
         "layout_ports": layout_ports_out,
         "reported_modal_z0_ohms": reported_modal_z0,
+        "rfjit_cache_dir": str(rfjit_cache_dir) if rfjit_cache_dir is not None else None,
         "backends": list_sparse_direct_backends(),
         "timing": {
             "t_mesh_assemble_s": float(t_mesh_assemble_s),
