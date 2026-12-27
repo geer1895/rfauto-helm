@@ -14,7 +14,7 @@ _BOM_UTF16_BE = b"\xfe\xff"
 
 
 def decode_text_bytes(raw: bytes, *, errors: str = "strict") -> str:
-    """Decode raw bytes respecting UTF-32/UTF-16/UTF-8 BOMs, defaulting to UTF-8."""
+    """Decode raw bytes respecting UTF-32/UTF-16/UTF-8 BOMs, with GB18030/CP1252 fallback."""
     if raw.startswith(_BOM_UTF32_LE):
         return raw[4:].decode("utf-32-le", errors=errors)
     if raw.startswith(_BOM_UTF32_BE):
@@ -25,7 +25,17 @@ def decode_text_bytes(raw: bytes, *, errors: str = "strict") -> str:
         return raw[2:].decode("utf-16-le", errors=errors)
     if raw.startswith(_BOM_UTF16_BE):
         return raw[2:].decode("utf-16-be", errors=errors)
-    return raw.decode("utf-8", errors=errors)
+    if errors == "strict":
+        return raw.decode("utf-8", errors="strict")
+    try:
+        return raw.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        for enc in ("gb18030", "cp1252"):
+            try:
+                return raw.decode(enc, errors="strict")
+            except UnicodeDecodeError:
+                continue
+        return raw.decode("utf-8", errors=errors)
 
 
 def read_text_bom_safe(path: str | Path, *, errors: str = "strict") -> str:

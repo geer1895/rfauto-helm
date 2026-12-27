@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.7.0" src="https://img.shields.io/badge/Version-2.7.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.8.0" src="https://img.shields.io/badge/Version-2.8.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -153,10 +153,16 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
 | Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (built-in Shockley diode & Angelov HEMT + clean-room OSDI v0.3/v0.4 dynamic loader + external `.sNp`) + Smith-chart Load-Pull + 1-solve layout/load adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`, `grad_{Gamma_L}`) |
 
-## Key Capabilities in v2.7.0
+## Key Capabilities in v2.8.0
 
-| Pillar (`v2.7.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.8.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
+| **DXF & Gerber Non-Copper Filtering & `--copper-layers`** | `_classify_dxf_layer_role` classifies `npth` (before `pth`), `drill_via` (`CIRCLE`/near-circular `LWPOLYLINE` -> `ViaCyl`, never copper), and word-boundary `non_copper` tokens; skips empty layers unless explicit; hardens `_classify_gerber_cam_file` against `MECH_G1`/`BOARD_L1`/`LEGEND1`; forwards `copper_layers` and `stackup_spec` in `load_any_layout_or_cam_to_ir`, CLI `cam-equiv`, and MCP `helm_verify_cam_equiv`. |
+| **Contract Bridges (`cam-equiv` -> `cam-signoff` & `--xparam-out` -> `large-signal`)** | Adds `geometric_equiv_spec` to `verify_cam_layout_equivalence` and `--emit-cam-signoff` / `out_cam_signoff_manifest` writers; adds fundamental `"points"` list to `PHDXParamsResult.to_dict()` and `allow_nan=False` to `export_ndf_stability_json`. |
+| **3D Multi-Layer `DielectricCutout` & Hexagonal+ Via Fences** | Adds `DielectricCutout` dataclass to `LayoutDesignIR`, conforms `spade` CDT to cavity polygons, assigns volume tag `99` (air) or `900+k` (custom dielectric) with registered `MaterialSpec`, and relaxes `_regular_polygon_xz` minimum sides from `12` to `6`. |
+| **CLI `--version`, Spec Fixes & Windows BOM/Encoding Hardening** | Adds `-V`/`--version` (including `--version --json`), preserves `enclosure_kind` & `dielectric_cutouts` in `_load_geometry_target`, cleans `schema --target geom` (`backdrill_*` under `vias`), adds UTF-16 LE/BE + UTF-8 BOM decoding in Rust `mesh_io.rs`, `gb18030`/`cp1252` fallback in `text_io.py`, tolerant Touchstone comment decoding, `decode_text_bytes` + `"solver_hints"` in `rfpack.py`, `read_text_bom_safe` in caches, and safe non-UTF-8 `stdout`/`stderr` reconfigure in `cli.py`. |
+
+### Previous Highlights (`v2.7.0`)
 | **Windows Non-ASCII / Chinese Path Hardening (`IO-01`)** | Binary-stream `write_matrix_market`/`read_matrix_market` & `write_sparse_hdf5`/`read_sparse_hdf5`, Win32 `GetShortPathNameW` + ASCII temp fallback in `mkl_bridge.rs:configure_ooc_env`, and UTF-8 BOM `\u{feff}` stripping in `mesh_io.rs`. |
 | **Honest Timing Breakdown & Slab-Based Rank-Truncated RB (`EM-01`)** | Added `t_template_setup_s`, `t_anchor_solve_s`, `t_hermite_s`, `t_rb_update_s`, `t_pole_scan_s`, `t_postprocess_s` to `SweepAccounting`; 64-col Fortran slabs replace 2x doubling buffers; Gram/pivoted-QR rank truncation drops redundant columns (`sigma <= 1e-13 * sigma_max`); real-valued CSR fast path in Rust `csr_spmm_soa_complex128`; `inv_norm_est` peak detection kills 96 dense SVDs; incremental RHS cache; slim `live_cap=1` MKL pool eviction. |
 | **External `.msh` Multi-Port Usability & `0.0 Hz` DC Port Fix (`EM-01`/`EM-02`)** | NaN/Inf-safe eigenvalue filtering in `waveport_2d_fem.py`; `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)` prevents DC corruption; canonical multipole polarity even when `align_dir=None` centered on signal island; topological outer-perimeter ground-vs-signal selection + `z_consistency_rel`; `terminate_lumped_ports` Schur cascade & `audit_external_mesh_and_ports` in `solve-mesh`. |
@@ -258,4 +264,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.7.0` (Cargo `2.7.0`, local build ahead of published `v2.3.0`) hardens Windows non-ASCII/Chinese paths across Matrix Market, HDF5, MKL OOC, and Gmsh `.msh` BOM parsing (`IO-01`), introduces complete honest `SweepAccounting` stage timing alongside slab-based rank-truncated reduced basis, multithreaded real-CSR SpMM, `inv_norm_est`-driven pole hints, incremental RHS caching, and slim `live_cap=1` MKL pool eviction (`EM-01`), fixes `0.0 Hz` DC port dispersion, `align_dir=None` coax polarity, topological ground-vs-signal island selection, general `terminate_lumped_ports` Schur cascades, and `audit_external_mesh_and_ports` diagnostics in `solve-mesh` (`EM-01`/`EM-02`), and adds `hf_extrapolated` checks, strict `coerce_bool` config validation, `--help --json`, arbitrary-N `layout_ir` schema, and `schema --target mesh`. Current version: `v2.7.0`.
+Release Notes: `rfauto-helm v2.8.0` (Cargo `2.8.0`, local build ahead of published `v2.3.0`) adds DXF/Gerber non-copper layer filtering (`npth` checked before `pth`, `drill_via` circles/polylines mapped to `ViaCyl`, word-boundary Gerber filter) with `--copper-layers` override across importers, CLI `cam-equiv`, and MCP `helm_verify_cam_equiv`; adds `geometric_equiv_spec` / `--emit-cam-signoff` and PHD X-parameter `"points"` interoperability bridges (plus `allow_nan=False` on NDF export); adds 3D `DielectricCutout` cavities (`99` air / `900+k` custom dielectric) in `LayoutDesignIR` and relaxes `_regular_polygon_xz` minimum sides from `12` to `6`; adds top-level `-V`/`--version` (`--version --json`) and fixes `enclosure_kind` / `schema --target geom` drift; and hardens BOM/non-UTF-8 I/O across Rust `mesh_io.rs` (UTF-8/UTF-16 LE/BE BOM), `text_io.py` (`gb18030`/`cp1252` fallback), `rfpack.py` (plus `"solver_hints"`), Touchstone, caches, and CLI stdio. Current version: `v2.8.0`.

@@ -34,7 +34,7 @@ def _regular_polygon_xz(
     z_span: float,
 ) -> list[tuple[float, float]]:
     """Build a closed CCW regular polygon approximating a circle in `[0, x_span]x[0, z_span]`."""
-    m = max(int(n_sides), 12)
+    m = max(int(n_sides), 6)
     r = max(float(radius_m), 1e-6)
     ang = np.linspace(0.0, 2.0 * np.pi, m, endpoint=False, dtype=np.float64)
     xs = np.clip(float(cx) + r * np.cos(ang), 0.0, float(x_span))
@@ -388,11 +388,14 @@ def _build_pslg_triangulation(
     for poly_ap, _ay in antipad_polys:
         _add_loop(poly_ap)
 
-    # 5. True cylindrical vias & backdrill cavities
+    # 5. True cylindrical vias, backdrill cavities, and 3D dielectric cutouts
     for poly_v, _vy0, _vy1 in via_polys:
         _add_loop(poly_v)
     for poly_bd in backdrill_loops:
         _add_loop(poly_bd)
+    for dc in ir.dielectric_cutouts:
+        if len(dc.vertices_xz_m) >= 3:
+            _add_loop(list(dc.vertices_xz_m))
 
     # 6. Horizontal lumped RLC strips (conforming rectangle between pad1 & pad2)
     for lp_r in lumped_loops:
@@ -483,6 +486,18 @@ class KeepoutPoly:
     vertices_xz_m: list[tuple[float, float]]
     y_m: float
     layer_name: str = ""
+
+
+@dataclass(slots=True)
+class DielectricCutout:
+    """3D polygonal dielectric/air cavity region spanning ``[y_bot_m, y_top_m]``."""
+
+    name: str
+    vertices_xz_m: list[tuple[float, float]]
+    y_bot_m: float
+    y_top_m: float
+    eps_r: float = 1.0
+    tan_delta: float = 0.0
 
 
 @dataclass(slots=True)
@@ -580,6 +595,7 @@ class LayoutDesignIR:
     trace_polys: list[TracePoly] = field(default_factory=list)
     antipads: list[CircularAntipad] = field(default_factory=list)
     keepouts: list[KeepoutPoly] = field(default_factory=list)
+    dielectric_cutouts: list[DielectricCutout] = field(default_factory=list)
     lumped_elements: list[LumpedElement] = field(default_factory=list)
     ports: list[AutoPortSpec] = field(default_factory=list)
     trace_segments: list[TraceSegmentRef] = field(default_factory=list)
@@ -675,6 +691,17 @@ class LayoutDesignIR:
             )
             for d in raw.get("keepouts", [])
         ]
+        dielectric_cutouts = [
+            DielectricCutout(
+                name=str(d["name"]),
+                vertices_xz_m=[(float(p[0]), float(p[1])) for p in d.get("vertices_xz_m", [])],
+                y_bot_m=float(d["y_bot_m"]),
+                y_top_m=float(d["y_top_m"]),
+                eps_r=float(d.get("eps_r", 1.0)),
+                tan_delta=float(d.get("tan_delta", 0.0)),
+            )
+            for d in raw.get("dielectric_cutouts", [])
+        ]
         lumped = [
             LumpedElement(
                 name=str(d["name"]),
@@ -747,6 +774,7 @@ class LayoutDesignIR:
             trace_polys=trace_polys,
             antipads=antipads,
             keepouts=keepouts,
+            dielectric_cutouts=dielectric_cutouts,
             lumped_elements=lumped,
             ports=ports,
             trace_segments=trace_segments,
@@ -983,7 +1011,7 @@ def _mesh_layout_ir_unified(
 
     Automatically uses pure-Rust `spade` 2D Constrained Delaunay Triangulation + Ruppert quality
     refinement whenever non-duplicate arbitrary polygons (`TracePoly`), `CircularAntipad`, or
-    true cylindrical `ViaCyl` (`n_sides >= 12`, default `16`) are present, and parity-alternating
+    true cylindrical `ViaCyl` (`n_sides >= 6`, default `16`) are present, and parity-alternating
     rectilinear grids for pure rectangular layouts. Applies trace-edge singularity grading halos
     and geometric vertical air grading when `edge_grading=True`.
     """
@@ -1050,6 +1078,11 @@ def _mesh_layout_ir_unified(
             by1 = min(y_hi, float(vv.backdrill_y_top_m))
             if by1 > by0 + 1e-12:
                 y_pts.update([by0, by1])
+    for dc in ir.dielectric_cutouts:
+        cy0 = max(y_lo, float(dc.y_bot_m))
+        cy1 = min(y_hi, float(dc.y_top_m))
+        if cy1 > cy0 + 1e-12:
+            y_pts.update([cy0, cy1])
 
     def _dedupe_coords(vals: np.ndarray, tol_c: float = 1e-11) -> np.ndarray:
         s = np.sort(np.asarray(vals, dtype=np.float64))
@@ -1086,6 +1119,7 @@ def _mesh_layout_ir_unified(
             ir.vias
             or has_non_dup_polys
             or ir.antipads
+            or ir.dielectric_cutouts
             or use_voronoi_lfs
             or lumped_port_sheets
             or lumped_rlc_strips
@@ -1242,6 +1276,30 @@ def _mesh_layout_ir_unified(
         tet_tags[(yc >= float(ly.y_bot_m)) & (yc <= float(ly.y_top_m))] = int(ly.tag)
     if np.any(is_backdrill):
         tet_tags[is_backdrill[kept_idx]] = 99
+    cutout_vol_names: dict[int, str] = {}
+    if ir.dielectric_cutouts:
+        kept_cen_xz = cen_xz[kept_idx]
+        for k_dc, dc in enumerate(ir.dielectric_cutouts):
+            if len(dc.vertices_xz_m) < 3:
+                continue
+            cy0 = max(y_lo, float(dc.y_bot_m))
+            cy1 = min(y_hi, float(dc.y_top_m))
+            if cy1 <= cy0 + 1e-12:
+                continue
+            y_band_dc = (yc >= cy0) & (yc <= cy1)
+            if not np.any(y_band_dc):
+                continue
+            idx_dc = np.flatnonzero(y_band_dc)
+            in_dc = _points_in_polygon_2d(kept_cen_xz[idx_dc], dc.vertices_xz_m)
+            if np.any(in_dc):
+                is_air_dc = (
+                    abs(float(dc.eps_r) - 1.0) <= 1e-12 and abs(float(dc.tan_delta)) <= 1e-15
+                )
+                dc_tag = 99 if is_air_dc else (900 + k_dc)
+                tet_tags[idx_dc[in_dc]] = dc_tag
+                cutout_vol_names[dc_tag] = (
+                    "air_cavity" if dc_tag == 99 else str(dc.name)
+                )
 
     tris_list: list[list[int]] = []
     tags_list: list[int] = []
@@ -1448,6 +1506,8 @@ def _mesh_layout_ir_unified(
                     tags_list.append(13)
 
     vol_names = {int(ly.tag): str(ly.name) for ly in sorted_layers}
+    for dc_tag, dc_nm in cutout_vol_names.items():
+        vol_names.setdefault(dc_tag, dc_nm)
     surf_names: dict[int, str] = {
         10: "outer_pec",
         11: "port1",
@@ -1834,8 +1894,17 @@ def build_layout_3d_system(
             tan_delta=float(ly.tan_delta),
             dispersive_model=dmod,
         )
-    if bool(np.any(np.asarray(mesh["tet_tags"], dtype=np.int64) == 99)):
+    tet_tags_arr = np.asarray(mesh["tet_tags"], dtype=np.int64)
+    if bool(np.any(tet_tags_arr == 99)):
         mats[99] = MaterialSpec(eps_r=1.0, tan_delta=0.0)
+    for k_dc, dc in enumerate(ir_eff.dielectric_cutouts):
+        is_air_dc = abs(float(dc.eps_r) - 1.0) <= 1e-12 and abs(float(dc.tan_delta)) <= 1e-15
+        dc_tag = 99 if is_air_dc else (900 + k_dc)
+        if dc_tag != 99 and bool(np.any(tet_tags_arr == dc_tag)):
+            mats[dc_tag] = MaterialSpec(
+                eps_r=float(dc.eps_r),
+                tan_delta=float(dc.tan_delta),
+            )
     if float(huray_radius_m) > 0.0:
         metal_bc = BoundarySpec(
             kind="sibc",
@@ -1956,6 +2025,7 @@ def build_layout_3d_system(
 __all__ = [
     "AutoPortSpec",
     "CircularAntipad",
+    "DielectricCutout",
     "KeepoutPoly",
     "LayoutDesignIR",
     "LumpedElement",

@@ -7,7 +7,7 @@ package unless :func:`run_stdio_server` is invoked.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -800,10 +800,12 @@ def helm_verify_cam_equiv(
     cand_cam: str,
     *,
     stackup_spec: str | Mapping[str, Any] | None = None,
+    copper_layers: Sequence[str] | None = None,
     tol_hausdorff_um: float = 5.0,
     tol_xor_ratio: float = 1.0e-3,
     align_origin: str = "auto",
     out_json: str | None = None,
+    out_cam_signoff_manifest: str | None = None,
 ) -> dict[str, Any]:
     """Verify exact CAD-vs-CAM polygon XOR, Hausdorff (um), scale/chirality & plated-via LVS."""
     import json
@@ -814,10 +816,24 @@ def helm_verify_cam_equiv(
         ref_layout,
         cand_cam,
         stackup_spec=stackup_spec,
+        copper_layers=copper_layers,
         tol_hausdorff_um=float(tol_hausdorff_um),
         tol_xor_ratio=float(tol_xor_ratio),
         align_origin=str(align_origin),
     )
+    if out_cam_signoff_manifest is not None:
+        mp = Path(out_cam_signoff_manifest)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        manifest_payload = {
+            "schema_version": "1.0",
+            "design_name": Path(cand_cam).stem or Path(ref_layout).stem,
+            "geometric_equiv": res["geometric_equiv_spec"],
+        }
+        mp.write_text(
+            json.dumps(manifest_payload, allow_nan=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        res["cam_signoff_manifest_out"] = str(mp)
     if out_json is not None:
         op = Path(out_json)
         op.parent.mkdir(parents=True, exist_ok=True)

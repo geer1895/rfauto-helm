@@ -1502,6 +1502,7 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
     from rfauto_helm.io.layout_ir import (
         AutoPortSpec,
         CircularAntipad,
+        DielectricCutout,
         KeepoutPoly,
         LayoutDesignIR,
         LumpedElement,
@@ -1916,6 +1917,18 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
         trace_polys=trace_polys,
         antipads=antipads,
         keepouts=keepouts,
+        dielectric_cutouts=[
+            DielectricCutout(
+                name=str(d["name"]),
+                vertices_xz_m=[(float(p[0]), float(p[1])) for p in d.get("vertices_xz_m", [])],
+                y_bot_m=float(d["y_bot_m"]),
+                y_top_m=float(d["y_top_m"]),
+                eps_r=float(d.get("eps_r", 1.0)),
+                tan_delta=float(d.get("tan_delta", 0.0)),
+            )
+            for d in raw.get("dielectric_cutouts", [])
+            if isinstance(d, Mapping)
+        ],
         lumped_elements=lumped_elements,
         ports=ports,
         trace_segments=trace_segments,

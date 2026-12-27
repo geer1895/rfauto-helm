@@ -130,7 +130,7 @@ def read_touchstone(path: str | Path) -> SParamData:
     """Read a standard Touchstone v1.1 / v2.0 `.sNp` (or `.ts`) file into `SParamData`."""
     p = Path(path)
     suffix = p.suffix.lower()
-    raw_lines = read_text_bom_safe(p).splitlines()
+    raw_lines = read_text_bom_safe(p, errors="replace").splitlines()
     n_ports: int | None = None
     if len(suffix) >= 4 and suffix.startswith(".s") and suffix.endswith("p"):
         n_ports = int(suffix[2:-1])

@@ -44,7 +44,7 @@ from rfauto_helm.spi import SParamData
 
 
 def test_v270_version_sync() -> None:
-    assert __version__ == "2.7.0"
+    assert __version__ == "2.8.0"
 
 
 def test_io01_chinese_path_mtx_hdf5_and_bom_msh(tmp_path: Path) -> None:
@@ -381,7 +381,7 @@ def test_hf_extrapolation_coerce_bool_and_cli_json_hygiene(
     help_payload = json.loads(capsys.readouterr().out)
     assert help_payload["ok"] is True
     assert help_payload["exit_code"] == 0
-    assert help_payload["engine_version"] == "2.7.0"
+    assert help_payload["engine_version"] == "2.8.0"
 
     # 4. schema --target mesh & arbitrary-N layout_ir schema
     rc_sch = main(["schema", "--target", "mesh"])
@@ -393,7 +393,9 @@ def test_hf_extrapolation_coerce_bool_and_cli_json_hygiene(
     layout_ir_def = all_schemas["geom"]["json_schema"]["$defs"]["layout_ir"]["properties"]
     assert "maxItems" not in layout_ir_def["ports"]
     assert "lumped_elements" in layout_ir_def
-    assert "backdrill_vias" in layout_ir_def
+    assert "backdrill_vias" not in layout_ir_def
+    assert "backdrill_y_bot_m" in layout_ir_def["vias"]["items"]["properties"]
+    assert "dielectric_cutouts" in layout_ir_def
 
     # 5. solve-mesh rejects port id < 1
     msh_p = tmp_path / "min.msh"

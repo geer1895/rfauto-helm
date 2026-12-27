@@ -5497,6 +5497,48 @@ def _resolve_cam_stackup_spec(
     return layer_y_map, layers_out, spec_d
 
 
+_GERBER_NON_COPPER_TOKENS: frozenset[str] = frozenset(
+    {
+        "BOARD",
+        "OUTLINE",
+        "PROFILE",
+        "EDGE",
+        "CUTS",
+        "MILL",
+        "ROUT",
+        "ROUTE",
+        "SILK",
+        "SILKSCREEN",
+        "LEGEND",
+        "SOLDERMASK",
+        "MASK",
+        "PASTE",
+        "COURTYARD",
+        "CRTYD",
+        "FAB",
+        "DIM",
+        "DIMENSION",
+        "DIMENSIONS",
+        "MECH",
+        "MECHANICAL",
+        "NOTE",
+        "NOTES",
+        "DRAWING",
+        "ASSEMBLY",
+        "ASSY",
+        "DOC",
+        "KEEPOUT",
+        "FRAME",
+        "TITLE",
+        "BORDER",
+        "CUTOUT",
+        "CAVITY",
+        "DRILL",
+        "NPTH",
+    }
+)
+
+
 def _classify_gerber_cam_file(
     fname: str, parsed_header_text: str
 ) -> tuple[str, int, str]:
@@ -5533,28 +5575,30 @@ def _classify_gerber_cam_file(
         return ("drill", 0, base)
     if ext in _GERBER_NON_COPPER_EXTS:
         return ("profile" if ext in (".gm1", ".gml", ".gko") else "non_copper", 0, base)
+
+    stem_toks = [t for t in re.split(r"[_\-.\s]+", stem_u) if t]
+    stem_toks_alpha = [re.sub(r"\d+$", "", t) for t in stem_toks]
     if any(
         tag in stem_u
-        for tag in (
-            "MASK",
-            "SILK",
-            "PASTE",
-            "CRTYD",
-            "FAB",
-            "EDGE_CUTS",
-            "EDGE.CUTS",
-            "OUTLINE",
-            "PROFILE",
-        )
+        for tag in ("EDGE_CUTS", "EDGE.CUTS", "OUTLINE", "PROFILE", "SOLDERMASK", "SILKSCREEN")
+    ) or any(
+        t in _GERBER_NON_COPPER_TOKENS or ta in _GERBER_NON_COPPER_TOKENS
+        for t, ta in zip(stem_toks, stem_toks_alpha, strict=True)
     ):
-        is_prof = any(t in stem_u for t in ("EDGE_CUTS", "EDGE.CUTS", "OUTLINE", "PROFILE"))
+        is_prof = any(t in stem_u for t in ("EDGE_CUTS", "EDGE.CUTS", "OUTLINE", "PROFILE")) or (
+            any(t in ("BOARD", "EDGE", "CUTS") for t in stem_toks)
+        )
         return ("profile" if is_prof else "non_copper", 0, base)
 
-    if ext == ".gtl" or any(t in stem_u for t in ("F_CU", "F.CU", "TOP", "L1")):
+    if ext == ".gtl" or any(t in stem_toks for t in ("TOP", "L1")) or any(
+        t in stem_u for t in ("F_CU", "F.CU")
+    ):
         return ("copper", 1, "F.Cu")
-    if ext == ".gbl" or any(t in stem_u for t in ("B_CU", "B.CU", "BOT", "BOTTOM")):
+    if ext == ".gbl" or any(t in stem_toks for t in ("BOT", "BOTTOM")) or any(
+        t in stem_u for t in ("B_CU", "B.CU")
+    ):
         return ("copper", 999, "B.Cu")
-    m_in = re.search(r"(?:IN|INNER|G|GP|L)(\d+)", stem_u)
+    m_in = re.search(r"(?:^|[_\-.\s])(?:IN|INNER|G|GP|L)(\d+)(?:$|[_\-.\s])", stem_u)
     if m_in:
         idx_i = int(m_in.group(1))
         return ("copper", idx_i + 1, f"In{idx_i}.Cu")
@@ -5820,6 +5864,7 @@ def import_gerber_cam_job_to_layout_ir(
     cam_path_or_dir: str | Path,
     *,
     stackup_spec: Mapping[str, Any] | str | Path | None = None,
+    copper_layers: Sequence[str] | None = None,
     simplify_tol_m: float = 1.0e-6,
     name: str | None = None,
     margin_x_m: float = 0.5e-3,
@@ -5914,25 +5959,56 @@ def import_gerber_cam_job_to_layout_ir(
         if isinstance(loaded_sp.get("file_to_layer"), Mapping):
             user_file_map = {str(k): str(v) for k, v in loaded_sp["file_to_layer"].items()}
 
+    explicit_cu_upper = (
+        {s.strip().upper() for s in copper_layers if str(s).strip()}
+        if copper_layers is not None
+        else None
+    )
     copper_entries: list[tuple[int, str, str, str]] = []  # (rank, layer_name, fname, text)
     drill_entries: list[tuple[str, str]] = []
+    ignored_non_copper: list[str] = []
     for fname, content in raw_files.items():
         if fname.lower().endswith(".gbrjob"):
             continue
+        f_stem_u = Path(fname).stem.upper()
+        f_name_u = fname.upper()
+        if explicit_cu_upper is not None and (
+            f_name_u in explicit_cu_upper or f_stem_u in explicit_cu_upper
+        ):
+            mapped_lnm = user_file_map.get(fname, file_to_layer_job.get(fname, Path(fname).stem))
+            copper_entries.append((len(copper_entries) + 1, mapped_lnm, fname, content))
+            continue
         if fname in user_file_map:
-            copper_entries.append((len(copper_entries) + 1, user_file_map[fname], fname, content))
+            lnm_u = user_file_map[fname]
+            if explicit_cu_upper is not None and lnm_u.upper() not in explicit_cu_upper:
+                ignored_non_copper.append(fname)
+                continue
+            copper_entries.append((len(copper_entries) + 1, lnm_u, fname, content))
             continue
         kind, rank, lnm = _classify_gerber_cam_file(fname, content[:4096])
         if fname in file_to_layer_job:
             kind = "copper"
             lnm = file_to_layer_job[fname]
         if kind == "copper":
+            if explicit_cu_upper is not None and lnm.upper() not in explicit_cu_upper:
+                ignored_non_copper.append(fname)
+                continue
             copper_entries.append((rank, lnm, fname, content))
         elif kind == "drill":
             drill_entries.append((fname, content))
+        elif kind in ("non_copper", "profile"):
+            ignored_non_copper.append(fname)
 
     if not copper_entries:
-        raise ValueError(f"No Gerber copper layers found in {target}")
+        hint = (
+            f"; ignored non-copper files: {sorted(ignored_non_copper)}"
+            if ignored_non_copper
+            else ""
+        )
+        raise ValueError(
+            f"No Gerber copper layers found in {target}{hint} "
+            "(override explicitly with --copper-layers)"
+        )
 
     copper_entries.sort(key=lambda item: (item[0], item[2]))
     # Ensure unique layer names in Top -> Bottom order
@@ -6080,7 +6156,10 @@ def import_gerber_cam_job_to_layout_ir(
         spec_dict=spec_d,
         margin_x_m=margin_x_m,
         odd_mirror_directive=odd_mirror_any,
-        extra_meta={"n_drill_files": len(drill_entries)},
+        extra_meta={
+            "n_drill_files": len(drill_entries),
+            "ignored_non_copper_layers": sorted(ignored_non_copper),
+        },
     )
 
 
@@ -6165,10 +6244,88 @@ def _assemble_closed_loops_from_segments(
     return closed_loops, unclosed_out
 
 
+_DXF_NON_COPPER_TOKENS: frozenset[str] = frozenset(
+    {
+        "BOARD",
+        "OUTLINE",
+        "EDGE",
+        "CUTS",
+        "PROFILE",
+        "MILL",
+        "ROUT",
+        "ROUTE",
+        "SILK",
+        "SILKSCREEN",
+        "LEGEND",
+        "SOLDERMASK",
+        "MASK",
+        "PASTE",
+        "KEEPOUT",
+        "COURTYARD",
+        "CRTYD",
+        "FAB",
+        "DIM",
+        "DIMENSION",
+        "DIMENSIONS",
+        "CAVITY",
+        "MECH",
+        "MECHANICAL",
+        "TEXT",
+        "NOTE",
+        "NOTES",
+        "TITLE",
+        "BLOCK",
+        "FRAME",
+        "DEFPOINTS",
+        "STACKUP",
+        "SECTION",
+        "TABLES",
+        "DRAWING",
+        "ASSEMBLY",
+        "ASSY",
+        "DOC",
+        "REFDES",
+        "CUTOUT",
+        "BORDER",
+    }
+)
+
+
+def _classify_dxf_layer_role(layer_name: str) -> str:
+    """Classify a DXF layer name into ``'npth' | 'drill_via' | 'non_copper' | 'copper'``."""
+    lu = layer_name.strip().upper()
+    if any(k in lu for k in ("NPTH", "NONPLATED", "UNPLATED", "NON_PLATED", "NON-PLATED")):
+        return "npth"
+    if any(k in lu for k in ("VIA", "PTH", "DRILL", "HOLE")):
+        return "drill_via"
+    toks = [t for t in re.split(r"[_\-.\s]+", lu) if t]
+    if any(t in _DXF_NON_COPPER_TOKENS for t in toks):
+        return "non_copper"
+    return "copper"
+
+
+def _try_circle_from_loop(
+    pts: Sequence[tuple[float, float]], *, rel_tol: float = 0.08
+) -> tuple[float, float, float] | None:
+    """Return ``(cx, cz, radius)`` if a closed loop is near-circular within ``rel_tol``."""
+    if len(pts) < 4:
+        return None
+    cx = sum(p[0] for p in pts) / len(pts)
+    cz = sum(p[1] for p in pts) / len(pts)
+    radii = [math.hypot(p[0] - cx, p[1] - cz) for p in pts]
+    r_mean = sum(radii) / len(radii)
+    if r_mean <= 1e-12:
+        return None
+    if max(abs(r - r_mean) for r in radii) <= rel_tol * r_mean:
+        return (cx, cz, r_mean)
+    return None
+
+
 def import_dxf_to_layout_ir(
     dxf_path: str | Path,
     *,
     stackup_spec: Mapping[str, Any] | str | Path | None = None,
+    copper_layers: Sequence[str] | None = None,
     simplify_tol_m: float = 1.0e-6,
     name: str | None = None,
     margin_x_m: float = 0.5e-3,
@@ -6275,18 +6432,12 @@ def import_dxf_to_layout_ir(
     loose_segs_by_layer: dict[str, list[list[tuple[float, float]]]] = {}
     stroked_by_layer: dict[str, list[list[tuple[float, float]]]] = {}
     vias_dxf: list[tuple[float, float, float]] = []
-
-    ignore_layers = {
-        "DEFPOINTS",
-        "DIMENSIONS",
-        "TITLE_BLOCK",
-        "FAB_NOTES",
-        "FRAME",
-        "STACKUP_SECTION",
-        "TABLES",
-        "BOARD_OUTLINE",
-        "EDGE.CUTS",
-    }
+    ignored_non_copper_set: set[str] = set()
+    explicit_cu_upper = (
+        {str(s).strip().upper() for s in copper_layers if str(s).strip()}
+        if copper_layers is not None
+        else None
+    )
 
     def _emit_entity_list(
         elist: Sequence[tuple[str, list[tuple[int, str]]]],
@@ -6303,8 +6454,19 @@ def import_dxf_to_layout_ir(
                     layer_nm = gv.strip() or "0"
                     break
             lu = layer_nm.upper()
-            if lu in ignore_layers:
+            role = _classify_dxf_layer_role(layer_nm)
+            is_explicit_cu = explicit_cu_upper is not None and lu in explicit_cu_upper
+            if explicit_cu_upper is not None and not is_explicit_cu:
+                if role in ("npth", "non_copper"):
+                    ignored_non_copper_set.add(layer_nm)
+                    continue
+                if role == "copper":
+                    ignored_non_copper_set.add(layer_nm)
+                    continue
+            elif explicit_cu_upper is None and role in ("npth", "non_copper"):
+                ignored_non_copper_set.add(layer_nm)
                 continue
+            treat_as_drill_via = (role == "drill_via") and not is_explicit_cu
 
             if etype == "INSERT":
                 bname = ""
@@ -6344,7 +6506,7 @@ def import_dxf_to_layout_ir(
                         rad = abs(float(gv)) * unit_scale
                 if rad > 1e-12:
                     gpt = _apply_affine_pts(tf, [(cx, cz)])[0]
-                    if any(k in lu for k in ("VIA", "DRILL", "HOLE", "PTH")):
+                    if treat_as_drill_via:
                         vias_dxf.append((gpt[0], gpt[1], rad * sc))
                     else:
                         ring = _apply_affine_pts(tf, _circle_ring_2d(cx, cz, rad, 24))
@@ -6392,6 +6554,20 @@ def import_dxf_to_layout_ir(
                     else:
                         poly_pts.extend(seg_arc[1:])
                 tf_pts = _apply_affine_pts(tf, poly_pts)
+                if treat_as_drill_via:
+                    if is_closed:
+                        if (
+                            len(tf_pts) >= 2
+                            and math.hypot(
+                                tf_pts[0][0] - tf_pts[-1][0], tf_pts[0][1] - tf_pts[-1][1]
+                            )
+                            <= 1e-9
+                        ):
+                            tf_pts.pop()
+                        circ = _try_circle_from_loop(tf_pts)
+                        if circ is not None:
+                            vias_dxf.append(circ)
+                    continue
                 if const_w > 1e-9 and not is_closed:
                     exp_r = _expand_polyline_to_polygon(tf_pts, const_w * sc, pathtype=1)
                     if len(exp_r) >= 3:
@@ -6409,6 +6585,8 @@ def import_dxf_to_layout_ir(
                     loose_segs_by_layer.setdefault(layer_nm, []).append(tf_pts)
 
             elif etype == "POLYLINE":
+                if treat_as_drill_via:
+                    continue
                 flags = 0
                 verts_pl: list[tuple[float, float, float]] = []
                 in_v = False
@@ -6464,6 +6642,8 @@ def import_dxf_to_layout_ir(
                         loose_segs_by_layer.setdefault(layer_nm, []).append(tf_pts)
 
             elif etype == "LINE":
+                if treat_as_drill_via:
+                    continue
                 x0, z0, x1, z1 = 0.0, 0.0, 0.0, 0.0
                 for gc, gv in ep:
                     if gc == 10:
@@ -6480,6 +6660,8 @@ def import_dxf_to_layout_ir(
                     )
 
             elif etype == "ARC":
+                if treat_as_drill_via:
+                    continue
                 cx, cz, rad, a0_deg, a1_deg = 0.0, 0.0, 0.0, 0.0, 360.0
                 for gc, gv in ep:
                     if gc == 10:
@@ -6509,6 +6691,8 @@ def import_dxf_to_layout_ir(
                     )
 
             elif etype in ("SOLID", "TRACE"):
+                if treat_as_drill_via:
+                    continue
                 coords_s = {10: 0.0, 20: 0.0, 11: 0.0, 21: 0.0, 12: 0.0, 22: 0.0, 13: 0.0, 23: 0.0}
                 has_4 = False
                 for gc, gv in ep:
@@ -6536,19 +6720,23 @@ def import_dxf_to_layout_ir(
     ):
         all_dxf_layers.remove("0")
     if not all_dxf_layers:
-        raise ValueError(f"No copper polygon entities found in DXF {dp}")
+        ignored_list = sorted(ignored_non_copper_set)
+        raise ValueError(
+            f"No copper polygon entities found in DXF {dp} "
+            f"(detected non-copper/filtered layers: {ignored_list}; "
+            "specify copper layers explicitly via --copper-layers)"
+        )
 
-    layer_y_map, layers_out, spec_d = _resolve_cam_stackup_spec(stackup_spec, all_dxf_layers)
-    raw_shapes_by_layer: dict[str, list[dict[str, Any]]] = {}
-
+    # Pre-assemble loops per candidate layer so empty layers are skipped before stackup mapping
+    assembled_by_layer: dict[
+        str, tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]
+    ] = {}
+    non_empty_dxf_layers: list[str] = []
     for lnm in all_dxf_layers:
-        if lnm not in layer_y_map:
-            continue
         assembled_closed, _unclosed = _assemble_closed_loops_from_segments(
             loose_segs_by_layer.get(lnm, ())
         )
         loops = list(closed_by_layer.get(lnm, ())) + assembled_closed
-        # Classify outer loops vs enclosed hole cutouts by nesting depth (even = outer, odd = hole)
         outers_d: list[list[tuple[float, float]]] = []
         holes_d: list[list[tuple[float, float]]] = []
         for i_l, ring_i in enumerate(loops):
@@ -6568,6 +6756,27 @@ def import_dxf_to_layout_ir(
             else:
                 holes_d.append(ring_i)
         outers_d.extend(stroked_by_layer.get(lnm, ()))
+        is_explicit_lnm = explicit_cu_upper is not None and lnm.upper() in explicit_cu_upper
+        if not outers_d and not is_explicit_lnm:
+            continue
+        assembled_by_layer[lnm] = (outers_d, holes_d)
+        non_empty_dxf_layers.append(lnm)
+
+    if not non_empty_dxf_layers:
+        ignored_list = sorted(ignored_non_copper_set)
+        raise ValueError(
+            f"No closed copper polygon layers remained in DXF {dp} "
+            f"(detected non-copper/filtered layers: {ignored_list}; "
+            "specify copper layers explicitly via --copper-layers)"
+        )
+
+    layer_y_map, layers_out, spec_d = _resolve_cam_stackup_spec(stackup_spec, non_empty_dxf_layers)
+    raw_shapes_by_layer: dict[str, list[dict[str, Any]]] = {}
+
+    for lnm in non_empty_dxf_layers:
+        if lnm not in layer_y_map:
+            continue
+        outers_d, holes_d = assembled_by_layer[lnm]
         if not outers_d:
             raw_shapes_by_layer[lnm] = []
             continue
@@ -6617,6 +6826,7 @@ def import_dxf_to_layout_ir(
         flashed_pads=[],
         spec_dict=spec_d,
         margin_x_m=margin_x_m,
+        extra_meta={"ignored_non_copper_layers": sorted(ignored_non_copper_set)},
     )
 
 
@@ -6626,6 +6836,7 @@ def load_any_layout_or_cam_to_ir(
     layer_y_map: Mapping[Any, float] | None = None,
     layers: Sequence[StackupLayer] | None = None,
     stackup_spec: Mapping[str, Any] | str | Path | None = None,
+    copper_layers: Sequence[str] | None = None,
     name: str | None = None,
     margin_x_m: float | None = None,
     clean_boolean: bool | None = None,
@@ -6639,6 +6850,7 @@ def load_any_layout_or_cam_to_ir(
         return import_gerber_cam_job_to_layout_ir(
             lp,
             stackup_spec=stackup_spec,
+            copper_layers=copper_layers,
             simplify_tol_m=1.0e-6 if simplify_tol_m is None else float(simplify_tol_m),
             name=name,
             margin_x_m=0.5e-3 if margin_x_m is None else float(margin_x_m),
@@ -6648,6 +6860,7 @@ def load_any_layout_or_cam_to_ir(
         return import_gerber_cam_job_to_layout_ir(
             lp,
             stackup_spec=stackup_spec,
+            copper_layers=copper_layers,
             simplify_tol_m=1.0e-6 if simplify_tol_m is None else float(simplify_tol_m),
             name=name,
             margin_x_m=0.5e-3 if margin_x_m is None else float(margin_x_m),
@@ -6656,45 +6869,85 @@ def load_any_layout_or_cam_to_ir(
         return import_dxf_to_layout_ir(
             lp,
             stackup_spec=stackup_spec,
+            copper_layers=copper_layers,
             simplify_tol_m=1.0e-6 if simplify_tol_m is None else float(simplify_tol_m),
             name=name,
             margin_x_m=0.5e-3 if margin_x_m is None else float(margin_x_m),
         )
+
+    sp_dict: dict[str, Any] = {}
+    if isinstance(stackup_spec, Mapping):
+        sp_dict = dict(stackup_spec)
+    elif isinstance(stackup_spec, (str, Path)) and Path(stackup_spec).is_file():
+        loaded_sp = json.loads(read_text_bom_safe(stackup_spec))
+        if isinstance(loaded_sp, Mapping):
+            sp_dict = dict(loaded_sp)
+
+    eff_layers_from_spec: list[StackupLayer] | None = None
+    if layers is not None:
+        eff_layers_from_spec = list(layers)
+    elif isinstance(sp_dict.get("layers"), list) and sp_dict["layers"]:
+        eff_layers_from_spec = [
+            StackupLayer(
+                name=str(ld.get("name", f"diel_{idx_s}")),
+                y_bot_m=float(ld.get("y_bot_m", 0.0)),
+                y_top_m=float(ld.get("y_top_m", float(ld.get("thickness_mm", 0.508)) * 1e-3)),
+                eps_r=float(ld.get("eps_r", 3.48)),
+                tan_delta=float(ld.get("tan_delta", 0.0037)),
+                tag=int(ld.get("tag", idx_s + 1)),
+            )
+            for idx_s, ld in enumerate(sp_dict["layers"])
+            if isinstance(ld, Mapping)
+        ]
+    eff_map_raw = (
+        layer_y_map
+        if layer_y_map is not None
+        else (
+            sp_dict.get("layer_y_map")
+            if isinstance(sp_dict.get("layer_y_map"), Mapping)
+            else None
+        )
+    )
+    eff_margin = (
+        float(margin_x_m)
+        if margin_x_m is not None
+        else (float(sp_dict["margin_x_m"]) if "margin_x_m" in sp_dict else None)
+    )
+
     if suf == ".kicad_pcb":
-        kc_map = {str(k): float(v) for k, v in layer_y_map.items()} if layer_y_map else None
-        kc_layers = list(layers) if layers is not None else None
+        kc_map = {str(k): float(v) for k, v in eff_map_raw.items()} if eff_map_raw else None
         return import_kicad_pcb_to_layout_ir(
             lp,
             kc_map,
-            kc_layers,
+            eff_layers_from_spec,
             name=name or lp.stem,
-            margin_x_m=0.0 if margin_x_m is None else float(margin_x_m),
+            margin_x_m=0.0 if eff_margin is None else eff_margin,
             clean_boolean=clean_boolean,
             simplify_tol_m=0.0 if simplify_tol_m is None else float(simplify_tol_m),
         )
     if suf in (".xml", ".cvg", ".ipc2581"):
-        ipc_map = {str(k): float(v) for k, v in layer_y_map.items()} if layer_y_map else None
+        ipc_map = {str(k): float(v) for k, v in eff_map_raw.items()} if eff_map_raw else None
         return import_ipc2581_to_layout_ir(
             lp,
             layer_y_map=ipc_map,
-            layers=layers,
+            layers=eff_layers_from_spec,
             name=name or lp.stem,
-            margin_x_m=0.5e-3 if margin_x_m is None else float(margin_x_m),
+            margin_x_m=0.5e-3 if eff_margin is None else eff_margin,
             clean_boolean=True if clean_boolean is None else bool(clean_boolean),
             simplify_tol_m=2.0e-6 if simplify_tol_m is None else float(simplify_tol_m),
         )
     if suf in (".gds", ".gdsii"):
         eff_layers = (
-            list(layers)
-            if layers is not None
+            eff_layers_from_spec
+            if eff_layers_from_spec is not None
             else [
                 StackupLayer("sub", 0.0, 0.508e-3, eps_r=3.48, tan_delta=0.0037, tag=1),
                 StackupLayer("air", 0.508e-3, 1.508e-3, eps_r=1.0, tan_delta=0.0, tag=2),
             ]
         )
         gds_map = (
-            {int(k): float(v) for k, v in layer_y_map.items()}
-            if layer_y_map is not None
+            {int(k): float(v) for k, v in eff_map_raw.items()}
+            if eff_map_raw is not None
             else {1: 0.508e-3, 2: 0.0}
         )
         return import_gdsii_to_layout_ir(
@@ -6702,20 +6955,20 @@ def load_any_layout_or_cam_to_ir(
             gds_map,
             eff_layers,
             name=name or lp.stem,
-            margin_x_m=0.0 if margin_x_m is None else float(margin_x_m),
+            margin_x_m=0.0 if eff_margin is None else eff_margin,
         )
     if suf in (".oas", ".oasis"):
         eff_layers = (
-            list(layers)
-            if layers is not None
+            eff_layers_from_spec
+            if eff_layers_from_spec is not None
             else [
                 StackupLayer("sub", 0.0, 0.508e-3, eps_r=3.48, tan_delta=0.0037, tag=1),
                 StackupLayer("air", 0.508e-3, 1.508e-3, eps_r=1.0, tan_delta=0.0, tag=2),
             ]
         )
         oas_map = (
-            {int(k): float(v) for k, v in layer_y_map.items()}
-            if layer_y_map is not None
+            {int(k): float(v) for k, v in eff_map_raw.items()}
+            if eff_map_raw is not None
             else {1: 0.508e-3, 2: 0.0}
         )
         return import_oasis_to_layout_ir(
@@ -6723,7 +6976,7 @@ def load_any_layout_or_cam_to_ir(
             oas_map,
             eff_layers,
             name=name or lp.stem,
-            margin_x_m=0.0 if margin_x_m is None else float(margin_x_m),
+            margin_x_m=0.0 if eff_margin is None else eff_margin,
         )
     if suf == ".json":
         ir = LayoutDesignIR.from_json(read_text_bom_safe(lp))
@@ -6809,6 +7062,7 @@ def verify_cam_layout_equivalence(
     cand_cam: LayoutDesignIR | str | Path,
     *,
     stackup_spec: Mapping[str, Any] | str | Path | None = None,
+    copper_layers: Sequence[str] | None = None,
     tol_hausdorff_um: float = 5.0,
     tol_xor_ratio: float = 1.0e-3,
     align_origin: str = "auto",
@@ -6853,7 +7107,9 @@ def verify_cam_layout_equivalence(
     cand_ir = (
         cand_cam
         if isinstance(cand_cam, LayoutDesignIR)
-        else load_any_layout_or_cam_to_ir(cand_cam, stackup_spec=eff_cand_spec)
+        else load_any_layout_or_cam_to_ir(
+            cand_cam, stackup_spec=eff_cand_spec, copper_layers=copper_layers
+        )
     )
 
     ref_layers, ref_bbox, ref_xoff, ref_zoff = _extract_ir_copper_layers_world(ref_ir)
@@ -7213,6 +7469,24 @@ def verify_cam_layout_equivalence(
         and lvs_passed
     )
 
+    dev_x = abs(float(scale_x) - 1.0)
+    dev_z = abs(float(scale_z) - 1.0)
+    scale_factor = float(scale_x) if dev_x >= dev_z else float(scale_z)
+    scale_tol = (
+        max(0.02, abs(scale_factor - 1.0) + 1.0e-6) if scale_match else 1.0e-6
+    )
+    geometric_equiv_spec: dict[str, Any] = {
+        "expected_layer_count": max(1, int(n_ref_cu)),
+        "actual_layer_count": int(n_cand_cu),
+        "scale_factor": scale_factor,
+        "scale_tol": scale_tol,
+        "chirality_det": float(chirality_det),
+        "hausdorff_um": float(max_hausdorff_um),
+        "max_hausdorff_um": float(tol_hausdorff_um),
+        "xor_ratio": min(float(max_xor_ratio), 1.0),
+        "max_xor_ratio": min(float(tol_xor_ratio), 1.0),
+    }
+
     return {
         "schema_version": "1.0",
         "passed": bool(passed),
@@ -7251,6 +7525,7 @@ def verify_cam_layout_equivalence(
             "extra_floating_islands": extra_floating,
         },
         "failure_reasons": failure_reasons,
+        "geometric_equiv_spec": geometric_equiv_spec,
     }
 
 

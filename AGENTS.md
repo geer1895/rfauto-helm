@@ -1,7 +1,7 @@
 # AGENTS.md — rfauto-helm 架构宪法与工程铁律
 
 ## AI Coding Agent 快速入口
-- **定位**：RFAuto 开源家族的物理算力层（`v2.7.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
+- **定位**：RFAuto 开源家族的物理算力层（`v2.8.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
 - **常用命令（建议优先带 `--json`）**：
 
 | 任务 | 命令 |
@@ -15,7 +15,7 @@
 | 净室多端口/多器件分块谐波平衡（内置解析 Shockley 二极管 / Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 `--osdi-lib` + 四阶 `Gmin -> 0` 强过驱延拓 + 双边转换矩阵与 Platzker NDF 导出 `--ndf-out` + 相位参考 PHD / X 参数导出 `--xparam-out` + 电-热自热第 5 节点 `t` 与紧凑 Foster/Cauer `Rth`/`Cth` 耦合 + 外部 `.sNp` `--em-snp` + 双音基带包络阻抗 `--z-bb-ohm` 与 `imd3_asymmetry_db`）+ 史密斯圆图 Load-Pull + 单次求解伴随 | `rfauto-helm solve-hb --case {diode_mixer_match,hemt_pa_match} [--spec spec.json] [--osdi-lib model.osdi --osdi-model name --osdi-params p.json] [--rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --thermal-topology {foster,cauer}] [--em-snp net.s2p] [--f0-ghz 3.5 --n-harmonics 5] --pin-dbm 6.0 [--pin-sweep -16:18:4 --two-tone-df-mhz 10 --z-bb-ohm 25 --load-pull --report load_pull.html --ndf-out ndf.json --xparam-out xparam.json --adjoint --deterministic --rfpack hb.rfpack.zip] --json` |
 | 零稠密稀疏 Krylov-CORK 与复频椭圆围道积分 FEAST 非线性特征值提取（复谐振频率 $f_n$ 与无载品质因数 $Q_u$） | `rfauto-helm eigen [--case {cavity_2p5d,wr90_waveguide,combline_cavity,microstrip_filter,wr90_3d_fem,parallel_plate_3d}] [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.xml] [--f-start 8.2e9 --f-stop 12.4e9] --n-modes 4 --method {auto,cork,feast} [--out eigen.json] --json` |
 | 执行 2.5D PML / 器件扫频并导出报告、梯度、rfpack 与清单（支持 `--deterministic` 位级复现） | `rfauto-helm benchmark --case {cavity_2p5d,wr90_waveguide,combline_cavity,microstrip_filter,wr90_3d_fem,parallel_plate_3d} --n-freqs 101 --out out.s2p --report report.html --manifest run.json [--adjoint --gradients-out g.json --rfpack out.rfpack.zip --contract-mask mask.json --solver-hints hints.json --deterministic] --json` |
-| 净室 CAD-vs-CAM 精确多边形 XOR、边界 Hausdorff（`µm`）、单位缩放/镜像手性（`det = ±1`）与多层镀通孔直流连通性 LVS 等价校验 | `rfauto-helm cam-equiv <ref_layout> <cand_cam> [--stackup spec.json] [--tol-hausdorff-um 5.0] [--tol-xor-ratio 1e-3] [--out equiv.json] --json` |
+| 净室 CAD-vs-CAM 精确多边形 XOR、边界 Hausdorff（`µm`）、单位缩放/镜像手性（`det = ±1`）与多层镀通孔直流连通性 LVS 等价校验（支持 `--copper-layers` 与 `--emit-cam-signoff` 桥接） | `rfauto-helm cam-equiv <ref_layout> <cand_cam> [--stackup spec.json] [--copper-layers TOP,BOT] [--tol-hausdorff-um 5.0] [--tol-xor-ratio 1e-3] [--emit-cam-signoff manifest.json] [--out equiv.json] --json` |
 | 生成并质检净室 3D 射频四面体网格（4 类原型 / Layout IR / `.gds`·`.oas`·`.kicad_pcb`·`.xml`[IPC-2581]·Gerber CAM·`.dxf` / 并行 3D Delaunay CDT-3D 扰动点云消除退化四面体 `min_dihedral > 20°`，可选 Voronoi LFS；模板见 `examples/specs/geom_waveguide_min.json`） | `rfauto-helm mesh-gen [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.gds\|cam_dir\|board.dxf] [--use-voronoi-lfs] --out model.msh --quality-out qa.json --json` |
 | 端到端参数化 3D 射频几何或任意 N 端口版图求解（多步对称 Ruiz 平衡 + 病态低频粘性 `complex128` 直通、精确 Woodbury Anchor-Schur FE-BI 跨频子空间回收、协调混合阶 `--hybrid-hp`、探针端口朝向/宽度与开放顶空气缓冲、色散/Huray SIBC 与 3D 版图伴随、`37×72` 全球面方向性与 `>=120°` 背锥前后比 `+y→+z` 惠更斯远场、诚实端到端计时 `t_total_e2e_s` 与位级 `--deterministic`） | `rfauto-helm solve-geom [--archetype {rect_waveguide_iris,multilayer_microstrip,coax_ogrid,patch_antenna,layout_ir}] [--spec spec.json] [--layout-file board.kicad_pcb\|cam_dir\|board.dxf] [--cascadic-dwr --hybrid-hp --use-voronoi-lfs --deterministic] --n-freqs 21 --out out.s1p [--farfield ff.json --adjoint --gradients-out g.json --rfpack out.rfpack.zip] --json` |
 | 求解外部标签化 Gmsh v4.1 网格（支持 `--deterministic`） | `rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.4e9 --n-freqs 21 --out out.s2p [--deterministic] --json` |
@@ -23,7 +23,7 @@
 | 逐端口相位去嵌（零静默无源强制） | `rfauto-helm deembed in.s2p --delay-ps 12.5 --out out.s2p --json` |
 | 可选零 LLM stdio MCP 服务（12 项工具，含 `helm_solve_hb`、`helm_load_pull`、`helm_extract_poles_q`、`helm_mesh_gen`、`helm_solve_geom`、`helm_verify_cam_equiv`） | `rfauto-helm mcp` |
 | 60 秒公开擂台基准 / 进程外沙盒 / RX 9070 XT STRUMPACK 探测 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` / `python scripts/verify_rx9070xt_strumpack.py` |
-| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.7.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
+| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.8.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples scripts`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。

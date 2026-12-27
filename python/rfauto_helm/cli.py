@@ -1115,11 +1115,13 @@ def _load_geometry_target(
                     "trace_polys",
                     "antipads",
                     "keepouts",
+                    "dielectric_cutouts",
                     "lumped_elements",
                     "ports",
                     "trace_segments",
                     "component_pads",
                     "source_meta",
+                    "enclosure_kind",
                 )
                 if k in raw_cfg
             }
@@ -2928,6 +2930,18 @@ def _cmd_eigen(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_copper_layers_arg(raw_items: Sequence[str] | None) -> list[str] | None:
+    if not raw_items:
+        return None
+    out: list[str] = []
+    for item in raw_items:
+        for tok in str(item).split(","):
+            t = tok.strip()
+            if t:
+                out.append(t)
+    return out or None
+
+
 def _cmd_cam_equiv(args: argparse.Namespace) -> int:
     from rfauto_helm.io.layout_importers import verify_cam_layout_equivalence
 
@@ -2936,11 +2950,13 @@ def _cmd_cam_equiv(args: argparse.Namespace) -> int:
     if not math.isfinite(tol_h) or tol_h < 0.0 or not math.isfinite(tol_x) or tol_x < 0.0:
         print("Error: require finite non-negative tolerances for cam-equiv", file=sys.stderr)
         return 2
+    cu_layers = _parse_copper_layers_arg(getattr(args, "copper_layers", None))
     try:
         res = verify_cam_layout_equivalence(
             args.ref_layout,
             args.cand_cam,
             stackup_spec=args.stackup,
+            copper_layers=cu_layers,
             tol_hausdorff_um=tol_h,
             tol_xor_ratio=tol_x,
             align_origin=str(args.align_origin),
@@ -2948,6 +2964,21 @@ def _cmd_cam_equiv(args: argparse.Namespace) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"Error running cam-equiv: {exc}", file=sys.stderr)
         return 2
+
+    if getattr(args, "emit_cam_signoff", None):
+        mp = Path(args.emit_cam_signoff)
+        mp.parent.mkdir(parents=True, exist_ok=True)
+        design_nm = Path(str(args.cand_cam)).stem or Path(str(args.ref_layout)).stem
+        manifest_payload = {
+            "schema_version": "1.0",
+            "design_name": design_nm,
+            "geometric_equiv": res["geometric_equiv_spec"],
+        }
+        mp.write_text(
+            json.dumps(manifest_payload, allow_nan=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        res["cam_signoff_manifest_out"] = str(mp)
 
     if args.out:
         op = Path(args.out)
@@ -3593,7 +3624,10 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     },
                     "vias": {
                         "type": "array",
-                        "description": "ViaCyl items spanning [y_bot_m, y_top_m].",
+                        "description": (
+                            "ViaCyl items spanning [y_bot_m, y_top_m], with optional "
+                            "backdrill_y_bot_m / backdrill_y_top_m / backdrill_radius_m fields."
+                        ),
                         "items": {
                             "type": "object",
                             "required": ["name", "x_m", "z_m", "y_bot_m", "y_top_m", "radius_m"],
@@ -3604,8 +3638,14 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                                 "y_bot_m": {"type": "number"},
                                 "y_top_m": {"type": "number"},
                                 "radius_m": {"type": "number", "exclusiveMinimum": 0.0},
-                                "n_sides": {"type": "integer", "minimum": 12, "default": 16},
+                                "n_sides": {"type": "integer", "minimum": 6, "default": 16},
                                 "net": {"type": "string"},
+                                "backdrill_y_bot_m": {"type": ["number", "null"]},
+                                "backdrill_y_top_m": {"type": ["number", "null"]},
+                                "backdrill_radius_m": {
+                                    "type": ["number", "null"],
+                                    "exclusiveMinimum": 0.0,
+                                },
                             },
                         },
                     },
@@ -3656,18 +3696,50 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                                 "z_m": {"type": "number"},
                                 "y_m": {"type": "number"},
                                 "radius_m": {"type": "number", "exclusiveMinimum": 0.0},
-                                "n_sides": {"type": "integer", "minimum": 12, "default": 16},
+                                "n_sides": {"type": "integer", "minimum": 6, "default": 16},
+                            },
+                        },
+                    },
+                    "dielectric_cutouts": {
+                        "type": "array",
+                        "description": (
+                            "3D polygonal DielectricCutout cavities spanning [y_bot_m, y_top_m] "
+                            "(air tag 99 for eps_r=1, tan_delta=0; custom tag 900+k otherwise)."
+                        ),
+                        "items": {
+                            "type": "object",
+                            "required": [
+                                "name",
+                                "vertices_xz_m",
+                                "y_bot_m",
+                                "y_top_m",
+                            ],
+                            "properties": {
+                                "name": {"type": "string"},
+                                "vertices_xz_m": {
+                                    "type": "array",
+                                    "minItems": 3,
+                                    "items": {
+                                        "type": "array",
+                                        "items": {"type": "number"},
+                                        "minItems": 2,
+                                        "maxItems": 2,
+                                    },
+                                },
+                                "y_bot_m": {"type": "number"},
+                                "y_top_m": {"type": "number"},
+                                "eps_r": {
+                                    "type": "number",
+                                    "exclusiveMinimum": 0.0,
+                                    "default": 1.0,
+                                },
+                                "tan_delta": {"type": "number", "minimum": 0.0, "default": 0.0},
                             },
                         },
                     },
                     "lumped_elements": {
                         "type": "array",
                         "description": "Internal lumped R/L/C strip elements.",
-                        "items": {"type": "object"},
-                    },
-                    "backdrill_vias": {
-                        "type": "array",
-                        "description": "Backdrilled via stub-removal specifications.",
                         "items": {"type": "object"},
                     },
                     "ports": {
@@ -3883,7 +3955,14 @@ def _cmd_schema(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rfauto-helm", description="Clean-room EM sweep engine")
-    sub = p.add_subparsers(dest="command", required=True)
+    p.add_argument(
+        "-V",
+        "--version",
+        action="store_true",
+        dest="show_version",
+        help="Show rfauto-helm version and exit",
+    )
+    sub = p.add_subparsers(dest="command", required=False)
 
     p_info = sub.add_parser("info", help="Show version and available backends")
     p_info.add_argument("--json", action="store_true")
@@ -4480,6 +4559,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional JSON stackup / layer-map / port specification path",
     )
     p_cam.add_argument(
+        "--copper-layers",
+        action="append",
+        default=None,
+        help=(
+            "Explicit copper layer filter (comma-separated or repeated) for DXF/Gerber "
+            "candidates"
+        ),
+    )
+    p_cam.add_argument(
+        "--emit-cam-signoff",
+        type=str,
+        default=None,
+        help="Optional output path for rfauto-contract cam-signoff manifest JSON",
+    )
+    p_cam.add_argument(
         "--tol-hausdorff-um",
         type=float,
         default=5.0,
@@ -4545,13 +4639,24 @@ def _normalize_negative_option_values(argv: Sequence[str] | None) -> list[str] |
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    import contextlib
     import io
+    import os
+
+    for _stream in (sys.stdout, sys.stderr):
+        if (
+            not isinstance(_stream, io.StringIO)
+            and hasattr(_stream, "reconfigure")
+            and isinstance(getattr(_stream, "encoding", None), str)
+            and _stream.encoding.lower().replace("-", "") != "utf8"
+        ):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                _stream.reconfigure(errors="replace")
 
     parser = build_parser()
     norm_argv = _normalize_negative_option_values(
         sys.argv[1:] if argv is None else argv
     )
-    import os
 
     _prev_det_env: dict[str, str | None] | None = None
     if norm_argv and "--deterministic" in norm_argv:
@@ -4567,6 +4672,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             os.environ[_k] = "1"
     try:
         want_json = bool(norm_argv and "--json" in norm_argv)
+        want_version = bool(
+            norm_argv
+            and ("--version" in norm_argv or "-V" in norm_argv)
+            and set(norm_argv) <= {"--version", "-V", "--json"}
+        )
+        if want_version:
+            if want_json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "name": "rfauto-helm",
+                            "version": __version__,
+                            "engine_version": __version__,
+                            "exit_code": 0,
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"rfauto-helm {__version__}")
+            return 0
         if want_json:
             err_buf = io.StringIO()
             out_buf = io.StringIO()
@@ -4577,6 +4704,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout = out_buf
                 try:
                     args = parser.parse_args(norm_argv)
+                    if not getattr(args, "command", None):
+                        parser.error("the following arguments are required: command")
                 except SystemExit as exc:
                     sys.stderr = real_err
                     sys.stdout = real_out
@@ -4623,6 +4752,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps({"ok": False, "error": msg, "exit_code": int(rc)}), file=real_out)
             return int(rc)
         args = parser.parse_args(norm_argv)
+        if getattr(args, "show_version", False):
+            print(f"rfauto-helm {__version__}")
+            return 0
+        if not getattr(args, "command", None):
+            parser.error("the following arguments are required: command")
         return _dispatch_command(args)
     finally:
         if _prev_det_env is not None:

@@ -254,15 +254,53 @@ pub fn parse_gmsh_v41_tagged_mesh(content: &str) -> Result<TaggedTetMesh, String
     })
 }
 
+/// Decode a mesh text buffer supporting UTF-8, UTF-8 BOM, UTF-16 LE BOM, and UTF-16 BE BOM.
+pub fn decode_mesh_bytes(raw: &[u8]) -> Result<String, String> {
+    if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(|s| s.to_owned())
+            .map_err(|e| format!("Invalid UTF-8 (with BOM) mesh file: {e}"));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        if rest.len() % 2 != 0 {
+            return Err("Truncated UTF-16 LE mesh file (odd byte count)".to_string());
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|e| format!("Invalid UTF-16 LE mesh file: {e}"));
+    }
+    if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        if rest.len() % 2 != 0 {
+            return Err("Truncated UTF-16 BE mesh file (odd byte count)".to_string());
+        }
+        let units: Vec<u16> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_be_bytes(*c))
+            .collect();
+        return String::from_utf16(&units)
+            .map_err(|e| format!("Invalid UTF-16 BE mesh file: {e}"));
+    }
+    std::str::from_utf8(raw)
+        .map(|s| s.to_owned())
+        .map_err(|e| format!("Invalid UTF-8 mesh file: {e}"))
+}
+
 /// PyO3 binding: read a tagged Gmsh `.msh` v4.1 ASCII file with physical groups & triangles.
 #[pyfunction]
 pub fn read_gmsh_v41_tagged_mesh<'py>(py: Python<'py>, path: &str) -> PyResult<Bound<'py, PyDict>> {
-    let text = fs::read_to_string(path).map_err(|e| {
+    let raw = fs::read(path).map_err(|e| {
         pyo3::exceptions::PyIOError::new_err(format!("Failed to read {path}: {e}"))
     })?;
-    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = decode_mesh_bytes(&raw).map_err(pyo3::exceptions::PyValueError::new_err)?;
     let mesh = py
-        .allow_threads(|| parse_gmsh_v41_tagged_mesh(clean_text))
+        .allow_threads(|| parse_gmsh_v41_tagged_mesh(&text))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     let out = PyDict::new(py);
@@ -427,12 +465,12 @@ pub fn read_gmsh_v41_tet_mesh<'py>(
     Bound<'py, PyArray2<i64>>,
     Bound<'py, PyArray1<i64>>,
 )> {
-    let text = fs::read_to_string(path).map_err(|e| {
+    let raw = fs::read(path).map_err(|e| {
         pyo3::exceptions::PyIOError::new_err(format!("Failed to read {path}: {e}"))
     })?;
-    let clean_text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let text = decode_mesh_bytes(&raw).map_err(pyo3::exceptions::PyValueError::new_err)?;
     let mesh = py
-        .allow_threads(|| parse_gmsh_v41_tet_mesh(clean_text))
+        .allow_threads(|| parse_gmsh_v41_tet_mesh(&text))
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
     let n_v = mesh.vertices.len();
@@ -523,5 +561,27 @@ $EndElements
         assert_eq!(m.tet_tags, vec![201]);
         assert_eq!(m.tri_tags, vec![101]);
         assert_eq!(m.tris, vec![[0, 1, 2]]);
+    }
+
+    #[test]
+    fn test_decode_mesh_bytes_boms() {
+        let s = "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n";
+        assert_eq!(decode_mesh_bytes(s.as_bytes()).unwrap(), s);
+
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice(s.as_bytes());
+        assert_eq!(decode_mesh_bytes(&utf8_bom).unwrap(), s);
+
+        let mut utf16_le = vec![0xFF, 0xFE];
+        for u in s.encode_utf16() {
+            utf16_le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_mesh_bytes(&utf16_le).unwrap(), s);
+
+        let mut utf16_be = vec![0xFE, 0xFF];
+        for u in s.encode_utf16() {
+            utf16_be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_mesh_bytes(&utf16_be).unwrap(), s);
     }
 }

@@ -4786,13 +4786,33 @@ class PHDXParamsResult:
     def to_dict(self) -> dict[str, Any]:
         """Serialize strictly finite JSON-compatible PHD / X-parameter payload."""
         cond_safe = float(self.a_jac_cond) if math.isfinite(self.a_jac_cond) else 1.0e30
+        n_p = int(self.x_fb.shape[0])
+        n_h_bins = int(self.x_fb.shape[1])
+        k_fund = 1 if n_h_bins >= 2 else 0
+        ref_p = min(max(int(self.reference_port), 0), max(n_p - 1, 0))
+        points_list: list[dict[str, Any]] = []
+        if n_p >= 1 and n_h_bins >= 1 and self.freqs_hz.size > k_fund:
+            points_list.append(
+                {
+                    "freq_hz": float(self.freqs_hz[k_fund]),
+                    "a_mag": float(abs(self.a_large[ref_p, k_fund])),
+                    "x_s": [
+                        [[float(z.real), float(z.imag)] for z in row]
+                        for row in self.x_s[:, k_fund, :, k_fund]
+                    ],
+                    "x_t": [
+                        [[float(z.real), float(z.imag)] for z in row]
+                        for row in self.x_t[:, k_fund, :, k_fund]
+                    ],
+                }
+            )
         return {
             "schema_version": "1.0",
             "model_kind": "phd_x_parameters",
-            "n_ports": int(self.x_fb.shape[0]),
-            "n_freq_bins": int(self.x_fb.shape[1]),
-            "max_harmonic": int(self.x_fb.shape[1] - 1),
-            "freqs_hz": [float(f) for f in self.freqs_hz[: self.x_fb.shape[1]]],
+            "n_ports": n_p,
+            "n_freq_bins": n_h_bins,
+            "max_harmonic": int(n_h_bins - 1),
+            "freqs_hz": [float(f) for f in self.freqs_hz[:n_h_bins]],
             "z0_ohm": float(self.z0_ohm),
             "reference_port": int(self.reference_port),
             "phase_ref_re": float(self.phase_ref.real),
@@ -4811,6 +4831,7 @@ class PHDXParamsResult:
             "x_s_im": self.x_s.imag.tolist(),
             "x_t_re": self.x_t.real.tolist(),
             "x_t_im": self.x_t.imag.tolist(),
+            "points": points_list,
         }
 
 
@@ -4959,7 +4980,7 @@ def export_ndf_stability_json(
     }
     p = Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    p.write_text(json.dumps(payload, allow_nan=False, indent=2), encoding="utf-8")
     return p
 
 

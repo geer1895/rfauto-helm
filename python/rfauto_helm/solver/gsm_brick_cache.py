@@ -19,6 +19,7 @@ from typing import Any
 import numpy as np
 
 from rfauto_helm import __version__ as _HELM_VERSION
+from rfauto_helm.io.text_io import read_text_bom_safe
 
 _FORBIDDEN_GMSH_KEYS = frozenset({"msh_path", "gmsh_path", "gmsh_msh", "mesh_bytes", "msh_file"})
 
@@ -151,7 +152,7 @@ class GSMBrickCache:
             s12 = np.array(data["s12"], copy=True)
             s21 = np.array(data["s21"], copy=True)
             s22 = np.array(data["s22"], copy=True)
-        meta = json.loads(json_p.read_text(encoding="utf-8")) if json_p.is_file() else {}
+        meta = json.loads(read_text_bom_safe(json_p)) if json_p.is_file() else {}
         return GSMBrick(
             key=key,
             freqs_hz=freqs_hz,

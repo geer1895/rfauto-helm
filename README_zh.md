@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.4.0" src="https://img.shields.io/badge/Version-2.4.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.8.0" src="https://img.shields.io/badge/Version-2.8.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -153,10 +153,16 @@
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（内置解析二极管与 Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 + 外部 `.sNp`）+ 史密斯圆图 Load-Pull + 单次求解大信号版图/负载伴随（`dPAE/dp`、`dP1dB/dp`、`dIMD3/dp`、`grad_{Gamma_L}`） |
 
-## v2.7.0 核心能力
+## v2.8.0 核心能力
 
-| 模块（`v2.7.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.8.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
+| **DXF/Gerber 非铜层过滤与 `--copper-layers`** | `_classify_dxf_layer_role` 优先拦截 `npth`（先于 `pth`）、将 `drill_via` 圆/近似圆多段线映射为 `ViaCyl`（不入铜层）、按词边界过滤 `non_copper` 标记；跳过空层；加固 `_classify_gerber_cam_file` 防止 `MECH_G1`/`BOARD_L1`/`LEGEND1` 误判为内层铜；在 `load_any_layout_or_cam_to_ir`、CLI `cam-equiv` 与 MCP `helm_verify_cam_equiv` 透传 `copper_layers` 与 `stackup_spec`。 |
+| **契约桥接（`cam-equiv` -> `cam-signoff`、`--xparam-out` -> `large-signal`）** | `verify_cam_layout_equivalence` 新增 `geometric_equiv_spec` 并提供 `--emit-cam-signoff` / `out_cam_signoff_manifest` 清单导出；`PHDXParamsResult.to_dict()` 新增基波 `"points"` 列表，`export_ndf_stability_json` 增加 `allow_nan=False`。 |
+| **3D 多层 `DielectricCutout` 挖腔与六边形+过孔围栏** | `LayoutDesignIR` 新增 `DielectricCutout`，`spade` CDT 贴合挖腔边界，按体积标签 `99`（空气）或 `900+k`（自定义介质）注册 `MaterialSpec`；`_regular_polygon_xz` 最小边数放宽至 `6`（默认 `16`）。 |
+| **CLI `--version`、Schema 修复与 Windows BOM/编码加固** | 新增 `-V`/`--version`（支持 `--version --json`）；`_load_geometry_target` 保留 `enclosure_kind` 与 `dielectric_cutouts`；清理 `schema --target geom` 中过期的顶层 `backdrill_vias` 文档并将 `backdrill_*` 归入 `vias`；Rust `mesh_io.rs` 支持 UTF-8/UTF-16 LE/BE BOM，`text_io.py` 增加 `gb18030`/`cp1252` 回退，Touchstone 注释兼容非 UTF-8，`rfpack.py` 补齐 `decode_text_bytes` 与 `"solver_hints"`，缓存与 CLI stdio 完成防崩溃加固。 |
+
+### 前序版本亮点（`v2.7.0`）
 | **Windows 非 ASCII/中文路径全流程加固（`IO-01`）** | `write_matrix_market`/`read_matrix_market` 与 `write_sparse_hdf5`/`read_sparse_hdf5` 改用 Python 二进制文件对象；`mkl_bridge.rs:configure_ooc_env` 增加 Win32 `GetShortPathNameW` 与 ASCII 临时目录回退；`mesh_io.rs` 自动剥离 UTF-8 BOM `\u{feff}`。 |
 | **诚实分阶段计时与分块秩截断降阶基（`EM-01`）** | `SweepAccounting` 新增 `t_template_setup_s`/`t_anchor_solve_s`/`t_hermite_s`/`t_rb_update_s`/`t_pole_scan_s`/`t_postprocess_s`；64 列 Fortran 分块取代 2 倍倍增缓冲；Gram/列主元 QR 截断丢弃线性相关冗余列（`sigma <= 1e-13 * sigma_max`）；实值 CSR 走多线程 Rust `csr_spmm_soa_complex128`；复用 `inv_norm_est` 消除 96 次稠密 SVD；增量 RHS 缓存与 `live_cap=1` MKL 符号池淘汰瘦身。 |
 | **外部 `.msh` 多端口可用性与 `0.0 Hz` 直流端口修复（`EM-01`/`EM-02`）** | `waveport_2d_fem.py` 过滤非有限特征值消除除零警告；下限夹紧 `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)`；`align_dir=None` 下仍按信号导体岛质心执行规范多极性对齐；按外边界边拓扑识别地/信号岛并暴露 `z_consistency_rel`；`solve-mesh` 集成 `terminate_lumped_ports` Schur 级联与 `audit_external_mesh_and_ports` 诊断。 |
@@ -258,4 +264,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.7.0`（Cargo `2.7.0`，本地迭代领先于线上 `v2.3.0`），完成 Windows 非 ASCII/中文路径全流程加固（`IO-01`），补齐 `SweepAccounting` 诚实分阶段计时并上线分块秩截断降阶基、多线程实值 CSR SpMM、`inv_norm_est` 极点峰值检测、增量 RHS 缓存与 `live_cap=1` MKL 符号池瘦身（`EM-01`），修复 `0.0 Hz` 直流端口色散、`align_dir=None` 同轴极性、拓扑地/信号岛识别、通用 `terminate_lumped_ports` Schur 级联与 `audit_external_mesh_and_ports` 网格诊断（`EM-01`/`EM-02`），并增加 `hf_extrapolated` 告警、`coerce_bool` 严格布尔校验、`--help --json`、任意 N 端口 `layout_ir` Schema 与 `schema --target mesh`。目前版本 v2.7.0。
+更新日志：本次更新了 `v2.8.0`（Cargo `2.8.0`，本地迭代领先于线上 `v2.3.0`），新增 DXF/Gerber 非铜层过滤（`npth` 先于 `pth`、`drill_via` 映射为 `ViaCyl`、Gerber 词边界防误判）及 `--copper-layers` 显式覆盖，优化了 `cam-equiv` -> `cam-signoff`（`geometric_equiv_spec` / `--emit-cam-signoff`）与 `--xparam-out` -> `large-signal`（基波 `points` 列表、NDF `allow_nan=False`）桥接，以及 3D 多层 `DielectricCutout` 挖腔（`99`/`900+k`）、`-V`/`--version`（含 `--version --json`）与 Windows BOM/非 UTF-8 读写加固，并对 `_regular_polygon_xz` 最小边数（`12 -> 6`）、`_load_geometry_target` 的 `enclosure_kind` 保留与 `schema --target geom` 文档实现了更改。目前版本 v2.8.0。

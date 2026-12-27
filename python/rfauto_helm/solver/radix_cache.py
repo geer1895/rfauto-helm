@@ -20,6 +20,8 @@ from typing import Any
 import numpy as np
 from scipy import sparse
 
+from rfauto_helm.io.text_io import read_text_bom_safe
+
 
 def compute_algebraic_topology_key(
     components: Sequence[sparse.spmatrix],
@@ -115,7 +117,7 @@ def _serialize_payload_to_disk(
 def _deserialize_payload_from_disk(json_path: Path) -> tuple[tuple[str, ...], Any] | None:
     if not json_path.is_file():
         return None
-    meta = json.loads(json_path.read_text(encoding="utf-8"))
+    meta = json.loads(read_text_bom_safe(json_path))
     if meta.get("schema_version") != "1.0" or "prefix_path" not in meta:
         return None
     prefix_path = tuple(str(x) for x in meta["prefix_path"])

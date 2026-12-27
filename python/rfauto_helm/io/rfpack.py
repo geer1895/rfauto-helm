@@ -17,9 +17,10 @@ from typing import Any
 import numpy as np
 
 from rfauto_helm.io.neutral_contract import write_touchstone
+from rfauto_helm.io.text_io import decode_text_bytes
 from rfauto_helm.spi import SolveReceipt
 
-# Authentic v1/v2 `.rfpack.zip` optional payload keys (18 total including nominal touchstone)
+# Authentic v1/v2 `.rfpack.zip` optional payload keys (19 total including nominal touchstone)
 RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "accuracy_certificate",
     "gradients",
@@ -38,6 +39,7 @@ RFPACK_ALL_REGISTERED_KEYS: tuple[str, ...] = (
     "hb_receipt",
     "load_pull_receipt",
     "layout_ports",
+    "solver_hints",
 )
 
 
@@ -349,7 +351,7 @@ def load_rfpack(zip_path: str | Path) -> dict[str, Any]:
 
         if "manifest.json" not in zf.namelist():
             raise ValueError(f"rfpack {p} is missing required 'manifest.json'")
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
+        manifest = json.loads(decode_text_bytes(zf.read("manifest.json"), errors="replace"))
         if not isinstance(manifest, dict):
             raise ValueError("manifest.json must be a JSON object")
         if str(manifest.get("schema_version")) != "1.0":
@@ -388,7 +390,7 @@ def load_rfpack(zip_path: str | Path) -> dict[str, Any]:
                             f"expected {exp_fsha}, got {act_fsha}"
                         )
                 if safe_m.lower().endswith(".json"):
-                    parsed_files[str(key)] = json.loads(raw.decode("utf-8"))
+                    parsed_files[str(key)] = json.loads(decode_text_bytes(raw, errors="replace"))
                 else:
                     parsed_files[str(key)] = raw
 
