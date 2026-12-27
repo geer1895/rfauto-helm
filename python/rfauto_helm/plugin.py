@@ -759,44 +759,11 @@ class RfAutoHelmSolverPlugin:
         warnings: list[str] = []
 
         if mode == "hb_oscillator":
-            from rfauto_helm.solver.piecewise_hb import solve_autonomous_oscillator_hb
-
-            osc = solve_autonomous_oscillator_hb(
-                r_ohm=float(spec.get("r_ohm", 100.0)),
-                l_h=float(spec.get("l_h", 1.0e-9)),
-                c_f=float(spec.get("c_f", 1.0e-12)),
-                g_neg_s=float(spec.get("g_neg_s", 0.02)),
-                g_cubic_s_per_v2=float(spec.get("g_cubic_s_per_v2", 0.01)),
-                g_quad_s_per_v=float(spec.get("g_quad_s_per_v", 0.0)),
-                n_harmonics=int(n_harm) if n_harm is not None else 7,
-                temp_k=float(spec.get("temp_k", 290.0)),
-                flicker_kf=float(spec.get("flicker_kf", 0.0)),
-                flicker_af=float(spec.get("flicker_af", 2.0)),
-            )
-            f_osc = float(osc["f_osc_hz"])
-            sp_osc = SParamData(
-                freqs_hz=np.array([f_osc], dtype=np.float64),
-                s_matrix=np.zeros((1, 1, 1), dtype=np.complex128),
-                port_z=np.array([float(spec.get("r_ohm", 100.0))], dtype=np.float64),
-                source=f"{self.name}:{self.version}:hb_oscillator",
-            )
-            return SolveReceipt(
-                engine_identity=EngineIdentity(
-                    name=self.name,
-                    version=self.version,
-                    engine="hb_oscillator",
-                    backends=tuple(_probe_backends()),
-                ),
-                ir_hash=ir_hash,
-                s_params=sp_osc,
-                convergence={
-                    "mode": "hb_oscillator",
-                    "converged": bool(osc["converged"]),
-                    "rel_residual": float(osc["rel_residual"]),
-                    "f_osc_hz": f_osc,
-                    "demir_c_white": float(osc["demir_c_white"]),
-                },
-                artifacts={"hb_oscillator": osc},
+            raise ValueError(
+                "Autonomous oscillator harmonic balance has no passive linear SParamData "
+                "(refusing to emit a fake all-zero 1x1 S-matrix). Call "
+                "`rfauto_helm.solver.piecewise_hb.solve_autonomous_oscillator_hb(...)` or "
+                "`rfauto-helm solve-hb --autonomous --json` directly."
             )
 
         if mode == "hb_load_pull":
@@ -819,7 +786,10 @@ class RfAutoHelmSolverPlugin:
             freqs_hz = np.asarray(lp_out["freqs_hz"], dtype=np.float64)
             s_nom = lp_out.get("s_em_nominal")
             if s_nom is None:
-                s_nom = np.zeros((freqs_hz.size, 1, 1), dtype=np.complex128)
+                raise ValueError(
+                    f"HB load-pull case {hb_case!r} returned no nominal EM S-parameters "
+                    "(refusing to emit a fake all-zero 1x1 SParamData)."
+                )
             z0 = float(lp_out.get("z0_ohm", 50.0))
             artifacts["load_pull_receipt"] = lp_out["load_pull_receipt"]
             artifacts["hb_receipt"] = {
@@ -897,7 +867,10 @@ class RfAutoHelmSolverPlugin:
         freqs_hz = np.asarray(hb_out["freqs_hz"], dtype=np.float64)
         s_nom = hb_out.get("s_em_nominal")
         if s_nom is None:
-            s_nom = np.zeros((freqs_hz.size, 1, 1), dtype=np.complex128)
+            raise ValueError(
+                f"HB case {hb_case!r} returned no nominal EM S-parameters "
+                "(refusing to emit a fake all-zero 1x1 SParamData)."
+            )
         z0 = float(hb_out.get("z0_ohm", 50.0))
 
         artifacts["hb_receipt"] = hb_out["hb_receipt"]

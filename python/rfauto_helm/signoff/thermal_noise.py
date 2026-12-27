@@ -43,6 +43,8 @@ def compute_twiss_bosma_noise_correlation(
     rad_temp_k: float = 290.0,
     symmetry_tol: float = 1e-12,
     y_hat_adj_batch: np.ndarray | None = None,
+    require_passive: bool = False,
+    passivity_rel_tol: float = 1e-6,
 ) -> dict[str, Any]:
     """Compute Hermitian PSD port noise-wave correlation `C_s(f)` (`W/Hz`).
 
@@ -88,9 +90,26 @@ def compute_twiss_bosma_noise_correlation(
         min_eig = float(
             min(float(np.min(np.linalg.eigvalsh(cs_iso[k]))) for k in range(n_f))
         )
+        scale_iso = max(K_BOLTZMANN_J_PER_K * t0, 1e-30)
+        is_psd = bool(min_eig >= -float(passivity_rel_tol) * scale_iso)
+        if require_passive and not is_psd:
+            raise ValueError(
+                f"Passive Bosma thermal noise matrix requires a passive network "
+                f"(I - S S^H >= 0), but min_eig={min_eig:.3e} W/Hz "
+                f"(normalized={min_eig / scale_iso:.3e} < -{passivity_rel_tol:.1e}). "
+                "Active or non-passive S-parameters cannot be assigned isothermal Bosma noise."
+            )
         return {
             "schema_version": "1.0",
-            "mode": "isothermal_bosma",
+            "mode": "bosma_passive_thermal_noise_matrix",
+            "method": "bosma_passive_thermal_noise_matrix",
+            "derived": True,
+            "passive_thermal_only": True,
+            "active_device_noise_included": False,
+            "disclaimer": (
+                "Isothermal passive thermal noise wave correlation k_B * T_0 * (I - S S^H) only; "
+                "does not include active/nonlinear device noise figures."
+            ),
             "freqs_hz": freqs.tolist(),
             "t0_k": t0,
             "n_ports": int(n_p),
@@ -99,7 +118,7 @@ def compute_twiss_bosma_noise_correlation(
                 np.diagonal(cs_iso, axis1=1, axis2=2) / K_BOLTZMANN_J_PER_K
             ).tolist(),
             "min_eig_w_per_hz": min_eig,
-            "is_psd": bool(min_eig >= -1e-12 * max(K_BOLTZMANN_J_PER_K * t0, 1e-30)),
+            "is_psd": is_psd,
             "isothermal_max_rel_err": 0.0,
             "non_reciprocal_detected": False,
         }

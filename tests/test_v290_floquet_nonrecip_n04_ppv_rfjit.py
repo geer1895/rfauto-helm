@@ -77,9 +77,9 @@ def _find_local_ngspice() -> Path | None:
 
 
 def test_version_and_dual_skill_sync() -> None:
-    assert __version__ == "2.9.0"
-    assert rfauto_helm.__version__ == "2.9.0"
-    assert str(_helm_core.core_version()) == "2.9.0"
+    assert __version__ == "2.10.0"
+    assert rfauto_helm.__version__ == "2.10.0"
+    assert str(_helm_core.core_version()) == "2.10.0"
     s1 = (REPO_ROOT / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     s2 = (REPO_ROOT / ".agents" / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     assert b"\r\n" not in s1
@@ -821,11 +821,11 @@ def test_h6_vdp_rlc_oscillator_and_demir_ppv_phase_noise() -> None:
     slope_fl = res_fl["phase_noise_flicker_dbc_hz"][1] - res_fl["phase_noise_flicker_dbc_hz"][0]
     assert abs(slope_fl - (-30.0)) < 1.0e-2
 
-    # CLI & plugin smoke
+    # CLI smoke & plugin refusal to emit fake zero 1x1 SParamData
     rc = cli.main(["solve-hb", "--autonomous", "--json"])
     assert rc == 0
-    rec = rfauto_helm_solver.solve({"mode": "hb_oscillator", "r_ohm": 100.0})
-    assert rec.convergence["converged"] is True
+    with pytest.raises(ValueError, match="fake all-zero 1x1"):
+        rfauto_helm_solver.solve({"mode": "hb_oscillator", "r_ohm": 100.0})
 
 
 def test_h6_ngspice_blind_transient_fft_check(tmp_path: Path) -> None:

@@ -286,76 +286,7 @@ class ROCmBackend:
         self.close()
 
 
-def probe_strumpack_rocm(lib_path: str | None = None) -> dict[str, Any]:
-    """Dynamically probe BSD-3 STRUMPACK ROCm/HIP (`gfx1201`) C-API availability (`V2-09`).
-
-    Honest interface separation: returns `available=False, interface_only=True` when
-    `libstrumpack` is absent; zero CPU-as-GPU fakes.
-    """
-    from rfauto_helm import _helm_core
-
-    info = dict(_helm_core.probe_strumpack_rocm_rs(lib_path))
-    return {
-        "available": bool(info["available"]),
-        "interface_only": bool(info["interface_only"]),
-        "library_path": info["library_path"],
-        "has_gpu_symbol": bool(info["has_gpu_symbol"]),
-        "target_arch": str(info["target_arch"]),
-        "compression_mode": str(info["compression_mode"]),
-        "reason": str(info["reason"]),
-    }
-
-
-def solve_strumpack_rocm_csc(
-    mat_sym: sparse.spmatrix,
-    rhs: np.ndarray,
-    *,
-    lib_path: str | None = None,
-    blr_rel_tol: float = 1.0e-4,
-    enable_gpu: bool = True,
-    ruiz_sweeps: int = 8,
-    tol_backward: float = 1.0e-10,
-    max_ir_iters: int = 12,
-) -> dict[str, Any]:
-    """Solve a complex-symmetric sparse system via dynamic STRUMPACK BLR c32 + c128 IR (`V2-09`).
-
-    Strictly raises `RuntimeError` when `libstrumpack` is unavailable (never falls back silently).
-    """
-    from rfauto_helm import _helm_core
-
-    u = sparse.triu(mat_sym, k=0, format="csc")
-    u.sort_indices()
-    n = int(u.shape[0])
-    b = np.asarray(rhs, dtype=np.complex128)
-    if b.ndim == 1:
-        b = b[:, np.newaxis]
-    out = _helm_core.solve_strumpack_rocm_csc_rs(
-        n,
-        np.ascontiguousarray(u.indptr, dtype=np.int64),
-        np.ascontiguousarray(u.indices, dtype=np.int64),
-        np.ascontiguousarray(u.data.real, dtype=np.float64),
-        np.ascontiguousarray(u.data.imag, dtype=np.float64),
-        np.ascontiguousarray(b.real, dtype=np.float64),
-        np.ascontiguousarray(b.imag, dtype=np.float64),
-        lib_path,
-        float(blr_rel_tol),
-        bool(enable_gpu),
-        int(ruiz_sweeps),
-        float(tol_backward),
-        int(max_ir_iters),
-    )
-    x = np.asarray(out["x_re"], dtype=np.float64) + 1j * np.asarray(out["x_im"], dtype=np.float64)
-    return {
-        "x": x,
-        "rel_backward_error_inf": float(out["rel_backward_error_inf"]),
-        "ir_steps": int(out["ir_steps"]),
-        "backend": str(out["backend"]),
-    }
-
-
 __all__ = [
     "ROCmBackend",
     "probe_rocm_libraries",
-    "probe_strumpack_rocm",
-    "solve_strumpack_rocm_csc",
 ]

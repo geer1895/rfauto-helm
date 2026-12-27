@@ -87,6 +87,10 @@ class BlochFloquetUnitCellSpec:
     patch_wz_m: float = 0.0
     n_harmonics_x: int = 1
     n_harmonics_z: int = 1
+    feed_mode: str = "plane_wave"  # "plane_wave" | "lumped_probe"
+    probe_xz_m: tuple[float, float] | None = None
+    probe_height_m: float | None = None
+    probe_z0_ohm: float = 50.0
     name: str = "floquet_unit_cell"
 
 
@@ -482,6 +486,61 @@ def solve_bloch_floquet_unit_cell(
     nh = max(0, int(spec.n_harmonics_z))
     harmonics = [(m, n) for m in range(-mh, mh + 1) for n in range(-nh, nh + 1)]
     phi_rad = math.radians(float(phi_deg))
+    feed_mode = str(spec.feed_mode).strip().lower()
+    if feed_mode not in ("plane_wave", "lumped_probe"):
+        raise ValueError(
+            f"Unsupported feed_mode {spec.feed_mode!r}; expected 'plane_wave' or 'lumped_probe'."
+        )
+
+    # Precompute vertical E_y lumped-probe weight vector (exact Whitney line-integral excitation)
+    w_probe_free: np.ndarray | None = None
+    probe_info: dict[str, Any] | None = None
+    if feed_mode == "lumped_probe":
+        if int(spec.nx) < 2 or int(spec.nz) < 2:
+            raise ValueError("feed_mode='lumped_probe' requires nx >= 2 and nz >= 2.")
+        px_req, pz_req = (
+            spec.probe_xz_m if spec.probe_xz_m is not None else (0.5 * dx, 0.5 * dz)
+        )
+        # Snap to nearest interior vertical grid line (0 < x < dx, 0 < z < dz)
+        xs_int = xs[1:-1]
+        zs_int = zs[1:-1]
+        px_s = float(xs_int[int(np.argmin(np.abs(xs_int - float(px_req))))])
+        pz_s = float(zs_int[int(np.argmin(np.abs(zs_int - float(pz_req))))])
+        h_pr = (
+            float(spec.probe_height_m)
+            if spec.probe_height_m is not None
+            else (h_sub if h_sub > 0.0 else 0.5 * ly)
+        )
+        h_pr = max(1.0e-6, min(h_pr, ly))
+        w_full = np.zeros(n_dofs, dtype=np.complex128)
+        tol_xz = 1.0e-7 * max(dx, dz, 1.0e-9)
+        n_probe_edges = 0
+        for eid in range(n_edges):
+            va, vb = int(edges[eid, 0]), int(edges[eid, 1])
+            pa, pb = verts[va], verts[vb]
+            if (
+                abs(float(pa[0]) - px_s) <= tol_xz
+                and abs(float(pb[0]) - px_s) <= tol_xz
+                and abs(float(pa[2]) - pz_s) <= tol_xz
+                and abs(float(pb[2]) - pz_s) <= tol_xz
+                and abs(float(pb[1]) - float(pa[1])) > tol_y
+                and max(float(pa[1]), float(pb[1])) <= h_pr + tol_y
+            ):
+                sgn_y = 1.0 if float(pb[1]) > float(pa[1]) else -1.0
+                w_full[eid] = sgn_y
+                n_probe_edges += 1
+        if n_probe_edges == 0:
+            raise ValueError(
+                f"No vertical mesh edges matched lumped probe at (x={px_s}, z={pz_s}, h={h_pr})."
+            )
+        w_probe_free = w_full[free_dofs]
+        probe_info = {
+            "x_m": px_s,
+            "z_m": pz_s,
+            "height_m": h_pr,
+            "z0_ohm": float(spec.probe_z0_ohm),
+            "n_edges": int(n_probe_edges),
+        }
 
     def _solve_at(f_hz: float, th_deg: float) -> dict[str, Any]:
         omega = 2.0 * math.pi * f_hz
@@ -571,6 +630,40 @@ def solve_bloch_floquet_unit_cell(
         # Solve (A_red + Q diag(alpha) Q^H) X = rhs_b via exact Woodbury on sparse A_red!
         bk = FaerSparseBackend()
         bk.factorize(A_red, is_complex_symmetric=is_sym, precision="complex128")
+        if feed_mode == "lumped_probe" and w_probe_free is not None:
+            w_red = (P_h @ w_probe_free).reshape(-1, 1)
+            rhs_p = (-1j * omega * MU0) * w_red
+            packed_rhs = np.asfortranarray(np.column_stack([q_mat, rhs_p]), dtype=np.complex128)
+            packed_sol = np.asarray(bk.solve(packed_rhs), dtype=np.complex128)
+            bk.close()
+            n_qm = int(q_mat.shape[1])
+            Z_q = packed_sol[:, :n_qm]
+            Y_b = packed_sol[:, n_qm:]
+            cap_w = np.eye(n_qm, dtype=np.complex128) + alpha_vec[:, np.newaxis] * (
+                q_mat.conj().T @ Z_q
+            )
+            X_p = Y_b - Z_q @ np.linalg.solve(
+                cap_w, alpha_vec[:, np.newaxis] * (q_mat.conj().T @ Y_b)
+            )
+            # Exact driving-point input impedance Z_in = -w_red^H X_p (passive: Re(Z_in) >= 0)
+            z_in = complex(-np.sum(w_red.conj() * X_p))
+            z0_p = float(spec.probe_z0_ohm)
+            g_act = (z_in - z0_p) / (z_in + z0_p) if abs(z_in + z0_p) > 1.0e-30 else 0.0j
+            S_mat = np.array([[g_act]], dtype=np.complex128)
+            return {
+                "s_matrix": S_mat,
+                "z_in_ohm": z_in,
+                "gamma_active": g_act,
+                "r_te": g_act,
+                "r_tm": g_act,
+                "t_te": 0.0j,
+                "t_tm": 0.0j,
+                "grating_lobes": grating_lobes,
+                "is_complex_symmetric": bool(is_sym),
+                "rel_asymmetry": float(rel_asym),
+                "eta0_ohm": ETA0,
+            }
+
         packed_rhs = np.asfortranarray(np.column_stack([q_mat, rhs_b]), dtype=np.complex128)
         packed_sol = np.asarray(bk.solve(packed_rhs), dtype=np.complex128)
         bk.close()
@@ -614,6 +707,7 @@ def solve_bloch_floquet_unit_cell(
     r_tm_list = []
     t_te_list = []
     t_tm_list = []
+    z_in_list: list[complex] = []
     gl_any = False
     is_sym_any = True
     max_asym = 0.0
@@ -624,6 +718,8 @@ def solve_bloch_floquet_unit_cell(
         r_tm_list.append(res_f["r_tm"])
         t_te_list.append(res_f["t_te"])
         t_tm_list.append(res_f["t_tm"])
+        if "z_in_ohm" in res_f:
+            z_in_list.append(complex(res_f["z_in_ohm"]))
         gl_any = gl_any or bool(res_f["grating_lobes"])
         is_sym_any = is_sym_any and bool(res_f["is_complex_symmetric"])
         max_asym = max(max_asym, float(res_f["rel_asymmetry"]))
@@ -632,6 +728,7 @@ def solve_bloch_floquet_unit_cell(
     out: dict[str, Any] = {
         "schema_version": "1.0",
         "archetype": "floquet_unit_cell",
+        "feed_mode": feed_mode,
         "name": spec.name,
         "freqs_hz": f_arr,
         "theta_deg": float(theta_deg),
@@ -649,6 +746,10 @@ def solve_bloch_floquet_unit_cell(
         "used_transposed_adjoint_guard": bool(not is_sym_any),
         "element_positions_m": [[0.0, 0.0, 0.0], [dx, 0.0, 0.0], [0.0, 0.0, dz], [dx, 0.0, dz]],
     }
+    if probe_info is not None:
+        out["probe"] = probe_info
+        out["z_in_ohm"] = np.asarray(z_in_list, dtype=np.complex128)
+        out["gamma_active"] = np.asarray(r_te_list, dtype=np.complex128)
 
     if detect_scan_blindness:
         th_grid = (

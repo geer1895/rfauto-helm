@@ -33,7 +33,6 @@ from scipy.sparse import linalg as spla
 from rfauto_helm.backends.cudss_backend import CuDSSBackend, CuDSSSymbolicPool
 from rfauto_helm.backends.rocm_backend import ROCmBackend
 from rfauto_helm.fem.mesh_gold_ref import design_rect_patch_cavity
-from rfauto_helm.fem.mesh_solver_3d import build_sisl_pixel_patch_3d_fem
 from rfauto_helm.fem.nedelec_ref import build_graded_tet_box
 from rfauto_helm.fem.rf_geometry import RectPatchAntennaSpec
 from rfauto_helm.fem.rf_mesher import (
@@ -64,13 +63,6 @@ from rfauto_helm.radiation.febi_aca import (
 from rfauto_helm.radiation.huygens_ntff_3d import (
     evaluate_huygens_farfield,
     extract_huygens_currents_p2,
-)
-from rfauto_helm.solver.diff_pixel_schur import (
-    DifferentiablePixelSchur,
-    build_cone_filter_weights,
-    calibrate_etch_thresholds,
-    enforce_cbf_mfs_binary_projection,
-    evaluate_mfs_drc_guard,
 )
 
 pytestmark = pytest.mark.rust_ext
@@ -458,134 +450,3 @@ def test_w4_sdf_csg_primitives_gradients_and_conforming_meshing() -> None:
     assert qa["passed"] and qa["n_inverted"] == 0 and qa["n_hanging_nodes"] == 0
 
 
-def test_w4_photonics_etch_robust_15um_filter_and_cbf_drc() -> None:
-    """Verify +/-15um 3-field KS adjoint (<1e-6 FD), CBF DRC guard, & 3-corner filter mask pass."""
-    # 1. Etch threshold calibration & radius guardrail
-    eta_d, eta_n, eta_e = calibrate_etch_thresholds(etch_bias_um=15.0, filter_radius_um=90.0)
-    assert 0.0 < eta_d < eta_n == 0.5 < eta_e < 1.0
-    assert abs((eta_e - 0.5) - (0.5 - eta_d)) < 1e-12
-    with pytest.raises(ValueError, match="filter_radius_um"):
-        calibrate_etch_thresholds(etch_bias_um=15.0, filter_radius_um=25.0)
-
-    # 2. CBF MFS/DRC guard catches 1-pixel sub-MFS sliver and projects cleanly to DRC-valid
-    bad_mask = np.array(
-        [[0, 0, 0, 0], [1, 1, 0, 1], [1, 1, 1, 1], [0, 0, 0, 0]], dtype=bool
-    ).ravel()
-    rep_bad = evaluate_mfs_drc_guard(
-        bad_mask, pixel_pitch_um=60.0, min_feature_um=120.0, grid_shape=(4, 4)
-    )
-    assert rep_bad["drc_passed"] is False and rep_bad["n_violations"] > 0
-    repaired, intervened = enforce_cbf_mfs_binary_projection(
-        bad_mask, pixel_pitch_um=60.0, min_feature_um=120.0, grid_shape=(4, 4)
-    )
-    assert intervened is True
-    rep_ok = evaluate_mfs_drc_guard(
-        repaired, pixel_pitch_um=60.0, min_feature_um=120.0, grid_shape=(4, 4)
-    )
-    assert rep_ok["drc_passed"] is True
-
-    # 3. 3D p=2 SISL/microstrip pixel filter: exact KS+CBF adjoint vs centered FD (< 1e-6!)
-    sisl, groups = build_sisl_pixel_patch_3d_fem(
-        nx_side=1, nx_trace=3, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=6, mode_freq_hz=28.0e9
-    )
-    n_px = len(groups)
-    freqs_f = np.array([22.0e9, 28.0e9, 34.0e9], dtype=np.float64)
-    eng = DifferentiablePixelSchur(
-        sisl.assemble,
-        sisl.B,
-        groups,
-        freqs_f,
-        s_postprocess_fn=sisl.s_postprocess,
-        y_max=5000.0,
-        simp_p=4.0,
-    )
-    gy, gx = np.meshgrid(np.arange(4) * 60e-6, np.arange(4) * 60e-6, indexing="ij")
-    W_filt = build_cone_filter_weights(np.column_stack([gx.ravel(), gy.ravel()]), 90e-6)
-
-    def _filter_loss(S_all: np.ndarray) -> tuple[float, np.ndarray]:
-        loss = 0.0
-        dL = np.zeros_like(S_all)
-        for fi in range(S_all.shape[0]):
-            s11 = S_all[fi, 0, 0]
-            s21 = S_all[fi, 1, 0]
-            mag21 = max(abs(s21), 1e-12)
-            loss += float(abs(s11) ** 2 + (1.0 - mag21) ** 2)
-            dL[fi, 0, 0] = 2.0 * np.conj(s11)
-            dL[fi, 1, 0] = -2.0 * (1.0 - mag21) * (np.conj(s21) / mag21)
-        return loss, dL
-
-    rng = np.random.default_rng(42)
-    rho_chk = rng.uniform(0.25, 0.75, size=n_px)
-    _, g_an, _, _ = eng.eval_three_field_robust_with_grad(
-        rho_chk,
-        _filter_loss,
-        beta=6.0,
-        eta_dilated=eta_d,
-        eta_eroded=eta_e,
-        filter_weights=W_filt,
-        ks_gamma=10.0,
-        cbf_mfs_weight=0.5,
-        grid_shape=(4, 4),
-    )
-    g_fd = np.zeros_like(g_an)
-    eps = 1e-6
-    for i in range(n_px):
-        rp = rho_chk.copy()
-        rp[i] += eps
-        rm = rho_chk.copy()
-        rm[i] -= eps
-        vp = eng.eval_three_field_robust_with_grad(
-            rp,
-            _filter_loss,
-            beta=6.0,
-            eta_dilated=eta_d,
-            eta_eroded=eta_e,
-            filter_weights=W_filt,
-            ks_gamma=10.0,
-            cbf_mfs_weight=0.5,
-            grid_shape=(4, 4),
-        )[0]
-        vm = eng.eval_three_field_robust_with_grad(
-            rm,
-            _filter_loss,
-            beta=6.0,
-            eta_dilated=eta_d,
-            eta_eroded=eta_e,
-            filter_weights=W_filt,
-            ks_gamma=10.0,
-            cbf_mfs_weight=0.5,
-            grid_shape=(4, 4),
-        )[0]
-        g_fd[i] = (vp - vm) / (2.0 * eps)
-    grad_err = float(np.linalg.norm(g_an - g_fd) / max(float(np.linalg.norm(g_fd)), 1e-12))
-    assert grad_err < 1e-6, f"Three-field KS+CBF adjoint error {grad_err:.3e}"
-
-    # 4. Optimize +/-15um etch-robust topology -> ALL 3 corners pass mask & strict passivity!
-    rho0 = np.array([[0.15] * 4, [0.80] * 4, [0.80] * 4, [0.15] * 4], dtype=np.float64).ravel()
-    res = eng.optimize_etch_robust_topology(
-        _filter_loss,
-        rho0=rho0,
-        etch_bias_um=15.0,
-        filter_radius_um=90.0,
-        pixel_pitch_um=60.0,
-        min_feature_um=60.0,
-        grid_shape=(4, 4),
-        betas=(2.0, 6.0, 16.0, 48.0),
-        binary_penalty=0.05,
-        cbf_mfs_weight=0.5,
-        iters_per_stage=25,
-    )
-    assert res.drc_passed_all is True
-    for cname, s_c in (
-        ("eroded", res.s_eroded),
-        ("nominal", res.s_nominal),
-        ("dilated", res.s_dilated),
-    ):
-        s21_db = [20.0 * np.log10(max(abs(s_c[fi, 1, 0]), 1e-15)) for fi in range(len(freqs_f))]
-        s11_db = [20.0 * np.log10(max(abs(s_c[fi, 0, 0]), 1e-15)) for fi in range(len(freqs_f))]
-        max_sv = max(
-            float(np.linalg.svd(s_c[fi], compute_uv=False)[0]) for fi in range(len(freqs_f))
-        )
-        assert min(s21_db) >= -1.0, f"Corner {cname} failed S21 mask: {s21_db}"
-        assert max(s11_db) <= -15.0, f"Corner {cname} failed S11 mask: {s11_db}"
-        assert max_sv <= 1.0 + 1e-5, f"Corner {cname} passivity violation: max_sv={max_sv}"

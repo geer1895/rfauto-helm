@@ -23,12 +23,6 @@ from rfauto_helm.solver.ams_precond import (
     build_discrete_gradient,
     build_vector_nodal_interp,
 )
-from rfauto_helm.solver.gsm_brick_cache import (
-    GSMBrick,
-    GSMBrickCache,
-    make_brick_key,
-    redheffer_star_cascade,
-)
 from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
 
 
@@ -88,29 +82,6 @@ def test_t40c_ams_preconditioner_accelerates_gmres() -> None:
     assert iters_yes[0] < iters_no[0]
 
 
-def test_t40d_gsm_brick_cache_and_redheffer_cascade(tmp_path: Path) -> None:
-    """Disk-backed GSM brick cache round-trips cleanly & Redheffer cascade matches analytic."""
-    freqs = np.array([10.0e9, 12.0e9])
-    z = np.zeros((2, 2, 2), dtype=np.complex128)
-    ph = np.exp(-1j * np.array([0.4, 0.7]))[:, None, None] * np.eye(2, dtype=np.complex128)[None]
-    b1 = GSMBrick(
-        key=make_brick_key({"cell": "line_a", "len_mm": 5.0}),
-        freqs_hz=freqs,
-        s11=z,
-        s12=ph,
-        s21=ph,
-        s22=z,
-        metadata={"kind": "wg"},
-    )
-    cache = GSMBrickCache(tmp_path / "gsm")
-    cache.put(b1)
-    loaded = cache.get(b1.key)
-    assert loaded is not None
-    assert np.allclose(loaded.s21, b1.s21)
-
-    casc = redheffer_star_cascade(loaded, loaded)
-    assert np.allclose(casc.s21, ph @ ph, atol=1e-14)
-    assert np.allclose(casc.s11, 0.0, atol=1e-14)
 
 
 def test_t40e_gdsii_kicad_importers_and_hotspot_html(tmp_path: Path) -> None:

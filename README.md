@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.9.0" src="https://img.shields.io/badge/Version-2.9.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.10.0" src="https://img.shields.io/badge/Version-2.10.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,9 +119,9 @@ All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-
 
 *Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`).
 
-## Universal Default-ON vs Opt-In Specialized Plugins (v2.4.0 — 27 Total)
+## Universal Default-ON vs Opt-In Specialized Plugins (v2.10.0 — 21 Total)
 
-Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `21` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)`, lazily loaded via `load_plugin(name)`, or listed via `rfauto-helm plugins --json`.
+Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `15` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)`, lazily loaded via `load_plugin(name)`, or listed via `rfauto-helm plugins --json`.
 
 | Category | Plugin | Default | Purpose |
 | :--- | :--- | :---: | :--- |
@@ -132,37 +132,30 @@ Universal optimizations run by default for every device (mathematically lossless
 | Universal | `guarded_fp32_anchor_auto` | **ON** | Auto `complex64` anchor at `>= 40k` DOFs with automatic `complex128` fallback if 3 IR steps miss `outer_tol` |
 | Universal | `p2_hierarchical_self_audit` | **ON** | Zero-extra-solve order-2 hierarchical electric-energy ratio self-audit |
 | Specialized | `goal_oriented_dwr_amr` | OFF | Conforming 3D NVB mesh refinement guided by `p=2` primal+adjoint DWR indicators & `.pos` AMR |
-| Specialized | `implicit_krylov_schur_ddm` | OFF | Matrix-free Krylov-Schur subdomain DDM avoiding dense `Gamma x Gamma` blocks |
-| Specialized | `differentiable_pixel_topology` | OFF | SIMP + Heaviside continuation, `±15 µm` etch-robust minimax & CBF DRC (`9.61e-7` adjoint) |
 | Specialized | `low_freq_stabilization` | OFF | Mixed `E-phi` divergence-constrained FEM stable down to DC/`1 Hz` |
 | Specialized | `huray_conductor_loss` | OFF | Huray snowball + 64-layer Positive-Real Gold-Helmreich `GradientRoughnessConductor` SIBC |
 | Specialized | `radiation_ntff_3d` | OFF | 3D 7-pt Dunavant Huygens-box NTFF far-field, directivity, axial ratio & array active scan `S` |
-| Specialized | `electro_thermal_ale_coupling` | OFF | Same-mesh Rust `P1` thermal (steady/transient/radiation/CHT) + Robin BC + `ALE-CBF` drift |
 | Specialized | `layout_neutral_bridge` | OFF | Pure-stdlib hierarchical GDSII / OASIS / KiCad `.kicad_pcb` -> `LayoutDesignIR` -> `spade` + Dompierre 3D |
 | Specialized | `adaptive_hp_local` | OFF | Conformal hybrid `p=1/p=2` slicing (`25,522 -> 9,453` DOFs, `-63.0%` in `18.4 ms`) |
 | Specialized | `scalable_ams_preconditioner` | OFF | `p=2` hierarchical Hiptmair-Xu AMS + pure-algebraic aggregation AMG preconditioner for `Block-GCRO-DR` |
-| Specialized | `gsm_brick_cache` | OFF | Disk-backed deterministic `rf_mesher.rs` multi-mode GSM brick cache (`.npz`/`.json`) + Redheffer cascade |
-| Specialized | `curved_isoparametric_tet` | OFF | Rust 11-pt Keast 10-node quadratic isoparametric curved tetrahedra (`21.3×`, `155×` `TM010` error drop) |
-| Specialized | `oras_robin_ddm_3d` | OFF | Rust `rayon` two-channel 2nd-order Robin ORAS-DDM + GenEO coarse space (`324.8k` DOFs in `9.15 s` / `3.56 GB`) |
-| Specialized | `blr_interface_precond` | OFF | Block low-rank (BLR) SVD compression preconditioner for DDM interfaces |
+| Specialized | `curved_isoparametric_tet` | OFF | Rust 11-pt Keast 10-node quadratic isoparametric curved tetrahedra (`-108.66 dB` measured coax `curved_p2` reflection floor) |
 | Specialized | `febi_radiation_truncation` | OFF | Rust Wilton/Duffy full-vector RWG FE-BI + octree ACA/$\mathcal{H}^2$ (`-63.4%` patch air tets / `-56.9%` DOFs) |
-| Specialized | `epr_loss_analysis` | OFF | Rust 4-pt Keast Energy Participation Ratio (EPR, `3,103.5×`) & dielectric/surface `Q_d` breakdown |
-| Specialized | `nonlinear_dispersive_eigen` | OFF | Zero-dense sparse Krylov-CORK & contour-integral FEAST (`100k` DOFs in `< 0.5 s`, `< 1e-6` accuracy) |
-| Specialized | `broadband_ephi_p2_gauge` | OFF | Order-2 mixed `E-phi` + Augmented-Lagrangian Block-Schur (`4–10` GMRES iters across `1 Hz–1 GHz`) |
-| Specialized | `prism_2p5d_board_solver` | OFF | Board-level 2.5D conforming prism FEM with Snap-Rounding (`2 µm`), dual-sided GSTC thin copper, Ruiz `c32`/`c64` GMRES-IR, and Woodbury/Schur hotbox |
+| Specialized | `epr_loss_analysis` | OFF | Rust 4-pt Keast Energy Participation Ratio (EPR) & dielectric/surface `Q_d` breakdown |
+| Specialized | `nonlinear_dispersive_eigen` | OFF | Zero-dense sparse Krylov-CORK & contour-integral FEAST eigenmodes |
+| Specialized | `broadband_ephi_p2_gauge` | OFF | Order-2 mixed `E-phi` + Augmented-Lagrangian Block-Schur |
+| Specialized | `prism_2p5d_board_solver` | OFF | Board-level 2.5D conforming prism FEM with Snap-Rounding (`2 µm`), dual-sided GSTC thin copper, Ruiz `c32`/`c64` GMRES-IR, and `.rfjit` mmap cache |
 | Specialized | `affine_rational_krylov_rom` | OFF | `0 Hz` DC-anchored real-orthogonal affine rational Krylov sweep + online Complex Poynting audit + opt-in passive `G-C` SPICE `.subckt` |
-| Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (built-in Shockley diode & Angelov HEMT + clean-room OSDI v0.3/v0.4 dynamic loader + external `.sNp`) + Smith-chart Load-Pull + 1-solve layout/load adjoint (`dPAE/dp`, `dP1dB/dp`, `dIMD3/dp`, `grad_{Gamma_L}`) |
+| Specialized | `piecewise_harmonic_balance` | OFF | Clean-room multi-port 1-tone/2-tone Piecewise Harmonic Balance (Shockley diode, Angelov HEMT, OSDI v0.3/v0.4 dynamic loader, external `.sNp`, compact electro-thermal HB) + Smith Load-Pull + autonomous Kurokawa/PPV oscillators |
 
-## Key Capabilities in v2.9.0
+## Key Capabilities in v2.10.0
 
-| Pillar (`v2.9.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.10.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
-| **DXF & Gerber Non-Copper Filtering & `--copper-layers`** | `_classify_dxf_layer_role` classifies `npth` (before `pth`), `drill_via` (`CIRCLE`/near-circular `LWPOLYLINE` -> `ViaCyl`, never copper), and word-boundary `non_copper` tokens; skips empty layers unless explicit; hardens `_classify_gerber_cam_file` against `MECH_G1`/`BOARD_L1`/`LEGEND1`; forwards `copper_layers` and `stackup_spec` in `load_any_layout_or_cam_to_ir`, CLI `cam-equiv`, and MCP `helm_verify_cam_equiv`. |
-| **Contract Bridges (`cam-equiv` -> `cam-signoff` & `--xparam-out` -> `large-signal`)** | Adds `geometric_equiv_spec` to `verify_cam_layout_equivalence` and `--emit-cam-signoff` / `out_cam_signoff_manifest` writers; adds fundamental `"points"` list to `PHDXParamsResult.to_dict()` and `allow_nan=False` to `export_ndf_stability_json`. |
-| **3D Multi-Layer `DielectricCutout` & Hexagonal+ Via Fences** | Adds `DielectricCutout` dataclass to `LayoutDesignIR`, conforms `spade` CDT to cavity polygons, assigns volume tag `99` (air) or `900+k` (custom dielectric) with registered `MaterialSpec`, and relaxes `_regular_polygon_xz` minimum sides from `12` to `6`. |
-| **CLI `--version`, Spec Fixes & Windows BOM/Encoding Hardening** | Adds `-V`/`--version` (including `--version --json`), preserves `enclosure_kind` & `dielectric_cutouts` in `_load_geometry_target`, cleans `schema --target geom` (`backdrill_*` under `vias`), adds UTF-16 LE/BE + UTF-8 BOM decoding in Rust `mesh_io.rs`, `gb18030`/`cp1252` fallback in `text_io.py`, tolerant Touchstone comment decoding, `decode_text_bytes` + `"solver_hints"` in `rfpack.py`, `read_text_bom_safe` in caches, and safe non-UTF-8 `stdout`/`stderr` reconfigure in `cli.py`. |
+| **De-Bloat & Zero Dead Islands** | Removed `pd_session_pool.py`, `patch_array_fss.py`, `assemble_curved_coax_tem_rhs_p2`, `strumpack_bridge.rs`, `ddm_3d.py` + `oras_ddm.rs`, `pixel_schur_3d.py`, `diff_pixel_schur.py`, `gsm_brick_cache.py`, `gsm_cascade.py`, and `electro_thermal.py` + `thermal_cpu.rs` (keeping real compact electro-thermal HB in `hb_kernel.rs` / `piecewise_hb.py`). Slimmed `plugins_registry.py` to `21` genuinely wired plugins (`6` universal + `15` specialized) and de-hyped `radix_cache.py`. |
+| **Real Wiring & Physics Upgrades** | Wired `--rfjit-cache-dir` end-to-end in `run_board_case()` (`RfJitSchurCache` persists/mmap-reloads `V_real`); upgraded `solve_autonomous_oscillator_hb()` with `diode_resonator` and `colpitts_hemt` topologies and stopped `plugin.py` from returning fake all-zero `1×1` `SParamData`; replaced constant `s3` in `balanced_pa_match` with an exact frequency-dispersive 4-port 90° branch-line hybrid coupler; added `feed_mode="lumped_probe"` to `BlochFloquetUnitCellSpec`; made `solve-board --noise-out` explicitly emit `bosma_passive_thermal_noise_matrix` (`derived=True`, `passive_thermal_only=True`, rejecting non-passive networks). |
+| **Modular Importers & Honest Scope** | Split `io/layout_importers.py` (`7,549` L) into modular `io/importers/{common,gds_oasis,kicad,ipc2581,gerber,dxf,cam_equiv}.py` with a thin re-export facade. Honestly documents `CoaxOGridSpec(curved_p2=True)` measured `-108.66 dB` reflection floor (`tet10` interior quadrature floor). |
 
-### Previous Highlights (`v2.7.0`)
+### Previous Highlights (`v2.9.0`)
 | **Windows Non-ASCII / Chinese Path Hardening (`IO-01`)** | Binary-stream `write_matrix_market`/`read_matrix_market` & `write_sparse_hdf5`/`read_sparse_hdf5`, Win32 `GetShortPathNameW` + ASCII temp fallback in `mkl_bridge.rs:configure_ooc_env`, and UTF-8 BOM `\u{feff}` stripping in `mesh_io.rs`. |
 | **Honest Timing Breakdown & Slab-Based Rank-Truncated RB (`EM-01`)** | Added `t_template_setup_s`, `t_anchor_solve_s`, `t_hermite_s`, `t_rb_update_s`, `t_pole_scan_s`, `t_postprocess_s` to `SweepAccounting`; 64-col Fortran slabs replace 2x doubling buffers; Gram/pivoted-QR rank truncation drops redundant columns (`sigma <= 1e-13 * sigma_max`); real-valued CSR fast path in Rust `csr_spmm_soa_complex128`; `inv_norm_est` peak detection kills 96 dense SVDs; incremental RHS cache; slim `live_cap=1` MKL pool eviction. |
 | **External `.msh` Multi-Port Usability & `0.0 Hz` DC Port Fix (`EM-01`/`EM-02`)** | NaN/Inf-safe eigenvalue filtering in `waveport_2d_fem.py`; `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)` prevents DC corruption; canonical multipole polarity even when `align_dir=None` centered on signal island; topological outer-perimeter ground-vs-signal selection + `z_consistency_rel`; `terminate_lumped_ports` Schur cascade & `audit_external_mesh_and_ports` in `solve-mesh`. |

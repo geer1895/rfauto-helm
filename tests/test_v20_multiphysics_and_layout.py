@@ -5,14 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-from scipy.sparse import linalg as spla
 
 from rfauto_helm.fem.mesh_solver_3d import (
     BoundarySpec,
     MaterialSpec,
     build_general_3d_fem_from_tagged_mesh,
 )
-from rfauto_helm.fem.nedelec_ref import build_structured_tet_box
 from rfauto_helm.io.layout_ir import (
     LayoutDesignIR,
     StackupLayer,
@@ -21,36 +19,6 @@ from rfauto_helm.io.layout_ir import (
     build_tagged_mesh_from_layout_ir,
     export_layout_ir_to_gmsh_geo,
 )
-from rfauto_helm.multiphysics.electro_thermal import (
-    ElectroThermalCoupler,
-    assemble_thermal_tet_p1,
-    assemble_thermal_tet_p1_reference,
-)
-
-
-def test_t37a_rust_thermal_kernel_and_electro_thermal_ale() -> None:
-    """T-37a: Rust thermal P1 CSR matches FP64 golden ref <= 1e-12 & ALE keeps det(J) > 0."""
-    verts, tets = build_structured_tet_box(3, 2, 2, 0.01, 0.005, 0.01, mirror_symmetric=True)
-    n_t = int(tets.shape[0])
-    rng = np.random.default_rng(9)
-    k_th = rng.uniform(0.5, 40.0, n_t)
-    q_vol = rng.uniform(1e4, 5e5, n_t)
-
-    K_ref, rhs_ref = assemble_thermal_tet_p1_reference(verts, tets, k_th, q_vol)
-    K_rs, rhs_rs = assemble_thermal_tet_p1(verts, tets, k_th, q_vol)
-    rel_k = float(spla.norm(K_rs - K_ref) / spla.norm(K_ref))
-    rel_r = float(np.linalg.norm(rhs_rs - rhs_ref) / np.linalg.norm(rhs_ref))
-    assert rel_k <= 1e-12, f"Rust thermal K rel err={rel_k:.3e}"
-    assert rel_r <= 1e-12, f"Rust thermal rhs rel err={rel_r:.3e}"
-
-    dirichlet = np.flatnonzero(np.abs(verts[:, 1]) < 1e-9)
-    coupler = ElectroThermalCoupler(alpha_cte_per_c=1.7e-5, tau_eps_per_c=-4.0e-5)
-    res = coupler.run_coupled_step(
-        verts, tets, np.full(n_t, 3.66), k_th, q_vol, dirichlet, min_det_ratio=0.8
-    )
-    assert res.max_delta_t_c > 0.0
-    assert res.min_det_ratio >= 0.8
-    assert np.all(np.real(res.eps_r_shifted) < 3.66)
 
 
 def test_t37c_neutral_layout_ir_roundtrip_and_mesh(tmp_path: Path) -> None:

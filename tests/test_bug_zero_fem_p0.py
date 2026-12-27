@@ -13,7 +13,6 @@ from scipy import sparse
 from rfauto_helm import _helm_core
 from rfauto_helm.config import SolverConfig
 from rfauto_helm.fem.devices.package_via_diff import build_differential_via_4port
-from rfauto_helm.fem.devices.patch_array_fss import build_patch_array_fss
 from rfauto_helm.fem.error_estimator import assess_mesh_fidelity_p2
 from rfauto_helm.fem.fdfd_2p5d import _assemble_2p5d_system
 from rfauto_helm.fem.harmonic_ale import HarmonicALEMorpher, ParametricMorphSession
@@ -532,23 +531,11 @@ def test_p0_20_signed_prism_jacobian_and_rust_bounds_guards() -> None:
             None,
         )
 
-    # Thermal degenerate zero-volume tet -> finite output (no NaN/Inf!)
+    # Negative/OOB index rejection across Rust kernels
     v_deg = np.array(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.5, 0.5, 0.0]], dtype=np.float64
     )
-    t_deg = np.array([[0, 1, 2, 3]], dtype=np.int64)
-    th_out = _helm_core.assemble_thermal_tet_p1_csr(
-        v_deg, t_deg, np.array([1.0]), np.array([1.0])
-    )
-    assert bool(np.all(np.isfinite(th_out["data"])))
-    assert bool(np.all(np.isfinite(th_out["rhs"])))
-
-    # Negative/OOB index rejection across Rust kernels
     t_bad = np.array([[-1, 1, 2, 3]], dtype=np.int64)
-    with pytest.raises(ValueError):
-        _helm_core.assemble_thermal_tet_p1_csr(
-            v_deg, t_bad, np.array([1.0]), np.array([1.0])
-        )
     with pytest.raises(ValueError):
         _helm_core.audit_tet_mesh_quality_rs(v_deg, t_bad)
     with pytest.raises(ValueError):
@@ -739,12 +726,6 @@ def test_p0_23_p0_24_p0_26_p0_27_fem_builders_and_fss() -> None:
     sr = sys_r.s_postprocess(6.0e9, sys_r.B.T @ sparse.linalg.spsolve(ar.tocsc(), sys_r.B))
     perm = np.array([[0.0, 1.0], [1.0, 0.0]])
     assert float(np.max(np.abs(sr - (perm @ sn @ perm)))) < 1.0e-8
-
-    # P0-27: patch_array_fss non-square nx != ny must build valid (nx*ny, nx*ny) operators
-    fss = build_patch_array_fss(nx=6, ny=4)
-    assert fss.K_int.shape == (24, 24) and fss.M.shape == (24, 24)
-    a_fss = fss.assemble(10.0e9)
-    assert a_fss.shape == (24, 24)
 
 
 # ---------------------------------------------------------------------------

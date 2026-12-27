@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -51,6 +51,57 @@ def compute_rfjit_key(
     h.update(np.ascontiguousarray(a_csr.indptr, dtype=np.int64).tobytes())
     h.update(np.ascontiguousarray(a_csr.indices, dtype=np.int64).tobytes())
     h.update(np.ascontiguousarray(a_csr.data, dtype=np.complex128).tobytes())
+    if metadata:
+        meta_json = json.dumps(dict(metadata), sort_keys=True, separators=(",", ":"), default=str)
+        h.update(b"|META|")
+        h.update(meta_json.encode("utf-8"))
+    return h.hexdigest()
+
+
+def compute_board_rfjit_key(
+    *,
+    case_name: str,
+    model_name: str,
+    n_free: int,
+    n_ports: int,
+    z0_ohms: float,
+    port_z0_ohms: np.ndarray,
+    affine_blocks: Sequence[sparse.spmatrix],
+    freqs_hz: np.ndarray,
+    max_anchors: int,
+    use_voronoi_lfs: bool,
+    port_mode_mat: np.ndarray | None = None,
+    metadata: Mapping[str, Any] | None = None,
+    engine_version: str = __version__,
+) -> str:
+    """Compute a deterministic SHA-256 content-address key for a board Krylov basis."""
+    h = hashlib.sha256()
+    h.update(f"rfjit-board-v{RFJIT_SCHEMA_VERSION}|eng={engine_version}|case={case_name}|".encode())
+    h.update(f"model={model_name}|nf={n_free}|np={n_ports}|ma={max_anchors}|".encode())
+    h.update(f"vlfs={int(bool(use_voronoi_lfs))}|".encode())
+    h.update(np.float64(z0_ohms).tobytes())
+    h.update(np.ascontiguousarray(port_z0_ohms, dtype=np.float64).tobytes())
+    h.update(b"|FREQS|")
+    h.update(np.ascontiguousarray(freqs_hz, dtype=np.float64).tobytes())
+    h.update(f"|NBLK={len(affine_blocks)}|".encode())
+    for blk in affine_blocks:
+        b_csr = blk.tocsr()
+        h.update(np.int64(b_csr.shape[0]).tobytes())
+        h.update(np.int64(b_csr.shape[1]).tobytes())
+        h.update(np.int64(b_csr.nnz).tobytes())
+        h.update(np.ascontiguousarray(b_csr.indptr, dtype=np.int64).tobytes())
+        h.update(np.ascontiguousarray(b_csr.indices, dtype=np.int64).tobytes())
+        b_data = np.asarray(b_csr.data)
+        if np.iscomplexobj(b_data):
+            h.update(b"C128")
+            h.update(np.ascontiguousarray(b_data, dtype=np.complex128).tobytes())
+        else:
+            h.update(b"F64")
+            h.update(np.ascontiguousarray(b_data, dtype=np.float64).tobytes())
+    if port_mode_mat is not None:
+        pm = np.ascontiguousarray(port_mode_mat)
+        h.update(f"|PM={pm.shape}:{pm.dtype}|".encode())
+        h.update(pm.tobytes())
     if metadata:
         meta_json = json.dumps(dict(metadata), sort_keys=True, separators=(",", ":"), default=str)
         h.update(b"|META|")
@@ -133,7 +184,12 @@ class RfJitSchurCache:
         """Atomically persist `s_bg` as uncompressed raw `.rfjit` binary + JSON manifest."""
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         bin_path, meta_path = self._paths(key_sha256)
-        arr = np.ascontiguousarray(s_bg, dtype=np.complex128)
+        raw_in = np.asarray(s_bg)
+        arr = (
+            np.ascontiguousarray(raw_in, dtype=np.float64)
+            if (np.issubdtype(raw_in.dtype, np.floating) and raw_in.ndim == 2)
+            else np.ascontiguousarray(raw_in, dtype=np.complex128)
+        )
         raw_bytes = arr.tobytes()
         arr_sha = hashlib.sha256(raw_bytes).hexdigest()
 
@@ -164,5 +220,6 @@ class RfJitSchurCache:
 __all__ = [
     "RFJIT_SCHEMA_VERSION",
     "RfJitSchurCache",
+    "compute_board_rfjit_key",
     "compute_rfjit_key",
 ]

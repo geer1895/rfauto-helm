@@ -30,12 +30,11 @@ from rfauto_helm.solver.roussopoulos_gate import (
     evaluate_roussopoulos_gate,
 )
 
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 
 
 def load_session_api() -> dict[str, Any]:
-    """Lazily import core parametric session, APF Schur, optimizer, cache, and pool APIs."""
-    from rfauto_helm.runtime.pd_session_pool import PDSessionPool
+    """Lazily import core parametric session, APF Schur, optimizer, and operator cache APIs."""
     from rfauto_helm.solver.apf_schur import APFSchurEngine, BroadbandAPFEngine
     from rfauto_helm.solver.opt_bridge import (
         BroadbandOptimizerBridge,
@@ -50,7 +49,6 @@ def load_session_api() -> dict[str, Any]:
         "BroadbandAPFEngine": BroadbandAPFEngine,
         "BroadbandOptimizerBridge": BroadbandOptimizerBridge,
         "CertifiedOptimizationGuard": CertifiedOptimizationGuard,
-        "PDSessionPool": PDSessionPool,
         "ParametricSweepSession": ParametricSweepSession,
         "RadixOperatorTree": RadixOperatorTree,
         "fsi_early_kill_screen": fsi_early_kill_screen,

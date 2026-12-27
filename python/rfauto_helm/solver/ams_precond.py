@@ -26,35 +26,38 @@ def _symmetric_gs_smooth(
     n_sweeps: int = 1,
     use_rust: bool = True,
 ) -> np.ndarray:
-    """Apply symmetric Gauss-Seidel smoothing via Rust `_helm_core` (or damped Jacobi fallback)."""
-    if use_rust and A_csr.shape[0] >= 16:
-        try:
-            from rfauto_helm import _helm_core
-
-            fn = getattr(_helm_core, "symmetric_gs_sweep_csr_soa", None)
-            if fn is not None:
-                ip = np.ascontiguousarray(A_csr.indptr, dtype=np.int64)
-                idx = np.ascontiguousarray(A_csr.indices, dtype=np.int64)
-                vr = np.ascontiguousarray(A_csr.data.real, dtype=np.float64)
-                vi = np.ascontiguousarray(A_csr.data.imag, dtype=np.float64)
-                xr, xi = fn(
-                    ip,
-                    idx,
-                    vr,
-                    vi,
-                    np.ascontiguousarray(x.real, dtype=np.float64),
-                    np.ascontiguousarray(x.imag, dtype=np.float64),
-                    np.ascontiguousarray(rhs.real, dtype=np.float64),
-                    np.ascontiguousarray(rhs.imag, dtype=np.float64),
-                    float(omega),
-                    int(n_sweeps),
-                )
-                return np.asarray(xr + 1j * xi, dtype=np.complex128)
-        except ImportError:
-            pass
-    out = x.copy()
+    """Apply exact symmetric Gauss-Seidel smoothing via compiled SciPy triangular sweeps."""
+    del use_rust
+    n = int(A_csr.shape[0])
+    out = np.array(x, dtype=np.complex128, copy=True)
+    if n == 0:
+        return out
+    w = float(omega)
+    diag = np.asarray(A_csr.diagonal(), dtype=np.complex128)
+    safe_diag = np.where(np.abs(diag) > 1.0e-30, diag, 1.0 + 0.0j)
+    l_mat = sparse.tril(A_csr, k=-1, format="csr")
+    u_mat = sparse.triu(A_csr, k=1, format="csr")
+    d_w = sparse.diags(safe_diag / w, format="csr", dtype=np.complex128)
+    lower = (d_w + l_mat).tocsr()
+    upper = (d_w + u_mat).tocsr()
     for _ in range(max(1, int(n_sweeps))):
-        out += float(omega) * (inv_diag * (rhs - A_csr @ out))
+        r_fwd = rhs - A_csr @ out
+        if r_fwd.ndim == 1 or r_fwd.shape[1] == 1:
+            r1 = r_fwd.ravel()
+            dx_fwd = spla.spsolve_triangular(lower, r1, lower=True, overwrite_b=False)
+            out = out + dx_fwd.reshape(out.shape)
+            r_bwd = (rhs - A_csr @ out).ravel()
+            dx_bwd = spla.spsolve_triangular(upper, r_bwd, lower=False, overwrite_b=False)
+            out = out + dx_bwd.reshape(out.shape)
+        else:
+            for col in range(r_fwd.shape[1]):
+                dx_fwd = spla.spsolve_triangular(lower, r_fwd[:, col], lower=True)
+                out[:, col] = out[:, col] + dx_fwd
+            r_bwd = rhs - A_csr @ out
+            for col in range(r_bwd.shape[1]):
+                dx_bwd = spla.spsolve_triangular(upper, r_bwd[:, col], lower=False)
+                out[:, col] = out[:, col] + dx_bwd
+    del inv_diag
     return out
 
 

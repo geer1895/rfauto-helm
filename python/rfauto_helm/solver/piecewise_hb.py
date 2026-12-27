@@ -4155,18 +4155,28 @@ def _build_dual_pa_network(
             y_em[k, 3, 4] -= g_aux_comb
             y_em[k, 4, 3] -= g_aux_comb
     else:
-        # Balanced PA: Schur-reduced 90° quadrature branch-line hybrid (ports D1=1, D2=3, OUT=4)
-        s3 = -(0.999 / math.sqrt(2.0)) * np.array(
-            [
-                [0.0, 0.0, 1.0j],
-                [0.0, 0.0, 1.0],
-                [1.0j, 1.0, 0.0],
-            ],
-            dtype=np.complex128,
-        )
-        y3 = sparam_to_yparam(s3, z0_ohm=float(z0_ohm))
+        # Balanced PA: exact frequency-dispersive 4-port 90° branch-line hybrid coupler
+        # (series arms Y_s = sqrt(2)*Y0, shunt arms Y_p = Y0, theta(f) = (pi/2)*(f/f0),
+        # ISO port 3 terminated in matched Z0 and Schur-reduced to ports (D1=1, D2=3, OUT=4)).
+        y0_hyb = 1.0 / float(z0_ohm)
+        ys_hyb = math.sqrt(2.0) * y0_hyb
+        yp_hyb = y0_hyb
         idx3 = (1, 3, 4)
         for k in range(1, k_freqs):
+            ratio = max(float(freqs_hz[k]) / max(f0, 1.0), 1.0e-6)
+            gl_h = complex(0.002 * math.sqrt(ratio), 0.5 * math.pi * ratio)
+            sh_h = np.sinh(gl_h)
+            coth_h = np.cosh(gl_h) / sh_h
+            csch_h = 1.0 / sh_h
+            # Nodes: 0=D1, 1=D2, 2=OUT, 3=ISO
+            y4 = np.zeros((4, 4), dtype=np.complex128)
+            for a_n, b_n, yc in ((0, 2, ys_hyb), (1, 3, ys_hyb), (0, 1, yp_hyb), (2, 3, yp_hyb)):
+                y4[a_n, a_n] += yc * coth_h
+                y4[b_n, b_n] += yc * coth_h
+                y4[a_n, b_n] -= yc * csch_h
+                y4[b_n, a_n] -= yc * csch_h
+            y_ii = y4[3, 3] + y0_hyb
+            y3 = y4[:3, :3] - np.outer(y4[:3, 3], y4[3, :3]) / y_ii
             y_em[k, 0, 0] = inv_z0
             y_em[k, 2, 2] = inv_z0
             for a_i, pa in enumerate(idx3):
@@ -5120,8 +5130,395 @@ def export_ndf_stability_json(
     return p
 
 
+def _solve_colpitts_hemt_oscillator_hb(
+    *,
+    c1_f: float,
+    c2_f: float,
+    l_h: float,
+    r_tank_ohm: float,
+    r_esr_ohm: float,
+    r_gg_ohm: float,
+    r_dd_ohm: float,
+    v_gg_v: float,
+    v_dd_v: float,
+    n_harmonics: int,
+    f_offsets_hz: Sequence[float] | np.ndarray | None,
+    temp_k: float,
+    flicker_kf: float,
+    flicker_af: float,
+    tol_rel: float,
+    max_iters: int,
+    device_params: Mapping[str, float] | None,
+) -> dict[str, Any]:
+    """2-node Angelov HEMT Colpitts/Pierce LC oscillator via augmented HB + Demir Floquet PPV.
+
+    Nodes: 0 = Gate, 1 = Drain.
+    Tank:  AC-coupled inductor `L` (with `r_esr_ohm` series loss) between Drain and Gate,
+           capacitors `C1` (Drain-Gnd) and `C2` (Gate-Gnd), tank loss `r_tank_ohm`.
+    Bias:  `v_gg_v` via `r_gg_ohm` (100 nH RF choke), `v_dd_v` via `r_dd_ohm` (100 nH RF choke).
+    Solves `[F_HB(V_gate, V_drain, f_osc); Im(V_drain,1)] = 0` with exact analytical Jacobian
+    and computes exact 2-node Demir-Mehrotra-Roychowdhury Floquet PPV `v_1(t)`.
+    """
+    k_b = 1.380_649e-23
+    h = max(1, int(n_harmonics))
+    k_freqs = h + 1
+    n_u = 1 + 2 * h
+    n_tot = 2 * n_u
+    n_t = max(64, 1 << int(math.ceil(math.log2(max(8 * h + 4, 32)))))
+    thetas = 2.0 * math.pi * np.arange(n_t, dtype=np.float64) / float(n_t)
+    cos_mat = np.column_stack([np.cos(k * thetas) for k in range(1, k_freqs)])
+    sin_mat = np.column_stack([np.sin(k * thetas) for k in range(1, k_freqs)])
+
+    p = dict(DEFAULT_ANGELOV_HEMT_PARAMS)
+    p["i_pk"] = 0.08
+    if device_params:
+        p.update({str(k): float(v) for k, v in device_params.items()})
+    i_pk = float(p["i_pk"])
+    v_pk = float(p["v_pk"])
+    p1 = float(p["p1"])
+    alpha_h = float(p["alpha"])
+    lam_ch = float(p["lambda_ch"])
+    g_ds0 = float(p.get("g_ds0", 0.0))
+    c_gs = float(p.get("c_gs0", 0.14e-12))
+    c_gd = float(p.get("c_gd0", 0.015e-12))
+    c_ds = float(p.get("c_ds0", 0.06e-12))
+    i_gs = float(p.get("i_g_s", 1.0e-9))
+    n_g = float(p.get("n_g", 1.20))
+    v_t_th = float(p.get("v_t", 0.02585199))
+    v_g_crit = float(p.get("v_g_crit", 0.85))
+    c_block = 100.0e-12
+    l_choke = 100.0e-9
+
+    g_gg = 1.0 / max(float(r_gg_ohm), 1.0e-6)
+    g_dd = 1.0 / max(float(r_dd_ohm), 1.0e-6)
+    g_tank = 1.0 / max(float(r_tank_ohm), 1.0e-6)
+    c_eq = (float(c1_f) * float(c2_f)) / max(float(c1_f) + float(c2_f), 1.0e-30)
+    f0_est = 1.0 / (2.0 * math.pi * math.sqrt(max(float(l_h) * c_eq, 1.0e-36)))
+
+    def _eval_hemt_v(
+        vgs: np.ndarray, vds: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        dv = vgs - v_pk
+        t1 = np.tanh(p1 * dv)
+        t2 = np.tanh(alpha_h * vds)
+        base = i_pk * (1.0 + t1)
+        scale = 1.0 + lam_ch * vds
+        ids = base * t2 * scale + g_ds0 * vds
+        gm = i_pk * p1 * (1.0 - t1 * t1) * t2 * scale
+        gds = base * (alpha_h * (1.0 - t2 * t2) * scale + lam_ch * t2) + g_ds0
+        # Clamped gate Schottky diode
+        inv_nvt = 1.0 / max(n_g * v_t_th, 1.0e-9)
+        ig = np.empty_like(vgs)
+        gg = np.empty_like(vgs)
+        lo = vgs <= v_g_crit
+        if np.any(lo):
+            ex = np.exp(np.clip(vgs[lo] * inv_nvt, -60.0, 60.0))
+            ig[lo] = i_gs * (ex - 1.0)
+            gg[lo] = i_gs * inv_nvt * ex
+        hi = ~lo
+        if np.any(hi):
+            ex_c = math.exp(min(v_g_crit * inv_nvt, 60.0))
+            g_c = i_gs * inv_nvt * ex_c
+            ig[hi] = i_gs * (ex_c - 1.0) + g_c * (vgs[hi] - v_g_crit)
+            gg[hi] = g_c
+        return ig, ids, gg, gm, gds
+
+    def _y_net(f_hz: float) -> np.ndarray:
+        y = np.zeros((2, 2), dtype=np.complex128)
+        if f_hz <= 0.0:
+            y[0, 0] = g_gg
+            y[1, 1] = g_dd
+            return y
+        w = 2.0 * math.pi * float(f_hz)
+        y_gb = 1.0 / (1j * w * l_choke + r_gg_ohm)
+        y_db = 1.0 / (1j * w * l_choke + r_dd_ohm)
+        y_l = 1.0 / (1j * w * l_h + 1.0 / (1j * w * c_block) + r_esr_ohm)
+        y[0, 0] = y_gb + 1j * w * (c2_f + c_gs + c_gd) + y_l + g_tank
+        y[1, 1] = y_db + 1j * w * (c1_f + c_ds + c_gd) + y_l + g_tank
+        y[0, 1] = -y_l - 1j * w * c_gd
+        y[1, 0] = -y_l - 1j * w * c_gd
+        return y
+
+    def _dy_net_df(f_hz: float) -> np.ndarray:
+        if f_hz <= 0.0:
+            return np.zeros((2, 2), dtype=np.complex128)
+        df = max(1.0e-6 * f_hz, 1.0)
+        return (_y_net(f_hz + df) - _y_net(f_hz - df)) / (2.0 * df)
+
+    # Step 1: Exact DC operating point via Newton-Raphson
+    vg_dc = float(v_gg_v)
+    vd_dc = float(v_dd_v) * 0.5
+    for _ in range(40):
+        ig0, id0, gg0, gm0, gds0 = _eval_hemt_v(
+            np.array([vg_dc]), np.array([vd_dc])
+        )
+        r0 = float(ig0[0]) + g_gg * (vg_dc - v_gg_v)
+        r1 = float(id0[0]) + g_dd * (vd_dc - v_dd_v)
+        if max(abs(r0), abs(r1)) < 1.0e-13:
+            break
+        j_dc = np.array(
+            [[float(gg0[0]) + g_gg, 0.0], [float(gm0[0]), float(gds0[0]) + g_dd]],
+            dtype=np.float64,
+        )
+        d_dc = np.linalg.solve(j_dc, -np.array([r0, r1], dtype=np.float64))
+        vg_dc += float(d_dc[0])
+        vd_dc = max(0.05, vd_dc + float(d_dc[1]))
+    _, _, gg_op, gm_op, gds_op = _eval_hemt_v(np.array([vg_dc]), np.array([vd_dc]))
+    g_dev_ss = np.array(
+        [[float(gg_op[0]), 0.0], [float(gm_op[0]), float(gds_op[0])]], dtype=np.complex128
+    )
+
+    # Step 2: Exact Kurokawa startup condition scan on drain driving-point admittance Y_in(f)
+    def _y_in_drain(f_hz: float) -> complex:
+        yt = _y_net(f_hz) + g_dev_ss
+        return complex(yt[1, 1] - yt[1, 0] * yt[0, 1] / yt[0, 0])
+
+    scan_fs = np.linspace(0.4 * f0_est, 1.8 * f0_est, 161)
+    y_in_vals = np.array([_y_in_drain(float(f)) for f in scan_fs], dtype=np.complex128)
+    f_start: float | None = None
+    best_neg_re = 0.0
+    for i in range(scan_fs.size - 1):
+        if y_in_vals[i].imag * y_in_vals[i + 1].imag <= 0.0:
+            fc = float(
+                brentq(
+                    lambda f: float(_y_in_drain(float(f)).imag),
+                    float(scan_fs[i]),
+                    float(scan_fs[i + 1]),
+                    xtol=1.0e-5,
+                )
+            )
+            yc = _y_in_drain(fc)
+            if yc.real < best_neg_re:
+                best_neg_re = float(yc.real)
+                f_start = fc
+    if f_start is None:
+        raise ValueError(
+            "Kurokawa oscillation startup condition violated for colpitts_hemt: "
+            "no negative-conductance zero-susceptance crossing found."
+        )
+
+    # Basis & DFT matrices
+    basis = np.empty((n_t, n_u), dtype=np.float64)
+    basis[:, 0] = 1.0
+    for k in range(1, k_freqs):
+        basis[:, 2 * k - 1] = cos_mat[:, k - 1]
+        basis[:, 2 * k] = -sin_mat[:, k - 1]
+    dft_w = np.empty((n_u, n_t), dtype=np.float64)
+    dft_w[0, :] = 1.0 / float(n_t)
+    for k in range(1, k_freqs):
+        dft_w[2 * k - 1, :] = 2.0 * cos_mat[:, k - 1] / float(n_t)
+        dft_w[2 * k, :] = -2.0 * sin_mat[:, k - 1] / float(n_t)
+
+    def _assemble_2node(
+        x_vec: np.ndarray, f_osc: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        xg = x_vec[:n_u]
+        xd = x_vec[n_u:]
+        vg_t = basis @ xg
+        vd_t = basis @ xd
+        ig_t, id_t, gg_t, gm_t, gds_t = _eval_hemt_v(vg_t, vd_t)
+        res = np.empty(n_tot, dtype=np.float64)
+        res[:n_u] = dft_w @ ig_t
+        res[n_u:] = dft_w @ id_t
+
+        j_hb = np.zeros((n_tot, n_tot), dtype=np.float64)
+        j_hb[:n_u, :n_u] = dft_w @ (gg_t[:, np.newaxis] * basis)
+        j_hb[n_u:, :n_u] = dft_w @ (gm_t[:, np.newaxis] * basis)
+        j_hb[n_u:, n_u:] = dft_w @ (gds_t[:, np.newaxis] * basis)
+        df_dfosc = np.zeros(n_tot, dtype=np.float64)
+
+        # DC anchor (k=0) with bias sources
+        res[0] += g_gg * (xg[0] - v_gg_v)
+        res[n_u] += g_dd * (xd[0] - v_dd_v)
+        j_hb[0, 0] += g_gg
+        j_hb[n_u, n_u] += g_dd
+
+        for k in range(1, k_freqs):
+            fk = float(k) * f_osc
+            yk = _y_net(fk)
+            dyk = _dy_net_df(fk) * float(k)
+            vk = np.array(
+                [complex(xg[2 * k - 1], xg[2 * k]), complex(xd[2 * k - 1], xd[2 * k])],
+                dtype=np.complex128,
+            )
+            yv = yk @ vk
+            dv = dyk @ vk
+            for p_idx in range(2):
+                off = p_idx * n_u
+                res[off + 2 * k - 1] += yv[p_idx].real
+                res[off + 2 * k] += yv[p_idx].imag
+                df_dfosc[off + 2 * k - 1] = dv[p_idx].real
+                df_dfosc[off + 2 * k] = dv[p_idx].imag
+                for q_idx in range(2):
+                    q_off = q_idx * n_u
+                    yq = yk[p_idx, q_idx]
+                    j_hb[off + 2 * k - 1, q_off + 2 * k - 1] += yq.real
+                    j_hb[off + 2 * k - 1, q_off + 2 * k] -= yq.imag
+                    j_hb[off + 2 * k, q_off + 2 * k - 1] += yq.imag
+                    j_hb[off + 2 * k, q_off + 2 * k] += yq.real
+        return res, j_hb, df_dfosc, vg_t, vd_t
+
+    # Initial guess via exact 1st-harmonic describing-function root Re(Y_in(f_start, A_d)) = 0
+    # so Newton launches directly in the limit-cycle basin instead of the trivial DC fixed point.
+    yt0 = _y_net(f_start) + g_dev_ss
+    ratio_gd = -yt0[0, 1] / yt0[0, 0]
+    y_n0 = _y_net(f_start)
+    y_load_eff = y_n0[1, 1] + y_n0[1, 0] * ratio_gd
+    cos1 = cos_mat[:, 0]
+    sin1 = sin_mat[:, 0]
+    exp_m1 = cos1 - 1j * sin1
+
+    def _df_re_yin(ad: float) -> float:
+        vd_s = vd_dc + ad * cos1
+        vg_s = vg_dc + ad * (ratio_gd.real * cos1 - ratio_gd.imag * sin1)
+        _, id_s, _, _, _ = _eval_hemt_v(vg_s, vd_s)
+        id1 = 2.0 * np.mean(id_s * exp_m1)
+        return float((y_load_eff + id1 / max(ad, 1.0e-6)).real)
+
+    ad_grid = np.linspace(0.1, max(2.5 * vd_dc, 2.0), 40)
+    re_vals = [_df_re_yin(float(a)) for a in ad_grid]
+    a_seed = 0.8 * vd_dc
+    for i in range(len(ad_grid) - 1):
+        if re_vals[i] < 0.0 and re_vals[i + 1] >= 0.0:
+            a_seed = float(
+                brentq(_df_re_yin, float(ad_grid[i]), float(ad_grid[i + 1]), xtol=1.0e-4)
+            )
+            break
+
+    x = np.zeros(n_tot, dtype=np.float64)
+    x[0] = vg_dc
+    x[n_u] = vd_dc
+    v1_g = a_seed * ratio_gd
+    x[1] = v1_g.real
+    x[2] = v1_g.imag
+    x[n_u + 1] = a_seed
+    x[n_u + 2] = 0.0
+    gauge_idx = n_u + 2  # Im(V_drain, 1) = 0
+
+    f_osc = f_start
+    converged = False
+    iters = 0
+    rel_res = 1.0
+    j_hb_fin = np.zeros((n_tot, n_tot), dtype=np.float64)
+    df_dfosc_fin = np.zeros(n_tot, dtype=np.float64)
+    vd_t_fin = np.zeros(n_t, dtype=np.float64)
+
+    for it in range(1, max(1, int(max_iters)) + 1):
+        iters = it
+        res, j_hb, df_dfosc, _vg_t, vd_t = _assemble_2node(x, f_osc)
+        j_hb_fin = j_hb
+        df_dfosc_fin = df_dfosc
+        vd_t_fin = vd_t
+        f_aug = np.concatenate([res, [float(x[gauge_idx])]])
+        scale = max(g_dd * float(np.linalg.norm(x)), 1.0e-9)
+        rel_res = float(np.linalg.norm(f_aug) / scale)
+        if rel_res <= float(tol_rel):
+            converged = True
+            break
+        j_aug = np.zeros((n_tot + 1, n_tot + 1), dtype=np.float64)
+        j_aug[:n_tot, :n_tot] = j_hb
+        j_aug[:n_tot, n_tot] = df_dfosc * f_start
+        j_aug[n_tot, gauge_idx] = 1.0
+        step = np.linalg.solve(j_aug, -f_aug)
+        dx = step[:n_tot]
+        df_step = float(step[n_tot]) * f_start
+        # Trust-region step cap keeps Angelov exponential/tanh smooth
+        max_dx = float(np.max(np.abs(dx)))
+        alpha = min(1.0, 0.8 / max_dx) if max_dx > 0.8 else 1.0
+        cur_nrm = float(np.linalg.norm(f_aug))
+        while alpha > 1.0e-4:
+            x_try = x + alpha * dx
+            f_try = max(0.2 * f0_est, f_osc + alpha * df_step)
+            r_try, _, _, _, _ = _assemble_2node(x_try, f_try)
+            f_try_aug = np.concatenate([r_try, [float(x_try[gauge_idx])]])
+            if float(np.linalg.norm(f_try_aug)) < (1.0 - 1.0e-4 * alpha) * cur_nrm:
+                x = x_try
+                f_osc = f_try
+                break
+            alpha *= 0.5
+        else:
+            x = x + 0.1 * dx
+            f_osc = max(0.2 * f0_est, f_osc + 0.1 * df_step)
+
+    v_fund_amp = float(math.hypot(x[n_u + 1], x[n_u + 2]))
+    if v_fund_amp < 0.05:
+        raise RuntimeError(
+            f"colpitts_hemt converged to trivial DC solution (V1={v_fund_amp:.3e} V) "
+            "instead of a non-trivial limit cycle."
+        )
+
+    # Step 3: Exact 2-node Demir-Mehrotra-Roychowdhury Floquet PPV v_1(t)
+    u_svd, s_svd, _vt_svd = np.linalg.svd(j_hb_fin, full_matrices=True)
+    w_ppv = u_svd[:, -1].copy()
+    dq_dt = df_dfosc_fin * f_osc
+    pw = np.full(n_tot, 0.5, dtype=np.float64)
+    pw[0] = 1.0
+    pw[n_u] = 1.0
+    v1_hb_raw = w_ppv / pw
+    biortho = float(np.sum(pw * v1_hb_raw * dq_dt))
+    if abs(biortho) <= 1.0e-30:
+        raise RuntimeError("Degenerate colpitts_hemt PPV biorthogonality normalization")
+    v1_hb = v1_hb_raw / biortho
+    ppv_d_t = basis @ v1_hb[n_u:]
+    gamma_rms_sq = float(np.mean(ppv_d_t * ppv_d_t))
+    v1_dc = float(np.mean(ppv_d_t))
+
+    s_i_white = 4.0 * k_b * max(float(temp_k), 0.0) * g_tank
+    c_white = 0.5 * gamma_rms_sq * s_i_white
+    f_offs = (
+        np.asarray(f_offsets_hz, dtype=np.float64).ravel()
+        if f_offsets_hz is not None
+        else np.array([1.0e3, 1.0e4, 1.0e5, 1.0e6, 1.0e7], dtype=np.float64)
+    )
+    i_abs_mean = float(np.mean(np.abs(vd_t_fin) * g_tank))
+    l_white_dbc: list[float] = []
+    l_flicker_dbc: list[float] = []
+    l_total_dbc: list[float] = []
+    for df in f_offs:
+        df_safe = max(float(df), 1.0e-3)
+        lw_lin = (c_white * f_osc * f_osc) / (
+            df_safe * df_safe + (math.pi * c_white * f_osc * f_osc) ** 2
+        )
+        lf_lin = 0.0
+        if flicker_kf > 0.0 and abs(v1_dc) > 0.0:
+            s_fl = float(flicker_kf) * (i_abs_mean ** float(flicker_af)) / df_safe
+            lf_lin = 0.5 * (f_osc * f_osc * v1_dc * v1_dc * s_fl) / (df_safe * df_safe)
+        l_white_dbc.append(float(10.0 * math.log10(max(lw_lin, 1.0e-30))))
+        l_flicker_dbc.append(float(10.0 * math.log10(max(lf_lin, 1.0e-30))))
+        l_total_dbc.append(float(10.0 * math.log10(max(lw_lin + lf_lin, 1.0e-30))))
+
+    return {
+        "schema_version": "1.0",
+        "topology": "colpitts_hemt",
+        "method": "kurokawa_autonomous_hb_demir_ppv",
+        "converged": bool(converged),
+        "newton_iters": int(iters),
+        "rel_residual": float(rel_res),
+        "f_tank_hz": float(f0_est),
+        "f_startup_kurokawa_hz": float(f_start),
+        "f_osc_hz": float(f_osc),
+        "dc_operating_point": {"v_gs_v": vg_dc, "v_ds_v": vd_dc, "g_m_s": float(gm_op[0])},
+        "v_fund_amp_v": v_fund_amp,
+        "v_harmonics_gate": x[:n_u].tolist(),
+        "v_harmonics_drain": x[n_u:].tolist(),
+        "v_harmonics": x[n_u:].tolist(),
+        "ppv_hb": v1_hb.tolist(),
+        "ppv_time": ppv_d_t.tolist(),
+        "ppv_dc": v1_dc,
+        "ppv_rms_sq": gamma_rms_sq,
+        "demir_c_white": float(c_white),
+        "s_i_white_a2_hz": float(s_i_white),
+        "f_offsets_hz": f_offs.tolist(),
+        "phase_noise_white_dbc_hz": l_white_dbc,
+        "phase_noise_flicker_dbc_hz": l_flicker_dbc,
+        "phase_noise_total_dbc_hz": l_total_dbc,
+        "svd_null_ratio": float(s_svd[-1] / max(s_svd[0], 1.0e-30)),
+    }
+
+
 def solve_autonomous_oscillator_hb(
     *,
+    topology: str = "vdp_rlc",
     r_ohm: float = 100.0,
     l_h: float = 1.0e-9,
     c_f: float = 1.0e-12,
@@ -5140,20 +5537,83 @@ def solve_autonomous_oscillator_hb(
     f_scan_max_hz: float | None = None,
     y_tank_fn: Any | None = None,
     i_nl_fn: Any | None = None,
+    c1_f: float = 2.0e-12,
+    c2_f: float = 2.0e-12,
+    r_esr_ohm: float = 2.0,
+    r_gg_ohm: float = 1000.0,
+    r_dd_ohm: float = 10.0,
+    v_gg_v: float = -0.35,
+    v_dd_v: float = 3.0,
+    device_params: Mapping[str, float] | None = None,
 ) -> dict[str, Any]:
     """Autonomous oscillator Kurokawa startup + augmented HB + Demir Floquet PPV phase noise.
 
-    Solves `[F_HB(V, f_osc); Im(V_1)] = 0` to `rel_res <= tol_rel` (default `1e-11`) where:
-    - For default Van der Pol / cubic negative-conductance parallel RLC tank:
-      `Y_tank(f) = 1/R + j*(2*pi*f*C - 1/(2*pi*f*L))` (with DC anchor `Y_tank(0) = 1/R`),
-      `i_nl(v) = -g_neg * v + g_quad * v^2 + g_cubic * v^3`.
-    - Computes the exact Demir-Mehrotra-Roychowdhury Floquet PPV `v_1(t)` (left null vector
-      of the un-gauged autonomous HB Jacobian `J_HB^T w = 0`, normalized by exact
-      biorthogonality `(1/T) int_0^T v_1(t) * (f_osc * dF/df_osc)(t) dt = 1`).
-    - Yields exact white-noise `1/f^2` diffusion constant `c` and SSB phase noise `L(df)`
-      including cyclostationary `1/f^3` baseband flicker upconversion when `g_quad != 0`
-      and `flicker_kf > 0`.
+    Supported `topology` modes:
+    - `"vdp_rlc"` (default, backward compatible): cubic negative-conductance parallel RLC tank.
+    - `"diode_resonator"`: Shockley junction diode (`I_s*(exp(V/(n V_T))-1)`) + negative-conductance
+      active resonator across a parallel RLC tank.
+    - `"colpitts_hemt"`: 2-node Angelov HEMT Colpitts/Pierce LC transistor oscillator with exact
+      DC bias solve, Kurokawa drain-admittance startup scan, and 2-node Demir Floquet PPV.
+
+    Solves `[F_HB(V, f_osc); Im(V_1)] = 0` to `rel_res <= tol_rel` and computes the exact
+    Demir-Mehrotra-Roychowdhury Floquet PPV `v_1(t)` and SSB phase noise `L(df)`.
     """
+    topo = str(topology).strip().lower()
+    if topo == "colpitts_hemt":
+        return _solve_colpitts_hemt_oscillator_hb(
+            c1_f=float(c1_f),
+            c2_f=float(c2_f),
+            l_h=float(l_h) if l_h != 1.0e-9 else 2.0e-9,
+            r_tank_ohm=float(r_ohm) if r_ohm != 100.0 else 250.0,
+            r_esr_ohm=float(r_esr_ohm),
+            r_gg_ohm=float(r_gg_ohm),
+            r_dd_ohm=float(r_dd_ohm),
+            v_gg_v=float(v_gg_v),
+            v_dd_v=float(v_dd_v),
+            n_harmonics=int(n_harmonics),
+            f_offsets_hz=f_offsets_hz,
+            temp_k=float(temp_k),
+            flicker_kf=float(flicker_kf),
+            flicker_af=float(flicker_af),
+            tol_rel=min(float(tol_rel), 1.0e-9) if tol_rel > 1.0e-9 else float(tol_rel),
+            max_iters=int(max_iters),
+            device_params=device_params,
+        )
+    if topo == "diode_resonator" and i_nl_fn is None:
+        dp = dict(DEFAULT_SHOCKLEY_DIODE_PARAMS)
+        if device_params:
+            dp.update({str(k): float(v) for k, v in device_params.items()})
+        i_s = float(dp["i_s"])
+        inv_nvt = 1.0 / max(float(dp["n_ideality"]) * float(dp["v_t"]), 1.0e-9)
+        v_crit = float(dp["v_crit"])
+        g_neg_eff = float(g_neg_s)
+
+        def _diode_neg_i_nl(v_arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            va = np.asarray(v_arr, dtype=np.float64)
+            # Symmetric anti-parallel Shockley diode limiter + negative conductance
+            i_tot = -g_neg_eff * va
+            g_tot = np.full_like(va, -g_neg_eff)
+            for sgn in (1.0, -1.0):
+                u = sgn * va
+                lo = u <= v_crit
+                if np.any(lo):
+                    ex = np.exp(np.clip(u[lo] * inv_nvt, -60.0, 60.0))
+                    i_tot[lo] += sgn * i_s * (ex - 1.0)
+                    g_tot[lo] += i_s * inv_nvt * ex
+                hi = ~lo
+                if np.any(hi):
+                    ex_c = math.exp(min(v_crit * inv_nvt, 60.0))
+                    g_c = i_s * inv_nvt * ex_c
+                    i_tot[hi] += sgn * (i_s * (ex_c - 1.0) + g_c * (u[hi] - v_crit))
+                    g_tot[hi] += g_c
+            return i_tot, g_tot
+
+        i_nl_fn = _diode_neg_i_nl
+    elif topo not in ("vdp_rlc", "diode_resonator"):
+        raise ValueError(
+            f"Unknown oscillator topology {topology!r}; expected "
+            "'vdp_rlc', 'diode_resonator', or 'colpitts_hemt'."
+        )
     k_b = 1.380_649e-23
     h = max(1, int(n_harmonics))
     k_freqs = h + 1
@@ -5229,8 +5689,10 @@ def solve_autonomous_oscillator_hb(
             )
             break
     g_load_start = float(_y_tank(f_start).real)
-    # Describing function initial amplitude: Re(Y_tank) + (-g_n + (3/4)*g_c*A^2) = 0
-    if g_n > g_load_start and g_c > 0.0:
+    # Describing function / startup initial amplitude
+    if topo == "diode_resonator" and g_n > g_load_start:
+        a_init = 0.72
+    elif g_n > g_load_start and g_c > 0.0:
         a_init = math.sqrt(4.0 * (g_n - g_load_start) / (3.0 * g_c))
     else:
         raise ValueError(
@@ -5379,6 +5841,7 @@ def solve_autonomous_oscillator_hb(
     v_fund_amp = float(math.hypot(x[1], x[2]))
     return {
         "schema_version": "1.0",
+        "topology": topo,
         "method": "kurokawa_autonomous_hb_demir_ppv",
         "converged": bool(converged),
         "newton_iters": int(iters),

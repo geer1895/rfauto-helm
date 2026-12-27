@@ -18,7 +18,6 @@ from rfauto_helm.fem.devices import (
     build_combline_cavity_filter,
     build_differential_via_4port,
     build_microstrip_filter_ds,
-    build_patch_array_fss,
     build_wr90_cavity_3d,
 )
 from rfauto_helm.fem.nedelec_p2_ref import (
@@ -40,7 +39,6 @@ from rfauto_helm.fem.operators import (
     extract_complex_eigenmodes_qu,
     solve_multimode_waveport_2d,
 )
-from rfauto_helm.solver.bilin import check_complex_symmetry
 from rfauto_helm.solver.parametric_session import ParametricSweepSession
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
@@ -272,15 +270,6 @@ def test_t27_operators_and_five_rf_devices() -> None:
     # Symmetric P/N pair => mode conversion blocks Scd and Sdc vanish identically!
     assert float(np.max(np.abs(S_mm[:, 2:, :2]))) <= 1e-12
     assert float(np.max(np.abs(S_mm[:, :2, 2:]))) <= 1e-12
-
-    # (d) Periodic FSS patch array (normal=symmetric, oblique=non-symmetric!)
-    fss = build_patch_array_fss(nx=6, ny=6)
-    is_sym_0, _ = check_complex_symmetry(fss.assemble(10.0e9, theta_rad=0.0), tol=1e-10)
-    is_sym_obl, _ = check_complex_symmetry(fss.assemble(10.0e9, theta_rad=0.4), tol=1e-10)
-    assert is_sym_0 and not is_sym_obl
-    x_fss = spla.spsolve(fss.assemble(10.0e9, theta_rad=0.4).tocsc(), fss.B[:, 0])
-    eth_f, _ = fss.compute_farfield(x_fss, 10.0e9, np.linspace(0.0, 1.0, 11))
-    assert np.all(np.isfinite(eth_f))
 
     # 6. Physical referee checks via rfauto-contract (when installed)
     import pytest

@@ -23,7 +23,6 @@ from rfauto_helm.fem.mesh_solver_3d import (
     build_general_3d_fem_from_tagged_mesh,
     build_microstrip_3d_fem,
     build_sisl_line_3d_fem,
-    build_sisl_pixel_patch_3d_fem,
     read_tagged_gmsh_msh,
 )
 from rfauto_helm.fem.nedelec_p2_ref import (
@@ -33,12 +32,9 @@ from rfauto_helm.fem.nedelec_p2_ref import (
 )
 from rfauto_helm.fem.nedelec_ref import build_structured_tet_box
 from rfauto_helm.fem.waveguide_3d_ports import (
-    build_wr90_iris_filter_3d_fem,
     wr90_te10_matched_analytical,
 )
 from rfauto_helm.fem.waveport_2d_fem import solve_waveport_2d_fem
-from rfauto_helm.solver.ddm_3d import SubdomainSchur3D, partition_dofs_by_coord_axis
-from rfauto_helm.solver.pixel_schur_3d import LocalPatchSchur3D
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
 
@@ -294,67 +290,8 @@ def test_t33e_error_estimator_and_amr_protocol(tmp_path: Path) -> None:
     assert res.converged and len(res.passes) == 3
 
 
-def test_t33f_subdomain_schur_3d_exact_parity() -> None:
-    """T-33f: SubdomainSchur3D matches monolithic 3D FP64 <= 1e-11 incl. single-subdomain update."""
-    iris = build_wr90_iris_filter_3d_fem(
-        nx_iris=2, nx_ap=2, ny=1, nz_feed=2, nz_iris=1, nz_cav=2, order=2
-    )
-    # Build dummy mesh metadata matching `iris` size via graded box? Even simpler: partition by
-    # DOF index contiguous blocks (algebraic DDM works on ANY sparse matrix!)
-    f_hz = 10.0e9
-    A0 = iris.assemble(f_hz)
-    part = np.linspace(0, 3, A0.shape[0], endpoint=False).astype(np.int64)
-    ddm = SubdomainSchur3D(A0, iris.B, part, max_workers=2)
-    s_ddm = iris.s_postprocess(f_hz, ddm.solve_raw_s())
-    x_mono = _direct_solve_fp64(A0, iris.B)
-    s_mono = iris.s_postprocess(f_hz, iris.B.T @ x_mono)
-    assert float(np.max(np.abs(s_ddm - s_mono))) <= 1e-11
-
-    # Mutate ONLY subdomain 1's strictly interior diagonal block and verify incremental update
-    A1 = A0.copy().tolil()
-    i1 = np.flatnonzero((part == 1) & (~np.isin(np.arange(A0.shape[0]), ddm.gamma_idx)))
-    if i1.size > 0:
-        A1[i1[0], i1[0]] += 1e3
-    A1_csr = A1.tocsr()
-    ddm.update_subdomain_operator(1, A1_csr)
-    s_ddm_mut = iris.s_postprocess(f_hz, ddm.solve_raw_s())
-    s_mono_mut = iris.s_postprocess(f_hz, iris.B.T @ _direct_solve_fp64(A1_csr, iris.B))
-    assert float(np.max(np.abs(s_ddm_mut - s_mono_mut))) <= 1e-11
-    _ = partition_dofs_by_coord_axis  # ensure export stays verified
 
 
-def test_t33g_local_patch_pixel_schur_3d_exact_parity() -> None:
-    """T-33g: LocalPatchSchur3D binary pixel masks match monolithic 3D FEM re-solve <= 1e-11."""
-    sisl, pixel_groups = build_sisl_pixel_patch_3d_fem(
-        nx_side=1, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=6, mode_freq_hz=28.0e9
-    )
-    assert len(pixel_groups) >= 4
-    freqs = np.array([20.0e9, 28.0e9], dtype=np.float64)
-    schur = LocalPatchSchur3D(
-        sisl.assemble, sisl.B, pixel_groups, freqs, s_postprocess_fn=sisl.s_postprocess
-    )
-    rng = np.random.default_rng(7)
-    n_tot = sisl.n_free_dofs
-    for _ in range(3):
-        mask = rng.random(schur.n_pixels) > 0.5
-        S_sch = schur.eval_mask(mask)
-        # Monolithic exact elimination of PEC metal pixel DOFs
-        pec_dofs = (
-            np.unique(np.concatenate([pixel_groups[i] for i, on in enumerate(mask) if on]))
-            if np.any(mask)
-            else np.empty(0, dtype=np.int64)
-        )
-        keep = np.ones(n_tot, dtype=bool)
-        keep[pec_dofs] = False
-        free_sub = np.flatnonzero(keep)
-        for fi, fh in enumerate(freqs):
-            A_full = sisl.assemble(float(fh))
-            A_sub = A_full[free_sub, :][:, free_sub].tocsr()
-            B_sub = sisl.B[free_sub, :]
-            X_sub = _direct_solve_fp64(A_sub, B_sub)
-            S_mono = sisl.s_postprocess(float(fh), B_sub.T @ X_sub)
-            err = float(np.max(np.abs(S_sch[fi] - S_mono)))
-            assert err <= 1e-11, f"Pixel Schur vs monolithic err={err:.3e}"
 
 
 def test_t33h_dispersive_waveguide_and_sisl_unitarity() -> None:

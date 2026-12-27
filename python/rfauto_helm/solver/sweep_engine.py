@@ -2223,88 +2223,6 @@ class _FEBISweepPlugin:
         )
 
 
-class _ORASDDMSweepPlugin:
-    name = "oras_ddm"
-    description = "Two-channel 2nd-order Robin ORAS-DDM + GenEO coarse-space sweep"
-
-    def run(
-        self,
-        freqs_hz: np.ndarray,
-        target: Any,
-        *,
-        config: SolverConfig | None = None,
-        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
-        cancel_token: Any | None = None,
-        **kwargs: Any,
-    ) -> tuple[SolveReceipt, SweepAccounting]:
-        cfg = config or SolverConfig()
-        freqs = np.ascontiguousarray(np.asarray(freqs_hz, dtype=np.float64).ravel())
-        if freqs.size == 0:
-            raise ValueError("freqs_hz must be non-empty")
-
-        # target: dict with {"build_oras": fn(f)->ORASDDMSolver3D, "rhs": B, ...} or object
-        if isinstance(target, Mapping):
-            build_oras = target["build_oras"]
-            rhs = np.asarray(target["rhs"], dtype=np.complex128)
-            obs = np.asarray(target.get("obs", rhs), dtype=np.complex128)
-            s_post = target.get("s_postprocess_fn")
-            port_z = target.get("port_z", kwargs.get("port_z", 50.0))
-        else:
-            build_oras = target.build_oras_at_freq
-            rhs = np.asarray(target.B, dtype=np.complex128)
-            obs = np.asarray(getattr(target, "C", rhs), dtype=np.complex128)
-            s_post = getattr(target, "s_postprocess", None)
-            port_z = kwargs.get("port_z", getattr(target, "port_z_refs", 50.0))
-
-        B_all = rhs[:, np.newaxis] if rhs.ndim == 1 else rhs
-        C_all = obs[:, np.newaxis] if obs.ndim == 1 else obs
-        n_ports = int(B_all.shape[1])
-        tol = float(kwargs.get("tol", cfg.outer_tol))
-        maxiter = int(kwargs.get("maxiter", 80))
-
-        t0 = time.perf_counter()
-        s_all = np.empty((freqs.size, n_ports, n_ports), dtype=np.complex128)
-        total_iters = 0
-        max_res = 0.0
-        for fi, fh in enumerate(freqs):
-            if _is_cancelled(cancel_token):
-                raise SweepCancelledError(f"ORAS-DDM sweep cancelled at freq index {fi}.")
-            solver = build_oras(float(fh))
-            X_raw = np.asarray(solver.solve(B_all, tol=tol, maxiter=maxiter), dtype=np.complex128)
-            X_f = X_raw[:, np.newaxis] if X_raw.ndim == 1 else X_raw
-            total_iters += int(getattr(solver, "last_krylov_iters", 0))
-            max_res = max(max_res, float(getattr(solver, "last_rel_residual", 0.0)))
-            # Strictly non-conjugate bilinear port reaction (Iron Rule 1!)
-            s_raw = bilin_batch_dot(C_all, X_f)
-            s_all[fi] = s_post(float(fh), s_raw) if callable(s_post) else s_raw
-            close_fn = getattr(solver, "close", None)
-            if callable(close_fn):
-                close_fn()
-
-        elapsed = time.perf_counter() - t0
-        acc = SweepAccounting(
-            t_iter_s=elapsed,
-            t_total_e2e_s=elapsed,
-            n_freqs=int(freqs.size),
-            n_iter_converged=int(freqs.size),
-            max_rel_residual=max_res,
-            backend_name="oras_ddm_geneo",
-            is_complex_symmetric=True,
-        )
-        return _finalize_unified_receipt(
-            method_name=self.name,
-            freqs=freqs,
-            s_total=s_all,
-            port_z=port_z,
-            accounting=acc,
-            cfg=cfg,
-            source=kwargs.get("source"),
-            ir_hash=str(kwargs.get("ir_hash", "")),
-            extra_convergence={"total_oras_iters": total_iters},
-            progress_cb=progress_cb,
-        )
-
-
 class _AMSP2SweepPlugin:
     name = "ams"
     description = "Hierarchical p=2 Hiptmair-Xu AMS + Algebraic AMG Block-GCRO-DR sweep"
@@ -2652,7 +2570,6 @@ class _PrismKrylovSweepPlugin:
 SWEEP_DISPATCH_REGISTRY: dict[str, SweepMethodPlugin] = {
     "direct_anchor": _DirectAnchorSweepPlugin(),
     "febi": _FEBISweepPlugin(),
-    "oras_ddm": _ORASDDMSweepPlugin(),
     "ams": _AMSP2SweepPlugin(),
     "ephi_low_freq": _EPhiLowFreqSweepPlugin(),
     "prism_krylov": _PrismKrylovSweepPlugin(),
@@ -2679,7 +2596,7 @@ def run_unified_frequency_sweep(
     cancel_token: Any | None = None,
     **kwargs: Any,
 ) -> tuple[SolveReceipt, SweepAccounting]:
-    """Dispatch any EM sweep (`direct_anchor`, `febi`, `oras_ddm`, `ams`, `ephi_low_freq`)
+    """Dispatch any EM sweep (`direct_anchor`, `febi`, `ams`, `ephi_low_freq`, `prism_krylov`)
     through the unified plugin hub with shared accounting & certificate.
     """
     plugin = SWEEP_DISPATCH_REGISTRY.get(str(method))

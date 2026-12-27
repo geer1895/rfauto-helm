@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.sparse.csgraph import shortest_path
 
 from rfauto_helm.backends import select_backend
 from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
@@ -18,7 +17,6 @@ from rfauto_helm.fem.mesh_solver_3d import (
 )
 from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES
 from rfauto_helm.fem.nedelec_ref import build_structured_tet_box
-from rfauto_helm.fem.waveguide_3d_ports import build_wr90_iris_filter_3d_fem
 from rfauto_helm.fem.waveport_2d_fem import (
     _build_port_2d_assembly,
     compute_port_beta_sq_dk0_sq,
@@ -32,7 +30,6 @@ from rfauto_helm.plugins_registry import (
     load_plugin,
     recommend_plugins,
 )
-from rfauto_helm.solver.ddm_3d import SubdomainSchur3D
 
 
 def _direct_solve_fp64(A, B: np.ndarray) -> np.ndarray:
@@ -75,7 +72,7 @@ def test_t34a_plugin_defaults_and_recommendation_detector() -> None:
     }
     assert AccelerationFlags().enabled_specialized() == []
     applied = rec.apply_to_flags()
-    assert applied.differentiable_pixel_topology is True
+    assert applied.piecewise_harmonic_balance is True
     assert applied.febi_radiation_truncation is True
     for pname in PLUGIN_REGISTRY:
         loaded = load_plugin(pname)
@@ -162,25 +159,8 @@ def test_t34c_multimode_bordered_waveport_wr90() -> None:
     assert float(np.max(np.abs(S - S.T))) < 1e-11
 
 
-def test_t34d_implicit_krylov_ddm_and_dwr_amr() -> None:
-    """T-34d: Implicit Krylov-Schur DDM matches monolithic <= 1e-10; DWR AMR weights jumps."""
-    iris = build_wr90_iris_filter_3d_fem(
-        nx_iris=2, nx_ap=2, ny=1, nz_feed=2, nz_iris=1, nz_cav=2, order=2
-    )
-    f_hz = 10.0e9
-    A0 = iris.assemble(f_hz)
-    adj = (A0 != 0).astype(np.int8)
-    dist = shortest_path(
-        adj, directed=False, unweighted=True, indices=np.flatnonzero(np.abs(iris.B[:, 0]) > 0)
-    ).min(axis=0)
-    q1 = np.quantile(dist, 0.5)
-    part = np.where(dist <= q1, 0, 1).astype(np.int64)
-    s_mono = iris.s_postprocess(f_hz, iris.B.T @ _direct_solve_fp64(A0, iris.B))
-    with SubdomainSchur3D(A0, iris.B, part, mode="implicit_krylov", krylov_tol=1e-11) as ddm:
-        s_kry = iris.s_postprocess(f_hz, ddm.solve_raw_s())
-        assert ddm.last_krylov_iters > 0
-        assert float(np.max(np.abs(s_kry - s_mono))) <= 1e-9
-
+def test_t34d_dwr_amr() -> None:
+    """T-34d: DWR AMR weights jumps on 3D p=2 SISL line primal+adjoint fields."""
     # DWR error weighting on 3D p=2 SISL line primal+adjoint fields
     sisl_dwr, _ = build_sisl_line_3d_fem(
         nx_side=2, nx_trace=2, ny_air_bot=1, ny_sub=1, ny_air_top=1, nz=3

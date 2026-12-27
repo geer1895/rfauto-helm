@@ -1,4 +1,4 @@
-"""Algebraic prefix radix tree cache (`RadixOperatorTree`) inspired by SGLang RadixAttention.
+"""Algebraic operator prefix-tree cache (`RadixOperatorTree`).
 
 Strictly keyed by **algebraic CSR matrix topology & component signatures** (shape, nnz,
 sample index/ptr checksums, symmetry signature) — NEVER by non-deterministic Gmsh mesh files
@@ -249,7 +249,7 @@ class RadixOperatorTree:
         return loaded_n
 
     def longest_prefix_match(self, path: Sequence[str]) -> tuple[tuple[str, ...], Any] | None:
-        """Return the deepest cached ancestor matching `path` (RadixAttention prefix reuse)."""
+        """Return the deepest cached ancestor matching `path` for algebraic prefix reuse."""
         if isinstance(path, (str, bytes)):
             raise TypeError("longest_prefix_match expects a sequence of key segments, not str")
         with self._lock:

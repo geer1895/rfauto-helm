@@ -39,7 +39,6 @@ from scipy import sparse
 from scipy.sparse.linalg import eigsh
 
 from rfauto_helm import _helm_core, cli
-from rfauto_helm.backends.rocm_backend import probe_strumpack_rocm, solve_strumpack_rocm_csc
 from rfauto_helm.fem.curved_tet_p2 import (
     assemble_curved_p2_nedelec_csr,
     build_p2_curved_geometry_nodes,
@@ -53,7 +52,6 @@ from rfauto_helm.fem.mesh_solver_3d import (
 )
 from rfauto_helm.fem.prism_board_solver import (
     build_prism_board_from_layout_ir,
-    list_sparse_direct_backends,
 )
 from rfauto_helm.fem.rf_mesher import audit_tet_mesh_quality, generate_delaunay_3d_mesh
 from rfauto_helm.io.layout_importers import import_kicad_pcb_to_layout_ir
@@ -488,24 +486,6 @@ def test_v207_boundary_only_cylinder_p2_10x_cavity_error_drop() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.rust_ext
-def test_v209_strumpack_rocm_honest_interface_only_when_absent() -> None:
-    probe = probe_strumpack_rocm("__missing_libstrumpack_test__.so")
-    assert probe["available"] is False
-    assert probe["interface_only"] is True
-    assert probe["target_arch"] == "gfx1201"
-    assert "BLR" in probe["compression_mode"]
-
-    backends = list_sparse_direct_backends()
-    assert "strumpack_rocm" in backends
-    if not backends["strumpack_rocm"]["available"]:
-        assert backends["strumpack_rocm"]["interface_only"] is True
-
-    # Must strictly raise RuntimeError rather than silently falling back to CPU!
-    a_small = sparse.eye(4, format="csc", dtype=np.complex128)
-    b_small = np.ones((4, 1), dtype=np.complex128)
-    with pytest.raises(RuntimeError, match="unavailable"):
-        solve_strumpack_rocm_csc(a_small, b_small, lib_path="__missing_libstrumpack_test__.so")
 
 
 # ---------------------------------------------------------------------------

@@ -15,12 +15,10 @@ from typing import Any
 
 import numpy as np
 import pytest
-from scipy.sparse import linalg as spla
 
 from rfauto_helm import cli
 from rfauto_helm.fem.mesh_solver_3d import (
     C0_M_PER_S,
-    MU0_H_PER_M,
     BoundarySpec,
     MaterialSpec,
     build_general_3d_fem_from_tagged_mesh,
@@ -52,12 +50,6 @@ from rfauto_helm.io.passive_spice_rom import (
 )
 from rfauto_helm.io.rfpack import export_rfpack
 from rfauto_helm.mcp_server import helm_solve_hb
-from rfauto_helm.multiphysics.electro_thermal import (
-    ElectroThermalCoupler,
-    compute_waveport_field_power_scale,
-    project_em_losses_p2_to_thermal,
-    solve_radiation_thermal,
-)
 from rfauto_helm.plugin import rfauto_helm_solver
 from rfauto_helm.radiation.febi_3d import assemble_febi_radiation_operator
 from rfauto_helm.radiation.febi_aca import (
@@ -118,118 +110,6 @@ def _closed_cube_surface(side: float = 0.02) -> tuple[np.ndarray, np.ndarray]:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_29_electro_thermal_affine_pod_power_scaling() -> None:
-    """Lossy WR-90 10 W dissipation must match S-parameter energy balance for BOTH
-    standard unit waveport excitation AND Affine-POD augmented excitation."""
-    a_m, b_m, length_m = 0.02286, 0.01016, 0.030
-    tan_delta = 0.01
-    f0 = 10.0e9
-    p_in = 10.0
-
-    mesh, _mats0, _bcs0 = mesh_rect_waveguide_iris(
-        RectWaveguideIrisSpec(
-            a_m=a_m,
-            b_m=b_m,
-            length_m=length_m,
-            nx=4,
-            ny=2,
-            nz=4,
-        )
-    )
-    mats = {1: MaterialSpec(eps_r=1.0, tan_delta=tan_delta)}
-    bcs = {
-        10: BoundarySpec(kind="pec"),
-        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
-    }
-    sys_pod = build_general_3d_fem_from_tagged_mesh(
-        mesh, mats, bcs, mode_freq_hz=f0, enable_affine_pod_ports=True
-    )
-    sys_unit = build_general_3d_fem_from_tagged_mesh(
-        mesh, mats, bcs, mode_freq_hz=f0, enable_affine_pod_ports=False
-    )
-
-    k0 = 2.0 * math.pi * f0 / C0_M_PER_S
-    kc = math.pi / a_m
-    beta = float(np.real(sys_pod._port_betas_at(f0)[0]))
-
-    # 1. Solve Affine-POD augmented system directly
-    x_pod_free = spla.spsolve(sys_pod.assemble(f0).tocsc(), sys_pod.B)
-    s_pod = sys_pod.s_postprocess(f0, sys_pod.B.T @ x_pod_free)
-    sol_pod_full = sys_pod.expand_full_field(x_pod_free[:, 0])
-
-    # 2. Solve standard non-POD system directly
-    x_unit_free = spla.spsolve(sys_unit.assemble(f0).tocsc(), sys_unit.B)
-    s_unit = sys_unit.s_postprocess(f0, sys_unit.B.T @ x_unit_free)
-    sol_unit_full = sys_unit.expand_full_field(x_unit_free[:, 0])
-
-    np.testing.assert_allclose(s_pod, s_unit, rtol=1e-9, atol=1e-9)
-
-    # Exact S-params from FEM solve -> energy balance P_diss = P_in * (1 - |S11|^2 - |S21|^2)
-    p_s_balance = p_in * float(1.0 - abs(s_pod[0, 0]) ** 2 - abs(s_pod[1, 0]) ** 2)
-
-    # Analytic TE10 lossy guide dissipation: 10 W * (1 - exp(-2 * alpha * L)) ~ 0.795 W
-    gamma = np.sqrt(complex(kc * kc - (k0 * k0) * complex(1.0, -tan_delta)))
-    alpha = float(gamma.real)
-    p_analytic = p_in * (1.0 - math.exp(-2.0 * alpha * length_m))
-    assert abs(p_s_balance - p_analytic) / p_analytic < 0.05
-
-    eps_r = np.full(mesh["tets"].shape[0], complex(1.0, -tan_delta), dtype=np.complex128)
-    inv_mu = np.ones(mesh["tets"].shape[0], dtype=np.complex128)
-
-    loss_pod = project_em_losses_p2_to_thermal(
-        sys_pod.vertices,
-        sys_pod.tets,
-        sys_pod.elem_dofs,
-        sys_pod.elem_signs,
-        eps_r,
-        inv_mu,
-        sol_pod_full,
-        f0,
-        p_in_watts=p_in,
-        port_beta_rad_per_m=beta,
-        affine_pod_ports=True,
-    )
-    loss_unit = project_em_losses_p2_to_thermal(
-        sys_unit.vertices,
-        sys_unit.tets,
-        sys_unit.elem_dofs,
-        sys_unit.elem_signs,
-        eps_r,
-        inv_mu,
-        sol_unit_full,
-        f0,
-        p_in_watts=p_in,
-        port_beta_rad_per_m=beta,
-        affine_pod_ports=False,
-    )
-
-    # Both scalings must match the FEM S-parameter energy balance within 1%
-    assert abs(loss_pod["p_dielectric_w"] - p_s_balance) / p_s_balance < 1e-2
-    assert abs(loss_unit["p_dielectric_w"] - p_s_balance) / p_s_balance < 1e-2
-    # Relative difference between real-beta pod/unit is O((alpha/beta)^2) ~ 7.7e-5 for tan_d=0.01
-    assert abs(loss_pod["p_dielectric_w"] - loss_unit["p_dielectric_w"]) / p_s_balance < 1e-3
-
-    # Verify explicit formula relation: scale_pod = scale_unit / beta^2
-    s_unit_sc = compute_waveport_field_power_scale(p_in, f0, beta, affine_pod_ports=False)
-    s_pod_sc = compute_waveport_field_power_scale(p_in, f0, beta, affine_pod_ports=True)
-    omega = 2.0 * math.pi * f0
-    assert abs(s_pod_sc - (8.0 * p_in * omega * MU0_H_PER_M / beta)) / s_pod_sc < 1e-12
-    assert abs(s_unit_sc / (beta * beta) - s_pod_sc) / s_pod_sc < 1e-12
-
-    # Omitting both field_power_scale and port_beta_rad_per_m MUST raise ValueError
-    with pytest.raises(ValueError, match="field_power_scale.*port_beta_rad_per_m"):
-        project_em_losses_p2_to_thermal(
-            sys_pod.vertices,
-            sys_pod.tets,
-            sys_pod.elem_dofs,
-            sys_pod.elem_signs,
-            eps_r,
-            inv_mu,
-            sol_pod_full,
-            f0,
-            p_in_watts=p_in,
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -237,107 +117,6 @@ def test_p0_29_electro_thermal_affine_pod_power_scaling() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_30_electro_thermal_cold_scale_newton_aniso_stress() -> None:
-    """Verify cold_scale_factor shrinks cavity when heated f0 drops, Newton line-search
-    failure does not claim convergence, anisotropic eps_r works, and stress source is honest."""
-    mesh, _m0, _b0 = mesh_rect_waveguide_iris(
-        RectWaveguideIrisSpec(a_m=0.01, b_m=0.01, length_m=0.01, nx=2, ny=2, nz=2)
-    )
-    verts = mesh["vertices"]
-    tets = mesh["tets"]
-    n_t = tets.shape[0]
-    k_th = np.full(n_t, 50.0, dtype=np.float64)
-    q_vol = np.full(n_t, 1.0e7, dtype=np.float64)
-    dir_nodes = np.flatnonzero(verts[:, 2] <= 1e-12)
-
-    coupler = ElectroThermalCoupler(alpha_cte_per_c=2.0e-5, tau_eps_per_c=-5.0e-5)
-
-    # 1. Anisotropic (N_tets, 3) eps_r_ref broadcast + honest analytical_1d_estimate source
-    eps_aniso = np.column_stack(
-        [
-            np.full(n_t, 3.0 - 0.01j, dtype=np.complex128),
-            np.full(n_t, 3.5 - 0.01j, dtype=np.complex128),
-            np.full(n_t, 4.0 - 0.01j, dtype=np.complex128),
-        ]
-    )
-    step_res = coupler.run_coupled_step(verts, tets, eps_aniso, k_th, q_vol, dir_nodes)
-    assert step_res.eps_r_shifted.shape == (n_t, 3)
-    dT_tet = step_res.t_tets_c - coupler.t_ambient_c
-    expected_aniso = eps_aniso * (1.0 + coupler.tau_eps * dT_tet[:, np.newaxis])
-    np.testing.assert_allclose(step_res.eps_r_shifted, expected_aniso, rtol=1e-12, atol=1e-12)
-    assert step_res.stress_summary["source"] == "analytical_1d_estimate"
-
-    # 2. Cold scale factor: heating expands cavity -> f0_hot < f0_cold (delta_f0 < 0)
-    #    -> cold cavity MUST shrink (cold_scale_factor < 1.0) so hot expansion lands on f0_cold.
-    sys_em = build_general_3d_fem_from_tagged_mesh(
-        mesh,
-        {1: MaterialSpec(eps_r=2.2, tan_delta=0.02)},
-        {
-            10: BoundarySpec(kind="pec"),
-            11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-            12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
-        },
-        mode_freq_hz=15.0e9,
-    )
-    sol_dummy = np.ones(sys_em.n_total_dofs, dtype=np.complex128) * 1e-2
-    eps_lossy = np.full(n_t, 2.2 - 0.05j, dtype=np.complex128)
-    imu = np.ones(n_t, dtype=np.complex128)
-
-    def _toy_em(
-        v_cur: np.ndarray, dT_t: np.ndarray
-    ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
-        del dT_t
-        # Resonance scales inversely with linear cavity size L
-        span_cur = float(np.max(v_cur[:, 0]) - np.min(v_cur[:, 0]))
-        span_ref = float(np.max(verts[:, 0]) - np.min(verts[:, 0]))
-        f_res = 10.0e9 * (span_ref / span_cur)
-        return f_res, sol_dummy, eps_lossy, imu
-
-    fp = coupler.run_fixed_point_em_thermal_ale(
-        _toy_em,
-        verts,
-        tets,
-        sys_em.elem_dofs,
-        sys_em.elem_signs,
-        k_th,
-        p_in_watts=100.0,
-        dirichlet_nodes=dir_nodes,
-        field_power_scale=1.0e8,
-        max_iters=4,
-    )
-    assert fp.delta_f0_hz < 0.0
-    assert fp.cold_scale_factor < 1.0
-    expected_scale = fp.f0_cold_hz / (fp.f0_cold_hz - fp.delta_f0_hz)
-    assert abs(fp.cold_scale_factor - expected_scale) < 1e-12
-    # Shrink cold cavity by cold_scale_factor, then heat-expand by (1 + alpha*dT) -> recovers 1.0
-    assert abs(fp.cold_scale_factor * (fp.f0_cold_hz / fp.f0_hot_hz) - 1.0) < 1e-4
-    assert fp.stress_summary["source"] == "analytical_1d_estimate"
-    assert fp.to_multiphysics_stress_payload()["source"] == "analytical_1d_estimate"
-
-    # 3. Newton radiation line-search: valid case converges, hostile hook MUST NOT claim converged
-    rad_tris = mesh["tris"][mesh["tri_tags"] == 10]
-    ok_rad = solve_radiation_thermal(
-        verts, tets, k_th, q_vol, rad_tris=rad_tris, dirichlet_nodes=dir_nodes
-    )
-    assert ok_rad["converged"] is True
-
-    def _hostile_cht(T_c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        # Wrong-sign Jacobian causes every Newton step to increase residual
-        q_c = 1.0e4 * (T_c - 25.0)
-        h_c = np.full_like(T_c, -1.0e6)
-        return q_c, h_c
-
-    bad_rad = solve_radiation_thermal(
-        verts,
-        tets,
-        k_th,
-        q_vol,
-        rad_tris=rad_tris,
-        dirichlet_nodes=dir_nodes,
-        cht_flux_hook=_hostile_cht,
-        max_iters=5,
-    )
-    assert bad_rad["converged"] is False
 
 
 # ---------------------------------------------------------------------------

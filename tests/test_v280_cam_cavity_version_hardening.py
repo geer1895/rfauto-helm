@@ -34,7 +34,6 @@ from rfauto_helm.io.layout_ir import (
 from rfauto_helm.io.neutral_contract import read_touchstone
 from rfauto_helm.io.rfpack import RFPACK_ALL_REGISTERED_KEYS, export_rfpack, load_rfpack
 from rfauto_helm.io.text_io import decode_text_bytes
-from rfauto_helm.solver.gsm_brick_cache import GSMBrick, GSMBrickCache
 from rfauto_helm.solver.piecewise_hb import PHDXParamsResult, export_ndf_stability_json
 from rfauto_helm.solver.radix_cache import RadixOperatorTree
 from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
@@ -92,8 +91,8 @@ def _minimal_rect_gerber(x0_mm: float, y0_mm: float, x1_mm: float, y1_mm: float)
 
 
 def test_v280_version_and_dxf_gerber_layer_filtering(tmp_path: Path) -> None:
-    assert __version__ == "2.9.0"
-    assert rfauto_helm.__version__ == "2.9.0"
+    assert __version__ == "2.10.0"
+    assert rfauto_helm.__version__ == "2.10.0"
 
     # NPTH must be checked BEFORE PTH!
     for nm in ("NPTH", "SLOT_NPTH", "NONPLATED_HOLE", "UNPLATED_DRILL"):
@@ -478,23 +477,7 @@ def test_v280_bom_and_non_utf8_io_hardening(tmp_path: Path) -> None:
     loaded = load_rfpack(rp_bom)
     assert loaded["files"]["solver_hints"] == {"anchor_count": 3}
 
-    # 4. GSMBrickCache & RadixOperatorTree read UTF-8 BOM metadata
-    gdir = tmp_path / "gsm"
-    cache = GSMBrickCache(gdir)
-    brick = GSMBrick(
-        key="abc123",
-        freqs_hz=np.array([1.0e9]),
-        s11=np.zeros((1, 1, 1), dtype=np.complex128),
-        s12=np.ones((1, 1, 1), dtype=np.complex128),
-        s21=np.ones((1, 1, 1), dtype=np.complex128),
-        s22=np.zeros((1, 1, 1), dtype=np.complex128),
-        metadata={"note": "ok"},
-    )
-    cache.put(brick)
-    meta_p = gdir / "abc123.json"
-    meta_p.write_bytes(b"\xef\xbb\xbf" + meta_p.read_bytes())
-    assert cache.get("abc123") is not None
-
+    # 4. RadixOperatorTree reads UTF-8 BOM metadata
     rdir = tmp_path / "radix"
     tree = RadixOperatorTree()
     tree.put(["a", "b"], {"v": 42})

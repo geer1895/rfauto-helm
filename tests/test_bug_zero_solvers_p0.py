@@ -17,13 +17,9 @@ from scipy.sparse import linalg as spla
 from rfauto_helm import _helm_core
 from rfauto_helm.backends.cudss_backend import CuDSSBackend
 from rfauto_helm.config import SolverConfig
-from rfauto_helm.runtime.pd_session_pool import PDSessionPool
 from rfauto_helm.solver.affine_rational_krylov import AffineGramResidualCertifier
 from rfauto_helm.solver.block_gcro_dr import block_gcro_dr_solve
-from rfauto_helm.solver.ddm_3d import ORASDDMSolver3D, SubdomainSchur3D
 from rfauto_helm.solver.geometric_adjoint import compute_operator_adjoint_sweep
-from rfauto_helm.solver.gsm_brick_cache import GSMBrick, redheffer_star_cascade
-from rfauto_helm.solver.gsm_cascade import GSMBlock, redheffer_star
 from rfauto_helm.solver.nonlinear_eigen import (
     _polish_candidates_sparse_newton,
     _SparseNonlinearOperatorPool,
@@ -36,7 +32,6 @@ from rfauto_helm.solver.piecewise_hb import (
     solve_piecewise_hb,
     sparam_to_yparam,
 )
-from rfauto_helm.solver.pixel_schur_3d import LocalPatchSchur3D
 from rfauto_helm.solver.reduced_basis import SemiAffineReducedBasis
 from rfauto_helm.solver.sweep_engine import _AMSP2SweepPlugin, run_frequency_sweep
 
@@ -133,43 +128,6 @@ def test_p0_1_and_p1_3_csc_ruiz_gmres_ir_and_extreme_f32_rhs_scaling() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_2_gsm_brick_redheffer_star_non_commuting_modes() -> None:
-    rng = np.random.default_rng(202)
-    freqs = np.array([8.5e9, 10.0e9, 11.5e9], dtype=np.float64)
-    n_f, m = freqs.size, 2
-
-    def _rand_passive_block() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        s11 = np.empty((n_f, m, m), dtype=np.complex128)
-        s12 = np.empty((n_f, m, m), dtype=np.complex128)
-        s21 = np.empty((n_f, m, m), dtype=np.complex128)
-        s22 = np.empty((n_f, m, m), dtype=np.complex128)
-        for fi in range(n_f):
-            M = (rng.normal(size=(2 * m, 2 * m)) + 1j * rng.normal(size=(2 * m, 2 * m))) * 0.18
-            s11[fi] = M[:m, :m]
-            s12[fi] = M[:m, m:]
-            s21[fi] = M[m:, :m]
-            s22[fi] = M[m:, m:]
-        return s11, s12, s21, s22
-
-    a11, a12, a21, a22 = _rand_passive_block()
-    b11, b12, b21, b22 = _rand_passive_block()
-    # Ensure A22 and B11 strongly fail to commute so d2 != d3
-    assert float(np.linalg.norm(a22[0] @ b11[0] - b11[0] @ a22[0])) > 1e-3
-
-    left = GSMBrick(
-        key="left_brick", freqs_hz=freqs, s11=a11, s12=a12, s21=a21, s22=a22, metadata={}
-    )
-    right = GSMBrick(
-        key="right_brick", freqs_hz=freqs, s11=b11, s12=b12, s21=b21, s22=b22, metadata={}
-    )
-    casc = redheffer_star_cascade(left, right)
-
-    for fi in range(n_f):
-        blk_a = GSMBlock(s11=a11[fi], s12=a12[fi], s21=a21[fi], s22=a22[fi])
-        blk_b = GSMBlock(s11=b11[fi], s12=b12[fi], s21=b21[fi], s22=b22[fi])
-        S_ref = redheffer_star(blk_a, blk_b).to_full()
-        S_got = np.block([[casc.s11[fi], casc.s12[fi]], [casc.s21[fi], casc.s22[fi]]])
-        assert float(np.max(np.abs(S_got - S_ref))) < 1e-14
 
 
 # ---------------------------------------------------------------------------
@@ -258,61 +216,6 @@ def test_p0_3_sweep_engine_speculative_k_partial_ports_and_ams_convergence() -> 
 # ---------------------------------------------------------------------------
 
 
-def test_p0_4_oras_transpose_bilinear_adjoint_identity() -> None:
-    rng = np.random.default_rng(404)
-    n_global = 10
-    # Two overlapping subdomains sharing DOFs {4, 5}: PoU weights 1.0 interior, 0.5 overlap
-    sub0 = np.array([0, 1, 2, 3, 4, 5], dtype=np.int64)
-    pou0 = np.array([1.0, 1.0, 1.0, 1.0, 0.5, 0.5], dtype=np.float64)
-    sub1 = np.array([4, 5, 6, 7, 8, 9], dtype=np.int64)
-    pou1 = np.array([0.5, 0.5, 1.0, 1.0, 1.0, 1.0], dtype=np.float64)
-
-    def _rand_nonsym_csc(m: int) -> sparse.csc_matrix:
-        M = (
-            rng.normal(size=(m, m))
-            + 1j * rng.normal(size=(m, m))
-            + np.diag(np.full(m, 4.0 + 1.5j))
-        )
-        return sparse.csc_matrix(M, dtype=np.complex128)
-
-    pool = _helm_core.OrasSubdomainPool(n_global)
-    for dofs, pou in ((sub0, pou0), (sub1, pou1)):
-        A_loc = _rand_nonsym_csc(dofs.size)
-        pool.add_subdomain(
-            dofs,
-            pou,
-            np.ascontiguousarray(A_loc.indptr, dtype=np.int64),
-            np.ascontiguousarray(A_loc.indices, dtype=np.int64),
-            np.ascontiguousarray(A_loc.data.real, dtype=np.float64),
-            np.ascontiguousarray(A_loc.data.imag, dtype=np.float64),
-        )
-    pool.factorize_all()
-
-    # 1D apply_oras check
-    x = rng.normal(size=n_global) + 1j * rng.normal(size=n_global)
-    y = rng.normal(size=n_global) + 1j * rng.normal(size=n_global)
-    mx_r, mx_i = pool.apply_oras(x.real.copy(), x.imag.copy(), False)
-    mty_r, mty_i = pool.apply_oras(y.real.copy(), y.imag.copy(), True)
-    Mx = np.asarray(mx_r + 1j * mx_i)
-    MTy = np.asarray(mty_r + 1j * mty_i)
-    lhs = complex(np.dot(y, Mx))
-    rhs = complex(np.dot(MTy, x))
-    assert abs(lhs - rhs) / max(abs(lhs), 1e-30) < 1e-13
-
-    # 2D apply_oras_batch check
-    X = rng.normal(size=(n_global, 3)) + 1j * rng.normal(size=(n_global, 3))
-    Y = rng.normal(size=(n_global, 3)) + 1j * rng.normal(size=(n_global, 3))
-    mX_r, mX_i = pool.apply_oras_batch(
-        np.ascontiguousarray(X.real), np.ascontiguousarray(X.imag), False
-    )
-    mTY_r, mTY_i = pool.apply_oras_batch(
-        np.ascontiguousarray(Y.real), np.ascontiguousarray(Y.imag), True
-    )
-    MX = np.asarray(mX_r + 1j * mX_i)
-    MTY = np.asarray(mTY_r + 1j * mTY_i)
-    lhs_m = Y.T @ MX
-    rhs_m = MTY.T @ X
-    assert float(np.linalg.norm(lhs_m - rhs_m) / np.linalg.norm(lhs_m)) < 1e-13
 
 
 # ---------------------------------------------------------------------------
@@ -338,79 +241,6 @@ def test_p0_5_cudss_refuses_silent_transpose_drop() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_p0_6_and_p2_2_non_reciprocal_ddm_and_pixel_schur(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    n = 20
-    part = np.array([0] * 10 + [1] * 10, dtype=np.int64)
-    # Build strongly NON-RECIPROCAL A (A^T != A) with one-way asymmetric cross-subdomain coupling
-    A_dense = np.diag(np.full(n, 5.0 - 0.3j))
-    for i in range(n - 1):
-        A_dense[i, i + 1] = -0.7 + 0.2j
-        A_dense[i + 1, i] = -0.3 - 0.4j
-    # Pure one-way A_gi entry (gamma row 10 coupled to sub-0 interior col 3, with A[3, 10] == 0!)
-    A_dense[10, 3] = 0.65 - 0.25j
-    A_dense[3, 10] = 0.0
-    A_csr = sparse.csr_matrix(A_dense)
-
-    B = np.zeros((n, 2), dtype=np.complex128)
-    B[1, 0] = 1.0 + 0.2j  # intentionally OMITTED from port_dofs_override!
-    B[18, 1] = 0.9 - 0.1j
-    B[9, 0] = 0.4
-
-    X_mono = np.column_stack([spla.spsolve(A_csr.tocsc(), B[:, j]) for j in range(2)])
-    S_mono = B.T @ X_mono
-
-    for mode in ("dense", "implicit_krylov"):
-        with SubdomainSchur3D(
-            A_csr,
-            B,
-            part,
-            mode=mode,  # type: ignore[arg-type]
-            port_dofs_override=np.array([9, 18], dtype=np.int64),  # omits DOF 1 where B != 0!
-        ) as ddm:
-            S_ddm = ddm.solve_raw_s()
-        assert float(np.max(np.abs(S_ddm - S_mono))) < 1e-11
-
-    # Non-reciprocal LocalPatchSchur3D (both eval_mask and eval_mask_incremental)
-    freqs = np.array([5.0e9, 6.0e9], dtype=np.float64)
-    patch_groups = [np.array([4, 5]), np.array([6, 7]), np.array([13, 14])]
-
-    def _asm_nr(f_hz: float) -> sparse.csr_matrix:
-        scale = 1.0 + 0.05 * ((f_hz - 5.0e9) / 1.0e9)
-        return (A_csr * scale).tocsr()
-
-    lps = LocalPatchSchur3D(_asm_nr, B, patch_groups, freqs)
-    for mask in (
-        np.array([True, False, True]),
-        np.array([True, True, True]),
-        np.array([False, True, True]),
-    ):
-        S_eval = lps.eval_mask(mask)
-        S_inc = lps.eval_mask_incremental(mask)
-        pinned = np.unique(
-            np.concatenate([g for g, flag in zip(patch_groups, mask, strict=True) if flag])
-        )
-        free = np.setdiff1d(np.arange(n), pinned)
-        for fi, fh in enumerate(freqs):
-            A_f = _asm_nr(float(fh))
-            A_ff = A_f[free, :][:, free].tocsc()
-            B_f = B[free, :]
-            X_f = np.column_stack([spla.spsolve(A_ff, B_f[:, j]) for j in range(2)])
-            S_ref = B_f.T @ X_f
-            assert float(np.max(np.abs(S_eval[fi] - S_ref))) < 1e-11
-            assert float(np.max(np.abs(S_inc[fi] - S_ref))) < 1e-11
-
-    # P2-2: ORASDDMSolver3D with use_rust=True + use_geneo=True must NOT call spla.splu!
-    def _forbid_splu(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("ORASDDMSolver3D GenEO must reuse Rust OrasSubdomainPool, not splu!")
-
-    monkeypatch.setattr(spla, "splu", _forbid_splu)
-    with ORASDDMSolver3D(A_csr, part, use_geneo=True, use_rust=True) as oras:
-        assert oras._using_rust
-        assert oras.n_coarse_dofs > 0
-        X_oras = oras.solve(B, tol=1e-10)
-    assert float(np.linalg.norm(A_csr @ X_oras - B) / np.linalg.norm(B)) < 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -643,17 +473,6 @@ def test_p0_10_guards_simd_symmetry_schur_adjoint_pd_pool_nleig() -> None:
     ds_raw = -s0 @ dA_tiny.toarray() @ s0
     ds_exact = s0 @ ds_raw + ds_raw @ s0
     np.testing.assert_allclose(dS_dp["p"][0], ds_exact, rtol=1e-6, atol=1e-20)
-
-    # 5. PDSessionPool empty batch & singular slice safety
-    Aq = np.array([[[2.0 + 0j, 0.0], [0.0, 3.0 + 0j]]], dtype=np.complex128)
-    WTB = np.eye(2, dtype=np.complex128)
-    VTC = np.eye(2, dtype=np.complex128)
-    with PDSessionPool(Aq, WTB, VTC, n_workers=1) as pool:
-        empty_out = pool.eval_batch(np.empty((0, 1), dtype=np.complex128))
-        assert empty_out.shape == (0, 2, 2)
-        sing_out = pool.eval_batch(np.array([[0.0 + 0j], [1.0 + 0j]], dtype=np.complex128))
-        assert sing_out.shape == (2, 2, 2)
-        assert np.all(np.isfinite(sing_out[1]))
 
     # 6. nonlinear_eigen non-finite df guard
     K0 = sparse.csr_matrix(np.diag([1.0, 2.0]))

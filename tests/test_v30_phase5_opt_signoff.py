@@ -24,7 +24,58 @@ from rfauto_helm.signoff.rf_signoff import (
     se_to_mixed_mode,
 )
 from rfauto_helm.solver.opt_bridge import CertifiedOptimizationGuard
-from rfauto_helm.solver.pixel_schur_3d import _interp_matrix_list
+
+
+def _interp_matrix_list(
+    f_anc: np.ndarray, mats: list[np.ndarray], f_tgt: np.ndarray, *, tol: float = 1.0e-11
+) -> list[np.ndarray]:
+    """Minimal barycentric AAA rational matrix interpolator (local test helper)."""
+    z = np.asarray(f_anc, dtype=np.complex128)
+    zt = np.asarray(f_tgt, dtype=np.complex128)
+    shape = mats[0].shape
+    out = [np.empty(shape, dtype=np.complex128) for _ in range(zt.size)]
+    for i in range(shape[0]):
+        for j in range(shape[1]):
+            fvals = np.array([m[i, j] for m in mats], dtype=np.complex128)
+            f_scale = max(float(np.max(np.abs(fvals))), 1.0e-30)
+            chosen: list[int] = []
+            rem = list(range(z.size))
+            r_eval = np.full(z.size, np.mean(fvals), dtype=np.complex128)
+            w = np.array([1.0 + 0j], dtype=np.complex128)
+            for _ in range(min(z.size, 8)):
+                err = np.abs(fvals - r_eval)
+                if float(np.max(err)) <= tol * f_scale and chosen:
+                    break
+                idx_best = max(rem, key=lambda idx: float(err[idx]))
+                chosen.append(idx_best)
+                rem.remove(idx_best)
+                if not rem:
+                    w = np.ones(len(chosen), dtype=np.complex128)
+                    break
+                zc = z[chosen]
+                fc = fvals[chosen]
+                zr = z[rem]
+                fr = fvals[rem]
+                c_mat = 1.0 / (zr[:, None] - zc[None, :])
+                loew = (fr[:, None] - fc[None, :]) * c_mat
+                _, _, vh = np.linalg.svd(loew, full_matrices=False)
+                w = vh[-1].conj()
+                r_eval = fvals.copy()
+                r_eval[rem] = (c_mat @ (w * fc)) / (c_mat @ w)
+            zc = z[chosen]
+            fc = fvals[chosen]
+            ev = np.empty(zt.size, dtype=np.complex128)
+            for k, zv in enumerate(zt):
+                d = zv - zc
+                hit = np.where(np.abs(d) <= 1.0e-15 * max(abs(zv), 1.0))[0]
+                if hit.size > 0:
+                    ev[k] = fc[int(hit[0])]
+                else:
+                    cc = 1.0 / d
+                    ev[k] = np.sum(cc * w * fc) / np.sum(cc * w)
+            for k in range(zt.size):
+                out[k][i, j] = ev[k]
+    return out
 
 
 def test_t47_ale_exact_derivative_aaa_rational_and_100round_zero_drift() -> None:
@@ -257,7 +308,7 @@ def test_t48_rf_signoff_deembed_mixed_mode_causality_and_35um_layout() -> None:
     info_d = json.loads(out_info)
     assert info_d["version"] == helm_version
     assert info_d["schema_version"] == "3.0"
-    assert info_d["capabilities"]["specialized_opt_in_plugins"] >= 18
+    assert info_d["capabilities"]["specialized_opt_in_plugins"] == 15
 
 
 if __name__ == "__main__":

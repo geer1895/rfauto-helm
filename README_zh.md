@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.9.0" src="https://img.shields.io/badge/Version-2.9.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.10.0" src="https://img.shields.io/badge/Version-2.10.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,9 +119,9 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.4.0 — 共 27 项）
+## 通用默认开启 vs 专属按需插件架构（v2.10.0 — 共 21 项）
 
-对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`21` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)`、惰性加载器 `load_plugin(name)` 或 `rfauto-helm plugins --json` 查看并显式启用。
+对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`15` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)`、惰性加载器 `load_plugin(name)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
 | 分类 | 插件名称 | 默认状态 | 说明 |
 | :--- | :--- | :---: | :--- |
@@ -132,37 +132,30 @@
 | 通用 | `guarded_fp32_anchor_auto` | **开启** | `>= 40k` DOFs 自动启用 `complex64` 锚点 + FP64 IR（3 步未达标自动回退 `complex128`） |
 | 通用 | `p2_hierarchical_self_audit` | **开启** | 零额外求解的 `p=2` 分层高阶电能占比自检 |
 | 专属 | `goal_oriented_dwr_amr` | 关闭 | 主/伴随对偶加权残差（DWR）引导的协调 3D NVB 与外部 `.pos` AMR 加密 |
-| 专属 | `implicit_krylov_schur_ddm` | 关闭 | 无稠密接口块的隐式 Krylov-Schur 区域分解 |
-| 专属 | `differentiable_pixel_topology` | 关闭 | SIMP + Heaviside 延拓、`±15 µm` 刻蚀鲁棒极小极大与 CBF DRC（`9.61e-7` 伴随） |
 | 专属 | `low_freq_stabilization` | 关闭 | 混合 `E-phi` 散度约束 FEM，稳定下探至 DC/`1 Hz` |
 | 专属 | `huray_conductor_loss` | 关闭 | Huray 雪球粗糙度与 64 层严格正实 Gold-Helmreich `GradientRoughnessConductor` SIBC |
 | 专属 | `radiation_ntff_3d` | 关闭 | 3D 7 点 Dunavant 惠更斯盒 NTFF 远场、方向性系数、轴比与相控阵有源扫描 `S` |
-| 专属 | `electro_thermal_ale_coupling` | 关闭 | 同网格 Rust `P1` 传热（稳态/瞬态/辐射/CHT）+ Robin 对流 + `ALE-CBF` 零重网格温漂 |
 | 专属 | `layout_neutral_bridge` | 关闭 | 纯标准库层次化 GDSII / OASIS / KiCad `.kicad_pcb` -> `LayoutDesignIR` -> `spade` + Dompierre 3D |
 | 专属 | `adaptive_hp_local` | 关闭 | 协调混合 `p=1/p=2` 子空间切片（`25,522 -> 9,453` DOFs，`-63.0%` / `18.4 ms`） |
 | 专属 | `scalable_ams_preconditioner` | 关闭 | `p=2` 分层 Hiptmair-Xu AMS + 纯代数聚合 AMG 预条件器，直连 `Block-GCRO-DR` |
-| 专属 | `gsm_brick_cache` | 关闭 | 磁盘持久化确定性 `rf_mesher.rs` 多模 GSM 砖块缓存（`.npz`/`.json`）与 Redheffer 级联 |
-| 专属 | `curved_isoparametric_tet` | 关闭 | Rust 11 点 Keast 10 节点曲面二阶等参四面体（提速 `21.3×`，`TM010` 误差降 `155×`） |
-| 专属 | `oras_robin_ddm_3d` | 关闭 | Rust `rayon` 双通道二阶 Robin ORAS-DDM + GenEO 粗空间（`324.8k` DOFs 仅 `9.15 s` / `3.56 GB`） |
-| 专属 | `blr_interface_precond` | 关闭 | 面向 DDM 界面的分块低秩（BLR）SVD 压缩预条件 |
+| 专属 | `curved_isoparametric_tet` | 关闭 | Rust 11 点 Keast 10 节点曲面二阶等参四面体（同轴 `curved_p2` 实测反射底 `-108.66 dB`） |
 | 专属 | `febi_radiation_truncation` | 关闭 | Rust Wilton/Duffy 全矢量 RWG FE-BI + 八叉树 ACA/$\mathcal{H}^2$（贴片空气盒降 `-63.4%` / `-56.9%` DOFs） |
-| 专属 | `epr_loss_analysis` | 关闭 | Rust 4 点 Keast 能量参与比（EPR，提速 `3,103.5×`）与介质/表面损耗 `Q_d` 分解 |
-| 专属 | `nonlinear_dispersive_eigen` | 关闭 | 零稠密稀疏 Krylov-CORK 与围道积分 FEAST（`10 万` DOFs 仅 `< 0.5 s`，误差 `< 1e-6`） |
-| 专属 | `broadband_ephi_p2_gauge` | 关闭 | 二阶混合 `E-phi` + 增广拉格朗日块 Schur（`1 Hz–1 GHz` 仅 `4–10` 次 GMRES 迭代） |
-| 专属 | `prism_2p5d_board_solver` | 关闭 | 板级 2.5D 共形三棱柱 FEM（`2 µm` Snap-Rounding、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 Woodbury/Schur 热盒） |
+| 专属 | `epr_loss_analysis` | 关闭 | Rust 4 点 Keast 能量参与比（EPR）与介质/表面损耗 `Q_d` 分解 |
+| 专属 | `nonlinear_dispersive_eigen` | 关闭 | 零稠密稀疏 Krylov-CORK 与围道积分 FEAST 特征模 |
+| 专属 | `broadband_ephi_p2_gauge` | 关闭 | 二阶混合 `E-phi` + 增广拉格朗日块 Schur |
+| 专属 | `prism_2p5d_board_solver` | 关闭 | 板级 2.5D 共形三棱柱 FEM（`2 µm` Snap-Rounding、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR 与 `.rfjit` mmap 缓存） |
 | 专属 | `affine_rational_krylov_rom` | 关闭 | `0 Hz` DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 显式可选无源一阶 `G-C` SPICE `.subckt` |
-| 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（内置解析二极管与 Angelov HEMT + 净室 OSDI v0.3/v0.4 动态加载 + 外部 `.sNp`）+ 史密斯圆图 Load-Pull + 单次求解大信号版图/负载伴随（`dPAE/dp`、`dP1dB/dp`、`dIMD3/dp`、`grad_{Gamma_L}`） |
+| 专属 | `piecewise_harmonic_balance` | 关闭 | 净室多端口单/双音分块谐波平衡（二极管/Angelov HEMT/OSDI v0.3/v0.4/外部 `.sNp`/紧凑电-热 HB）+ 史密斯 Load-Pull + 自治 Kurokawa/PPV 振荡器 |
 
-## v2.9.0 核心能力
+## v2.10.0 核心能力
 
-| 模块（`v2.9.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.10.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
-| **DXF/Gerber 非铜层过滤与 `--copper-layers`** | `_classify_dxf_layer_role` 优先拦截 `npth`（先于 `pth`）、将 `drill_via` 圆/近似圆多段线映射为 `ViaCyl`（不入铜层）、按词边界过滤 `non_copper` 标记；跳过空层；加固 `_classify_gerber_cam_file` 防止 `MECH_G1`/`BOARD_L1`/`LEGEND1` 误判为内层铜；在 `load_any_layout_or_cam_to_ir`、CLI `cam-equiv` 与 MCP `helm_verify_cam_equiv` 透传 `copper_layers` 与 `stackup_spec`。 |
-| **契约桥接（`cam-equiv` -> `cam-signoff`、`--xparam-out` -> `large-signal`）** | `verify_cam_layout_equivalence` 新增 `geometric_equiv_spec` 并提供 `--emit-cam-signoff` / `out_cam_signoff_manifest` 清单导出；`PHDXParamsResult.to_dict()` 新增基波 `"points"` 列表，`export_ndf_stability_json` 增加 `allow_nan=False`。 |
-| **3D 多层 `DielectricCutout` 挖腔与六边形+过孔围栏** | `LayoutDesignIR` 新增 `DielectricCutout`，`spade` CDT 贴合挖腔边界，按体积标签 `99`（空气）或 `900+k`（自定义介质）注册 `MaterialSpec`；`_regular_polygon_xz` 最小边数放宽至 `6`（默认 `16`）。 |
-| **CLI `--version`、Schema 修复与 Windows BOM/编码加固** | 新增 `-V`/`--version`（支持 `--version --json`）；`_load_geometry_target` 保留 `enclosure_kind` 与 `dielectric_cutouts`；清理 `schema --target geom` 中过期的顶层 `backdrill_vias` 文档并将 `backdrill_*` 归入 `vias`；Rust `mesh_io.rs` 支持 UTF-8/UTF-16 LE/BE BOM，`text_io.py` 增加 `gb18030`/`cp1252` 回退，Touchstone 注释兼容非 UTF-8，`rfpack.py` 补齐 `decode_text_bytes` 与 `"solver_hints"`，缓存与 CLI stdio 完成防崩溃加固。 |
+| **去虚胖与零死孤岛** | 移除 `pd_session_pool.py`、`patch_array_fss.py`、`assemble_curved_coax_tem_rhs_p2`、`strumpack_bridge.rs`、`ddm_3d.py` + `oras_ddm.rs`、`pixel_schur_3d.py`、`diff_pixel_schur.py`、`gsm_brick_cache.py`、`gsm_cascade.py` 及 `electro_thermal.py` + `thermal_cpu.rs`（保留 `hb_kernel.rs` / `piecewise_hb.py` 中的真实紧凑电-热 HB）；`plugins_registry.py` 精简至 `21` 项真接线插件（`6` 通用 + `15` 专属）；清理 `radix_cache.py` 冗余术语。 |
+| **真接线与物理升级** | 在 `run_board_case()` 完整接入 `--rfjit-cache-dir`（`RfJitSchurCache` 持久化/`mmap` 复用 `V_real`）；`solve_autonomous_oscillator_hb()` 新增 `diode_resonator` 与 `colpitts_hemt` 非线性电路拓扑，禁止 `plugin.py` 返回全零 `1×1` 假 `SParamData`；`balanced_pa_match` 替换为精确频散四端口 90° 分支线耦合器；`BlochFloquetUnitCellSpec` 新增 `feed_mode="lumped_probe"` 集总探针激励；`solve-board --noise-out` 显式标注 `bosma_passive_thermal_noise_matrix`（`derived=True`、`passive_thermal_only=True`，拒绝非无源网络）。 |
+| **导入器模块化与诚实边界** | 将 `io/layout_importers.py`（`7,549` 行）拆分为 `io/importers/{common,gds_oasis,kicad,ipc2581,gerber,dxf,cam_equiv}.py` 与薄导出门面；如实披露 `CoaxOGridSpec(curved_p2=True)` 实测反射底为 `-108.66 dB`（受限于 `tet10` 内部求积误差）。 |
 
-### 前序版本亮点（`v2.7.0`）
+### 前序版本亮点（`v2.9.0`）
 | **Windows 非 ASCII/中文路径全流程加固（`IO-01`）** | `write_matrix_market`/`read_matrix_market` 与 `write_sparse_hdf5`/`read_sparse_hdf5` 改用 Python 二进制文件对象；`mkl_bridge.rs:configure_ooc_env` 增加 Win32 `GetShortPathNameW` 与 ASCII 临时目录回退；`mesh_io.rs` 自动剥离 UTF-8 BOM `\u{feff}`。 |
 | **诚实分阶段计时与分块秩截断降阶基（`EM-01`）** | `SweepAccounting` 新增 `t_template_setup_s`/`t_anchor_solve_s`/`t_hermite_s`/`t_rb_update_s`/`t_pole_scan_s`/`t_postprocess_s`；64 列 Fortran 分块取代 2 倍倍增缓冲；Gram/列主元 QR 截断丢弃线性相关冗余列（`sigma <= 1e-13 * sigma_max`）；实值 CSR 走多线程 Rust `csr_spmm_soa_complex128`；复用 `inv_norm_est` 消除 96 次稠密 SVD；增量 RHS 缓存与 `live_cap=1` MKL 符号池淘汰瘦身。 |
 | **外部 `.msh` 多端口可用性与 `0.0 Hz` 直流端口修复（`EM-01`/`EM-02`）** | `waveport_2d_fem.py` 过滤非有限特征值消除除零警告；下限夹紧 `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)`；`align_dir=None` 下仍按信号导体岛质心执行规范多极性对齐；按外边界边拓扑识别地/信号岛并暴露 `z_consistency_rel`；`solve-mesh` 集成 `terminate_lumped_ports` Schur 级联与 `audit_external_mesh_and_ports` 诊断。 |

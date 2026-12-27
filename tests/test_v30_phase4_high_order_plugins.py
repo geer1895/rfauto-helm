@@ -5,9 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from scipy import linalg, sparse
-from scipy.sparse import linalg as spla
 
-from rfauto_helm.fem.analytical_gold import C0_M_PER_S
 from rfauto_helm.fem.curved_tet_p2 import (
     assemble_curved_p2_nedelec_csr,
     build_p2_curved_geometry_nodes,
@@ -23,7 +21,6 @@ from rfauto_helm.radiation.huygens_ntff_3d import (
     compute_radiation_efficiency_and_gain,
     evaluate_huygens_farfield,
 )
-from rfauto_helm.solver.ddm_3d import SubdomainSchur3D, partition_dofs_by_coord_axis
 from rfauto_helm.solver.nonlinear_eigen import solve_nonlinear_eigen_cork
 
 
@@ -51,42 +48,6 @@ def test_t46_all_cross_ecosystem_opt_in_plugins() -> None:
     K_c, M_c, _, _, n_dc = assemble_curved_p2_nedelec_csr(v10, t10, eps_r=1.0)
     assert K_c.shape == (n_dc, n_dc) and M_c.shape == (n_dc, n_dc)
     assert float(np.max(np.abs((K_c - K_c.T).toarray()))) <= 1e-12
-
-    # 2. ORAS Robin DDM & BLR interface Schur preconditioner match monolithic solve <= 1e-10
-    v_d, t_d = build_structured_tet_box(2, 1, 4, 0.01, 0.005, 0.02, mirror_symmetric=True)
-    _, _, edofs_d, esigns_d, nd_d = extract_tet_p2_dofs(t_d)
-    from rfauto_helm import _helm_core
-
-    z_d = np.zeros((t_d.shape[0], 3), dtype=np.float64)
-    o_d = np.ones((t_d.shape[0], 3), dtype=np.float64)
-    res_d = _helm_core.assemble_nedelec_p2_tet_aniso_csr(
-        v_d, t_d, edofs_d, esigns_d, nd_d, o_d, z_d, o_d, z_d
-    )
-    K_d = sparse.csr_matrix(
-        (res_d["k_re"] + 1j * res_d["k_im"], res_d["indices"], res_d["indptr"]),
-        shape=(nd_d, nd_d),
-    )
-    M_d = sparse.csr_matrix(
-        (res_d["m_re"] + 1j * res_d["m_im"], res_d["indices"], res_d["indptr"]),
-        shape=(nd_d, nd_d),
-    )
-    k0_d = 2.0 * np.pi * 8.0e9 / C0_M_PER_S
-    A_d = (K_d - (k0_d**2) * M_d + 1j * 50.0 * sparse.eye(nd_d, format="csr")).tocsr()
-    B_d = np.zeros((nd_d, 2), dtype=np.complex128)
-    B_d[0, 0] = 1.0
-    B_d[nd_d - 1, 1] = 1.0
-    S_ref = B_d.T @ spla.spsolve(A_d.tocsc(), B_d)
-    part_d = partition_dofs_by_coord_axis(
-        v_d, t_d, edofs_d, np.arange(nd_d, dtype=np.int64), axis=2, n_subdomains=3
-    )
-    with SubdomainSchur3D(A_d, B_d, part_d, mode="oras_robin", k0=k0_d, max_workers=2) as ddm_o:
-        S_oras = ddm_o.solve_raw_s()
-    assert np.max(np.abs(S_oras - S_ref)) / max(np.max(np.abs(S_ref)), 1e-30) <= 1e-9
-    with SubdomainSchur3D(
-        A_d, B_d, part_d, mode="dense", blr_compress_tol=1e-4, max_workers=1
-    ) as ddm_b:
-        S_blr = ddm_b.solve_raw_s()
-    assert np.max(np.abs(S_blr - S_ref)) / max(np.max(np.abs(S_ref)), 1e-30) <= 1e-9
 
     # 5. FE-BI exterior radiation operator + radiation efficiency + Palace-style EPR
     tris_box = np.asarray(

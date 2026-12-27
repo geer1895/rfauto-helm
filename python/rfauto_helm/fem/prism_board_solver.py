@@ -43,7 +43,11 @@ from rfauto_helm.solver.affine_rational_krylov import (
     AffineRationalKrylovResult,
     run_affine_rational_krylov_sweep,
 )
-from rfauto_helm.solver.rfjit_cache import RfJitSchurCache, compute_rfjit_key
+from rfauto_helm.solver.rfjit_cache import (
+    RfJitSchurCache,
+    compute_board_rfjit_key,
+    compute_rfjit_key,
+)
 
 
 class _MklSymPoolAdapter:
@@ -6095,6 +6099,39 @@ def run_board_case(
         return v_gen
 
     homotopy_out: dict[str, Any] | None = None
+    rfjit_cache: RfJitSchurCache | None = (
+        RfJitSchurCache(rfjit_cache_dir) if rfjit_cache_dir is not None else None
+    )
+    rfjit_key: str | None = None
+    rfjit_cache_hit = False
+    eff_prefix_v_real = prefix_v_real
+    if rfjit_cache is not None and optimize_homotopy_alpha is None and eff_prefix_v_real is None:
+        rfjit_key = compute_board_rfjit_key(
+            case_name=str(case),
+            model_name=str(model.name),
+            n_free=int(model.n_free),
+            n_ports=int(model.n_ports),
+            z0_ohms=float(model.z0_ohms),
+            port_z0_ohms=np.asarray(model.port_z0_ohms, dtype=np.float64),
+            affine_blocks=model.affine_blocks,
+            freqs_hz=f_arr,
+            max_anchors=int(max_anchors),
+            use_voronoi_lfs=bool(ov.get("use_voronoi_lfs", False)),
+            port_mode_mat=model.port_mode_mat if model.n_ports > 0 else None,
+        )
+        loaded_rfjit = rfjit_cache.load(rfjit_key)
+        if loaded_rfjit is not None:
+            v_real_mm, manifest_rfjit = loaded_rfjit
+            if (
+                v_real_mm.ndim == 2
+                and int(v_real_mm.shape[0]) == int(model.n_free)
+                and int(v_real_mm.shape[1]) > 0
+                and manifest_rfjit.get("backend") == "affine_krylov_v_real"
+            ):
+                eff_prefix_v_real = np.array(v_real_mm, dtype=np.float64, copy=True)
+                rfjit_cache_hit = True
+            del v_real_mm
+
     if optimize_homotopy_alpha is not None:
         a0 = max(0.0, float(optimize_homotopy_alpha))
         if vel is None:
@@ -6118,15 +6155,29 @@ def run_board_case(
                 sweep = model.sweep_affine_krylov(
                     f_arr,
                     max_anchors=max_anchors,
-                    prefix_v_real=prefix_v_real,
+                    prefix_v_real=eff_prefix_v_real,
                     solver_hints=solver_hints,
                 )
         else:
             sweep = model.sweep_affine_krylov(
                 f_arr,
                 max_anchors=max_anchors,
-                prefix_v_real=prefix_v_real,
+                prefix_v_real=eff_prefix_v_real,
                 solver_hints=solver_hints,
+            )
+        if (
+            rfjit_cache is not None
+            and rfjit_key is not None
+            and not rfjit_cache_hit
+            and sweep.v_real.ndim == 2
+            and int(sweep.v_real.shape[0]) == int(model.n_free)
+            and int(sweep.v_real.shape[1]) > 0
+        ):
+            rfjit_cache.save(
+                rfjit_key,
+                np.ascontiguousarray(sweep.v_real, dtype=np.float64),
+                backend="affine_krylov_v_real",
+                freq_hz=float(f_arr[-1]) if f_arr.size > 0 else 0.0,
             )
 
     t_sweep_s = time.perf_counter() - t_sweep_start
@@ -6363,6 +6414,8 @@ def run_board_case(
         "layout_ports": layout_ports_out,
         "reported_modal_z0_ohms": reported_modal_z0,
         "rfjit_cache_dir": str(rfjit_cache_dir) if rfjit_cache_dir is not None else None,
+        "rfjit_cache_hit": bool(rfjit_cache_hit),
+        "rfjit_key": rfjit_key,
         "backends": list_sparse_direct_backends(),
         "timing": {
             "t_mesh_assemble_s": float(t_mesh_assemble_s),

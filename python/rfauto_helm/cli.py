@@ -2198,16 +2198,26 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         from rfauto_helm.signoff.thermal_noise import compute_twiss_bosma_noise_correlation
 
         t_io_ns = time.perf_counter()
-        tb_res = compute_twiss_bosma_noise_correlation(
-            sw.freqs_hz,
-            sw.s_matrices,
-            t0_k=290.0,
-        )
+        try:
+            tb_res = compute_twiss_bosma_noise_correlation(
+                sw.freqs_hz,
+                sw.s_matrices,
+                t0_k=290.0,
+                require_passive=True,
+            )
+        except ValueError as exc:
+            print(f"solve-board --noise-out rejected non-passive network: {exc}", file=sys.stderr)
+            return 2
         np_path = Path(args.noise_out)
         np_path.parent.mkdir(parents=True, exist_ok=True)
         tb_json = {
             "schema_version": tb_res["schema_version"],
             "mode": tb_res["mode"],
+            "method": tb_res["method"],
+            "derived": True,
+            "passive_thermal_only": True,
+            "active_device_noise_included": False,
+            "disclaimer": tb_res["disclaimer"],
             "t0_k": tb_res["t0_k"],
             "n_ports": tb_res["n_ports"],
             "freqs_hz": tb_res["freqs_hz"],
@@ -2221,6 +2231,10 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         noise_out_str = str(np_path)
         noise_summary = {
             "mode": tb_res["mode"],
+            "method": tb_res["method"],
+            "derived": True,
+            "passive_thermal_only": True,
+            "active_device_noise_included": False,
             "t0_k": tb_res["t0_k"],
             "is_psd": tb_res["is_psd"],
             "noise_out": noise_out_str,
@@ -2372,6 +2386,9 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "prefix_hit_rate": float(sw.prefix_hit_rate),
         "saved_factorizations": int(sw.saved_factorizations),
         "loewner_anchor_picks": int(sw.loewner_anchor_picks),
+        "rfjit_cache_dir": res.get("rfjit_cache_dir"),
+        "rfjit_cache_hit": bool(res.get("rfjit_cache_hit", False)),
+        "rfjit_key": res.get("rfjit_key"),
         "out": out_ts_str,
         **ts_meta,
         "poynting_out": poy_out_str,
@@ -2428,6 +2445,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             spec_d = json.loads(read_text_bom_safe(Path(args.spec)))
         try:
             osc_out = solve_autonomous_oscillator_hb(
+                topology=str(spec_d.get("topology", "vdp_rlc")),
                 r_ohm=float(spec_d.get("r_ohm", 100.0)),
                 l_h=float(spec_d.get("l_h", 1.0e-9)),
                 c_f=float(spec_d.get("c_f", 1.0e-12)),
@@ -2440,6 +2458,14 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
                 temp_k=float(spec_d.get("temp_k", 290.0)),
                 flicker_kf=float(spec_d.get("flicker_kf", 0.0)),
                 flicker_af=float(spec_d.get("flicker_af", 2.0)),
+                c1_f=float(spec_d.get("c1_f", 2.0e-12)),
+                c2_f=float(spec_d.get("c2_f", 2.0e-12)),
+                r_esr_ohm=float(spec_d.get("r_esr_ohm", 2.0)),
+                r_gg_ohm=float(spec_d.get("r_gg_ohm", 1000.0)),
+                r_dd_ohm=float(spec_d.get("r_dd_ohm", 10.0)),
+                v_gg_v=float(spec_d.get("v_gg_v", -0.35)),
+                v_dd_v=float(spec_d.get("v_dd_v", 3.0)),
+                device_params=spec_d.get("device_params"),
             )
         except Exception as exc:  # noqa: BLE001
             print(f"solve-hb --autonomous error: {exc}", file=sys.stderr)
@@ -4376,7 +4402,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--noise-out",
         type=str,
         default=None,
-        help="Optional Twiss-Bosma thermal noise correlation JSON output path",
+        help=(
+            "Optional passive isothermal Bosma thermal noise correlation matrix JSON "
+            "(k_B*T0*(I-S*S^H) only; rejects non-passive networks; excludes active NF)"
+        ),
     )
     p_sb.add_argument(
         "--spice-out",

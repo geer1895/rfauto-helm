@@ -90,22 +90,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Multi-pass adaptive refinement targeting S-parameter accuracy near peaks.",
         potential_overhead="Adds a coarse p=1 screening solve and conforming NVB refinement pass.",
     ),
-    "implicit_krylov_schur_ddm": PluginDescriptor(
-        name="implicit_krylov_schur_ddm",
-        category="specialized",
-        default_enabled=False,
-        summary="Matrix-free Krylov-Schur subdomain DDM avoiding dense Gamma x Gamma blocks.",
-        when_to_enable="Large multi-subdomain 3D meshes or repeated single-subdomain edits.",
-        potential_overhead="Slower than monolithic MKL PARDISO on small (<15k DOF) meshes.",
-    ),
-    "differentiable_pixel_topology": PluginDescriptor(
-        name="differentiable_pixel_topology",
-        category="specialized",
-        default_enabled=False,
-        summary="Continuous surface-admittance SIMP relaxation with zero-3D-solve pixel gradients.",
-        when_to_enable="Pixelated filters, tunable irises, metasurfaces, and RIS inverse design.",
-        potential_overhead="Precomputes background Green's operator G_pp over tunable patch DOFs.",
-    ),
     "low_freq_stabilization": PluginDescriptor(
         name="low_freq_stabilization",
         category="specialized",
@@ -129,14 +113,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         summary="3D Huygens-box NTFF far-field, directivity, axial ratio, and array active S.",
         when_to_enable="Antennas, phased arrays, and beam-steering RIS metasurfaces.",
         potential_overhead="Surface equivalence extraction and angular grid integration.",
-    ),
-    "electro_thermal_ale_coupling": PluginDescriptor(
-        name="electro_thermal_ale_coupling",
-        category="specialized",
-        default_enabled=False,
-        summary="Same-mesh Rust P1 steady-state thermal solve + ALE-CBF drift with zero remeshing.",
-        when_to_enable="High-power filters, PAs, and packages where self-heating shifts f0.",
-        potential_overhead="Adds a thermal Poisson solve and vertex morphing pass.",
     ),
     "layout_neutral_bridge": PluginDescriptor(
         name="layout_neutral_bridge",
@@ -165,14 +141,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Memory-constrained iterative H(curl) solves where LU fill dominates.",
         potential_overhead="Builds nodal scalar and vector coarse solves.",
     ),
-    "gsm_brick_cache": PluginDescriptor(
-        name="gsm_brick_cache",
-        category="specialized",
-        default_enabled=False,
-        summary="Disk-backed multi-mode GSM brick cache (.npz/.json) with Redheffer star cascade.",
-        when_to_enable="Modular filters, waveguide irises, vias, and repeated array blocks.",
-        potential_overhead="Disk serialization and frequency-grid matching checks.",
-    ),
     "curved_isoparametric_tet": PluginDescriptor(
         name="curved_isoparametric_tet",
         category="specialized",
@@ -180,22 +148,6 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         summary="10-node isoparametric curved quadratic tetrahedra with exact Piola mapping.",
         when_to_enable="Circular vias, coaxial lines, and cylindrical/spherical cavities.",
         potential_overhead="11-point quadrature and curved Jacobian evaluation per tet.",
-    ),
-    "oras_robin_ddm_3d": PluginDescriptor(
-        name="oras_robin_ddm_3d",
-        category="specialized",
-        default_enabled=False,
-        summary="Optimized Robin-damped Schwarz interface DDM eliminating cavity resonances.",
-        when_to_enable="Large multi-wavelength 3D domains where Dirichlet Schur stalls.",
-        potential_overhead="Subdomain factoring & outer GMRES iterations.",
-    ),
-    "blr_interface_precond": PluginDescriptor(
-        name="blr_interface_precond",
-        category="specialized",
-        default_enabled=False,
-        summary="Block Low-Rank SVD compressed interface Schur preconditioner with FP64 GMRES.",
-        when_to_enable="Large dense separator Schur blocks in multi-subdomain 3D solves.",
-        potential_overhead="SVD compression overhead on small (<100) interfaces.",
     ),
     "febi_radiation_truncation": PluginDescriptor(
         name="febi_radiation_truncation",
@@ -296,14 +248,6 @@ def load_plugin(name: str) -> dict[str, Any]:
             "amr_protocol": amr_protocol,
             "error_estimator": error_estimator,
         }
-    if name in ("implicit_krylov_schur_ddm", "oras_robin_ddm_3d", "blr_interface_precond"):
-        from rfauto_helm.solver import ddm_3d
-
-        return {"ddm_3d": ddm_3d}
-    if name == "differentiable_pixel_topology":
-        from rfauto_helm.solver import diff_pixel_schur, pixel_schur_3d
-
-        return {"diff_pixel_schur": diff_pixel_schur, "pixel_schur_3d": pixel_schur_3d}
     if name in ("low_freq_stabilization", "broadband_ephi_p2_gauge"):
         from rfauto_helm.fem import low_freq_ephi
 
@@ -316,10 +260,6 @@ def load_plugin(name: str) -> dict[str, Any]:
         from rfauto_helm.radiation import huygens_ntff_3d
 
         return {"huygens_ntff_3d": huygens_ntff_3d}
-    if name == "electro_thermal_ale_coupling":
-        from rfauto_helm.multiphysics import electro_thermal
-
-        return {"electro_thermal": electro_thermal}
     if name == "layout_neutral_bridge":
         from rfauto_helm.io import layout_importers, layout_ir
 
@@ -332,10 +272,6 @@ def load_plugin(name: str) -> dict[str, Any]:
         from rfauto_helm.solver import ams_precond
 
         return {"ams_precond": ams_precond}
-    if name == "gsm_brick_cache":
-        from rfauto_helm.solver import gsm_brick_cache, gsm_cascade
-
-        return {"gsm_brick_cache": gsm_brick_cache, "gsm_cascade": gsm_cascade}
     if name == "curved_isoparametric_tet":
         from rfauto_helm.fem import curved_tet_p2
 
@@ -385,19 +321,13 @@ class AccelerationFlags:
 
     # Specialized opt-in plugins (strictly OFF by default)
     goal_oriented_dwr_amr: bool = False
-    implicit_krylov_schur_ddm: bool = False
-    differentiable_pixel_topology: bool = False
     low_freq_stabilization: bool = False
     huray_conductor_loss: bool = False
     radiation_ntff_3d: bool = False
-    electro_thermal_ale_coupling: bool = False
     layout_neutral_bridge: bool = False
     adaptive_hp_local: bool = False
     scalable_ams_preconditioner: bool = False
-    gsm_brick_cache: bool = False
     curved_isoparametric_tet: bool = False
-    oras_robin_ddm_3d: bool = False
-    blr_interface_precond: bool = False
     febi_radiation_truncation: bool = False
     epr_loss_analysis: bool = False
     nonlinear_dispersive_eigen: bool = False
@@ -476,16 +406,6 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
     if problem.needs_amr:
         rec.append("goal_oriented_dwr_amr")
         reasons["goal_oriented_dwr_amr"] = "Adaptive mesh refinement requested for target accuracy."
-    if problem.n_dofs_estimate >= 50_000:
-        rec.append("implicit_krylov_schur_ddm")
-        reasons["implicit_krylov_schur_ddm"] = (
-            f"Estimated DOF count ({problem.n_dofs_estimate}) justifies matrix-free Krylov DDM."
-        )
-    if problem.has_tunable_pixels:
-        rec.append("differentiable_pixel_topology")
-        reasons["differentiable_pixel_topology"] = (
-            "Tunable binary pixel/iris topology matches zero-3D-solve adjoint Schur gradients."
-        )
     if problem.min_freq_hz < 10.0e6:
         rec.append("low_freq_stabilization")
         reasons["low_freq_stabilization"] = (
@@ -500,11 +420,6 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         rec.append("radiation_ntff_3d")
         reasons["radiation_ntff_3d"] = (
             "Open radiating or phased-array/RIS structure needs Huygens NTFF and active scan S."
-        )
-    if problem.high_power_watts >= 1.0:
-        rec.append("electro_thermal_ale_coupling")
-        reasons["electro_thermal_ale_coupling"] = (
-            f"High RF power ({problem.high_power_watts:.2f} W) may induce thermal frequency drift."
         )
     if problem.is_multilayer_package:
         rec.append("layout_neutral_bridge")
@@ -521,24 +436,10 @@ def recommend_plugins(problem: ProblemDescriptor) -> PluginRecommendation:
         reasons["scalable_ams_preconditioner"] = (
             "Memory-bound iterative H(curl) solves benefit from Hiptmair-Xu AMS-lite."
         )
-    if problem.has_repeated_blocks:
-        rec.append("gsm_brick_cache")
-        reasons["gsm_brick_cache"] = (
-            "Repeated building blocks reuse disk-cached GSM bricks via Redheffer cascade."
-        )
     if problem.has_curved_geometry:
         rec.append("curved_isoparametric_tet")
         reasons["curved_isoparametric_tet"] = (
             "Curved cylindrical/spherical walls benefit from 10-node isoparametric tets."
-        )
-    if problem.n_dofs_estimate >= 50_000 or problem.needs_ddm_interface_precond:
-        rec.append("oras_robin_ddm_3d")
-        reasons["oras_robin_ddm_3d"] = (
-            "Large 3D subdomain sweeps benefit from overlapping Robin Schwarz (ORAS) DDM."
-        )
-        rec.append("blr_interface_precond")
-        reasons["blr_interface_precond"] = (
-            "Dense DDM interface blocks benefit from block low-rank (BLR) SVD preconditioning."
         )
     if problem.is_radiating_open:
         rec.append("febi_radiation_truncation")
