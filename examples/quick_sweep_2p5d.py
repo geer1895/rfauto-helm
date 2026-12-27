@@ -1,4 +1,4 @@
-"""End-to-end 2.5D EM sweep & 100-round APF local tuning benchmark demo (Iron Rule 10).
+"""End-to-end 2.5D EM sweep & 100-round Woodbury local tuning benchmark demo (Iron Rule 10).
 
 Reports honest, zero-concealment end-to-end wall-time accounting (from operator assembly
 through `.s2p` and Loop Bench v3.1 HTML report write) and worst-case complex error E_max_dB.
@@ -17,7 +17,6 @@ from rfauto_helm.config import GateConfig, SolverConfig
 from rfauto_helm.fem.fdfd_2p5d import build_high_q_iris_cavity_2p5d
 from rfauto_helm.io.neutral_contract import write_touchstone
 from rfauto_helm.report_html import write_sweep_report_html
-from rfauto_helm.solver.apf_schur import APFSchurEngine
 from rfauto_helm.solver.bilin import bilin_batch_dot
 from rfauto_helm.solver.sweep_engine import run_frequency_sweep
 
@@ -119,21 +118,34 @@ def run_demo(out_dir: Path | None = None) -> dict[str, float]:
     t_apf_base = time.perf_counter() - t_apf_base0
 
     t_apf0 = time.perf_counter()
-    apf = APFSchurEngine(backend_name=cfg.backend, precision="complex128")
-    apf.prepare_local_tuning(A_bg, opt_dofs, sys_em.B)
+    lu_bg = spla.splu(A_bg.tocsc())
+    k_opt = len(opt_dofs)
+    rhs_e = np.zeros((A_bg.shape[0], k_opt), dtype=np.complex128)
+    rhs_e[opt_dofs, np.arange(k_opt)] = 1.0
+    G_e = lu_bg.solve(rhs_e)
+    X_0 = lu_bg.solve(sys_em.B)
+    G_oo = G_e[opt_dofs, :]
+    X_o0 = X_0[opt_dofs, :]
+    # For general A: B^T G_e = (n_ports, k_opt); avoids assuming A == A^T
+    Bt_G = np.asarray(sys_em.B, dtype=np.complex128).T @ G_e
+    S_0 = bilin_batch_dot(sys_em.B, X_0)
+    eye_k = np.eye(k_opt, dtype=np.complex128)
     max_apf_err = 0.0
     for idx, d_vec in enumerate(deltas):
-        S_raw_apf = apf.evaluate_delta(d_vec)
+        d_arr = np.asarray(d_vec, dtype=np.complex128)
+        # Woodbury: S = S_0 - (B^T G_e) (I + diag(d) G_oo)^{-1} diag(d) X_o0
+        z_mat = np.linalg.solve(eye_k + d_arr[:, None] * G_oo, d_arr[:, None] * X_o0)
+        S_raw_apf = S_0 - (Bt_G @ z_mat)
         S_p = sys_em.s_postprocess(f0, S_raw_apf)
         max_apf_err = max(max_apf_err, float(np.max(np.abs(S_p - S_apf_ref[idx]))))
     t_apf = time.perf_counter() - t_apf0
     apf_speedup = t_apf_base / max(t_apf, 1e-9)
     apf_db = float(20.0 * np.log10(max(max_apf_err, 1e-30)))
 
-    print("\n=== Benchmark 2: 100-Round Local Iris Tuning (APF Schur / Woodbury) ===")
+    print("\n=== Benchmark 2: 100-Round Local Iris Tuning (Exact Woodbury / Schur) ===")
     print(f"  DOFs: {sys_em.B.shape[0]} | Local tunable DOFs: {len(opt_dofs)}")
     print(f"  Baseline (100 full FP64 solves): {t_apf_base:.4f} s")
-    print(f"  APF Schur (1 fact + 100 updates): {t_apf:.4f} s  ({apf_speedup:.2f}x speedup)")
+    print(f"  Woodbury (1 LU + 100 updates):   {t_apf:.4f} s  ({apf_speedup:.2f}x speedup)")
     print(f"  Worst complex error E_max_dB:     {apf_db:.2f} dB")
 
     return {
