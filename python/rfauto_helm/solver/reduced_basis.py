@@ -153,7 +153,7 @@ class _IncrementalQRBasis:
             new_s = max(cur_s, need_s + self._slab_cols) if need_s > cur_s else cur_s
             new_r = max(cur_r, need_r + 16) if need_r > cur_r else cur_r
             new_R = np.zeros((self._n_q, new_s, new_r), dtype=np.complex128)
-            new_R[:, : self._s, : self._r] = self._R_buf[:, : self._s, : self._r]
+            new_R[:, :cur_s, :cur_r] = self._R_buf
             self._R_buf = new_R
 
     def _store_new_Q(self, Q_new: np.ndarray) -> None:
@@ -251,7 +251,7 @@ class _IncrementalQRBasis:
         return s_add
 
     def append_block(self, U_deltas: list[np.ndarray]) -> int:
-        """Append `[U_0_del, ..., U_{Q-1}_del]` incrementally with exact rank truncation."""
+        """Append `[U_0_del, ..., U_{Q-1}_del]` incrementally with chunked orthogonalization."""
         delta = int(U_deltas[0].shape[1])
         if delta == 0:
             return 0
@@ -259,55 +259,59 @@ class _IncrementalQRBasis:
         new_r = old_r + delta
         self._ensure_R_capacity(self._s, new_r)
 
-        U_cat = np.hstack(U_deltas)  # (N, Q * delta)
-        col_norms = np.linalg.norm(U_cat, axis=0)
-        nonzero = col_norms > 1e-30
-        if not np.any(nonzero):
-            self._r = new_r
-            return 0
+        # Process in chunks of <= 16 columns to bound peak temporary allocation
+        chunk_sz = 16
+        s_init = self._s
+        for q in range(self._n_q):
+            U_q = U_deltas[q]
+            for c0 in range(0, delta, chunk_sz):
+                c1 = min(c0 + chunk_sz, delta)
+                W_raw = U_q[:, c0:c1]
+                col_norms = np.linalg.norm(W_raw, axis=0)
+                nonzero = col_norms > 1e-30
+                if not np.any(nonzero):
+                    continue
+                scales = np.where(nonzero, col_norms, 1.0)
+                W = W_raw / scales[np.newaxis, :]
 
-        scales = np.where(nonzero, col_norms, 1.0)
-        W = U_cat / scales[np.newaxis, :]
+                s_old = self._s
+                H_old: np.ndarray | None = None
+                if s_old > 0:
+                    H_old, W = self._project_subtract_slabs(W)
+                    if H_old is not None:
+                        self._R_buf[q, :s_old, old_r + c0 : old_r + c1] = (
+                            H_old * scales[np.newaxis, :]
+                        )
 
-        # Project & subtract against existing slab basis using BLAS-3 CGS2
-        s_old = self._s
-        H_old: np.ndarray | None = None
-        if s_old > 0:
-            H_old, W = self._project_subtract_slabs(W)
-
-        res_norms = np.linalg.norm(W, axis=0)
-        keep_mask = nonzero & (res_norms > 1e-13)
-        if np.any(keep_mask):
-            W_keep = W[:, keep_mask] / res_norms[keep_mask][np.newaxis, :]
-            Q_new = _rank_trunc_orthonormalize(W_keep, rel_tol=1e-13)
-            # Re-orthogonalize once against existing slabs to guarantee ~1e-15 orthogonality
-            if s_old > 0 and Q_new.shape[1] > 0:
-                _, Q_new = self._project_subtract_slabs(Q_new)
-                rn2 = np.linalg.norm(Q_new, axis=0)
-                k2 = rn2 > 1e-10
-                if np.any(k2):
-                    Q_new = _rank_trunc_orthonormalize(
-                        Q_new[:, k2] / rn2[k2][np.newaxis, :], rel_tol=1e-13
-                    )
-                else:
-                    Q_new = np.empty((self._n, 0), dtype=np.complex128, order="F")
-            s_add = int(Q_new.shape[1])
-            if s_add > 0:
-                self._ensure_R_capacity(s_old + s_add, new_r)
-                self._store_new_Q(Q_new)
-                H_new_cols = _blas3_herm_dot(Q_new, U_cat)
-                for q in range(self._n_q):
-                    self._R_buf[q, s_old : s_old + s_add, old_r:new_r] = H_new_cols[
-                        :, q * delta : (q + 1) * delta
-                    ]
-
-        if H_old is not None and s_old > 0:
-            H_scaled = H_old * scales[np.newaxis, :]
-            for q in range(self._n_q):
-                self._R_buf[q, :s_old, old_r:new_r] = H_scaled[:, q * delta : (q + 1) * delta]
+                res_norms = np.linalg.norm(W, axis=0)
+                keep_mask = nonzero & (res_norms > 1e-13)
+                if np.any(keep_mask):
+                    W_keep = W[:, keep_mask] / res_norms[keep_mask][np.newaxis, :]
+                    Q_new = _rank_trunc_orthonormalize(W_keep, rel_tol=1e-13)
+                    if s_old > 0 and Q_new.shape[1] > 0:
+                        _, Q_new = self._project_subtract_slabs(Q_new)
+                        rn2 = np.linalg.norm(Q_new, axis=0)
+                        k2 = rn2 > 1e-10
+                        if np.any(k2):
+                            Q_new = _rank_trunc_orthonormalize(
+                                Q_new[:, k2] / rn2[k2][np.newaxis, :], rel_tol=1e-13
+                            )
+                        else:
+                            Q_new = np.empty((self._n, 0), dtype=np.complex128, order="F")
+                    s_add = int(Q_new.shape[1])
+                    if s_add > 0:
+                        self._ensure_R_capacity(s_old + s_add, new_r)
+                        self._store_new_Q(Q_new)
+                        H_new_cols = _blas3_herm_dot(Q_new, W_raw)
+                        self._R_buf[q, s_old : s_old + s_add, old_r + c0 : old_r + c1] = (
+                            H_new_cols
+                        )
+                        del H_new_cols
+                    del W_keep, Q_new
+                del W, H_old
 
         self._r = new_r
-        return self._s - s_old
+        return self._s - s_init
 
 
 class SemiAffineReducedBasis:
@@ -331,14 +335,14 @@ class SemiAffineReducedBasis:
         )
         self._soa_fwd: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None] = [
             (
-                np.ascontiguousarray(c.indptr, dtype=np.int64),
-                np.ascontiguousarray(c.indices, dtype=np.int64),
-                np.ascontiguousarray(c.data.real, dtype=np.float64),
                 (
-                    np.ascontiguousarray(c.data.imag, dtype=np.float64)
-                    if np.iscomplexobj(c.data)
-                    else np.zeros(c.nnz, dtype=np.float64)
-                ),
+                    np.ascontiguousarray(c.indptr, dtype=np.int64),
+                    np.ascontiguousarray(c.indices, dtype=np.int64),
+                    np.ascontiguousarray(c.data.real, dtype=np.float64),
+                    np.ascontiguousarray(c.data.imag, dtype=np.float64),
+                )
+                if np.iscomplexobj(c.data)
+                else None
             )
             for c in self._components
         ]
@@ -347,14 +351,14 @@ class SemiAffineReducedBasis:
             if is_complex_symmetric
             else [
                 (
-                    np.ascontiguousarray(c.indptr, dtype=np.int64),
-                    np.ascontiguousarray(c.indices, dtype=np.int64),
-                    np.ascontiguousarray(c.data.real, dtype=np.float64),
                     (
-                        np.ascontiguousarray(c.data.imag, dtype=np.float64)
-                        if np.iscomplexobj(c.data)
-                        else np.zeros(c.nnz, dtype=np.float64)
-                    ),
+                        np.ascontiguousarray(c.indptr, dtype=np.int64),
+                        np.ascontiguousarray(c.indices, dtype=np.int64),
+                        np.ascontiguousarray(c.data.real, dtype=np.float64),
+                        np.ascontiguousarray(c.data.imag, dtype=np.float64),
+                    )
+                    if np.iscomplexobj(c.data)
+                    else None
                 )
                 for c in self._components_t
             ]
@@ -749,6 +753,12 @@ class SemiAffineReducedBasis:
             V_new = V_new[:, :r_min]
             W_new = W_new[:, :r_min]
 
+        # Explicitly drop cached flat basis views before rebuilding compressed storage
+        self._V_flat_cache = None
+        self._W_flat_cache = None
+        self._qr_fwd._Q_flat_cache = None
+        if self._qr_adj is not self._qr_fwd:
+            self._qr_adj._Q_flat_cache = None
         self._reset_storage()
         self.add_snapshots(V_new, None if self._is_sym else W_new)
         return self._r

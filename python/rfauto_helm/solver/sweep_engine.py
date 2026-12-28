@@ -34,6 +34,7 @@ from rfauto_helm.backends import select_backend
 from rfauto_helm.backends.base import LinearBackend
 from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend, FaerSymbolicPool
 from rfauto_helm.backends.mkl_pardiso_backend import (
+    MKLPardiso64Backend,
     MKLPardisoBackend,
     MKLPardisoSymbolicPool,
     _align_csr_values_to_pattern,
@@ -371,19 +372,34 @@ def _make_roofline_fsm(
         return None
 
 
-def _merge_accounting(dst: SweepAccounting, src: SweepAccounting) -> None:
-    dst.t_assemble_s += src.t_assemble_s
-    dst.t_template_setup_s += src.t_template_setup_s
-    dst.t_equilibrate_s += src.t_equilibrate_s
-    dst.t_anchor_factor_s += src.t_anchor_factor_s
-    dst.t_anchor_solve_s += src.t_anchor_solve_s
-    dst.t_hermite_s += src.t_hermite_s
-    dst.t_rb_update_s += src.t_rb_update_s
-    dst.t_pole_scan_s += src.t_pole_scan_s
-    dst.t_draft_s += src.t_draft_s
-    dst.t_verify_s += src.t_verify_s
-    dst.t_iter_s += src.t_iter_s
-    dst.t_postprocess_s += src.t_postprocess_s
+_STAGE_FIELDS: tuple[str, ...] = (
+    "t_assemble_s",
+    "t_template_setup_s",
+    "t_symmetry_fold_s",
+    "t_equilibrate_s",
+    "t_anchor_factor_s",
+    "t_anchor_solve_s",
+    "t_hermite_s",
+    "t_rb_update_s",
+    "t_pole_scan_s",
+    "t_draft_s",
+    "t_verify_s",
+    "t_iter_s",
+    "t_fallback_solve_s",
+    "t_postprocess_s",
+)
+
+
+def _merge_accounting(
+    dst: SweepAccounting,
+    src: SweepAccounting,
+    *,
+    scale_stages: float = 1.0,
+) -> None:
+    for fname in _STAGE_FIELDS:
+        val = float(getattr(src, fname))
+        setattr(dst, fname, float(getattr(dst, fname)) + val * scale_stages)
+    dst.t_thread_cpu_s += sum(float(getattr(src, fname)) for fname in _STAGE_FIELDS)
     dst.n_anchors += src.n_anchors
     dst.n_variational_skips += src.n_variational_skips
     dst.n_iter_converged += src.n_iter_converged
@@ -395,6 +411,29 @@ def _merge_accounting(dst: SweepAccounting, src: SweepAccounting) -> None:
     dst.is_complex_symmetric = dst.is_complex_symmetric and src.is_complex_symmetric
     if not dst.backend_name and src.backend_name:
         dst.backend_name = src.backend_name
+
+
+def _merge_subspace_batch(
+    dst: SweepAccounting,
+    local_accs: Sequence[SweepAccounting],
+    wall_elapsed_s: float,
+    *,
+    is_parallel: bool,
+) -> None:
+    """Merge local subspace ledgers without inflating parallel wall time."""
+    if not local_accs:
+        return
+    cpu_sum = sum(
+        sum(float(getattr(la, fname)) for fname in _STAGE_FIELDS) for la in local_accs
+    )
+    if is_parallel and cpu_sum > 1.0e-12 and wall_elapsed_s > 0.0:
+        scale = min(1.0, float(wall_elapsed_s) / cpu_sum)
+    else:
+        scale = 1.0
+    for la in local_accs:
+        _merge_accounting(dst, la, scale_stages=scale)
+    merged_sum = sum(float(getattr(dst, fname)) for fname in _STAGE_FIELDS)
+    dst.t_unaccounted_s = max(0.0, float(wall_elapsed_s) - merged_sum)
 
 
 def _solve_single_space(
@@ -779,13 +818,23 @@ def _solve_single_space(
                 eff_prec = "complex128"
                 accounting.n_fp64_promotions += 1
             accounting.t_equilibrate_s += time.perf_counter() - t_eq
-            backend_inst: LinearBackend = select_backend(eff_backend)
-            if not accounting.backend_name:
-                accounting.backend_name = backend_inst.name
+            if eff_backend in ("mkl_pardiso_64", "mkl_pardiso_64_ooc"):
+                eff_ooc = 2 if eff_backend == "mkl_pardiso_64_ooc" else int(config.ooc_mode)
+                backend_inst: LinearBackend = MKLPardiso64Backend(
+                    ooc_mode=eff_ooc,
+                    ooc_dir=config.ooc_dir,
+                    ooc_max_core_mb=int(config.ooc_max_core_mb),
+                )
+            else:
+                backend_inst = select_backend(eff_backend)
             t_fac = time.perf_counter()
             backend_inst.factorize(
                 A_eq, is_complex_symmetric=is_sym, precision=eff_prec
             )
+            if not accounting.backend_name:
+                accounting.backend_name = str(
+                    getattr(backend_inst, "active_backend", backend_inst.name)
+                )
             standalone_backends.append(backend_inst)
             dt_fac = time.perf_counter() - t_fac
             accounting.t_anchor_factor_s += dt_fac
@@ -850,7 +899,15 @@ def _solve_single_space(
                 backend_obj = _acquire_pool_slot(u_eq_saved, prec_override="complex128")
             else:
                 A_eq_fb, d_scale, _ = symmetric_ruiz_equilibrate(A_use)
-                backend_fb: LinearBackend = select_backend(eff_backend)
+                if eff_backend in ("mkl_pardiso_64", "mkl_pardiso_64_ooc"):
+                    eff_ooc = 2 if eff_backend == "mkl_pardiso_64_ooc" else int(config.ooc_mode)
+                    backend_fb: LinearBackend = MKLPardiso64Backend(
+                        ooc_mode=eff_ooc,
+                        ooc_dir=config.ooc_dir,
+                        ooc_max_core_mb=int(config.ooc_max_core_mb),
+                    )
+                else:
+                    backend_fb = select_backend(eff_backend)
                 backend_fb.factorize(A_eq_fb, is_complex_symmetric=is_sym, precision="complex128")
                 standalone_backends.append(backend_fb)
                 backend_obj = backend_fb
@@ -948,9 +1005,11 @@ def _solve_single_space(
         if rb is not None:
             return  # Skip wasted full-space MRI SVD when semi-affine O(r^2) RB is active!
         if anchor_indices:
+            t_mri0 = time.perf_counter()
             mri_fwd.fit(freqs_hz[anchor_indices], anchor_snaps_fwd)
             if mri_adj is not None:
                 mri_adj.fit(freqs_hz[anchor_indices], anchor_snaps_adj)
+            accounting.t_rb_update_s += time.perf_counter() - t_mri0
 
     try:
         # 0. Warm-start persistent parametric sessions via O(r^2) before seeding anchors
@@ -1311,9 +1370,11 @@ def _solve_single_space(
                     else:
                         from scipy.sparse import linalg as spla
 
+                        t_fb0 = time.perf_counter()
                         X_a = np.asarray(
                             spla.spsolve(A_best.T.tocsc(), C_obs), dtype=np.complex128
                         ).reshape(n_dof, n_ports)
+                        accounting.t_fallback_solve_s += time.perf_counter() - t_fb0
                         r_adj_num = float(np.linalg.norm(C_obs - A_best.T @ X_a))
                         r_adj_den = max(float(np.linalg.norm(C_obs)), 1e-30)
                         adj_res_max = r_adj_num / r_adj_den
@@ -1348,9 +1409,11 @@ def _solve_single_space(
                 else:
                     from scipy.sparse import linalg as spla
 
+                    t_fb1 = time.perf_counter()
                     X_f = np.asarray(
                         spla.spsolve(A_best.tocsc(), B_exc), dtype=np.complex128
                     ).reshape(n_dof, n_exc)
+                    accounting.t_fallback_solve_s += time.perf_counter() - t_fb1
                     S_blk = bilin_batch_dot(C_obs, X_f)
                     for loc_c, port_i in enumerate(excited_cols):
                         S_out[best_fi, :, port_i] = S_blk[:, loc_c]
@@ -1456,6 +1519,7 @@ def run_frequency_sweep(
     ):
         from rfauto_helm.fem.symmetry_p2 import build_general_parity_subspaces
 
+        t_sf0 = time.perf_counter()
         gen_subs = build_general_parity_subspaces(
             semi_affine_components,
             B_all,
@@ -1465,6 +1529,7 @@ def run_frequency_sweep(
             excited_cols=excited_cols,
             already_verified=involutions_preverified,
         )
+        accounting.t_symmetry_fold_s += time.perf_counter() - t_sf0
         if gen_subs:
             semi_affine_components = None
             general_symmetry_involutions = None
@@ -1538,6 +1603,7 @@ def run_frequency_sweep(
                     and len(gen_items) >= 2
                     and B_all.shape[0] >= 12_000
                 )
+                t_sub_wall0 = time.perf_counter()
                 if use_par:
                     import os as _os
 
@@ -1551,12 +1617,13 @@ def run_frequency_sweep(
                         item: tuple[int, Any], _q: int = quota
                     ) -> tuple[int, np.ndarray, SweepAccounting, np.ndarray | None]:
                         with mkl_local_threads(_q):
-                            return _exec_gen_sub(item)
+                            return _exec_sub(item) if False else _exec_gen_sub(item)
 
                     with ThreadPoolExecutor(max_workers=n_workers) as ex:
                         results_g = list(ex.map(_exec_gen_sub_q, gen_items))
                 else:
                     results_g = [_exec_gen_sub(it) for it in gen_items]
+                t_sub_wall_s = time.perf_counter() - t_sub_wall0
                 results_g.sort(key=lambda item: item[0])
                 S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
                 X_total_g: np.ndarray | None = (
@@ -1564,9 +1631,14 @@ def run_frequency_sweep(
                     if (capture_fields and captured_fields_out is not None)
                     else None
                 )
-                for s_idx, S_sub, loc_acc, X_sub in results_g:
+                _merge_subspace_batch(
+                    accounting,
+                    [loc_acc for _, _, loc_acc, _ in results_g],
+                    t_sub_wall_s,
+                    is_parallel=bool(use_par),
+                )
+                for s_idx, S_sub, _loc_acc, X_sub in results_g:
                     S_total += S_sub
-                    _merge_accounting(accounting, loc_acc)
                     if X_total_g is not None and X_sub is not None:
                         q_mat = active_subs[s_idx].Q
                         n_r_sub = int(X_sub.shape[1])
@@ -1624,6 +1696,7 @@ def run_frequency_sweep(
 
         if semi_affine_components is not None and coeff_fn is not None:
             # One-shot Rust batch orbit computation + parallel reduction of all Q components
+            t_sf1 = time.perf_counter()
             ip_list, ix_list, vr_list, vi_list = [], [], [], []
             for comp in semi_affine_components:
                 c_csr = comp.tocsr()
@@ -1634,6 +1707,7 @@ def run_frequency_sweep(
             subs_meta = _helm_core.fold_symmetric_csr_batch(
                 ip_list, ix_list, vr_list, vi_list, perms_arr, signs_arr
             )
+            accounting.t_symmetry_fold_s += time.perf_counter() - t_sf1
             b_ref_norm = max(float(np.linalg.norm(B_all)), 1.0e-30)
             c_ref_norm = max(float(np.linalg.norm(obs_all)), 1.0e-30)
             for sub_idx, meta in enumerate(subs_meta):
@@ -1773,6 +1847,7 @@ def run_frequency_sweep(
             and len(sub_tasks) >= 2
             and B_all.shape[0] >= 32_000
         )
+        t_sub_wall1 = time.perf_counter()
         if use_par:
             import os as _os
 
@@ -1804,12 +1879,18 @@ def run_frequency_sweep(
                 results = [_exec_sub(t) for t in sub_tasks]
         else:
             results = [_exec_sub(t) for t in sub_tasks]
+        t_sub_wall1_s = time.perf_counter() - t_sub_wall1
 
         results.sort(key=lambda item: item[0])
         S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)
-        for _, S_sub, loc_acc in results:
+        _merge_subspace_batch(
+            accounting,
+            [loc_acc for _, _, loc_acc in results],
+            t_sub_wall1_s,
+            is_parallel=bool(use_par),
+        )
+        for _, S_sub, _loc_acc in results:
             S_total += S_sub
-            _merge_accounting(accounting, loc_acc)
     else:
         full_cap_u: list[np.ndarray] | None = [] if capture_fields else None
         if cfg.deterministic:
@@ -1899,6 +1980,9 @@ def run_frequency_sweep(
     )
     accounting.t_postprocess_s += time.perf_counter() - t_pp0
     accounting.t_total_e2e_s = time.perf_counter() - t_e2e_start
+    accounting.t_sweep_only_s = accounting.t_total_e2e_s
+    sub_sum_e2e = sum(float(getattr(accounting, fn)) for fn in _STAGE_FIELDS)
+    accounting.t_unaccounted_s = max(0.0, float(accounting.t_total_e2e_s) - sub_sum_e2e)
     conv_dict = accounting.to_dict()
     conv_dict["accuracy_certificate"] = cert.to_dict()
 
@@ -2098,12 +2182,16 @@ class _FEBISweepPlugin:
             visit_order = list(range(int(freqs.size)))
         x_mid: np.ndarray | None = None
 
+        t_anchor_s = 0.0
+        t_iter_only_s = 0.0
+        t_setup_s = time.perf_counter() - t0
         try:
             with deterministic_execution(bool(cfg.deterministic)):
                 for step_i, fi in enumerate(visit_order):
                     fh = float(freqs[fi])
                     if _is_cancelled(cancel_token):
                         raise SweepCancelledError(f"FE-BI sweep cancelled at freq index {fi}.")
+                    t_step0 = time.perf_counter()
                     if is_native_febi:
                         if freqs.size > 1 and fi == mid_i - 1 and x_mid is not None:
                             x_prev = x_mid
@@ -2128,6 +2216,11 @@ class _FEBISweepPlugin:
                             f_anchor = fh
                     else:
                         X_sol, s_f, info_f = solve_fn(fh, tol=tol, maxiter=maxiter)
+                    dt_step = time.perf_counter() - t_step0
+                    if step_i == 0:
+                        t_anchor_s += dt_step
+                    else:
+                        t_iter_only_s += dt_step
                     s_all[fi] = s_f
                     total_iters += int(sum(info_f.get("gmres_iters", [])))
                     res_f = float(info_f.get("max_rel_res", 0.0))
@@ -2156,10 +2249,14 @@ class _FEBISweepPlugin:
 
         elapsed = time.perf_counter() - t0
         acc = SweepAccounting(
-            t_iter_s=elapsed,
+            t_template_setup_s=t_setup_s,
+            t_anchor_factor_s=t_anchor_s,
+            t_iter_s=t_iter_only_s,
+            t_sweep_only_s=elapsed,
+            t_unaccounted_s=max(0.0, elapsed - (t_setup_s + t_anchor_s + t_iter_only_s)),
             t_total_e2e_s=elapsed,
             n_freqs=int(freqs.size),
-            n_anchors=int(freqs.size),
+            n_anchors=1 if freqs.size > 0 else 0,
             n_iter_converged=int(freqs.size),
             max_rel_residual=max_res,
             max_var_correction=max_var_corr,
@@ -2281,9 +2378,19 @@ class _PrismKrylovSweepPlugin:
             else (time.perf_counter() - t0)
         )
 
+        t_online_s = float(sw.online_sweep_ms) * 1.0e-3
+        t_audit_s = (
+            float(getattr(sw.poynting_audit, "audit_time_ms", 0.0)) * 1.0e-3
+            if sw.poynting_audit is not None
+            else 0.0
+        )
+        t_anchor_est = max(0.0, elapsed - t_online_s - t_audit_s)
         acc = SweepAccounting(
-            t_anchor_factor_s=max(0.0, elapsed - sw.online_sweep_ms * 1e-3),
-            t_draft_s=sw.online_sweep_ms * 1e-3,
+            t_anchor_factor_s=t_anchor_est,
+            t_draft_s=t_online_s,
+            t_postprocess_s=t_audit_s,
+            t_sweep_only_s=elapsed,
+            t_unaccounted_s=max(0.0, elapsed - (t_anchor_est + t_online_s + t_audit_s)),
             t_total_e2e_s=elapsed,
             n_freqs=int(freqs.size),
             n_anchors=int(sw.n_factorizations),

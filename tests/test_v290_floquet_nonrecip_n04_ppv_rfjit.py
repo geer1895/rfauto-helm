@@ -77,9 +77,9 @@ def _find_local_ngspice() -> Path | None:
 
 
 def test_version_and_dual_skill_sync() -> None:
-    assert __version__ == "2.12.0"
-    assert rfauto_helm.__version__ == "2.12.0"
-    assert str(_helm_core.core_version()) == "2.12.0"
+    assert __version__ == "2.13.0"
+    assert rfauto_helm.__version__ == "2.13.0"
+    assert str(_helm_core.core_version()) == "2.13.0"
     s1 = (REPO_ROOT / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     s2 = (REPO_ROOT / ".agents" / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     assert b"\r\n" not in s1

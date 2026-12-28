@@ -44,6 +44,8 @@ class PortImpedanceInfo:
     n_conductor_islands: int
     z0_recommended_ohm: float | None
     z_consistency_rel: float | None = None
+    mode_type: str = "single_ended"
+    warning: str | None = None
 
 
 def _cross2d(a: np.ndarray, b: np.ndarray) -> np.ndarray | float:
@@ -70,6 +72,8 @@ class PortMode2DFEM:
     e_t_full: np.ndarray  # (n_vec,) complex128
     e_z_full: np.ndarray  # (n_sca,) complex128
     tri_lookup: dict[tuple[int, int, int], int]
+    polarity_source: str = "canonical"
+    v_integration_line: complex | None = None
 
     def _eval_on_tri(
         self,
@@ -839,6 +843,8 @@ def _solve_port_at_freq(
     *,
     n_modes: int = 1,
     align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    polarity_hint: tuple[float, float, float] | np.ndarray | None = None,
     use_fast_sparse: bool = True,
     sigma_eps_hint: float | None = None,
     v0_warm: np.ndarray | None = None,
@@ -997,10 +1003,115 @@ def _solve_port_at_freq(
             tri_lookup=asm.tri_lookup,
         )
 
-        _align_mode_polarity_canonical(asm, mode, align_dir=align_dir)
+        _align_mode_polarity_canonical(
+            asm,
+            mode,
+            align_dir=align_dir,
+            integration_line=integration_line,
+            polarity_hint=polarity_hint,
+        )
 
         results.append((mode, asm.local_to_global.copy()))
     return results, next_warm
+
+
+def _should_flip_phase_loss_safe(val: complex) -> bool:
+    """Lossy-safe sign lock preferring `Re(val) > 0` without flipping near 45 deg."""
+    mag = abs(val)
+    if mag <= 1e-18:
+        return False
+    # Guard against 45-degree flipping in lossy modes: use Re whenever |Re| > 5% of |val|.
+    if abs(val.real) > 0.05 * mag:
+        return bool(val.real < 0.0)
+    return bool(val.imag < 0.0)
+
+
+def _locate_tri_bary_2d(
+    asm: _Port2DAssembly,
+    pq: np.ndarray,
+    *,
+    tri_mats_inv: list[np.ndarray | None] | None = None,
+) -> tuple[int, np.ndarray] | None:
+    """Find containing port triangle index and barycentric coordinates for 2D point `pq`."""
+    n_pt = int(asm.local_tris.shape[0])
+    vec = np.array([1.0, float(pq[0]), float(pq[1])], dtype=np.float64)
+    best_ti = -1
+    best_min = -1.0
+    best_bary: np.ndarray | None = None
+    for ti in range(n_pt):
+        if tri_mats_inv is not None:
+            inv_t = tri_mats_inv[ti]
+            if inv_t is None:
+                continue
+            bary = inv_t @ vec
+        else:
+            mat = np.ones((3, 3), dtype=np.float64)
+            mat[:, 1:] = asm.uv[asm.local_tris[ti]]
+            if abs(float(np.linalg.det(mat))) <= 1e-24:
+                continue
+            bary = np.linalg.solve(mat.T, vec)
+        mn = float(np.min(bary))
+        if mn >= -1e-6:
+            return ti, np.maximum(bary, 0.0) / max(float(np.sum(np.maximum(bary, 0.0))), 1e-30)
+        if mn > best_min:
+            best_min = mn
+            best_ti = ti
+            best_bary = bary
+    if best_ti >= 0 and best_bary is not None and best_min >= -1e-2:
+        b_clamped = np.maximum(best_bary, 0.0)
+        s = float(np.sum(b_clamped))
+        if s > 1e-30:
+            return best_ti, b_clamped / s
+    return None
+
+
+def _build_tri_mats_inv(asm: _Port2DAssembly) -> list[np.ndarray | None]:
+    n_pt = int(asm.local_tris.shape[0])
+    out: list[np.ndarray | None] = []
+    for ti in range(n_pt):
+        mat = np.ones((3, 3), dtype=np.float64)
+        mat[:, 1:] = asm.uv[asm.local_tris[ti]]
+        if abs(float(np.linalg.det(mat))) <= 1e-24:
+            out.append(None)
+        else:
+            out.append(np.linalg.inv(mat.T))
+    return out
+
+
+def _integrate_voltage_gl64(
+    asm: _Port2DAssembly,
+    mode: PortMode2DFEM,
+    p0_uv: np.ndarray,
+    p1_uv: np.ndarray,
+    *,
+    n_subsegments: int = 16,
+    tri_mats_inv: list[np.ndarray | None] | None = None,
+) -> tuple[complex, int, int]:
+    """Composite Gauss-Legendre (>=64-pt) line integral `V = -int_{p0}^{p1} E_t . dl`."""
+    gl_x, gl_w = np.polynomial.legendre.leggauss(4)  # 16 * 4 = 64 Gauss points
+    n_seg = max(int(n_subsegments), 16)
+    mats = tri_mats_inv if tri_mats_inv is not None else _build_tri_mats_inv(asm)
+    diff_uv = p1_uv - p0_uv
+    dl_unit_3d = diff_uv[0] * mode.u_hat + diff_uv[1] * mode.v_hat
+    v_total = 0.0 + 0.0j
+    n_hits = 0
+    n_total = n_seg * 4
+    seg_len = 1.0 / float(n_seg)
+    for si in range(n_seg):
+        t_a = si * seg_len
+        t_b = (si + 1) * seg_len
+        t_mid = 0.5 * (t_a + t_b)
+        half = 0.5 * seg_len
+        for gx, gw in zip(gl_x.tolist(), gl_w.tolist(), strict=True):
+            t = t_mid + half * gx
+            pq = p0_uv + t * diff_uv
+            hit = _locate_tri_bary_2d(asm, pq, tri_mats_inv=mats)
+            if hit is not None:
+                ti, bary = hit
+                et_3d, _ = mode._eval_on_tri(ti, bary[None, :])
+                v_total -= (half * gw) * complex(et_3d[0] @ dl_unit_3d)
+                n_hits += 1
+    return v_total, n_hits, n_total
 
 
 def _align_mode_polarity_canonical(
@@ -1008,13 +1119,46 @@ def _align_mode_polarity_canonical(
     mode: PortMode2DFEM,
     *,
     align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    polarity_hint: tuple[float, float, float] | np.ndarray | None = None,
 ) -> None:
-    """Apply canonical multipole polarity alignment (runs EVEN when `align_dir is None`).
+    """Align mode polarity with deterministic priority and lossy-safe phase lock.
 
-    For multi-conductor coax/TEM ports, centers the radial vector `r_hat` on the inner
-    signal conductor island centroid rather than `pts.mean(axis=0)` so arbitrary-axis
-    and offset-center coaxial ports always receive consistent `+r` outward polarity!
+    Priority order:
+    1. Explicit `integration_line`: lock `Re(V) > 0` via 64-pt composite Gauss-Legendre integral.
+    2. Explicit `polarity_hint`: area-weighted `E_t . hint_hat`.
+    3. Explicit `align_dir`: area-weighted `E_t . align_dir`.
+    4. Canonical multipole (radial/azimuthal) or deterministic area-weighted dipole/quadrant sum.
     """
+    # Priority 1: Explicit integration line lock
+    if integration_line is not None:
+        p0_3d = np.asarray(integration_line[0], dtype=np.float64)
+        p1_3d = np.asarray(integration_line[1], dtype=np.float64)
+        p0_uv = np.array(
+            [float((p0_3d - asm.origin) @ asm.u_hat), float((p0_3d - asm.origin) @ asm.v_hat)],
+            dtype=np.float64,
+        )
+        p1_uv = np.array(
+            [float((p1_3d - asm.origin) @ asm.u_hat), float((p1_3d - asm.origin) @ asm.v_hat)],
+            dtype=np.float64,
+        )
+        if float(np.linalg.norm(p1_uv - p0_uv)) > 1e-12:
+            v_line, n_hits, n_tot = _integrate_voltage_gl64(asm, mode, p0_uv, p1_uv)
+            if n_hits >= max(1, n_tot // 4) and abs(v_line) > 1e-18:
+                if _should_flip_phase_loss_safe(v_line):
+                    mode.e_t_full = -mode.e_t_full
+                    mode.e_z_full = -mode.e_z_full
+                    v_line = -v_line
+                mode.polarity_source = "integration_line"
+                mode.v_integration_line = complex(v_line)
+                return
+
+    hint_dir = (
+        np.asarray(polarity_hint, dtype=np.float64)
+        / max(float(np.linalg.norm(polarity_hint)), 1e-30)
+        if polarity_hint is not None
+        else None
+    )
     adir = (
         np.asarray(align_dir, dtype=np.float64)
         / max(float(np.linalg.norm(align_dir)), 1e-30)
@@ -1028,28 +1172,38 @@ def _align_mode_polarity_canonical(
     else:
         center_uv = np.zeros(2, dtype=np.float64)
 
+    hint_sum = 0.0 + 0.0j
     proj_sum = 0.0 + 0.0j
     rad_sum = 0.0 + 0.0j
     azi_sum = 0.0 + 0.0j
     half_sum = 0.0 + 0.0j
+    dipole_u = 0.0 + 0.0j
+    dipole_v = 0.0 + 0.0j
+    quad_e = np.zeros(3, dtype=np.complex128)
     area_mag_sum = 0.0
-    best_e_mag = -1.0
-    best_uv_key = (-float("inf"), -float("inf"))
-    best_e_vec = np.zeros(3, dtype=np.complex128)
     bary_c = np.array([[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]], dtype=np.float64)
+    uv_span = np.maximum(np.ptp(asm.uv, axis=0), 1e-18)
+
     for ti in range(asm.local_tris.shape[0]):
         uv_tri = asm.uv[asm.local_tris[ti]]
-        area_ti = 0.5 * abs(
-            float(_cross2d(uv_tri[1] - uv_tri[0], uv_tri[2] - uv_tri[0]))
-        )
+        area_ti = 0.5 * abs(float(_cross2d(uv_tri[1] - uv_tri[0], uv_tri[2] - uv_tri[0])))
+        if area_ti <= 1e-24:
+            continue
         r_uv = uv_tri.mean(axis=0) - center_uv
         r_norm = float(np.hypot(r_uv[0], r_uv[1]))
         et_c, _ = mode._eval_on_tri(ti, bary_c)
         ev_t = et_c[0]
         em = float(np.linalg.norm(ev_t))
+        if hint_dir is not None:
+            hint_sum += area_ti * complex(ev_t @ hint_dir)
         if adir is not None:
             proj_sum += area_ti * complex(ev_t @ adir)
         area_mag_sum += area_ti * em
+        # Deterministic spatial quadrant + area-weighted dipole moment (replaces single largest tri)
+        q_wt = (1.0 if r_uv[0] >= 0.0 else 0.5) * (1.0 if r_uv[1] >= 0.0 else 0.75)
+        quad_e += (area_ti * q_wt) * ev_t
+        dipole_u += area_ti * complex(ev_t @ mode.u_hat) * (r_uv[0] / uv_span[0])
+        dipole_v += area_ti * complex(ev_t @ mode.v_hat) * (r_uv[1] / uv_span[1])
         if r_norm > 1e-12:
             r_3d = r_uv[0] * mode.u_hat + r_uv[1] * mode.v_hat
             r_hat = r_3d / r_norm
@@ -1058,39 +1212,35 @@ def _align_mode_polarity_canonical(
             azi_sum += area_ti * complex(ev_t @ azi_hat)
             if adir is not None and float(r_3d @ adir) > 1e-12:
                 half_sum += area_ti * complex(ev_t @ adir)
-        uv_key = (round(float(r_uv[0]), 9), round(float(r_uv[1]), 9))
-        if em > best_e_mag * (1.0 + 1e-9) or (
-            abs(em - best_e_mag) <= 1e-9 * max(best_e_mag, 1e-30) and uv_key > best_uv_key
-        ):
-            best_e_mag = em
-            best_uv_key = uv_key
-            best_e_vec = ev_t
 
-    if adir is not None and abs(proj_sum) > 1e-5 * max(area_mag_sum, 1e-30):
+    denom_ref = max(area_mag_sum, 1e-30)
+    if hint_dir is not None and abs(hint_sum) > 1e-5 * denom_ref:
+        ref_proj = hint_sum
+        mode.polarity_source = "polarity_hint"
+    elif adir is not None and abs(proj_sum) > 1e-5 * denom_ref:
         ref_proj = proj_sum
-    elif abs(rad_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+        mode.polarity_source = "align_dir"
+    elif abs(rad_sum) > 1e-4 * denom_ref:
         ref_proj = rad_sum
-    elif abs(azi_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+        mode.polarity_source = "canonical_radial"
+    elif abs(azi_sum) > 1e-4 * denom_ref:
         ref_proj = azi_sum
-    elif adir is not None and abs(half_sum) > 1e-4 * max(area_mag_sum, 1e-30):
+        mode.polarity_source = "canonical_azimuthal"
+    elif adir is not None and abs(half_sum) > 1e-4 * denom_ref:
         ref_proj = half_sum
+        mode.polarity_source = "align_dir_half"
     else:
-        p_loc = complex(best_e_vec @ adir) if adir is not None else 0.0 + 0.0j
-        if adir is not None and abs(p_loc) > 1e-12 * max(best_e_mag, 1e-30):
-            ref_proj = p_loc
-        elif best_e_mag > 0.0:
-            dom_ax = int(np.argmax(np.abs(best_e_vec)))
-            ref_proj = complex(best_e_vec[dom_ax])
+        # Area-weighted field dipole / quadrant sum (never relies on a single triangle!)
+        if max(abs(dipole_u), abs(dipole_v)) > 1e-6 * denom_ref:
+            ref_proj = dipole_u if abs(dipole_u) >= abs(dipole_v) else dipole_v
         else:
-            ref_proj = 0.0 + 0.0j
-    if abs(ref_proj) > 1e-18:
-        if abs(ref_proj.real) >= abs(ref_proj.imag):
-            if ref_proj.real < 0.0:
-                mode.e_t_full = -mode.e_t_full
-                mode.e_z_full = -mode.e_z_full
-        elif ref_proj.imag < 0.0:
-            mode.e_t_full = -mode.e_t_full
-            mode.e_z_full = -mode.e_z_full
+            dom_ax = int(np.argmax(np.abs(quad_e)))
+            ref_proj = complex(quad_e[dom_ax])
+        mode.polarity_source = "dipole_quadrant"
+
+    if _should_flip_phase_loss_safe(ref_proj):
+        mode.e_t_full = -mode.e_t_full
+        mode.e_z_full = -mode.e_z_full
 
 
 def track_modes_by_mac(
@@ -1171,14 +1321,14 @@ def _find_pec_conductor_islands(asm: _Port2DAssembly) -> list[set[int]]:
     return islands
 
 
-def _select_ground_and_signal_islands(
+def _classify_conductor_islands(
     asm: _Port2DAssembly,
     islands: list[set[int]],
-) -> tuple[set[int], set[int]]:
-    """Select outer ground/shield vs interior signal island topologically!
+) -> tuple[set[int], list[set[int]]]:
+    """Partition 2+ conductor islands into merged outer ground set and signal island list.
 
-    Counts exterior boundary vertices (`edge_tri_count == 1` on the outer perimeter convex
-    hull/bounding rim) first so a finely meshed inner coax pin is NEVER mistaken for ground.
+    Merges all islands touching the outer boundary rim (handles CPW/CPWG split ground strips
+    and multi-ground shields cleanly without 4x impedance distortion).
     """
     edge_count: dict[tuple[int, int], int] = {}
     for ti in range(asm.local_tris.shape[0]):
@@ -1202,16 +1352,159 @@ def _select_ground_and_signal_islands(
 
     def _island_outer_score(isl: set[int]) -> tuple[int, float, int]:
         pts = uv_all[np.array(sorted(isl), dtype=np.int64)]
-        # Primary: vertices lying on outer perimeter (radius > 0.72 * max_r among boundary edges)
         on_bnd = sum(1 for v in isl if v in bnd_verts)
         mean_r_norm = float(np.mean(np.linalg.norm((pts - cen) / span, axis=1))) / max_r
         max_r_norm = float(np.max(np.linalg.norm((pts - cen) / span, axis=1))) / max_r
-        # Outer shield has both larger radial extent and outer-rim boundary vertices
         touches_rim = int(on_bnd > 0 and max_r_norm > 0.85)
         return (touches_rim, max_r_norm + 0.5 * mean_r_norm, on_bnd)
 
     ranked = sorted(islands, key=_island_outer_score, reverse=True)
-    return ranked[0], ranked[-1]
+    if len(ranked) <= 2:
+        return set(ranked[0]), [set(ranked[-1])] if len(ranked) == 2 else []
+
+    gnd_merged: set[int] = set()
+    sig_islands: list[set[int]] = []
+    for isl in ranked:
+        if _island_outer_score(isl)[0] == 1:
+            gnd_merged.update(isl)
+        else:
+            sig_islands.append(set(isl))
+    if not gnd_merged:
+        gnd_merged.update(ranked[0])
+        sig_islands = [set(isl) for isl in ranked[1:]]
+    if not sig_islands:
+        # All islands touch outer rim: keep the highest-ranked as ground, rest as signals
+        gnd_merged = set(ranked[0])
+        sig_islands = [set(isl) for isl in ranked[1:]]
+    return gnd_merged, sig_islands
+
+
+def _select_ground_and_signal_islands(
+    asm: _Port2DAssembly,
+    islands: list[set[int]],
+) -> tuple[set[int], set[int]]:
+    """Select outer ground/shield vs interior signal island topologically!
+
+    Counts exterior boundary vertices (`edge_tri_count == 1` on the outer perimeter convex
+    hull/bounding rim) first so a finely meshed inner coax pin is NEVER mistaken for ground.
+    """
+    gnd_merged, sig_islands = _classify_conductor_islands(asm, islands)
+    if not sig_islands:
+        return gnd_merged, gnd_merged
+    return gnd_merged, sig_islands[-1]
+
+
+def _integrate_island_current_gl(
+    asm: _Port2DAssembly,
+    mode: PortMode2DFEM,
+    sig_nodes: set[int],
+    scale_h: complex,
+) -> complex:
+    """Extract modal current around ``sig_nodes`` via variational Ampère-Dunavant identity.
+
+    Uses a continuous P1 bump function ``phi = 1`` on ``sig_nodes`` and ``0`` on all other
+    vertices (including ground and outer rim):
+        ``I = -iint [ (beta / (omega * mu0)) (g_t . grad phi) + j*omega*eps0*eps_z*E_z*phi ] dS``
+    with the exact 7-point Dunavant degree-5 rule. Completely eliminates PEC edge/corner
+    singularities and arbitrary inset tuning for both zero-thickness and thick conductors.
+    """
+    pts_q = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
+    wts_q = np.asarray(_DUNAVANT_7_WTS, dtype=np.float64)
+    omega = 2.0 * np.pi * max(float(mode.freq_hz), 1.0)
+    eps0 = 1.0 / (MU0_H_PER_M * C0_M_PER_S * C0_M_PER_S)
+    i_total = 0.0 + 0.0j
+    n_pt = int(asm.local_tris.shape[0])
+
+    # P2 scalar basis values at Dunavant-7 quadrature points for optional axial E_z term
+    psi_q = np.zeros((6, pts_q.shape[0]), dtype=np.float64)
+    for k in range(3):
+        lk = pts_q[:, k]
+        psi_q[k] = lk * (2.0 * lk - 1.0)
+    for loc, (a, b) in enumerate(_LOCAL_TRI_EDGES):
+        psi_q[3 + loc] = 4.0 * pts_q[:, a] * pts_q[:, b]
+
+    for ti in range(n_pt):
+        ln = asm.local_tris[ti]
+        phi_v = np.array([1.0 if int(v) in sig_nodes else 0.0 for v in ln], dtype=np.float64)
+        if not np.any(phi_v > 0.0):
+            continue
+        uv_t = asm.uv[ln]
+        mat = np.ones((3, 3), dtype=np.float64)
+        mat[:, 1:] = uv_t
+        area = 0.5 * abs(float(np.linalg.det(mat)))
+        if area <= 1e-24:
+            continue
+        if np.any(phi_v < 1.0):
+            grad_l = np.linalg.inv(mat)[1:, :].T  # (3, 2)
+            grad_phi_2d = phi_v @ grad_l
+            grad_phi_3d = grad_phi_2d[0] * mode.u_hat + grad_phi_2d[1] * mode.v_hat
+            _, gt_3d = mode._eval_on_tri(ti, pts_q)
+            i_total -= np.sum(wts_q * area * scale_h * (gt_3d @ grad_phi_3d))
+
+        # Exact axial displacement-current correction (zero for pure TEM; tiny for quasi-TEM)
+        phi_q = phi_v @ pts_q.T
+        sd = asm.tri_sca_dofs[ti]
+        ez_raw_q = mode.e_z_full[sd] @ psi_q
+        if np.any(np.abs(ez_raw_q) > 1e-18):
+            # Physical axial E_z = j * beta * e_z_full => j*omega*eps*E_z = -omega*beta*eps*e_z_full
+            j_dz_q = -(omega * mode.beta * eps0 * asm.eps_t[ti]) * ez_raw_q
+            i_total -= np.sum(wts_q * area * phi_q * j_dz_q)
+    return i_total
+
+
+def _pick_smooth_sig_gnd_pair(
+    asm: _Port2DAssembly,
+    gnd_nodes: set[int],
+    sig_nodes: set[int],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select signal mid-axis/non-corner point and nearest ground point (avoids corners)."""
+    gnd_idx = np.array(sorted(gnd_nodes), dtype=np.int64)
+    sig_idx = np.array(sorted(sig_nodes), dtype=np.int64)
+    gnd_pts = asm.uv[gnd_idx]
+    sig_pts = asm.uv[sig_idx]
+    if sig_pts.shape[0] <= 2:
+        dists = np.linalg.norm(sig_pts[:, None, :] - gnd_pts[None, :, :], axis=2)
+        si_b, gi_b = np.unravel_index(int(np.argmin(dists)), dists.shape)
+        return gnd_pts[gi_b], sig_pts[si_b]
+
+    # Build adjacency along signal island to score corner sharpness
+    sig_adj: dict[int, list[int]] = {}
+    for eid, is_pec in enumerate(asm.pec_edge_flags):
+        if not is_pec:
+            continue
+        la, lb = asm.edge_local_pairs[eid]
+        if la in sig_nodes and lb in sig_nodes:
+            sig_adj.setdefault(la, []).append(lb)
+            sig_adj.setdefault(lb, []).append(la)
+
+    sig_cen = sig_pts.mean(axis=0)
+    dists_all = np.linalg.norm(sig_pts[:, None, :] - gnd_pts[None, :, :], axis=2)
+    min_d_gnd = np.min(dists_all, axis=1)
+    best_si = 0
+    best_score = float("inf")
+    for k, sv in enumerate(sig_idx.tolist()):
+        nbs = sig_adj.get(sv, [])
+        corner_penalty = 1.0
+        if len(nbs) == 2:
+            v1 = asm.uv[nbs[0]] - asm.uv[sv]
+            v2 = asm.uv[nbs[1]] - asm.uv[sv]
+            n1 = max(float(np.linalg.norm(v1)), 1e-18)
+            n2 = max(float(np.linalg.norm(v2)), 1e-18)
+            cos_ang = float(np.dot(v1, v2) / (n1 * n2))
+            # Straight/smooth edge has cos_ang ~ -1; sharp 90-deg corner has cos_ang ~ 0
+            corner_penalty = 1.0 + max(0.0, cos_ang + 0.85) * 3.0
+        # Prefer points close to the signal mid-axis (avoid extreme strip ends)
+        axis_dist = float(np.linalg.norm(sig_pts[k] - sig_cen))
+        span_s = max(float(np.max(np.linalg.norm(sig_pts - sig_cen, axis=1))), 1e-12)
+        score = corner_penalty * (1.0 + 0.25 * axis_dist / span_s) * float(min_d_gnd[k])
+        if score < best_score:
+            best_score = score
+            best_si = k
+
+    p1 = sig_pts[best_si]
+    gi_best = int(np.argmin(dists_all[best_si]))
+    p0 = gnd_pts[gi_best]
+    return p0, p1
 
 
 def compute_port_modal_impedance(
@@ -1220,9 +1513,10 @@ def compute_port_modal_impedance(
 ) -> PortImpedanceInfo:
     """Extract modal `Z_pi`, `Z_pv`, `Z_vi` & consistency from a 2D `p=2` port eigenmode.
 
-    Identifies the outer ground/shield island topologically via exterior boundary edges
-    (`edge_tri_count == 1` on outer perimeter) instead of vertex count, avoiding swaps when
-    an inner signal pin is meshed more finely than the outer shield.
+    - Merges all outer-rim ground islands (handles CPW/CPWG 3+ islands without 4x error).
+    - Recognizes differential odd/even pairs when 2 interior signal islands exist.
+    - Integrates `I` via 3-pt Gauss-Legendre with dielectric inset (avoids PEC singularity).
+    - Integrates `V` via >=64-pt composite Gauss-Legendre from smooth mid-axis point to GND.
     """
     omega = 2.0 * np.pi * max(float(mode.freq_hz), 1.0)
     pts_q = np.asarray(_DUNAVANT_7_PTS, dtype=np.float64)
@@ -1230,8 +1524,6 @@ def compute_port_modal_impedance(
     n_pt = int(asm.local_tris.shape[0])
 
     # Total complex modal power: P = 0.5 * Re(int (E_t x H_t^*) . n_hat dS)
-    # Using H_t = (beta / (omega * mu0)) * (n_hat x g_t)
-    # => (E_t x H_t^*) . n = (beta^*/(w*mu0)) (E_t . g_t^*)
     power_sum = 0.0 + 0.0j
     for ti in range(n_pt):
         ln = asm.local_tris[ti]
@@ -1258,93 +1550,67 @@ def compute_port_modal_impedance(
             voltage_v=None,
             n_conductor_islands=len(islands),
             z0_recommended_ohm=None,
+            mode_type="waveguide",
         )
 
-    gnd_nodes, sig_nodes = _select_ground_and_signal_islands(asm, islands)
-
-    # Integrate current I = oint_{sig_contour} H_t . dl along triangles touching signal PEC edges
-    # Map each PEC edge on signal island to its adjacent triangle(s)
-    sig_edges: dict[tuple[int, int], list[int]] = {}
-    for ti in range(n_pt):
-        ln = asm.local_tris[ti]
-        for a, b in _LOCAL_TRI_EDGES:
-            u, v = int(ln[a]), int(ln[b])
-            if u in sig_nodes and v in sig_nodes:
-                key = (u, v) if u < v else (v, u)
-                sig_edges.setdefault(key, []).append(ti)
-
-    i_total = 0.0 + 0.0j
+    gnd_nodes, sig_islands = _classify_conductor_islands(asm, islands)
     scale_h = mode.beta / (omega * MU0_H_PER_M)
-    for (u, v), t_list in sig_edges.items():
-        p_u = asm.uv[u]
-        p_v = asm.uv[v]
-        dl_2d = p_v - p_u
-        dl_3d = dl_2d[0] * mode.u_hat + dl_2d[1] * mode.v_hat
-        mid_uv = 0.5 * (p_u + p_v)
-        for ti in t_list:
-            ln = asm.local_tris[ti]
-            tri_uv = asm.uv[ln]
-            tri_cen = tri_uv.mean(axis=0)
-            out_dir_2d = tri_cen - mid_uv
-            # Orient tangent right-handed around n_hat pointing outward from conductor
-            tan_dir = np.array([-out_dir_2d[1], out_dir_2d[0]])
-            sgn = 1.0 if float(np.dot(dl_2d, tan_dir)) >= 0.0 else -1.0
-            bary_edge = np.array(
-                [[0.5 if int(ln[k]) in (u, v) else 0.0 for k in range(3)]], dtype=np.float64
+    tri_mats_inv = _build_tri_mats_inv(asm)
+
+    warning_msg: str | None = None
+    mode_type = "single_ended"
+
+    if len(sig_islands) == 2:
+        i_list = [_integrate_island_current_gl(asm, mode, si, scale_h) for si in sig_islands]
+        v_list: list[complex] = []
+        v_ok = True
+        for si in sig_islands:
+            p0, p1 = _pick_smooth_sig_gnd_pair(asm, gnd_nodes, si)
+            v_i, n_hits, n_tot = _integrate_voltage_gl64(
+                asm, mode, p0, p1, tri_mats_inv=tri_mats_inv
             )
-            _, gt_3d = mode._eval_on_tri(ti, bary_edge)
-            h_3d = scale_h * np.cross(mode.n_hat, gt_3d[0])
-            i_total += sgn * complex(h_3d @ dl_3d)
-
-    # Integrate voltage V = -int_{gnd -> sig} E_t . dl along closest pair of gnd/sig vertices
-    gnd_idx = np.array(sorted(gnd_nodes), dtype=np.int64)
-    sig_idx = np.array(sorted(sig_nodes), dtype=np.int64)
-    gnd_pts = asm.uv[gnd_idx]
-    sig_pts = asm.uv[sig_idx]
-    dists = np.linalg.norm(sig_pts[:, None, :] - gnd_pts[None, :, :], axis=2)
-    si_best, gi_best = np.unravel_index(int(np.argmin(dists)), dists.shape)
-    p0 = gnd_pts[gi_best]
-    p1 = sig_pts[si_best]
-
-    # Sample 32 points along segment p0 -> p1 and locate containing triangles via barycentric coords
-    n_seg = 32
-    ts = (np.arange(n_seg, dtype=np.float64) + 0.5) / n_seg
-    seg_pts = p0[None, :] + ts[:, None] * (p1 - p0)[None, :]
-    seg_dl_3d = ((p1 - p0) / n_seg)
-    seg_dl_3d = seg_dl_3d[0] * mode.u_hat + seg_dl_3d[1] * mode.v_hat
-    v_total = 0.0 + 0.0j
-    hit_count = 0
-    for q in range(n_seg):
-        pq = seg_pts[q]
-        for ti in range(n_pt):
-            tri_uv = asm.uv[asm.local_tris[ti]]
-            mat = np.ones((3, 3), dtype=np.float64)
-            mat[:, 1:] = tri_uv
-            det = float(np.linalg.det(mat))
-            if abs(det) <= 1e-24:
-                continue
-            bary = np.linalg.solve(mat.T, np.array([1.0, pq[0], pq[1]]))
-            if np.all(bary >= -1e-6):
-                et_3d, _ = mode._eval_on_tri(ti, bary[None, :])
-                v_total -= complex(et_3d[0] @ seg_dl_3d)
-                hit_count += 1
-                break
+            if n_hits < n_tot // 2:
+                v_ok = False
+            v_list.append(v_i)
+        # Classify odd (differential) vs even (common) mode from relative signal voltages
+        if v_ok and float(np.real(v_list[0] * np.conj(v_list[1]))) < 0.0:
+            mode_type = "differential_odd"
+            v_total: complex | None = v_list[0] - v_list[1]
+            i_total = 0.5 * (i_list[0] - i_list[1])
+        else:
+            mode_type = "differential_even"
+            v_total = 0.5 * (v_list[0] + v_list[1]) if v_ok else None
+            i_total = i_list[0] + i_list[1]
+    else:
+        sig_nodes = sig_islands[-1]
+        i_total = _integrate_island_current_gl(asm, mode, sig_nodes, scale_h)
+        p0, p1 = _pick_smooth_sig_gnd_pair(asm, gnd_nodes, sig_nodes)
+        v_cand, n_hits, n_tot = _integrate_voltage_gl64(
+            asm, mode, p0, p1, tri_mats_inv=tri_mats_inv
+        )
+        v_total = v_cand if n_hits >= n_tot // 2 else None
+        if len(sig_islands) > 2:
+            mode_type = "multi_conductor"
+            warning_msg = (
+                f"Detected {len(sig_islands)} interior signal islands; impedance reported "
+                "for the innermost signal island relative to merged outer ground."
+            )
 
     z_pi: complex | None = None
     z_pv: complex | None = None
     z_vi: complex | None = None
     if abs(i_total) > 1e-18:
         z_pi = complex((2.0 * power_w) / (abs(i_total) ** 2))
-    if hit_count >= n_seg // 2 and abs(v_total) > 1e-18:
+    if v_total is not None and abs(v_total) > 1e-18:
         z_pv = complex((abs(v_total) ** 2) / (2.0 * power_w))
     if z_pi is not None and z_pv is not None:
         z_vi = complex(np.sqrt(z_pi * z_pv))
 
     z_rec: float | None = None
-    if z_pv is not None and 1.0 <= z_pv.real <= 1000.0:
-        z_rec = float(z_pv.real)
-    elif z_pi is not None and 1.0 <= z_pi.real <= 1000.0:
+    if z_pi is not None and 1.0 <= z_pi.real <= 1000.0:
         z_rec = float(z_pi.real)
+    elif z_pv is not None and 1.0 <= z_pv.real <= 1000.0:
+        z_rec = float(z_pv.real)
     z_cons: float | None = None
     if z_pi is not None and z_pv is not None and max(abs(z_pi), abs(z_pv)) > 1e-18:
         z_cons = float(abs(z_pi - z_pv) / max(abs(z_pi), abs(z_pv)))
@@ -1354,10 +1620,12 @@ def compute_port_modal_impedance(
         z_vi_ohm=z_vi,
         power_w=power_w,
         current_a=i_total if abs(i_total) > 1e-18 else None,
-        voltage_v=v_total if hit_count >= n_seg // 2 else None,
+        voltage_v=v_total,
         n_conductor_islands=len(islands),
         z0_recommended_ohm=z_rec,
         z_consistency_rel=z_cons,
+        mode_type=mode_type,
+        warning=warning_msg,
     )
 
 
@@ -1390,6 +1658,8 @@ def solve_waveport_2d_fem_multi_freq(
     pec_edge_set_global: set[tuple[int, int]] | None = None,
     n_modes: int = 1,
     align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    polarity_hint: tuple[float, float, float] | np.ndarray | None = None,
     use_fast_sparse: bool = True,
 ) -> tuple[_Port2DAssembly, list[list[tuple[PortMode2DFEM, np.ndarray]]]]:
     """Assemble a 2D `p=2` port ONCE and solve across multiple frequencies with warm start."""
@@ -1410,6 +1680,8 @@ def solve_waveport_2d_fem_multi_freq(
             float(f_hz),
             n_modes=n_modes,
             align_dir=align_dir,
+            integration_line=integration_line,
+            polarity_hint=polarity_hint,
             use_fast_sparse=use_fast_sparse,
             sigma_eps_hint=sig_hint,
             v0_warm=warm,
@@ -1431,6 +1703,8 @@ def solve_waveport_2d_fem(
     pec_edge_set_global: set[tuple[int, int]] | None = None,
     n_modes: int = 1,
     align_dir: tuple[float, float, float] | np.ndarray | None = None,
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    polarity_hint: tuple[float, float, float] | np.ndarray | None = None,
     use_fast_sparse: bool = True,
     sigma_eps_hint: float | None = None,
     verts10: np.ndarray | None = None,
@@ -1454,6 +1728,8 @@ def solve_waveport_2d_fem(
         float(freq_hz),
         n_modes=n_modes,
         align_dir=align_dir,
+        integration_line=integration_line,
+        polarity_hint=polarity_hint,
         use_fast_sparse=use_fast_sparse,
         sigma_eps_hint=sigma_eps_hint,
     )
@@ -1478,8 +1754,12 @@ def eval_port_mode_on_tet_face(
 
 
 __all__ = [
+    "PortImpedanceInfo",
     "PortMode2DFEM",
+    "_classify_conductor_islands",
+    "_select_ground_and_signal_islands",
     "compute_port_beta_sq_dk0_sq",
+    "compute_port_modal_impedance",
     "eval_port_mode_on_tet_face",
     "port_cross_section_fingerprint",
     "solve_waveport_2d_fem",

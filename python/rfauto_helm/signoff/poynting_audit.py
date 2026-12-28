@@ -32,9 +32,10 @@ class PoyntingAuditCertificate:
     audit_time_ms: float
     notes: str
     schema_version: str = "1.0"
+    max_s_singular_value_bare: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "schema_version": self.schema_version,
             "passed": bool(self.passed),
             "max_power_balance_residual": float(self.max_power_balance_residual),
@@ -44,6 +45,9 @@ class PoyntingAuditCertificate:
             "audit_time_ms": float(self.audit_time_ms),
             "notes": str(self.notes),
         }
+        if self.max_s_singular_value_bare is not None:
+            out["max_s_singular_value_bare"] = float(self.max_s_singular_value_bare)
+        return out
 
 
 def verify_power_balance_contract(

@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.12.0" src="https://img.shields.io/badge/Version-2.12.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.13.0" src="https://img.shields.io/badge/Version-2.13.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -115,7 +115,7 @@ All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-
 
 *Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`).
 
-## Universal Default-ON vs Opt-In Specialized Plugins (v2.12.0 — 16 Total)
+## Universal Default-ON vs Opt-In Specialized Plugins (v2.13.0 — 16 Total)
 
 Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `11` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)` or listed via `rfauto-helm plugins --json`.
 
@@ -138,9 +138,9 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `affine_rational_krylov_rom` | OFF | DC-anchored real-orthogonal affine rational Krylov sweep + Complex Poynting audit + passive SPICE `.subckt` |
 | Specialized | `piecewise_harmonic_balance` | OFF | Multi-port 1-tone/2-tone Piecewise Harmonic Balance (OSDI v0.3/v0.4, Doherty/balanced PA, autonomous OSC) + Load-Pull & adjoint |
 
-## Key Capabilities in v2.12.0
+## Key Capabilities in v2.13.0
 
-| Pillar (`v2.12.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.13.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
 | **Multi-Pass `MaxDeltaS` 3D AMR & `layout_ir` Fixes** | Added `run_adaptive_max_delta_s_3d()` (`solve-geom --max-delta-s --max-amr-passes`) reusing Rust `H(curl)` + NVB; forwarded `port_kind`, `orientation`, `ref_y_m` through `from_json` & `plugin.py`, expanded `schema --target geom`, constrained horizontal lumped port rectangles in 2D PSLG with thick-copper subtraction, and raised loud `ValueError` on unmatched `lumped_rlc`. |
 | **Curved `tet10` `Z0` Renorm & Vectorized Jacobian** | Fixed `CoaxOGridSpec(z_ref_ohm=..., curved_p2=True)` to compute true curved coax modal `Z0` and enable `port_renorm_enabled=(True, True)` for genuine Kurokawa mismatch reflection; vectorized 24-pt order-6 Jacobian determinant barrier across `(N, 24, 3, 3)` (`< 1e-14` parity). |
@@ -247,4 +247,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.12.0` (Cargo `2.12.0`, local build ahead of published `v2.3.0`) adds multi-pass `MaxDeltaS` 3D adaptive `H(curl)` + NVB convergence (`solve-geom --max-delta-s --max-amr-passes`), fixes the 3D `layout_ir` triple bug (forwarding `port_kind`/`orientation`/`ref_y_m`, PSLG horizontal lumped port subtraction under thick copper, loud `ValueError` on unmatched `lumped_rlc`, expanded `schema --target geom`), fixes `CoaxOGridSpec(curved_p2=True)` `z_ref_ohm` Kurokawa renormalization and vectorizes 24-pt order-6 Jacobian checks, accelerates 60k-DOF FE-BI sweeps (gating `H2` to `>= 8000` edges, pinning anchor caches, ±15% anchor `lu_L` right-preconditioned inner GMRES), wires `validate_material_passivity_causality` into 3D/2.5D dispersive/roughness setup, adds `benchmark --f-start --f-stop`, renames `recognized_plugins`, syncs CLI flags across all `13` MCP tools, and prunes ~1,180L dead code (`60` active PyO3 exports, `16` wired plugins `5+11`, `UNUSED_PYO3=0`). Current version: `v2.12.0`.
+Release Notes: `rfauto-helm v2.13.0` (Cargo `2.13.0`, local build ahead of published `v2.3.0`) delivers all 8 HELM-01..HELM-08 engineering fixes: cached `PortDispersionSpec` PCHIP + `PortModeReport` + variational Ampère-Dunavant `Z_pi` & 64-pt Gauss-Legendre `Z_pv` + 3+ island ground merging/differential pair mode recognition + `integration_line`/`polarity_hint` lossy-safe polarity lock (HELM-03/06); 3D `lumped_rlc` `series`/`parallel`/`admittance_fn`/auto `(h,w)`/`retune_loads` + `ports.json` `lumped_rlc_tags`/`febi_tags` + 2.5D distributed port sheets & aligned gap strips (HELM-04); exact parallel subspace timing + `t_symmetry_fold_s`/`t_fallback_solve_s`/`t_thread_cpu_s`/`t_unaccounted_s` + post-termination/cascade passivity certificate fixes (HELM-05); multi-port/multi-freq `run_adaptive_max_delta_s_3d` respecting `config.backend` with `max_dofs`/`max_memory_gb` caps and compact intermediate sweeps (HELM-01); `mkl_pardiso_64`/`mkl_pardiso_64_ooc` CLI/config wiring + `estimate_peak_memory` + chunked/real-fast-path `reduced_basis` (HELM-02); `audit-mesh` CLI & `audit_tagged_mesh` vectorized dihedral/surfaces/island checks (HELM-07); Touchstone v1.1 `DB`/`RI`/`MA` wrapping + `port_names`/`z0_notes` + safe `.rfjit.json.tmp` staging (HELM-08). Current version: `v2.13.0`.

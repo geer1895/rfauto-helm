@@ -70,8 +70,8 @@ from rfauto_helm.radiation.febi_aca import FEBIBoundaryCoupler
 
 
 def test_r3_version_and_docs_deleted() -> None:
-    assert rfauto_helm.__version__ == "2.12.0"
-    assert _helm_core.core_version() == "2.12.0"
+    assert rfauto_helm.__version__ == "2.13.0"
+    assert _helm_core.core_version() == "2.13.0"
     root = Path(__file__).resolve().parents[1]
     assert not (root / "docs" / "ROCM_RX9070XT_GUIDE.md").exists()
 

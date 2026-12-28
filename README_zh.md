@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.12.0" src="https://img.shields.io/badge/Version-2.12.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.13.0" src="https://img.shields.io/badge/Version-2.13.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -115,7 +115,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.12.0 — 共 16 项）
+## 通用默认开启 vs 专属按需插件架构（v2.13.0 — 共 16 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`11` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -138,9 +138,9 @@
 | 专属 | `affine_rational_krylov_rom` | 关闭 | DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 无源 SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 多端口单/双音分块谐波平衡（OSDI v0.3/v0.4、Doherty/平衡功放、自治振荡器）+ Load-Pull 与伴随 |
 
-## v2.12.0 核心能力
+## v2.13.0 核心能力
 
-| 模块（`v2.12.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.13.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
 | **多轮 `MaxDeltaS` 3D AMR 与 `layout_ir` 三连修复** | 新增 `run_adaptive_max_delta_s_3d()`（`solve-geom --max-delta-s --max-amr-passes`）复用 Rust `H(curl)` + NVB；在 `from_json` 与 `plugin.py` 透传 `port_kind`/`orientation`/`ref_y_m`，补齐 `schema --target geom`，在 2D PSLG 约束水平集总端口矩形并在厚铜下扣铜，未命中 `lumped_rlc` 显式抛 `ValueError`。 |
 | **曲面 `tet10` `Z0` 重整化与向量化雅可比** | 修复 `CoaxOGridSpec(z_ref_ohm=..., curved_p2=True)`，计算真实曲面同轴模阻抗并开启 `port_renorm_enabled=(True, True)` 输出真实 Kurokawa 失配反射；向量化 24 点 6 阶 `(N, 24, 3, 3)` 雅可比检测（误差 `< 1e-14`）。 |
@@ -247,4 +247,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.12.0`（Cargo `2.12.0`，本地迭代领先于线上 `v2.3.0`），新增多轮 `MaxDeltaS` 3D 自适应 `H(curl)` + NVB 收敛循环（`solve-geom --max-delta-s --max-amr-passes`）；修复 3D `layout_ir` 三连缺陷（透传 `port_kind`/`orientation`/`ref_y_m`、2D PSLG 水平集总端口约束与厚铜扣铜、未命中 `lumped_rlc` 显式报错、扩展 `schema --target geom`）；修复 `CoaxOGridSpec(curved_p2=True)` `z_ref_ohm` Kurokawa 重整化并向量化 24 点 6 阶雅可比检测；加速 60k DOF FE-BI 扫频（`H2` 门控 `>= 8000` 边、锚点缓存防 LRU 淘汰、±15% 频带复用锚点 `lu_L(f_a)` 右预条件内层 GMRES）；接入 `validate_material_passivity_causality` 只读审计、新增 `benchmark --f-start --f-stop`、重命名 `recognized_plugins`、对齐全部 `13` 项 MCP 工具参数并裁剪约 1,180 行死代码（`60` 项 PyO3 导出、`16` 项插件 `5+11`、`UNUSED_PYO3=0`）。目前版本 v2.12.0。
+更新日志：本次更新了 `v2.13.0`（Cargo `2.13.0`，本地迭代领先于线上 `v2.3.0`），完整落地 HELM-01..HELM-08 八项工程升级：缓存 `PortDispersionSpec` PCHIP 插值、`PortModeReport`、变分 Ampère-Dunavant `Z_pi` 与 64 点 Gauss-Legendre `Z_pv`、3+ 导体岛合并地与差分奇/偶模识别、以及 `integration_line`/`polarity_hint` 有损防翻号极性锁定（HELM-03/06）；3D `lumped_rlc` 支持 `series`/`parallel`/`admittance_fn`/自动推导 `(h,w)`/`retune_loads` 与 `ports.json` 的 `lumped_rlc_tags`/`febi_tags`，并升级 2.5D 分布式端口片与对齐间隙边加权（HELM-04）；修复并行子空间耗时叠加失真、补齐 `t_symmetry_fold_s`/`t_fallback_solve_s`/`t_thread_cpu_s`/`t_unaccounted_s`，并修复 `solve-mesh`/`solve-board` 端接或级联后的无源性证书重算（HELM-05）；多端口/多频点 `run_adaptive_max_delta_s_3d` 尊重 `config.backend`、支持 `max_dofs`/`max_memory_gb` 安全帽与轻量中间扫频（HELM-01）；放开 `mkl_pardiso_64`/`mkl_pardiso_64_ooc` 配置与 CLI 参数、新增 `estimate_peak_memory` 与分块/纯实阵优化的 `reduced_basis`（HELM-02）；新增 `audit-mesh` CLI 与 `audit_tagged_mesh` 向量化二面角/表面统计/导体岛检查（HELM-07）；升级 Touchstone v1.1 `DB`/`RI`/`MA` 换行与 `port_names`/`z0_notes` 注释，修复 `.rfjit.json.tmp` 多后缀路径 bug（HELM-08）。目前版本 v2.13.0。

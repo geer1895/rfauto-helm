@@ -13,7 +13,7 @@ Supports:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -145,10 +145,19 @@ class BoundarySpec:
     c_f: float | None = None
     sigma_s_per_m: float = 5.8e7
     port_axis_dir: tuple[float, float, float] | None = None
-    lumped_width_m: float = 1.0
-    lumped_height_m: float = 1.0
+    lumped_width_m: float | None = None
+    lumped_height_m: float | None = None
     n_modes: int = 1
     deembed_length_m: float = 0.0
+    # HELM-03 & HELM-06: waveport modal impedance selection & polarity lock
+    z0_mode: Literal["auto", "z_pi", "z_pv", "z_vi"] = "z_pi"
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+    polarity_hint: tuple[float, float, float] | None = None
+    # HELM-04: 3D lumped_rlc topology, arbitrary Y(omega) & load retuning metadata
+    rlc_topology: Literal["parallel", "series"] = "parallel"
+    admittance_fn: Callable[[float], complex] | None = None
+    tunable_group: str | None = None
+    load_name: str | None = None
     # Optional finite-thickness / causal Huray conductor roughness parameters for SIBC
     thickness_m: float | None = None
     huray_radius_m: float = 0.0
@@ -161,6 +170,85 @@ class BoundarySpec:
     febi_tol: float = 1e-5
     febi_eta: float = 0.8
     febi_leaf_size: int = 24
+
+    def __post_init__(self) -> None:
+        if self.z0_mode not in ("auto", "z_pi", "z_pv", "z_vi"):
+            raise ValueError(
+                f"Unsupported z0_mode {self.z0_mode!r}; expected 'auto', 'z_pi', 'z_pv', or 'z_vi'."
+            )
+        if self.rlc_topology not in ("parallel", "series"):
+            raise ValueError(
+                f"Unsupported rlc_topology {self.rlc_topology!r}; expected 'parallel' or 'series'."
+            )
+        if self.lumped_width_m is not None and (
+            not np.isfinite(self.lumped_width_m) or float(self.lumped_width_m) <= 0.0
+        ):
+            raise ValueError(f"lumped_width_m must be finite and > 0, got {self.lumped_width_m!r}")
+        if self.lumped_height_m is not None and (
+            not np.isfinite(self.lumped_height_m) or float(self.lumped_height_m) <= 0.0
+        ):
+            raise ValueError(
+                f"lumped_height_m must be finite and > 0, got {self.lumped_height_m!r}"
+            )
+        if self.r_ohm is not None:
+            r_val = float(self.r_ohm)
+            if not np.isfinite(r_val) or r_val < 0.0:
+                raise ValueError(f"r_ohm must be finite and >= 0, got {self.r_ohm!r}")
+            if r_val == 0.0:
+                raise ValueError(
+                    "r_ohm == 0.0 is invalid for lumped elements; use kind='pec' for a short."
+                )
+        if self.l_h is not None:
+            l_val = float(self.l_h)
+            if not np.isfinite(l_val) or l_val < 0.0:
+                raise ValueError(f"l_h must be finite and >= 0, got {self.l_h!r}")
+        if self.c_f is not None:
+            c_val = float(self.c_f)
+            if not np.isfinite(c_val) or c_val < 0.0:
+                raise ValueError(f"c_f must be finite and >= 0, got {self.c_f!r}")
+
+
+@dataclass(slots=True, frozen=True)
+class PortModeReport:
+    """Read-only diagnostic report for one solved 3D waveport/lumped port mode."""
+
+    port_name: str
+    tag: int
+    mode_type: str
+    eps_eff: complex
+    z_pi_ohm: complex | None
+    z_pv_ohm: complex | None
+    z_vi_ohm: complex | None
+    z0_selected_ohm: float
+    z0_mode: str
+    z0_discrepancy_pct: float | None
+    polarity_source: str
+    v_integration_line: complex | None
+    n_conductor_islands: int
+    warning: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        def _cplx_dict(val: complex | None) -> dict[str, float] | None:
+            return None if val is None else {"re": float(val.real), "im": float(val.imag)}
+
+        return {
+            "port_name": self.port_name,
+            "tag": int(self.tag),
+            "mode_type": self.mode_type,
+            "eps_eff": _cplx_dict(self.eps_eff),
+            "z_pi_ohm": _cplx_dict(self.z_pi_ohm),
+            "z_pv_ohm": _cplx_dict(self.z_pv_ohm),
+            "z_vi_ohm": _cplx_dict(self.z_vi_ohm),
+            "z0_selected_ohm": float(self.z0_selected_ohm),
+            "z0_mode": self.z0_mode,
+            "z0_discrepancy_pct": (
+                None if self.z0_discrepancy_pct is None else float(self.z0_discrepancy_pct)
+            ),
+            "polarity_source": self.polarity_source,
+            "v_integration_line": _cplx_dict(self.v_integration_line),
+            "n_conductor_islands": int(self.n_conductor_islands),
+            "warning": self.warning,
+        }
 
 
 @dataclass(slots=True)
@@ -181,19 +269,29 @@ class PortDispersionSpec:
     sample_ee_im: tuple[float, ...] = ()
     eps_bounds: tuple[float, float] = (1.0, 20.0)
     z0_sample_ohm: tuple[float, ...] = ()
+    _pchip_re: Any = field(default=None, init=False, repr=False, compare=False)
+    _pchip_im: Any = field(default=None, init=False, repr=False, compare=False)
 
-    def eval_eps_eff(self, freq_hz: float) -> complex:
-        f = float(freq_hz)
-        if len(self.sample_freqs_hz) >= 3:
+    def _ensure_pchip_cache(self) -> tuple[Any, Any]:
+        if self._pchip_re is None or self._pchip_im is None:
             fx = np.asarray(self.sample_freqs_hz, dtype=np.float64)
             er_y = np.asarray(self.sample_ee_re, dtype=np.float64)
             ei_y = np.asarray(self.sample_ee_im, dtype=np.float64)
-            if f <= fx[0]:
-                return complex(float(er_y[0]), float(ei_y[0]))
-            if f >= fx[-1]:
-                return complex(float(er_y[-1]), float(ei_y[-1]))
-            p_re = interpolate.PchipInterpolator(fx, er_y, extrapolate=False)
-            p_im = interpolate.PchipInterpolator(fx, ei_y, extrapolate=False)
+            self._pchip_re = interpolate.PchipInterpolator(fx, er_y, extrapolate=False)
+            self._pchip_im = interpolate.PchipInterpolator(fx, ei_y, extrapolate=False)
+        return self._pchip_re, self._pchip_im
+
+    def eval_eps_eff(self, freq_hz: float) -> complex:
+        """Evaluate effective complex relative permittivity ``eps_eff(freq_hz)``."""
+        f = float(freq_hz)
+        if len(self.sample_freqs_hz) >= 3:
+            fx0 = float(self.sample_freqs_hz[0])
+            fx1 = float(self.sample_freqs_hz[-1])
+            if f <= fx0:
+                return complex(float(self.sample_ee_re[0]), float(self.sample_ee_im[0]))
+            if f >= fx1:
+                return complex(float(self.sample_ee_re[-1]), float(self.sample_ee_im[-1]))
+            p_re, p_im = self._ensure_pchip_cache()
             er = float(np.clip(float(p_re(f)), self.eps_bounds[0] - 0.1, self.eps_bounds[1] + 0.1))
             ei = float(p_im(f))
             return complex(er, ei)
@@ -207,6 +305,12 @@ class PortDispersionSpec:
         )
 
     def eval_z0_ohm(self, freq_hz: float) -> float | None:
+        """Interpolate the modal characteristic impedance ``Z0(freq_hz)`` in Ohms.
+
+        Returns ``None`` when no modal impedance samples were recorded (e.g., hollow
+        single-conductor waveguide modes where ``Z_pi``/``Z_pv`` are undefined).
+        Clamps smoothly to the table endpoints outside ``sample_freqs_hz``.
+        """
         if len(self.z0_sample_ohm) == 0:
             return None
         if len(self.z0_sample_ohm) == 1 or len(self.sample_freqs_hz) != len(self.z0_sample_ohm):
@@ -288,6 +392,94 @@ def _passive_beta(beta: complex) -> complex:
     return complex(beta)
 
 
+def _infer_lumped_hw(
+    verts: np.ndarray,
+    t_sel: np.ndarray,
+    port_axis_dir: tuple[float, float, float] | None,
+) -> tuple[float, float]:
+    """Infer lumped port/RLC sheet ``(height_m, width_m)`` from triangle patch geometry."""
+    pts = verts[np.unique(t_sel)]
+    if pts.shape[0] < 3:
+        raise ValueError("Cannot infer lumped_height_m/lumped_width_m from degenerate patch.")
+    cen = pts.mean(axis=0)
+    rel = pts - cen
+    _, svals, vt = np.linalg.svd(rel, full_matrices=False)
+    if float(svals[0]) <= 1.0e-15:
+        raise ValueError("Cannot infer lumped_height_m/lumped_width_m: zero-extent patch.")
+    n_hat = vt[2] / max(float(np.linalg.norm(vt[2])), 1.0e-30)
+    if port_axis_dir is not None:
+        ax_raw = np.asarray(port_axis_dir, dtype=np.float64)
+        h_hat = ax_raw - float(np.dot(ax_raw, n_hat)) * n_hat
+        h_norm = float(np.linalg.norm(h_hat))
+        if h_norm > 1.0e-12:
+            h_hat = h_hat / h_norm
+        else:
+            h_hat = vt[0] / max(float(np.linalg.norm(vt[0])), 1.0e-30)
+    else:
+        h_hat = vt[0] / max(float(np.linalg.norm(vt[0])), 1.0e-30)
+    w_hat = np.cross(n_hat, h_hat)
+    w_hat = w_hat / max(float(np.linalg.norm(w_hat)), 1.0e-30)
+    h_span = float(np.ptp(rel @ h_hat))
+    w_span = float(np.ptp(rel @ w_hat))
+    if h_span <= 1.0e-12 or w_span <= 1.0e-12:
+        raise ValueError(
+            f"Degenerate lumped element patch extent (height={h_span:.3e} m, "
+            f"width={w_span:.3e} m); specify lumped_height_m and lumped_width_m explicitly."
+        )
+    return h_span, w_span
+
+
+def _select_z0_from_info(
+    zinfo: PortImpedanceInfo,
+    z0_mode: str,
+) -> float | None:
+    """Pick scalar modal Z0 from `PortImpedanceInfo` honoring `z0_mode`."""
+    def _valid(val: complex | None) -> float | None:
+        if val is None:
+            return None
+        r = float(val.real)
+        if np.isfinite(r) and 1.0 <= r <= 1000.0:
+            return r
+        return None
+
+    zp = _valid(zinfo.z_pi_ohm)
+    zv = _valid(zinfo.z_pv_ohm)
+    zvi = _valid(zinfo.z_vi_ohm)
+    if z0_mode == "z_pi":
+        return zp if zp is not None else (zvi if zvi is not None else zv)
+    if z0_mode == "z_pv":
+        return zv if zv is not None else (zvi if zvi is not None else zp)
+    if z0_mode == "z_vi":
+        return zvi if zvi is not None else (zp if zp is not None else zv)
+    # auto: prefer z_vi when z_pi & z_pv agree, else z_pi
+    return zvi if zvi is not None else (zp if zp is not None else zv)
+
+
+def retune_lumped_loads(
+    s_full: np.ndarray,
+    freqs_hz: np.ndarray,
+    loads: Mapping[int, Mapping[str, Any] | str | float | complex],
+    *,
+    z0_ports: np.ndarray | Sequence[float] | float = 50.0,
+    keep_ports: Sequence[int] | None = None,
+) -> Any:
+    """Re-terminate internal lumped ports of an N-port S-matrix via exact Schur cascade."""
+    from rfauto_helm.fem.smd_schur_cascade import terminate_lumped_ports
+    from rfauto_helm.spi import SParamData
+
+    s_arr = np.asarray(s_full, dtype=np.complex128)
+    f_arr = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    n_p = int(s_arr.shape[1])
+    if np.ndim(z0_ports) == 0:
+        pz = np.full(n_p, float(np.real(z0_ports)), dtype=np.float64)
+    else:
+        pz = np.asarray(z0_ports, dtype=np.float64).ravel()
+        if pz.size != n_p:
+            pz = np.full(n_p, float(pz[0]) if pz.size > 0 else 50.0, dtype=np.float64)
+    sp = SParamData(freqs_hz=f_arr, s_matrix=s_arr, port_z=pz, source="rfauto-helm:retune_loads")
+    return terminate_lumped_ports(sp, loads, keep_ports=keep_ports)
+
+
 def _fit_port_dispersion_from_assembly(
     asm: _Port2DAssembly,
     modes_ref: list[tuple[PortMode2DFEM, np.ndarray]],
@@ -296,6 +488,9 @@ def _fit_port_dispersion_from_assembly(
     port_freq_range_hz: tuple[float, float] | None,
     *,
     use_fast_sparse: bool = True,
+    z0_mode: str = "z_pi",
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    polarity_hint: tuple[float, float, float] | None = None,
 ) -> list[PortDispersionSpec]:
     """Fit exact homogeneous waveguide or 3-point quasi-TEM dispersion for every requested mode."""
     n_m = len(modes_ref)
@@ -312,8 +507,9 @@ def _fit_port_dispersion_from_assembly(
             if abs(kc_sq) < 1e-6 * (k0_ref**2):
                 kc_sq = 0.0 + 0.0j
             zinfo_h: PortImpedanceInfo = compute_port_modal_impedance(asm, m_obj)
-            if zinfo_h.z0_recommended_ohm is not None:
-                z0_h: tuple[float, ...] = (float(zinfo_h.z0_recommended_ohm),)
+            z_sel_h = _select_z0_from_info(zinfo_h, z0_mode)
+            if z_sel_h is not None:
+                z0_h: tuple[float, ...] = (float(z_sel_h),)
                 sf_h: tuple[float, ...] = (float(mode_freq_hz),)
             else:
                 z0_h = ()
@@ -360,6 +556,8 @@ def _fit_port_dispersion_from_assembly(
                 sf,
                 n_modes=n_m,
                 align_dir=align_dir,
+                integration_line=integration_line,
+                polarity_hint=polarity_hint,
                 use_fast_sparse=use_fast_sparse,
                 sigma_eps_hint=sig_hint,
             )
@@ -393,8 +591,9 @@ def _fit_port_dispersion_from_assembly(
             z0_vals: list[float] = []
             for sm in sampled_modes:
                 zinfo: PortImpedanceInfo = compute_port_modal_impedance(asm, sm[mi][0])
-                if zinfo.z0_recommended_ohm is not None:
-                    z0_vals.append(zinfo.z0_recommended_ohm)
+                z_sel = _select_z0_from_info(zinfo, z0_mode)
+                if z_sel is not None:
+                    z0_vals.append(z_sel)
             z0_tuple = tuple(z0_vals) if len(z0_vals) == len(sample_freqs) else ()
             specs_out.append(
                 PortDispersionSpec(
@@ -421,6 +620,9 @@ def _fit_port_dispersion_and_modes(
     port_freq_range_hz: tuple[float, float] | None,
     *,
     use_fast_sparse: bool = True,
+    z0_mode: str = "z_pi",
+    integration_line: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    polarity_hint: tuple[float, float, float] | None = None,
 ) -> tuple[list[PortDispersionSpec], list[float], list[list[tuple[PortMode2DFEM, np.ndarray]]]]:
     """Fit dispersion AND return MAC-aligned sampled modes for Affine-POD port basis (P1)."""
     specs = _fit_port_dispersion_from_assembly(
@@ -430,6 +632,9 @@ def _fit_port_dispersion_and_modes(
         align_dir,
         port_freq_range_hz,
         use_fast_sparse=use_fast_sparse,
+        z0_mode=z0_mode,
+        integration_line=integration_line,
+        polarity_hint=polarity_hint,
     )
     if not specs or specs[0].kind == "waveguide" or len(specs[0].sample_freqs_hz) < 3:
         return specs, [float(mode_freq_hz)], [modes_ref]
@@ -446,6 +651,8 @@ def _fit_port_dispersion_and_modes(
                 sf,
                 n_modes=n_m,
                 align_dir=align_dir,
+                integration_line=integration_line,
+                polarity_hint=polarity_hint,
                 use_fast_sparse=use_fast_sparse,
                 sigma_eps_hint=sig_hint,
             )
@@ -493,6 +700,9 @@ class General3DPortSystem:
     port_renorm_enabled: tuple[bool, ...] = ()
     sibc_groups: tuple[tuple[CausalHurayConductor, sparse.csr_matrix], ...] = ()
     rlc_groups: tuple[tuple[float, float, float, sparse.csr_matrix], ...] = ()
+    rlc_series_groups: tuple[tuple[float, float, float, float, sparse.csr_matrix], ...] = ()
+    admittance_groups: tuple[tuple[Callable[[float], complex], float, sparse.csr_matrix], ...] = ()
+    port_mode_reports: tuple[PortModeReport, ...] = ()
     disp_groups: tuple[tuple[Any, sparse.csr_matrix], ...] = ()
     pml_eim_components: tuple[tuple[Callable[[float], complex], sparse.csr_matrix], ...] = ()
     affine_pod_ports: bool = False
@@ -509,6 +719,23 @@ class General3DPortSystem:
     @property
     def has_febi(self) -> bool:
         return self.febi_coupler is not None
+
+    def retune_loads(
+        self,
+        s_full: np.ndarray,
+        freqs_hz: np.ndarray,
+        loads: Mapping[int, Mapping[str, Any] | str | float | complex],
+        *,
+        z0_ports: np.ndarray | Sequence[float] | float | None = None,
+        keep_ports: Sequence[int] | None = None,
+    ) -> Any:
+        """Re-terminate lumped ports in ``s_full`` using exact Schur cascade (0 EM solves)."""
+        eff_z0: np.ndarray | Sequence[float] | float = (
+            self.port_z_refs if z0_ports is None else z0_ports
+        )
+        return retune_lumped_loads(
+            s_full, freqs_hz, loads, z0_ports=eff_z0, keep_ports=keep_ports
+        )
 
     def __post_init__(self) -> None:
         if self.n_field_free_dofs <= 0:
@@ -636,6 +863,18 @@ class General3DPortSystem:
                     + MU0_H_PER_M * inv_l
                     - (omega_rlc * omega_rlc) * MU0_H_PER_M * c_f
                 )
+        if self.rlc_series_groups:
+            omega_s = max(2.0 * np.pi * f_re, 1.0e-30)
+            for r_ohm, l_h, c_f, hw_ratio, _ in self.rlc_series_groups:
+                z_s = complex(r_ohm, omega_s * l_h)
+                if c_f > 0.0:
+                    z_s += complex(0.0, -1.0 / (omega_s * c_f))
+                y_s = 1.0 / z_s if abs(z_s) > 1.0e-30 else complex(1.0e30, 0.0)
+                coeffs.append(1j * omega_s * MU0_H_PER_M * hw_ratio * y_s)
+        if self.admittance_groups:
+            omega_y = 2.0 * np.pi * f_re
+            for y_fn, hw_ratio, _ in self.admittance_groups:
+                coeffs.append(1j * omega_y * MU0_H_PER_M * hw_ratio * complex(y_fn(f_re)))
         if self.disp_groups:
             for model, _ in self.disp_groups:
                 eps_c = complex(model.eval_eps_r(f_re))
@@ -666,6 +905,12 @@ class General3DPortSystem:
         if self.rlc_groups:
             for _, _, _, mat_r in self.rlc_groups:
                 comps.append(mat_r)
+        if self.rlc_series_groups:
+            for _, _, _, _, mat_rs in self.rlc_series_groups:
+                comps.append(mat_rs)
+        if self.admittance_groups:
+            for _, _, mat_y in self.admittance_groups:
+                comps.append(mat_y)
         if self.disp_groups:
             for _, mat_d in self.disp_groups:
                 comps.append(mat_d)
@@ -1987,6 +2232,9 @@ def build_general_3d_fem_from_tagged_mesh(
     M_sibc = sparse.csr_matrix((n_dofs, n_dofs), dtype=np.complex128)
     sibc_groups_raw: dict[tuple[object, ...], tuple[Any, sparse.csr_matrix]] = {}
     rlc_groups_raw: list[tuple[float, float, float, sparse.csr_matrix]] = []
+    rlc_series_raw: list[tuple[float, float, float, float, sparse.csr_matrix]] = []
+    admittance_raw: list[tuple[Callable[[float], complex], float, sparse.csr_matrix]] = []
+    port_mode_reports_list: list[PortModeReport] = []
     sibc_sigma = 5.8e7
 
     port_entries: list[
@@ -2059,6 +2307,8 @@ def build_general_3d_fem_from_tagged_mesh(
                     mode_freq_hz,
                     n_modes=1,
                     align_dir=bspec.port_axis_dir,
+                    integration_line=bspec.integration_line,
+                    polarity_hint=bspec.polarity_hint,
                     use_fast_sparse=use_fast_sparse_port,
                     sigma_eps_hint=float(np.real(eps_c)),
                 )
@@ -2087,6 +2337,29 @@ def build_general_3d_fem_from_tagged_mesh(
                     z0_sample_ohm=(z_modal_tem,),
                 )
                 pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
+                zinfo_c = compute_port_modal_impedance(asm_p, mode_c)
+                port_mode_reports_list.append(
+                    PortModeReport(
+                        port_name=f"P{pidx + 1}",
+                        tag=int(tag),
+                        mode_type=zinfo_c.mode_type,
+                        eps_eff=complex(eps_c),
+                        z_pi_ohm=zinfo_c.z_pi_ohm,
+                        z_pv_ohm=zinfo_c.z_pv_ohm,
+                        z_vi_ohm=zinfo_c.z_vi_ohm,
+                        z0_selected_ohm=float(z_ref_tem),
+                        z0_mode=str(bspec.z0_mode),
+                        z0_discrepancy_pct=(
+                            None
+                            if zinfo_c.z_consistency_rel is None
+                            else float(100.0 * zinfo_c.z_consistency_rel)
+                        ),
+                        polarity_source=mode_c.polarity_source,
+                        v_integration_line=mode_c.v_integration_line,
+                        n_conductor_islands=int(zinfo_c.n_conductor_islands),
+                        warning=zinfo_c.warning,
+                    )
+                )
                 port_entries.append(
                     (
                         pidx,
@@ -2103,7 +2376,13 @@ def build_general_3d_fem_from_tagged_mesh(
                     )
                 )
                 continue
-            fp_key = (port_cross_section_fingerprint(asm_p), n_m)
+            fp_key = (
+                port_cross_section_fingerprint(asm_p),
+                n_m,
+                bspec.z0_mode,
+                bspec.integration_line,
+                bspec.polarity_hint,
+            )
             cached = disp_cache.get(fp_key)
             sig_hint = cached[0] if cached is not None else None
             modes, _ = _solve_port_at_freq(
@@ -2111,6 +2390,8 @@ def build_general_3d_fem_from_tagged_mesh(
                 mode_freq_hz,
                 n_modes=n_m,
                 align_dir=bspec.port_axis_dir,
+                integration_line=bspec.integration_line,
+                polarity_hint=bspec.polarity_hint,
                 use_fast_sparse=use_fast_sparse_port,
                 sigma_eps_hint=sig_hint,
             )
@@ -2136,6 +2417,8 @@ def build_general_3d_fem_from_tagged_mesh(
                                 sf_hz,
                                 n_modes=n_m,
                                 align_dir=bspec.port_axis_dir,
+                                integration_line=bspec.integration_line,
+                                polarity_hint=bspec.polarity_hint,
                                 use_fast_sparse=use_fast_sparse_port,
                                 sigma_eps_hint=sig_hint_p,
                             )
@@ -2152,6 +2435,9 @@ def build_general_3d_fem_from_tagged_mesh(
                     bspec.port_axis_dir,
                     port_freq_range_hz,
                     use_fast_sparse=use_fast_sparse_port,
+                    z0_mode=bspec.z0_mode,
+                    integration_line=bspec.integration_line,
+                    polarity_hint=bspec.polarity_hint,
                 )
                 disp_cache[fp_key] = (float(np.real(modes[0][0].eps_eff)), disp_specs)
             else:
@@ -2162,6 +2448,9 @@ def build_general_3d_fem_from_tagged_mesh(
                     bspec.port_axis_dir,
                     port_freq_range_hz,
                     use_fast_sparse=use_fast_sparse_port,
+                    z0_mode=bspec.z0_mode,
+                    integration_line=bspec.integration_line,
+                    polarity_hint=bspec.polarity_hint,
                 )
                 s_freqs_p = [float(mode_freq_hz)]
                 s_modes_p = [modes]
@@ -2241,6 +2530,29 @@ def build_general_3d_fem_from_tagged_mesh(
                     )
                 else:
                     pod_sample_p = ([float(mode_freq_hz)], bp[:, np.newaxis])
+                zinfo_rep = compute_port_modal_impedance(asm_p, mode)
+                port_mode_reports_list.append(
+                    PortModeReport(
+                        port_name=f"P{pidx + 1}" if n_m == 1 else f"P{pidx + 1}:m{mi + 1}",
+                        tag=int(tag),
+                        mode_type=zinfo_rep.mode_type,
+                        eps_eff=complex(mode.eps_eff),
+                        z_pi_ohm=zinfo_rep.z_pi_ohm,
+                        z_pv_ohm=zinfo_rep.z_pv_ohm,
+                        z_vi_ohm=zinfo_rep.z_vi_ohm,
+                        z0_selected_ohm=float(z_ref_p),
+                        z0_mode=str(bspec.z0_mode),
+                        z0_discrepancy_pct=(
+                            None
+                            if zinfo_rep.z_consistency_rel is None
+                            else float(100.0 * zinfo_rep.z_consistency_rel)
+                        ),
+                        polarity_source=mode.polarity_source,
+                        v_integration_line=mode.v_integration_line,
+                        n_conductor_islands=int(zinfo_rep.n_conductor_islands),
+                        warning=zinfo_rep.warning,
+                    )
+                )
                 port_entries.append(
                     (
                         pidx,
@@ -2360,7 +2672,16 @@ def build_general_3d_fem_from_tagged_mesh(
             sibc_sigma = float(bspec.sigma_s_per_m)
         elif bspec.kind == "lumped_port":
             z_ref = 50.0 if bspec.z_ref_ohm is None else float(bspec.z_ref_ohm)
-            wt = (ETA0_OHM / z_ref) * (bspec.lumped_height_m / max(bspec.lumped_width_m, 1e-12))
+            if bspec.lumped_width_m is not None and bspec.lumped_height_m is not None:
+                lp_h = float(bspec.lumped_height_m)
+                lp_w = float(bspec.lumped_width_m)
+            elif bspec.lumped_width_m is None and bspec.lumped_height_m is None:
+                lp_h, lp_w = _infer_lumped_hw(verts, t_sel, bspec.port_axis_dir)
+            else:
+                inf_h, inf_w = _infer_lumped_hw(verts, t_sel, bspec.port_axis_dir)
+                lp_h = float(bspec.lumped_height_m) if bspec.lumped_height_m is not None else inf_h
+                lp_w = float(bspec.lumped_width_m) if bspec.lumped_width_m is not None else inf_w
+            wt = (ETA0_OHM / z_ref) * (lp_h / max(lp_w, 1e-12))
             if curved_geometry and verts10 is not None and tets10 is not None:
                 Mp, bp_lp, _ = assemble_curved_surface_mass_p2(
                     verts10,
@@ -2392,6 +2713,24 @@ def build_general_3d_fem_from_tagged_mesh(
             pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
             k0_ref = 2.0 * np.pi * float(mode_freq_hz) / C0_M_PER_S
             dspec_lp = PortDispersionSpec(kind="waveguide", eps_asym=1.0, kc_sq=0.0)
+            port_mode_reports_list.append(
+                PortModeReport(
+                    port_name=f"LP{pidx + 1}",
+                    tag=int(tag),
+                    mode_type="lumped_port",
+                    eps_eff=1.0 + 0.0j,
+                    z_pi_ohm=None,
+                    z_pv_ohm=None,
+                    z_vi_ohm=None,
+                    z0_selected_ohm=float(z_ref),
+                    z0_mode=str(bspec.z0_mode),
+                    z0_discrepancy_pct=None,
+                    polarity_source="port_axis_dir" if bspec.port_axis_dir is not None else "patch",
+                    v_integration_line=None,
+                    n_conductor_islands=0,
+                    warning=None,
+                )
+            )
             port_entries.append(
                 (
                     pidx,
@@ -2408,25 +2747,20 @@ def build_general_3d_fem_from_tagged_mesh(
                 )
             )
         elif bspec.kind == "lumped_rlc":
-            inv_r = (
-                1.0 / float(bspec.r_ohm)
-                if bspec.r_ohm is not None and float(bspec.r_ohm) > 0.0
-                else 0.0
-            )
-            inv_l = (
-                1.0 / float(bspec.l_h)
-                if bspec.l_h is not None and float(bspec.l_h) > 0.0
-                else 0.0
-            )
-            c_f = (
-                float(bspec.c_f)
-                if bspec.c_f is not None and float(bspec.c_f) > 0.0
-                else 0.0
-            )
-            if inv_r > 0.0 or inv_l > 0.0 or c_f > 0.0:
-                wt_rlc = bspec.lumped_height_m / max(bspec.lumped_width_m, 1e-12)
+            if bspec.lumped_width_m is not None and bspec.lumped_height_m is not None:
+                rlc_h = float(bspec.lumped_height_m)
+                rlc_w = float(bspec.lumped_width_m)
+            elif bspec.lumped_width_m is None and bspec.lumped_height_m is None:
+                rlc_h, rlc_w = _infer_lumped_hw(verts, t_sel, bspec.port_axis_dir)
+            else:
+                inf_h, inf_w = _infer_lumped_hw(verts, t_sel, bspec.port_axis_dir)
+                rlc_h = float(bspec.lumped_height_m) if bspec.lumped_height_m is not None else inf_h
+                rlc_w = float(bspec.lumped_width_m) if bspec.lumped_width_m is not None else inf_w
+            hw_ratio = rlc_h / max(rlc_w, 1e-12)
+
+            if bspec.admittance_fn is not None:
                 if curved_geometry and verts10 is not None and tets10 is not None:
-                    M_rlc, _, _ = assemble_curved_surface_mass_p2(
+                    M_y, _, _ = assemble_curved_surface_mass_p2(
                         verts10,
                         tets10,
                         elem_dofs,
@@ -2434,12 +2768,12 @@ def build_general_3d_fem_from_tagged_mesh(
                         n_dofs,
                         tri_to_tet,
                         t_sel,
-                        weight_scalar=wt_rlc,
+                        weight_scalar=1.0,
                         pol_dir=bspec.port_axis_dir,
                         emit_lumped_rhs=False,
                     )
                 else:
-                    M_rlc, _ = _assemble_surface_mass_on_tris(
+                    M_y, _ = _assemble_surface_mass_on_tris(
                         verts,
                         tets,
                         elem_dofs,
@@ -2447,12 +2781,90 @@ def build_general_3d_fem_from_tagged_mesh(
                         n_dofs,
                         tri_to_tet,
                         t_sel,
-                        weight_scalar=wt_rlc,
+                        weight_scalar=1.0,
                         pol_dir=bspec.port_axis_dir,
                         emit_lumped_rhs=False,
                     )
-                if M_rlc.nnz > 0:
-                    rlc_groups_raw.append((inv_r, inv_l, c_f, M_rlc))
+                if M_y.nnz > 0:
+                    admittance_raw.append((bspec.admittance_fn, hw_ratio, M_y))
+            elif bspec.rlc_topology == "series":
+                r_s = float(bspec.r_ohm) if bspec.r_ohm is not None else 0.0
+                l_s = float(bspec.l_h) if bspec.l_h is not None else 0.0
+                c_s = float(bspec.c_f) if bspec.c_f is not None else 0.0
+                if r_s > 0.0 or l_s > 0.0 or c_s > 0.0:
+                    if curved_geometry and verts10 is not None and tets10 is not None:
+                        M_rs, _, _ = assemble_curved_surface_mass_p2(
+                            verts10,
+                            tets10,
+                            elem_dofs,
+                            elem_signs,
+                            n_dofs,
+                            tri_to_tet,
+                            t_sel,
+                            weight_scalar=1.0,
+                            pol_dir=bspec.port_axis_dir,
+                            emit_lumped_rhs=False,
+                        )
+                    else:
+                        M_rs, _ = _assemble_surface_mass_on_tris(
+                            verts,
+                            tets,
+                            elem_dofs,
+                            elem_signs,
+                            n_dofs,
+                            tri_to_tet,
+                            t_sel,
+                            weight_scalar=1.0,
+                            pol_dir=bspec.port_axis_dir,
+                            emit_lumped_rhs=False,
+                        )
+                    if M_rs.nnz > 0:
+                        rlc_series_raw.append((r_s, l_s, c_s, hw_ratio, M_rs))
+            else:
+                inv_r = (
+                    1.0 / float(bspec.r_ohm)
+                    if bspec.r_ohm is not None and float(bspec.r_ohm) > 0.0
+                    else 0.0
+                )
+                inv_l = (
+                    1.0 / float(bspec.l_h)
+                    if bspec.l_h is not None and float(bspec.l_h) > 0.0
+                    else 0.0
+                )
+                c_f = (
+                    float(bspec.c_f)
+                    if bspec.c_f is not None and float(bspec.c_f) > 0.0
+                    else 0.0
+                )
+                if inv_r > 0.0 or inv_l > 0.0 or c_f > 0.0:
+                    if curved_geometry and verts10 is not None and tets10 is not None:
+                        M_rlc, _, _ = assemble_curved_surface_mass_p2(
+                            verts10,
+                            tets10,
+                            elem_dofs,
+                            elem_signs,
+                            n_dofs,
+                            tri_to_tet,
+                            t_sel,
+                            weight_scalar=hw_ratio,
+                            pol_dir=bspec.port_axis_dir,
+                            emit_lumped_rhs=False,
+                        )
+                    else:
+                        M_rlc, _ = _assemble_surface_mass_on_tris(
+                            verts,
+                            tets,
+                            elem_dofs,
+                            elem_signs,
+                            n_dofs,
+                            tri_to_tet,
+                            t_sel,
+                            weight_scalar=hw_ratio,
+                            pol_dir=bspec.port_axis_dir,
+                            emit_lumped_rhs=False,
+                        )
+                    if M_rlc.nnz > 0:
+                        rlc_groups_raw.append((inv_r, inv_l, c_f, M_rlc))
 
     port_entries.sort(key=lambda item: (item[0], item[1]))
     pod_samples_by_port: list[tuple[list[float], np.ndarray]] = [
@@ -2477,6 +2889,16 @@ def build_general_3d_fem_from_tagged_mesh(
         for inv_r, inv_l, c_f, mat_r in rlc_groups_raw
         if mat_r.nnz > 0
     ]
+    rlc_series_f = [
+        (r_s, l_s, c_s, hw_r, _slice_csr_fast(mat_rs, free_dofs))
+        for r_s, l_s, c_s, hw_r, mat_rs in rlc_series_raw
+        if mat_rs.nnz > 0
+    ]
+    admittance_f = [
+        (y_fn, hw_r, _slice_csr_fast(mat_y, free_dofs))
+        for y_fn, hw_r, mat_y in admittance_raw
+        if mat_y.nnz > 0
+    ]
     disp_groups_f = [
         (dmodel, _slice_csr_fast(mat_d, free_dofs))
         for dmodel, mat_d in disp_mats_full
@@ -2496,6 +2918,8 @@ def build_general_3d_fem_from_tagged_mesh(
         M_sibc,
         sibc_groups_raw,
         rlc_groups_raw,
+        rlc_series_raw,
+        admittance_raw,
         disp_mats_full,
         pml_eim_full,
     )
@@ -2557,6 +2981,13 @@ def build_general_3d_fem_from_tagged_mesh(
         sibc_groups_f = [(c, _pad_csr_bottom_right(m, n_aux)) for c, m in sibc_groups_f]
         rlc_groups_f = [
             (ir, il, cf, _pad_csr_bottom_right(m, n_aux)) for ir, il, cf, m in rlc_groups_f
+        ]
+        rlc_series_f = [
+            (rs, ls, cs, hw, _pad_csr_bottom_right(m, n_aux))
+            for rs, ls, cs, hw, m in rlc_series_f
+        ]
+        admittance_f = [
+            (yfn, hw, _pad_csr_bottom_right(m, n_aux)) for yfn, hw, m in admittance_f
         ]
         disp_groups_f = [(dm, _pad_csr_bottom_right(m, n_aux)) for dm, m in disp_groups_f]
         pml_eim_f = [(fq, _pad_csr_bottom_right(m, n_aux)) for fq, m in pml_eim_f]
@@ -2715,6 +3146,9 @@ def build_general_3d_fem_from_tagged_mesh(
         port_renorm_enabled=renorm_flags,
         sibc_groups=tuple(sibc_groups_f),
         rlc_groups=tuple(rlc_groups_f),
+        rlc_series_groups=tuple(rlc_series_f),
+        admittance_groups=tuple(admittance_f),
+        port_mode_reports=tuple(port_mode_reports_list),
         disp_groups=tuple(disp_groups_f),
         pml_eim_components=tuple(pml_eim_f),
         affine_pod_ports=use_affine_pod,
@@ -3049,8 +3483,10 @@ __all__ = [
     "General3DPortSystem",
     "MaterialSpec",
     "PortDispersionSpec",
+    "PortModeReport",
     "build_general_3d_fem_from_tagged_mesh",
     "build_microstrip_3d_fem",
     "build_sisl_line_3d_fem",
     "read_tagged_gmsh_msh",
+    "retune_lumped_loads",
 ]

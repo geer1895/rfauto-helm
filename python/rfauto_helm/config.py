@@ -84,9 +84,21 @@ def validate_numerical_redcard(token: str, *, context: str = "configuration") ->
 class SolverConfig:
     """Top-level runtime solver configuration (Iron Rules 4 & 5)."""
 
-    backend: Literal["auto", "cudss", "rocm", "mkl_pardiso", "faer_sparse", "scipy"] = "auto"
+    backend: Literal[
+        "auto",
+        "cudss",
+        "rocm",
+        "mkl_pardiso",
+        "mkl_pardiso_64",
+        "mkl_pardiso_64_ooc",
+        "faer_sparse",
+        "scipy",
+    ] = "auto"
     anchor_precision: Literal["auto", "complex64", "complex128"] = "auto"
     ozaki2_fp64_emulation: Literal["auto", "force_on", "off"] = "auto"
+    ooc_mode: Literal[0, 1, 2] = 0
+    ooc_max_core_mb: int = 2000
+    ooc_dir: str | None = None
     outer_tol: float = 1e-10
     max_restart_m: int = 40  # Hard-capped <= 40 to bound FP64 Krylov VRAM
     recycle_k: int = 16  # Hard-capped <= 16
@@ -111,13 +123,20 @@ class SolverConfig:
             "cudss",
             "rocm",
             "mkl_pardiso",
+            "mkl_pardiso_64",
+            "mkl_pardiso_64_ooc",
             "faer_sparse",
             "scipy",
         ):
             raise ValueError(
                 f"Unsupported backend {self.backend!r}; expected one of "
-                "'auto', 'cudss', 'rocm', 'mkl_pardiso', 'faer_sparse', 'scipy'."
+                "'auto', 'cudss', 'rocm', 'mkl_pardiso', 'mkl_pardiso_64', "
+                "'mkl_pardiso_64_ooc', 'faer_sparse', 'scipy'."
             )
+        if self.ooc_mode not in (0, 1, 2):
+            raise ValueError(f"ooc_mode must be 0, 1, or 2; got {self.ooc_mode!r}")
+        if int(self.ooc_max_core_mb) < 16:
+            raise ValueError(f"ooc_max_core_mb must be >= 16, got {self.ooc_max_core_mb!r}")
         if self.anchor_precision not in ("auto", "complex64", "complex128"):
             raise ValueError(
                 f"Unsupported anchor_precision {self.anchor_precision!r}; "
@@ -162,6 +181,7 @@ class SweepAccounting:
     t_load_s: float = 0.0
     t_assemble_s: float = 0.0
     t_template_setup_s: float = 0.0
+    t_symmetry_fold_s: float = 0.0
     t_equilibrate_s: float = 0.0
     t_anchor_factor_s: float = 0.0
     t_anchor_solve_s: float = 0.0
@@ -171,11 +191,14 @@ class SweepAccounting:
     t_draft_s: float = 0.0
     t_verify_s: float = 0.0
     t_iter_s: float = 0.0
+    t_fallback_solve_s: float = 0.0
     t_postprocess_s: float = 0.0
     t_sweep_only_s: float = 0.0
     t_adjoint_s: float = 0.0
     t_farfield_s: float = 0.0
     t_io_s: float = 0.0
+    t_thread_cpu_s: float = 0.0
+    t_unaccounted_s: float = 0.0
     t_total_e2e_s: float = 0.0
 
     n_freqs: int = 0
@@ -213,6 +236,27 @@ class SweepAccounting:
             + float(self.t_io_s)
         )
         self.t_total_e2e_s = max(real_e2e, stage_sum)
+        sub_sum = (
+            float(self.t_assemble_s)
+            + float(self.t_template_setup_s)
+            + float(self.t_symmetry_fold_s)
+            + float(self.t_equilibrate_s)
+            + float(self.t_anchor_factor_s)
+            + float(self.t_anchor_solve_s)
+            + float(self.t_hermite_s)
+            + float(self.t_rb_update_s)
+            + float(self.t_pole_scan_s)
+            + float(self.t_draft_s)
+            + float(self.t_verify_s)
+            + float(self.t_iter_s)
+            + float(self.t_fallback_solve_s)
+            + float(self.t_postprocess_s)
+            + float(self.t_load_s)
+            + float(self.t_adjoint_s)
+            + float(self.t_farfield_s)
+            + float(self.t_io_s)
+        )
+        self.t_unaccounted_s = max(0.0, float(self.t_total_e2e_s) - sub_sum)
         return self.t_total_e2e_s
 
     def to_dict(self) -> dict[str, Any]:
@@ -220,6 +264,7 @@ class SweepAccounting:
             "t_load_s": self.t_load_s,
             "t_assemble_s": self.t_assemble_s,
             "t_template_setup_s": self.t_template_setup_s,
+            "t_symmetry_fold_s": self.t_symmetry_fold_s,
             "t_equilibrate_s": self.t_equilibrate_s,
             "t_anchor_factor_s": self.t_anchor_factor_s,
             "t_anchor_solve_s": self.t_anchor_solve_s,
@@ -229,11 +274,14 @@ class SweepAccounting:
             "t_draft_s": self.t_draft_s,
             "t_verify_s": self.t_verify_s,
             "t_iter_s": self.t_iter_s,
+            "t_fallback_solve_s": self.t_fallback_solve_s,
             "t_postprocess_s": self.t_postprocess_s,
             "t_sweep_only_s": self.t_sweep_only_s,
             "t_adjoint_s": self.t_adjoint_s,
             "t_farfield_s": self.t_farfield_s,
             "t_io_s": self.t_io_s,
+            "t_thread_cpu_s": self.t_thread_cpu_s,
+            "t_unaccounted_s": self.t_unaccounted_s,
             "t_total_e2e_s": self.t_total_e2e_s,
             "n_freqs": self.n_freqs,
             "n_anchors": self.n_anchors,

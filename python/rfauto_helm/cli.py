@@ -93,6 +93,9 @@ def _extract_port_impedance_telemetry(
         "port_z0_ohms": pz_refs,
         "port_modal_z0_ohms": modal_z0,
         "port_normalization": norm_mode,
+        "port_mode_reports": [
+            rep.to_dict() for rep in getattr(sys_em, "port_mode_reports", ())
+        ],
     }
 
 
@@ -398,7 +401,15 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         )
         return 2
     freqs = np.linspace(f_start_bm, f_stop_bm, int(args.n_freqs), dtype=np.float64)
+    bm_backend = str(getattr(args, "backend", "auto") or "auto")
+    bm_ooc = bool(getattr(args, "ooc", False))
+    if bm_ooc and bm_backend == "auto":
+        bm_backend = "mkl_pardiso_64_ooc"
     cfg = SolverConfig(
+        backend=bm_backend,  # type: ignore[arg-type]
+        anchor_precision=str(getattr(args, "anchor_precision", "auto") or "auto"),  # type: ignore[arg-type]
+        ooc_mode=2 if bm_ooc else 0,
+        ooc_max_core_mb=int(getattr(args, "ooc_max_core_mb", 2000) or 2000),
         gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
         deterministic=bool(getattr(args, "deterministic", False)),
     )
@@ -594,17 +605,171 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_ports_json_bcs(
+    ports_cfg: Mapping[str, Any],
+) -> tuple[dict[int, Any], dict[int, Any], dict[int, Any]]:
+    """Parse materials, boundaries (incl. lumped_rlc_tags/febi_tags/polarity), and terminations."""
+    from rfauto_helm.fem.mesh_solver_3d import BoundarySpec, MaterialSpec
+
+    mats: dict[int, MaterialSpec] = {}
+    bcs: dict[int, BoundarySpec] = {}
+    lumped_terminations: dict[int, Any] = {}
+    for tag_str, mdict in ports_cfg.get("materials", {}).items():
+        mats[int(tag_str)] = MaterialSpec(
+            eps_r=float(mdict.get("eps_r", 1.0)),
+            tan_delta=float(mdict.get("tan_delta", 0.0)),
+            mu_r=float(mdict.get("mu_r", 1.0)),
+        )
+    for tag in ports_cfg.get("pec_tags", []):
+        bcs[int(tag)] = BoundarySpec(kind="pec")
+    for tag in ports_cfg.get("pmc_tags", []):
+        bcs[int(tag)] = BoundarySpec(kind="pmc")
+    for tag in ports_cfg.get("abc_tags", []):
+        bcs[int(tag)] = BoundarySpec(kind="abc")
+    for tag in ports_cfg.get("sibc_tags", []):
+        bcs[int(tag)] = BoundarySpec(kind="sibc")
+    for tag in ports_cfg.get("febi_tags", []):
+        bcs[int(tag)] = BoundarySpec(kind="febi")
+
+    def _parse_vec3(raw: Any) -> tuple[float, float, float] | None:
+        if raw is not None and len(raw) == 3:
+            return (float(raw[0]), float(raw[1]), float(raw[2]))
+        return None
+
+    def _parse_line(
+        raw: Any,
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
+        if raw is None:
+            return None
+        if len(raw) == 2 and len(raw[0]) == 3 and len(raw[1]) == 3:
+            p0 = (float(raw[0][0]), float(raw[0][1]), float(raw[0][2]))
+            p1 = (float(raw[1][0]), float(raw[1][1]), float(raw[1][2]))
+            return (p0, p1)
+        raise ValueError(f"integration_line must be [[x0,y0,z0],[x1,y1,z1]], got {raw!r}")
+
+    rlc_tags_raw = ports_cfg.get("lumped_rlc_tags", [])
+    if isinstance(rlc_tags_raw, Mapping):
+        rlc_items = [{"surface_tag": int(k), **dict(v)} for k, v in rlc_tags_raw.items()]
+    else:
+        rlc_items = list(rlc_tags_raw)
+    for r_item in rlc_items:
+        stag = int(r_item["surface_tag"])
+        bcs[stag] = BoundarySpec(
+            kind="lumped_rlc",
+            r_ohm=None if r_item.get("r_ohm") is None else float(r_item["r_ohm"]),
+            l_h=None if r_item.get("l_h") is None else float(r_item["l_h"]),
+            c_f=None if r_item.get("c_f") is None else float(r_item["c_f"]),
+            rlc_topology=str(r_item.get("rlc_topology", "parallel")),  # type: ignore[arg-type]
+            port_axis_dir=_parse_vec3(r_item.get("port_axis_dir")),
+            lumped_width_m=(
+                None if r_item.get("lumped_width_m") is None else float(r_item["lumped_width_m"])
+            ),
+            lumped_height_m=(
+                None if r_item.get("lumped_height_m") is None else float(r_item["lumped_height_m"])
+            ),
+            tunable_group=r_item.get("tunable_group"),
+            load_name=r_item.get("load_name"),
+        )
+
+    port_items = ports_cfg.get("ports", [])
+    if not isinstance(port_items, list):
+        raise ValueError("ports.json 'ports' must be a list")
+    seen_port_indices: set[int] = set()
+    for p_item in port_items:
+        stag = int(p_item["surface_tag"])
+        pid_raw = int(p_item.get("id", len(seen_port_indices) + 1))
+        if pid_raw < 1:
+            raise ValueError(f"Port id must be >= 1, got {pid_raw} in ports.json")
+        pidx = pid_raw - 1
+        if pidx in seen_port_indices:
+            raise ValueError(f"Duplicate port id {pid_raw} in ports.json")
+        seen_port_indices.add(pidx)
+        mode_raw = str(p_item.get("mode", "tem_or_waveport")).lower()
+        kind = "lumped_port" if mode_raw == "lumped_port" else "waveport"
+        z_ref = float(p_item["z0_ohm"]) if p_item.get("z0_ohm") is not None else None
+        bcs[stag] = BoundarySpec(
+            kind=kind,  # type: ignore[arg-type]
+            port_index=pidx,
+            z_ref_ohm=z_ref,
+            port_axis_dir=_parse_vec3(p_item.get("port_axis_dir")),
+            lumped_width_m=(
+                None if p_item.get("lumped_width_m") is None else float(p_item["lumped_width_m"])
+            ),
+            lumped_height_m=(
+                None if p_item.get("lumped_height_m") is None else float(p_item["lumped_height_m"])
+            ),
+            z0_mode=str(p_item.get("z0_mode", "z_pi")),  # type: ignore[arg-type]
+            integration_line=_parse_line(p_item.get("integration_line")),
+            polarity_hint=_parse_vec3(p_item.get("polarity_hint")),
+        )
+        if p_item.get("lumped_rlc") is not None:
+            lumped_terminations[pidx] = p_item["lumped_rlc"]
+    if isinstance(ports_cfg.get("lumped_rlc"), Mapping):
+        for k_pid, term_spec in ports_cfg["lumped_rlc"].items():
+            pid_t = int(k_pid)
+            if pid_t < 1:
+                raise ValueError(f"lumped_rlc port id must be >= 1, got {pid_t}")
+            lumped_terminations[pid_t - 1] = term_spec
+    return mats, bcs, lumped_terminations
+
+
+def _cmd_audit_mesh(args: argparse.Namespace) -> int:
+    from rfauto_helm.fem.mesh_solver_3d import read_tagged_gmsh_msh
+    from rfauto_helm.fem.rf_mesher import audit_tagged_mesh
+    from rfauto_helm.solver.memory_estimator import estimate_peak_memory
+
+    try:
+        mesh = read_tagged_gmsh_msh(args.mesh)
+        mats: dict[int, Any] = {}
+        bcs: dict[int, Any] = {}
+        if args.ports:
+            ports_cfg = json.loads(read_text_bom_safe(args.ports))
+            if not isinstance(ports_cfg, dict):
+                raise ValueError("ports.json root must be a JSON object")
+            mats, bcs, _ = _parse_ports_json_bcs(ports_cfg)
+        report = audit_tagged_mesh(
+            mesh,
+            mats or None,
+            bcs or None,
+            f_max_hz=float(args.f_max) if args.f_max is not None else None,
+        )
+        if args.estimate_memory:
+            n_tets = int(report.get("n_tets", 0))
+            # Approximate p=2 Nedelec DOFs (~6.5x tetrahedra)
+            est_dofs = max(1, int(round(6.5 * n_tets)))
+            mem = estimate_peak_memory(est_dofs, nnz=est_dofs * 24)
+            report["memory_estimate"] = mem.to_dict()
+    except Exception as exc:  # noqa: BLE001
+        print(f"Error auditing mesh {args.mesh!r}: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(
+            json.dumps(
+                {"schema_version": "1.0", "ok": True, **report}, allow_nan=False, indent=2
+            )
+        )
+    else:
+        print(
+            f"Mesh {args.mesh}: {report['n_vertices']} verts, {report['n_tets']} tets, "
+            f"{report['n_untagged_exterior_faces']} untagged exterior faces, "
+            f"min_dihedral={report['worst_dihedral_deg']:.2f} deg"
+        )
+        for w in report.get("warnings", []):
+            print(f"  WARN: {w}")
+    return 0
+
+
 def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     t_cmd_0 = time.perf_counter()
     from rfauto_helm.fem.mesh_solver_3d import (
-        BoundarySpec,
-        MaterialSpec,
         build_general_3d_fem_from_tagged_mesh,
         read_tagged_gmsh_msh,
     )
     from rfauto_helm.fem.rf_mesher import audit_external_mesh_and_ports
     from rfauto_helm.fem.smd_schur_cascade import terminate_lumped_ports
     from rfauto_helm.io.rfpack import export_rfpack
+    from rfauto_helm.spi import SolveReceipt
 
     if (
         args.n_freqs < 2
@@ -623,62 +788,8 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         print(f"Error loading mesh or ports spec: {exc}", file=sys.stderr)
         return 2
 
-    mats: dict[int, MaterialSpec] = {}
-    bcs: dict[int, BoundarySpec] = {}
     try:
-        for tag_str, mdict in ports_cfg.get("materials", {}).items():
-            mats[int(tag_str)] = MaterialSpec(
-                eps_r=float(mdict.get("eps_r", 1.0)),
-                tan_delta=float(mdict.get("tan_delta", 0.0)),
-                mu_r=float(mdict.get("mu_r", 1.0)),
-            )
-        for tag in ports_cfg.get("pec_tags", []):
-            bcs[int(tag)] = BoundarySpec(kind="pec")
-        for tag in ports_cfg.get("pmc_tags", []):
-            bcs[int(tag)] = BoundarySpec(kind="pmc")
-        for tag in ports_cfg.get("abc_tags", []):
-            bcs[int(tag)] = BoundarySpec(kind="abc")
-        for tag in ports_cfg.get("sibc_tags", []):
-            bcs[int(tag)] = BoundarySpec(kind="sibc")
-        port_items = ports_cfg.get("ports", [])
-        if not isinstance(port_items, list):
-            raise ValueError("ports.json 'ports' must be a list")
-        seen_port_indices: set[int] = set()
-        lumped_terminations: dict[int, Any] = {}
-        for p_item in port_items:
-            stag = int(p_item["surface_tag"])
-            pid_raw = int(p_item.get("id", len(seen_port_indices) + 1))
-            if pid_raw < 1:
-                raise ValueError(f"Port id must be >= 1, got {pid_raw} in ports.json")
-            pidx = pid_raw - 1
-            if pidx in seen_port_indices:
-                raise ValueError(f"Duplicate port id {pid_raw} in ports.json")
-            seen_port_indices.add(pidx)
-            mode_raw = str(p_item.get("mode", "tem_or_waveport")).lower()
-            kind = "lumped_port" if mode_raw == "lumped_port" else "waveport"
-            axis_raw = p_item.get("port_axis_dir")
-            axis_dir = (
-                (float(axis_raw[0]), float(axis_raw[1]), float(axis_raw[2]))
-                if axis_raw is not None and len(axis_raw) == 3
-                else None
-            )
-            z_ref = float(p_item["z0_ohm"]) if p_item.get("z0_ohm") is not None else None
-            bcs[stag] = BoundarySpec(
-                kind=kind,  # type: ignore[arg-type]
-                port_index=pidx,
-                z_ref_ohm=z_ref,
-                port_axis_dir=axis_dir,
-                lumped_width_m=float(p_item.get("lumped_width_m", 1.0)),
-                lumped_height_m=float(p_item.get("lumped_height_m", 1.0)),
-            )
-            if p_item.get("lumped_rlc") is not None:
-                lumped_terminations[pidx] = p_item["lumped_rlc"]
-        if isinstance(ports_cfg.get("lumped_rlc"), Mapping):
-            for k_pid, term_spec in ports_cfg["lumped_rlc"].items():
-                pid_t = int(k_pid)
-                if pid_t < 1:
-                    raise ValueError(f"lumped_rlc port id must be >= 1, got {pid_t}")
-                lumped_terminations[pid_t - 1] = term_spec
+        mats, bcs, lumped_terminations = _parse_ports_json_bcs(ports_cfg)
     except Exception as exc:  # noqa: BLE001
         print(f"Error parsing ports.json: {exc}", file=sys.stderr)
         return 2
@@ -688,54 +799,121 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     mode_freq = 0.5 * (f_start + f_stop)
     t_load_0 = time.perf_counter()
     mesh_audit = audit_external_mesh_and_ports(mesh, mats, bcs, f_max_hz=f_stop)
-    try:
-        sys_em = build_general_3d_fem_from_tagged_mesh(
-            mesh,
-            mats,
-            bcs,
-            name=Path(args.mesh).stem,
-            mode_freq_hz=mode_freq,
-            port_freq_range_hz=(f_start, f_stop),
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"Error building 3D FEM system from mesh: {exc}", file=sys.stderr)
-        return 2
-    t_load_s = time.perf_counter() - t_load_0
-    freqs = np.linspace(f_start, f_stop, int(args.n_freqs), dtype=np.float64)
+    sm_backend = str(getattr(args, "backend", "auto") or "auto")
+    sm_ooc = bool(getattr(args, "ooc", False))
+    if sm_ooc and sm_backend == "auto":
+        sm_backend = "mkl_pardiso_64_ooc"
     cfg = SolverConfig(
+        backend=sm_backend,  # type: ignore[arg-type]
+        anchor_precision=str(getattr(args, "anchor_precision", "auto") or "auto"),  # type: ignore[arg-type]
+        ooc_mode=2 if sm_ooc else 0,
+        ooc_max_core_mb=int(getattr(args, "ooc_max_core_mb", 2000) or 2000),
         gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
         deterministic=bool(getattr(args, "deterministic", False)),
     )
-    rec, acc = run_frequency_sweep(
-        freqs,
-        sys_em.assemble,
-        sys_em.B,
-        port_z=sys_em.port_z_refs,
-        config=cfg,
-        semi_affine_components=sys_em.semi_affine_components,
-        coeff_fn=sys_em.coeff_fn,
-        s_postprocess_fn=sys_em.s_postprocess,
-        s_error_scale_fn=sys_em.s_error_scale,
-        source=f"rfauto-helm:{__version__}:solve-mesh:{Path(args.mesh).name}",
-    )
-    s_params_out = (
-        terminate_lumped_ports(rec.s_params, lumped_terminations)
-        if lumped_terminations
-        else rec.s_params
-    )
+    freqs = np.linspace(f_start, f_stop, int(args.n_freqs), dtype=np.float64)
+    amr_summary: dict[str, Any] | None = None
+    max_ds_arg = getattr(args, "max_delta_s", None)
+    if max_ds_arg is not None:
+        from rfauto_helm.fem.error_estimator import run_adaptive_max_delta_s_3d
+
+        try:
+            amr_res = run_adaptive_max_delta_s_3d(
+                mesh,
+                mats,
+                bcs,
+                freqs,
+                name=Path(args.mesh).stem,
+                max_delta_s=float(max_ds_arg),
+                max_passes=int(getattr(args, "max_amr_passes", 4) or 4),
+                max_dofs=getattr(args, "max_dofs", None),
+                config=cfg,
+                source=f"rfauto-helm:{__version__}:solve-mesh:amr:{Path(args.mesh).name}",
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error running adaptive solve-mesh: {exc}", file=sys.stderr)
+            return 2
+        sys_em = amr_res.sys_p2
+        rec = amr_res.receipt
+        acc = amr_res.accounting
+        amr_summary = amr_res.to_summary_dict()
+        t_load_s = float(max(0.0, (time.perf_counter() - t_load_0) - float(acc.t_total_e2e_s)))
+    else:
+        try:
+            sys_em = build_general_3d_fem_from_tagged_mesh(
+                mesh,
+                mats,
+                bcs,
+                name=Path(args.mesh).stem,
+                mode_freq_hz=mode_freq,
+                port_freq_range_hz=(f_start, f_stop),
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error building 3D FEM system from mesh: {exc}", file=sys.stderr)
+            return 2
+        t_load_s = time.perf_counter() - t_load_0
+        rec, acc = run_frequency_sweep(
+            freqs,
+            sys_em.assemble,
+            sys_em.B,
+            port_z=sys_em.port_z_refs,
+            config=cfg,
+            semi_affine_components=sys_em.semi_affine_components,
+            coeff_fn=sys_em.coeff_fn,
+            s_postprocess_fn=sys_em.s_postprocess,
+            s_error_scale_fn=sys_em.s_error_scale,
+            source=f"rfauto-helm:{__version__}:solve-mesh:{Path(args.mesh).name}",
+        )
+
+    # Live Bug A fix: recompute passivity, reciprocity, port_z0_ohm after lumped terminations
+    if lumped_terminations:
+        s_params_out = terminate_lumped_ports(rec.s_params, lumped_terminations)
+        s_arr_t = np.asarray(s_params_out.s_matrix, dtype=np.complex128)
+        max_sv_t = (
+            float(np.max(np.linalg.svd(s_arr_t, compute_uv=False))) if s_arr_t.size > 0 else 0.0
+        )
+        rec_err_t = (
+            float(np.max(np.abs(s_arr_t - np.swapaxes(s_arr_t, 1, 2))))
+            if s_arr_t.ndim == 3 and s_arr_t.shape[1] > 1
+            else 0.0
+        )
+        pz_t = [float(np.real(v)) for v in np.atleast_1d(np.asarray(s_params_out.port_z)).ravel()]
+        new_conv = dict(rec.convergence)
+        cert_t = dict(new_conv.get("accuracy_certificate", {}))
+        cert_t["passivity_max_sv_bare"] = cert_t.get("passivity_max_sv")
+        cert_t["passivity_max_sv"] = max_sv_t
+        cert_t["reciprocity_max_err"] = rec_err_t
+        cert_t["port_z0_ohm"] = pz_t
+        new_conv["accuracy_certificate"] = cert_t
+        rec_out = SolveReceipt(
+            engine_identity=rec.engine_identity,
+            ir_hash=rec.ir_hash,
+            s_params=s_params_out,
+            measured_mask=None,
+            convergence=new_conv,
+            artifacts=dict(rec.artifacts),
+            warnings=list(rec.warnings),
+        )
+    else:
+        s_params_out = rec.s_params
+        rec_out = rec
+
     t_io = time.perf_counter()
     out_ts, ts_meta = _write_touchstone_cli(args.out, s_params_out)
     if args.report:
         write_sweep_report_html(
-            args.report, rec, acc, title=f"rfauto-helm solve-mesh: {Path(args.mesh).name}"
+            args.report, rec_out, acc, title=f"rfauto-helm solve-mesh: {Path(args.mesh).name}"
         )
     if args.rfpack:
-        export_rfpack(args.rfpack, rec, touchstone_path=out_ts)
+        export_rfpack(args.rfpack, rec_out, touchstone_path=out_ts)
     acc.t_load_s = float(t_load_s)
     acc.t_io_s += time.perf_counter() - t_io
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
     acc.finalize_e2e_wall_time(t_cmd_0)
     port_tel = _extract_port_impedance_telemetry(sys_em, ref_freq_hz=mode_freq)
+    port_mode_reports = [
+        rep.to_dict() for rep in getattr(sys_em, "port_mode_reports", ())
+    ]
     if args.manifest:
         mp = Path(args.manifest)
         mp.parent.mkdir(parents=True, exist_ok=True)
@@ -752,9 +930,11 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
                     "n_freqs": int(freqs.size),
                     "touchstone_path": str(out_ts),
                     "mesh_audit": mesh_audit,
+                    "port_mode_reports": port_mode_reports,
+                    "amr": amr_summary,
                     **port_tel,
                     "accounting": acc.to_dict(),
-                    "accuracy_certificate": rec.convergence.get("accuracy_certificate", {}),
+                    "accuracy_certificate": rec_out.convergence.get("accuracy_certificate", {}),
                 },
                 allow_nan=False,
                 indent=2,
@@ -772,9 +952,12 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         "n_em_ports": int(sys_em.n_ports),
         "out": str(out_ts),
         "mesh_audit": mesh_audit,
+        "port_mode_reports": port_mode_reports,
+        "amr": amr_summary,
         **ts_meta,
         **port_tel,
         "accounting": acc.to_dict(),
+        "accuracy_certificate": rec_out.convergence.get("accuracy_certificate", {}),
     }
     if args.json:
         print(json.dumps(payload, allow_nan=False, indent=2))
@@ -1367,6 +1550,10 @@ def _execute_solve_geom(
     compute_adjoint: bool = False,
     compute_farfield: bool = False,
     deterministic: bool = False,
+    backend: str = "auto",
+    anchor_precision: str = "auto",
+    ooc: bool = False,
+    ooc_max_core_mb: int = 2000,
     out_touchstone: str | None = None,
     out_farfield: str | None = None,
     out_gradients: str | None = None,
@@ -1525,7 +1712,14 @@ def _execute_solve_geom(
     want_ff = bool(compute_farfield) or bool(out_farfield)
     mode_freq = 0.5 * (f_start + f_stop)
     freqs = np.linspace(f_start, f_stop, n_f, dtype=np.float64)
+    sg_backend = str(backend or "auto")
+    if ooc and sg_backend == "auto":
+        sg_backend = "mkl_pardiso_64_ooc"
     cfg = SolverConfig(
+        backend=sg_backend,  # type: ignore[arg-type]
+        anchor_precision=str(anchor_precision or "auto"),  # type: ignore[arg-type]
+        ooc_mode=2 if ooc else 0,
+        ooc_max_core_mb=int(ooc_max_core_mb or 2000),
         gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
         deterministic=bool(deterministic),
     )
@@ -2097,6 +2291,10 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 compute_adjoint=bool(args.adjoint),
                 compute_farfield=bool(args.farfield),
                 deterministic=det_flag,
+                backend=str(getattr(args, "backend", "auto") or "auto"),
+                anchor_precision=str(getattr(args, "anchor_precision", "auto") or "auto"),
+                ooc=bool(getattr(args, "ooc", False)),
+                ooc_max_core_mb=int(getattr(args, "ooc_max_core_mb", 2000) or 2000),
                 out_touchstone=args.out,
                 out_farfield=args.farfield,
                 out_gradients=args.gradients_out,
@@ -4326,11 +4524,41 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--contract-mask", type=str, default=None)
     p_bm.add_argument("--solver-hints", type=str, default=None)
     p_bm.add_argument(
+        "--backend",
+        choices=(
+            "auto",
+            "mkl_pardiso",
+            "mkl_pardiso_64",
+            "mkl_pardiso_64_ooc",
+            "faer_sparse",
+            "scipy",
+            "cudss",
+            "rocm",
+        ),
+        default="auto",
+    )
+    p_bm.add_argument(
+        "--anchor-precision",
+        choices=("auto", "complex64", "complex128"),
+        default="auto",
+    )
+    p_bm.add_argument("--ooc", action="store_true", help="Enable out-of-core MKL PARDISO 64-bit")
+    p_bm.add_argument("--ooc-max-core-mb", type=int, default=2000)
+    p_bm.add_argument(
         "--deterministic",
         action="store_true",
         help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
     )
     p_bm.add_argument("--json", action="store_true")
+
+    p_am = sub.add_parser(
+        "audit-mesh", help="Audit an external tagged Gmsh v4.1 .msh (+ optional ports.json)"
+    )
+    p_am.add_argument("mesh", type=str)
+    p_am.add_argument("--ports", type=str, default=None)
+    p_am.add_argument("--f-max", type=float, default=None)
+    p_am.add_argument("--estimate-memory", action="store_true")
+    p_am.add_argument("--json", action="store_true")
 
     p_sm = sub.add_parser(
         "solve-mesh", help="Solve an external tagged Gmsh v4.1 .msh with ports.json"
@@ -4344,6 +4572,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_sm.add_argument("--manifest", type=str, default=None)
     p_sm.add_argument("--report", type=str, default=None)
     p_sm.add_argument("--rfpack", type=str, default=None)
+    p_sm.add_argument("--max-delta-s", type=float, default=None)
+    p_sm.add_argument("--max-amr-passes", type=int, default=4)
+    p_sm.add_argument("--max-dofs", type=int, default=None)
+    p_sm.add_argument(
+        "--backend",
+        choices=(
+            "auto",
+            "mkl_pardiso",
+            "mkl_pardiso_64",
+            "mkl_pardiso_64_ooc",
+            "faer_sparse",
+            "scipy",
+            "cudss",
+            "rocm",
+        ),
+        default="auto",
+    )
+    p_sm.add_argument(
+        "--anchor-precision",
+        choices=("auto", "complex64", "complex128"),
+        default="auto",
+    )
+    p_sm.add_argument("--ooc", action="store_true", help="Enable out-of-core MKL PARDISO 64-bit")
+    p_sm.add_argument("--ooc-max-core-mb", type=int, default=2000)
     p_sm.add_argument(
         "--deterministic",
         action="store_true",
@@ -4531,6 +4783,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument("--adjoint", action="store_true")
     p_sg.add_argument("--gradients-out", type=str, default=None)
     p_sg.add_argument("--farfield", type=str, default=None)
+    p_sg.add_argument(
+        "--backend",
+        choices=(
+            "auto",
+            "mkl_pardiso",
+            "mkl_pardiso_64",
+            "mkl_pardiso_64_ooc",
+            "faer_sparse",
+            "scipy",
+            "cudss",
+            "rocm",
+        ),
+        default="auto",
+    )
+    p_sg.add_argument(
+        "--anchor-precision",
+        choices=("auto", "complex64", "complex128"),
+        default="auto",
+    )
+    p_sg.add_argument("--ooc", action="store_true", help="Enable out-of-core MKL PARDISO 64-bit")
+    p_sg.add_argument("--ooc-max-core-mb", type=int, default=2000)
     p_sg.add_argument(
         "--deterministic",
         action="store_true",
@@ -5162,6 +5435,8 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         return _cmd_audit_snp(args)
     if args.command == "benchmark":
         return _cmd_benchmark(args)
+    if args.command == "audit-mesh":
+        return _cmd_audit_mesh(args)
     if args.command == "solve-mesh":
         return _cmd_solve_mesh(args)
     if args.command == "corners":

@@ -6,6 +6,7 @@ Strictly preserves solved values without silent passivity enforcement or symmetr
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -43,11 +44,21 @@ def write_touchstone(
     *,
     fmt: str = "RI",
     freq_unit: str = "GHz",
+    port_names: Sequence[str] | None = None,
+    z0_notes: Sequence[str] | str | None = None,
 ) -> Path:
-    """Write standard Touchstone v1.1 `.sNp` file in FP64 RI (or MA) format."""
+    """Write standard Touchstone v1.1 (or v2.0 for non-uniform Z0) `.sNp` in FP64.
+
+    Supports ``fmt`` in ``("RI", "MA", "DB")``. Follows Touchstone v1.1 matrix line-wrapping:
+    - ``N=1``: 1 pair on the frequency line.
+    - ``N=2``: canonical order ``S11 S21 S12 S22`` on the frequency line.
+    - ``N=3``: 3 lines x 3 complex pairs per frequency.
+    - ``N=4``: 4 lines x 4 complex pairs per frequency.
+    - ``N>=5``: at most 4 complex pairs per line for each matrix row.
+    """
     fmt_u = fmt.upper()
-    if fmt_u not in ("RI", "MA"):
-        raise ValueError(f"Unsupported Touchstone format {fmt!r}; use 'RI' or 'MA'")
+    if fmt_u not in ("RI", "MA", "DB"):
+        raise ValueError(f"Unsupported Touchstone format {fmt!r}; use 'RI', 'MA', or 'DB'")
     unit_u = freq_unit.upper()
     if unit_u not in _FREQ_SCALE:
         raise ValueError(f"Unsupported frequency unit {freq_unit!r}")
@@ -65,10 +76,30 @@ def write_touchstone(
     )
     non_uniform_z0 = n_ports > 1 and not np.allclose(pz_vals, r_ref, rtol=1.0e-9, atol=1.0e-9)
 
+    def _fmt_pair(v: complex) -> str:
+        if fmt_u == "RI":
+            return f"{v.real:.16e} {v.imag:.16e}"
+        if fmt_u == "MA":
+            return f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}"
+        # DB format: 20*log10(max(|S|, 1e-300)) angle_deg
+        mag = max(abs(v), 1.0e-300)
+        return f"{20.0 * np.log10(mag):.16e} {np.degrees(np.angle(v)):.16e}"
+
     lines: list[str] = [
         f"! Exported by rfauto-helm (source={s_params.source})",
         f"! Zero silent passivity enforcement; {n_freq} frequencies, {n_ports} ports",
     ]
+    if port_names is not None:
+        for k_p, pname in enumerate(port_names, start=1):
+            clean_name = str(pname).replace("\r", " ").replace("\n", " ").strip()
+            lines.append(f"! Port[{k_p}] = {clean_name}")
+    if z0_notes is not None:
+        if isinstance(z0_notes, str):
+            for zline in z0_notes.splitlines():
+                lines.append(f"! Z0 note: {zline.strip()}")
+        else:
+            for zline in z0_notes:
+                lines.append(f"! Z0 note: {str(zline).strip()}")
     if non_uniform_z0:
         # Upgrade to Touchstone v2.0 so per-port reference impedances round-trip losslessly.
         lines.append("[Version] 2.0")
@@ -85,33 +116,23 @@ def write_touchstone(
     for fi in range(n_freq):
         f_val = float(s_params.freqs_hz[fi]) / scale
         s_mat = s_params.s_matrix[fi]
-        pairs: list[str] = []
-        if n_ports == 2:
+        if n_ports == 1:
+            lines.append(f"{f_val:.16e} {_fmt_pair(complex(s_mat[0, 0]))}")
+        elif n_ports == 2:
             # Touchstone 2-port canonical ordering: S11 S21 S12 S22
             order = [(0, 0), (1, 0), (0, 1), (1, 1)]
-            for r_i, c_i in order:
-                v = s_mat[r_i, c_i]
-                if fmt_u == "RI":
-                    pairs.append(f"{v.real:.16e} {v.imag:.16e}")
-                else:
-                    pairs.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
+            pairs = [_fmt_pair(complex(s_mat[r_i, c_i])) for r_i, c_i in order]
             lines.append(f"{f_val:.16e} " + " ".join(pairs))
         else:
-            # Touchstone v1.1: wrap N >= 5 matrix rows at max 4 complex pairs per line
+            # Touchstone v1.1: N=3 (3x3 lines), N=4 (4x4 lines), N>=5 (wrap at max 4 pairs/line)
             for r_i in range(n_ports):
-                row_pairs: list[str] = []
-                for c_i in range(n_ports):
-                    v = s_mat[r_i, c_i]
-                    if fmt_u == "RI":
-                        row_pairs.append(f"{v.real:.16e} {v.imag:.16e}")
-                    else:
-                        row_pairs.append(f"{abs(v):.16e} {np.degrees(np.angle(v)):.16e}")
+                row_pairs = [_fmt_pair(complex(s_mat[r_i, c_i])) for c_i in range(n_ports)]
                 if n_ports <= 4:
+                    row_str = " ".join(row_pairs)
                     if r_i == 0:
-                        row_buf = [f"{f_val:.16e}"]
-                    row_buf.extend(row_pairs)
-                    if r_i == n_ports - 1:
-                        lines.append(" ".join(row_buf))
+                        lines.append(f"{f_val:.16e} {row_str}")
+                    else:
+                        lines.append(f"  {row_str}")
                 else:
                     for start in range(0, n_ports, 4):
                         chunk = " ".join(row_pairs[start : start + 4])
@@ -124,6 +145,9 @@ def write_touchstone(
 
     target.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return target
+
+
+export_touchstone = write_touchstone
 
 
 def read_touchstone(path: str | Path) -> SParamData:
@@ -327,6 +351,7 @@ def read_matrix_market(path: str | Path) -> sparse.csr_matrix:
 
 
 __all__ = [
+    "export_touchstone",
     "read_matrix_market",
     "read_sparse_hdf5",
     "read_touchstone",

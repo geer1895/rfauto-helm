@@ -193,7 +193,7 @@ class RfJitSchurCache:
         raw_bytes = arr.tobytes()
         arr_sha = hashlib.sha256(raw_bytes).hexdigest()
 
-        tmp_bin = bin_path.with_suffix(".rfjit.tmp")
+        tmp_bin = bin_path.with_name(f"{bin_path.name}.tmp")
         with tmp_bin.open("wb") as fh:
             fh.write(raw_bytes)
             fh.flush()
@@ -211,7 +211,7 @@ class RfJitSchurCache:
             "backend": str(backend),
             "freq_hz": float(freq_hz),
         }
-        tmp_meta = meta_path.with_suffix(".rfjit.json.tmp")
+        tmp_meta = meta_path.with_name(f"{meta_path.name}.tmp")
         tmp_meta.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp_meta, meta_path)
         return manifest

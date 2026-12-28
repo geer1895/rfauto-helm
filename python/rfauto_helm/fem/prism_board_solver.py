@@ -5443,14 +5443,36 @@ def build_prism_board_from_layout_ir(
                 continue
             gap_vec = p2 - p1
             gap_len = max(float(np.linalg.norm(gap_vec)), 1e-6)
+            gap_hat = gap_vec / gap_len
+            perp_hat = np.array([-gap_hat[1], gap_hat[0]], dtype=np.float64)
             p_plane = int(np.argmin(np.abs(z_planes - float(le.y_m))))
-            d_e = np.linalg.norm(e_mid - mid_pt[np.newaxis, :], axis=1)
-            best_e = int(np.argmin(d_e))
-            w_dof = int(plane_bot_edge_dofs[p_plane][best_e, 0])
+            # Select bridging edges inside the pad1->pad2 rectangular gap strip aligned with gap_vec
+            rel_mid = e_mid - mid_pt[np.newaxis, :]
+            proj_along = np.abs(rel_mid @ gap_hat)
+            proj_perp = np.abs(rel_mid @ perp_hat)
+            dot_align = (e_vec @ gap_hat) / e_len
+            half_len = max(0.55 * gap_len, float(np.min(e_len)) * 0.75)
+            half_wid = max(0.35 * gap_len, 1.0e-4)
+            strip_mask = (
+                (proj_along <= half_len)
+                & (proj_perp <= half_wid)
+                & (np.abs(dot_align) > 0.5)
+            )
             v_l = np.zeros(n_vec_total, dtype=np.float64)
-            align = float(np.dot(e_vec[best_e], gap_vec) / (e_len[best_e] * gap_len))
-            sgn = 1.0 if align >= 0.0 else -1.0
-            v_l[w_dof] = sgn * (L0_METERS / max(float(e_len[best_e]), 1e-6))
+            if np.any(strip_mask):
+                cand_e = np.flatnonzero(strip_mask)
+                raw_w = np.abs(dot_align[cand_e]) * e_len[cand_e]
+                w_sum = max(float(np.sum(raw_w)), 1.0e-30)
+                for e_idx, w_val in zip(cand_e.tolist(), (raw_w / w_sum).tolist(), strict=True):
+                    w_dof = int(plane_bot_edge_dofs[p_plane][e_idx, 0])
+                    sgn = 1.0 if float(dot_align[e_idx]) >= 0.0 else -1.0
+                    v_l[w_dof] += sgn * w_val
+            else:
+                d_e = np.linalg.norm(rel_mid, axis=1)
+                best_e = int(np.argmin(d_e))
+                w_dof = int(plane_bot_edge_dofs[p_plane][best_e, 0])
+                sgn = 1.0 if float(dot_align[best_e]) >= 0.0 else -1.0
+                v_l[w_dof] = sgn
 
             if le.name in parsed_smd_binds:
                 handled_smd_names.add(le.name)
@@ -5513,7 +5535,14 @@ def build_prism_board_from_layout_ir(
                 ell_hi = ell
         v_p = np.zeros(n_vec_total, dtype=np.float64)
         ex_set = exclude_dofs or set()
+        # Select multiple free vertices within a local radius to form a distributed current sheet.
+        # Parallel column weights w_i >= 0 sum to 1; each vertical layer keeps w_i (no sqrt(N)).
+        r_loc = max(2.5e-4, 0.03 * max(dom_x1 - dom_x0, dom_z1 - dom_z0))
+        r_loc_sq = r_loc * r_loc
+        col_entries: list[tuple[float, list[int]]] = []
         for vi in order_v[: min(24, n_v2)]:
+            if col_entries and float(d2[int(vi)]) > r_loc_sq:
+                break
             dof_cands = [int(layer_vert_dofs[ell][0][int(vi)]) for ell in range(ell_hi + 1)]
             # Keep port DOF strictly disjoint from PEC walls, via barrels, and excluded ports!
             free_cands = [
@@ -5522,13 +5551,21 @@ def build_prism_board_from_layout_ir(
                 if d not in wall_pec_set and d not in via_pec_dofs and d not in ex_set
             ]
             if free_cands:
-                for d in free_cands:
-                    v_p[d] = 1.0
-                break
-        nrm = float(np.linalg.norm(v_p))
-        if nrm <= 0.0:
+                col_entries.append((float(d2[int(vi)]), free_cands))
+                if len(col_entries) >= 4:
+                    break
+        if not col_entries:
             return None
-        return v_p / nrm
+        sigma_sq = max(r_loc_sq, float(col_entries[0][0]) + 1.0e-12)
+        raw_w = np.array([math.exp(-0.5 * d2_i / sigma_sq) for d2_i, _ in col_entries])
+        w_sum = max(float(np.sum(raw_w)), 1.0e-30)
+        norm_w = raw_w / w_sum
+        for w_i, (_d2_i, free_cands) in zip(norm_w.tolist(), col_entries, strict=True):
+            for d in free_cands:
+                v_p[d] = w_i
+        if not np.any(v_p != 0.0):
+            return None
+        return v_p
 
     used_ports_meta: list[Any] = []
     used_port_dofs: set[int] = set()
@@ -5636,24 +5673,15 @@ def build_prism_board_from_layout_ir(
 
     def _alpha_fn(f_hz: float) -> list[complex]:
         omega = 2.0 * math.pi * float(f_hz)
-        k0_hat = omega * L0_METERS / C0_M_PER_S
-        b_ext = complex(max(k0_hat * math.sqrt(eps_eff), 1.0e-6))
         out_a: list[complex] = []
-        for pk, z0_p in port_kinds:
-            if pk in ("smd_gap", "smd_pad"):
-                out_a.append(complex(max(omega * MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6), 1e-12)))
-            else:
-                out_a.append(b_ext)
+        for _pk, z0_p in port_kinds:
+            out_a.append(complex(max(omega * MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6), 1e-12)))
         return out_a
 
     def _dalpha_fn(_f_hz: float) -> list[complex]:
-        db_ext = complex((L0_METERS / C0_M_PER_S) * math.sqrt(eps_eff))
         out_da: list[complex] = []
-        for pk, z0_p in port_kinds:
-            if pk in ("smd_gap", "smd_pad"):
-                out_da.append(complex(MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6)))
-            else:
-                out_da.append(db_ext)
+        for _pk, z0_p in port_kinds:
+            out_da.append(complex(MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6)))
         return out_da
 
     snap_meta["n_vias_bound"] = n_vias_bound
@@ -6306,6 +6334,18 @@ def run_board_case(
                     for sp, pts in schur_slots
                 ],
             }
+        # Live Bug B fix: recompute Poynting passivity max singular value on cascaded S-matrix
+        if sweep.s_matrices.size > 0 and sweep.poynting_audit is not None:
+            from dataclasses import replace as _dc_replace
+
+            bare_max_sv = float(sweep.poynting_audit.max_s_singular_value)
+            casc_max_sv = float(np.max(np.linalg.svd(sweep.s_matrices, compute_uv=False)))
+            sweep.poynting_audit = _dc_replace(
+                sweep.poynting_audit,
+                max_s_singular_value=casc_max_sv,
+                max_s_singular_value_bare=bare_max_sv,
+                passed=bool(sweep.poynting_audit.passed and casc_max_sv <= 1.0 + 1.0e-6),
+            )
 
     fsi_out: dict[str, Any] | None = None
     if contract_mask is not None:

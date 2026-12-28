@@ -70,7 +70,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.rust_ext
 def test_v220_q1_lumped_port_grouping_streaming_certifier_and_direct_bypass() -> None:
     """Verify Q <= 11 with 66 lumped R/L/C SMDs, ~0 MB streaming certifier, and <=5f bypass."""
-    assert __version__ == "2.12.0"
+    assert __version__ == "2.13.0"
     base = build_prism_microstrip_50ohm(board_width_m=0.006, length_m=0.008)
     assert base.kx_layers == [], "Non-PML board model must not retain 24 directional PML matrices"
 
