@@ -5831,9 +5831,7 @@ def build_prism_board_from_layout_ir(
             half_w = 0.65 * max(w_sheet, min_el * 0.8)
             half_n = max(0.35 * max(w_sheet, min_el), 0.75 * min_el)
 
-            cand_mask = (
-                (proj_t <= half_w) & (proj_n <= half_n) & (align_t >= 0.5) & (el_all > 1.0e-12)
-            )
+            base_mask = (proj_t <= half_w) & (proj_n <= half_n) & (el_all > 1.0e-12)
             if cu_verts:
                 cu_edge_mask = np.fromiter(
                     (
@@ -5843,19 +5841,24 @@ def build_prism_board_from_layout_ir(
                     dtype=bool,
                     count=int(va_all.shape[0]),
                 )
-                cand_mask &= cu_edge_mask
-            cand_eids = np.flatnonzero(cand_mask)
-            # Keep only edges on the closest transverse slice (single cross-section strip)
+                base_mask &= cu_edge_mask
+            # Prefer edges strictly orthogonal to propagation axis (avoid 60-deg diagonal zigzags)
+            cand_eids = np.flatnonzero(base_mask & (align_t >= 0.85))
+            if cand_eids.size == 0:
+                cand_eids = np.flatnonzero(base_mask & (align_t >= 0.5))
             if cand_eids.size > 0:
                 blocked = wall_pec_set | via_pec_dofs | ex_set
+                sigma_n = max(0.18 * w_sheet, 0.12e-3)
                 best_n = float(np.min(proj_n[cand_eids]))
-                slice_tol = max(0.25 * min_el, 5.0e-5)
+                slice_tol = max(0.35 * min_el, 1.0 * sigma_n)
                 slice_eids = cand_eids[proj_n[cand_eids] <= best_n + slice_tol]
                 selected_edges: list[tuple[int, int, int, float]] = []
                 for eid in slice_eids.tolist():
                     va = int(edges_2d[eid, 0])
                     vb = int(edges_2d[eid, 1])
                     dl = float(el_all[eid])
+                    pn_i = float(proj_n[eid])
+                    g_n = math.exp(-0.5 * (pn_i / sigma_n) ** 2)
                     # Verify at least one spanned layer has free vertical DOFs on this edge
                     has_free = False
                     for ell in range(ell_hi + 1):
@@ -5865,14 +5868,15 @@ def build_prism_board_from_layout_ir(
                             has_free = True
                             break
                     if has_free:
-                        selected_edges.append((eid, va, vb, dl))
+                        selected_edges.append((eid, va, vb, dl * g_n))
 
                 if selected_edges:
-                    # Normalize by total cross-section length so uniform E_z gives v^T d = V
-                    w_eff = max(sum(dl for _, _, _, dl in selected_edges), 1.0e-30)
-                    for eid, va, vb, dl in selected_edges:
-                        wv = 0.5 * dl / w_eff
-                        wm = (1.0 / 6.0) * dl / w_eff
+                    # Normalize by weighted cross-section length so uniform E_z gives v^T d = V
+                    # and anisotropic Gaussian g_n locks the reference plane centroid to (px, pz).
+                    w_eff = max(sum(w_e for _, _, _, w_e in selected_edges), 1.0e-30)
+                    for eid, va, vb, w_e in selected_edges:
+                        wv = 0.5 * w_e / w_eff
+                        wm = (1.0 / 6.0) * w_e / w_eff
                         for ell in range(ell_hi + 1):
                             lvd0 = layer_vert_dofs[ell][0]
                             da = int(lvd0[va])
