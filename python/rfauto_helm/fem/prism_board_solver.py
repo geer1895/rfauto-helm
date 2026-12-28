@@ -26,7 +26,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 from scipy import sparse
@@ -3641,16 +3641,23 @@ def _build_port_qtem_mode_vector(
     compute_dielectric: bool = True,
     coplanar_gnd_x_ranges: Sequence[tuple[float, float]] = (),
     neg_trace_x_range: tuple[float, float] | None = None,
+    normal_axis: Literal[0, 1] = 1,
 ) -> tuple[np.ndarray, float, float]:
-    """Exact 2D cross-section inhomogeneous quasi-TEM port reaction vector on `y == y_target_m`.
+    """Exact 2D inhomogeneous quasi-TEM port reaction vector on `coord[normal_axis] == y_target_m`.
 
     Supports single-ended microstrip (`phi_trace = 1`), coplanar waveguide with ground `cpwg_50ohm`
     (`coplanar_gnd_x_ranges` clamped to `phi = 0`), and 2-conductor differential odd-mode
     `diff_microstrip_100ohm` (`phi_+ = +0.5`, `phi_- = -0.5` via `neg_trace_x_range`).
+    `normal_axis=1` selects `z=y_target_m` edges (transverse along `x`), and `normal_axis=0`
+    selects `x=y_target_m` edges (transverse along `z`).
     Solves the 2D port Laplacians sparsely via `scipy.sparse.linalg.spsolve` (zero `.toarray()`),
     and skips the second dielectric `phie` solve when `compute_dielectric=False` (Port 2).
     """
     from scipy.sparse import linalg as spla
+    col_n = int(normal_axis)
+    if col_n not in (0, 1):
+        raise ValueError(f"normal_axis must be 0 or 1, got {normal_axis!r}")
+    col_t = 1 - col_n
     n_v = int(raw["n_2d_verts"])
     n_e = int(raw["n_2d_edges"])
     n_t = int(raw["n_2d_tris"])
@@ -3669,16 +3676,18 @@ def _build_port_qtem_mode_vector(
             u, v = (int(a), int(b)) if a < b else (int(b), int(a))
             edge_tri[(u, v)] = (ti, k_loc)
 
-    y_span = float(np.max(verts_2d_m[:, 1]) - np.min(verts_2d_m[:, 1]))
+    y_span = float(np.max(verts_2d_m[:, col_n]) - np.min(verts_2d_m[:, col_n]))
     tol = 1.0e-8 * max(y_span, 1.0)
     port_edges = [
         (eid, int(edges[eid, 0]), int(edges[eid, 1]))
         for eid in range(n_e)
-        if abs(verts_2d_m[edges[eid, 0], 1] - y_target_m) <= tol
-        and abs(verts_2d_m[edges[eid, 1], 1] - y_target_m) <= tol
+        if abs(verts_2d_m[edges[eid, 0], col_n] - y_target_m) <= tol
+        and abs(verts_2d_m[edges[eid, 1], col_n] - y_target_m) <= tol
     ]
     if not port_edges:
-        raise ValueError(f"No 2D boundary edges found on port plane y={y_target_m}")
+        raise ValueError(
+            f"No 2D boundary edges found on port plane axis={col_n} coord={y_target_m}"
+        )
 
     gl_z = (-0.7745966692414834, 0.0, 0.7745966692414834)
     gl_w = (5.0 / 9.0, 8.0 / 9.0, 5.0 / 9.0)
@@ -3707,7 +3716,7 @@ def _build_port_qtem_mode_vector(
                     ipp[a, b] += wq * pv[a] * pv[b] * (2.0 / hz)
 
         for eid, va, vb in port_edges:
-            lh = abs(float(verts_2d_m[vb, 0]) - float(verts_2d_m[va, 0])) / L0_METERS
+            lh = abs(float(verts_2d_m[vb, col_t]) - float(verts_2d_m[va, col_t])) / L0_METERS
             if lh <= 1.0e-15:
                 continue
             mx1 = ((1.0 / lh, 0.0), (0.0, 1.0 / (3.0 * lh)))
@@ -3799,7 +3808,7 @@ def _build_port_qtem_mode_vector(
     if coplanar_gnd_x_ranges:
         cg_dofs: list[int] = []
         for eid, va, vb in port_edges:
-            xm = 0.5 * (float(verts_2d_m[va, 0]) + float(verts_2d_m[vb, 0]))
+            xm = 0.5 * (float(verts_2d_m[va, col_t]) + float(verts_2d_m[vb, col_t]))
             if any(gx0 - 1.0e-9 <= xm <= gx1 + 1.0e-9 for gx0, gx1 in coplanar_gnd_x_ranges):
                 cg_dofs.extend(
                     [
@@ -3817,7 +3826,7 @@ def _build_port_qtem_mode_vector(
     tv_neg_dofs: list[int] = []
     te_neg_dofs: list[int] = []
     for eid, va, vb in port_edges:
-        xm = 0.5 * (float(verts_2d_m[va, 0]) + float(verts_2d_m[vb, 0]))
+        xm = 0.5 * (float(verts_2d_m[va, col_t]) + float(verts_2d_m[vb, col_t]))
         if tx0 - 1.0e-9 <= xm <= tx1 + 1.0e-9:
             tv_pos_dofs.extend(
                 [int(pbe[trace_plane_idx][eid, 0]), int(pte[trace_plane_idx][eid, 0])]
@@ -5264,8 +5273,13 @@ def build_prism_board_from_layout_ir(
                 "n_2d_verts": int(verts_2d.shape[0]),
             }
     else:
-        max_area_target = (x_span * z_span) / float(max(min(eff_max_2d_tris, 1400), 64))
-        cap_tris = int(eff_max_2d_tris * 1.4)
+        area_cap_div = (
+            min(eff_max_2d_tris, 650) if total_poly_verts > 200 else min(eff_max_2d_tris, 1400)
+        )
+        max_area_target = (x_span * z_span) / float(max(area_cap_div, 64))
+        cap_tris = (
+            min(eff_max_2d_tris, 700) if total_poly_verts > 200 else int(eff_max_2d_tris * 1.4)
+        )
         snap_ok = False
         snap_else: dict[str, Any] = {}
         for attempt_ang, attempt_eps, attempt_area in (
@@ -5370,7 +5384,8 @@ def build_prism_board_from_layout_ir(
     can_split_cu = (
         raw_layer_count <= 4
         and ref_sub_h > 1.0e-5
-        and n_t * (raw_layer_count + 2) <= 4800
+        and n_t <= 750
+        and n_t * (raw_layer_count + 2) <= 3000
     )
     did_cu_split = False
     prism_layers: list[PrismLayerSpec] = []
@@ -5384,7 +5399,9 @@ def build_prism_board_from_layout_ir(
         er_ly = float(ly.eps_r)
         td_ly = float(ly.tan_delta)
         is_air = er_ly <= 1.05
-        is_thick_air = is_air and h_ly >= max(2.0 * max(ref_sub_h, 0.25e-3), 1.0e-3)
+        is_thick_air = (
+            is_air and n_t <= 750 and h_ly >= max(2.0 * max(ref_sub_h, 0.25e-3), 1.0e-3)
+        )
 
         # Split bottom dielectric right below air layer and air layer right above copper interface
         next_is_thick_air = (
@@ -5750,6 +5767,14 @@ def build_prism_board_from_layout_ir(
             w_found = max(2.5e-4, 0.03 * max(dom_x1 - dom_x0, dom_z1 - dom_z0))
         return w_found, t_hat
 
+    # Precompute vertex sets strictly lying on each classified copper plane to prevent
+    # localized/P2 current sheets from leaking weight onto non-copper dielectric vertices.
+    cu_plane_verts: dict[int, set[int]] = {}
+    for cp in copper_planes:
+        cp_tris = tris[np.asarray(cp.tri_mask, dtype=bool)]
+        if cp_tris.size > 0:
+            cu_plane_verts[int(cp.plane_index)] = {int(v) for v in np.unique(cp_tris).tolist()}
+
     def _make_localized_port_vec(
         px: float,
         pz: float,
@@ -5762,8 +5787,9 @@ def build_prism_board_from_layout_ir(
         """Build a full-width P2 distributed vertical current sheet across trace/pad width.
 
         Selects 2D mesh edges aligned with the transverse cross-section across width `W`,
-        applying exact Galerkin P2 weights `0.5 * dl / W` to vertex vertical DOFs and
-        `(1/6) * dl / W` to edge-midpoint bubble vertical DOFs `layer_vert_dofs[ell][0][n_v+eid]`.
+        strictly confined to copper vertices on the port plane when present, applying exact
+        Galerkin P2 weights `0.5 * dl / W` to vertex vertical DOFs and `(1/6) * dl / W` to
+        edge-midpoint bubble vertical DOFs `layer_vert_dofs[ell][0][n_v+eid]`.
         Falls back cleanly to a local positive-weight vertex cluster if no free edge matches.
         """
         # Find spanned layers from z_bot up to y_port (at least layer 0)
@@ -5771,6 +5797,11 @@ def build_prism_board_from_layout_ir(
         for ell, ly in enumerate(prism_layers):
             if ly.z_top_m <= y_port + max(y_tol, 1.0e-6):
                 ell_hi = ell
+        cu_verts: set[int] = set()
+        if cu_plane_verts:
+            p_near = min(cu_plane_verts.keys(), key=lambda pi: abs(float(z_planes[pi]) - y_port))
+            if abs(float(z_planes[p_near]) - y_port) <= max(y_tol * 2.0, 1.0e-5):
+                cu_verts = cu_plane_verts[p_near]
         v_p = np.zeros(n_vec_total, dtype=np.float64)
         ex_set = exclude_dofs or set()
         w_sheet, (tx, tz) = _infer_port_width_and_dir(
@@ -5799,6 +5830,16 @@ def build_prism_board_from_layout_ir(
             cand_mask = (
                 (proj_t <= half_w) & (proj_n <= half_n) & (align_t >= 0.5) & (el_all > 1.0e-12)
             )
+            if cu_verts:
+                cu_edge_mask = np.fromiter(
+                    (
+                        (int(va) in cu_verts and int(vb) in cu_verts)
+                        for va, vb in zip(va_all.tolist(), vb_all.tolist(), strict=True)
+                    ),
+                    dtype=bool,
+                    count=int(va_all.shape[0]),
+                )
+                cand_mask &= cu_edge_mask
             cand_eids = np.flatnonzero(cand_mask)
             # Keep only edges on the closest transverse slice (single cross-section strip)
             if cand_eids.size > 0:
@@ -5842,25 +5883,33 @@ def build_prism_board_from_layout_ir(
                     if np.any(v_p != 0.0):
                         return v_p
 
-        # 2. Fallback: local positive-weight vertex cluster (parallel columns, sum w_i = 1)
+        # 2. Fallback: local positive-weight vertex cluster (strictly copper vertices when present)
         d2 = (verts_2d[:, 0] - px) ** 2 + (verts_2d[:, 1] - pz) ** 2
         order_v = np.argsort(d2)
         r_loc = max(2.5e-4, 0.5 * w_sheet)
         r_loc_sq = r_loc * r_loc
         col_entries: list[tuple[float, list[int]]] = []
-        for vi in order_v[: min(24, n_v2)]:
-            if col_entries and float(d2[int(vi)]) > r_loc_sq:
-                break
-            dof_cands = [int(layer_vert_dofs[ell][0][int(vi)]) for ell in range(ell_hi + 1)]
-            free_cands = [
-                d
-                for d in dof_cands
-                if d not in wall_pec_set and d not in via_pec_dofs and d not in ex_set
-            ]
-            if free_cands:
-                col_entries.append((float(d2[int(vi)]), free_cands))
-                if len(col_entries) >= 4:
+        vertex_pools: tuple[set[int] | None, ...] = (cu_verts, None) if cu_verts else (None,)
+        for pool in vertex_pools:
+            col_entries = []
+            for vi in order_v[: min(48, n_v2)]:
+                vi_i = int(vi)
+                if pool is not None and vi_i not in pool:
+                    continue
+                if col_entries and float(d2[vi_i]) > r_loc_sq:
                     break
+                dof_cands = [int(layer_vert_dofs[ell][0][vi_i]) for ell in range(ell_hi + 1)]
+                free_cands = [
+                    d
+                    for d in dof_cands
+                    if d not in wall_pec_set and d not in via_pec_dofs and d not in ex_set
+                ]
+                if free_cands:
+                    col_entries.append((float(d2[vi_i]), free_cands))
+                    if len(col_entries) >= 4:
+                        break
+            if col_entries:
+                break
         if not col_entries:
             return None
         sigma_sq = max(r_loc_sq, float(col_entries[0][0]) + 1.0e-12)
@@ -5879,7 +5928,8 @@ def build_prism_board_from_layout_ir(
     # Track per-port kind tuple: ("ext"|"qtem"|"smd_gap"|"smd_pad", z0_ohm, eps_eff_qtem)
     port_kinds: list[tuple[str, float, float]] = []
     edge_tol_z = max(1.0e-4, 0.02 * max(dom_z1 - dom_z0, 1.0e-4))
-    qtem_diel_cached_eps: float | None = None
+    edge_tol_x = max(1.0e-4, 0.02 * max(dom_x1 - dom_x0, 1.0e-4))
+    qtem_diel_cache: dict[tuple[int, int, int], float] = {}
 
     for ap in active_ports:
         ap_x = float(ap.signal_xz_m[0])
@@ -5889,22 +5939,31 @@ def build_prism_board_from_layout_ir(
         ap_w = getattr(ap, "width_m", None)
         ap_ang = getattr(ap, "orientation_deg", None)
 
-        # Prefer exact 2D QTEM edge port when external port is flush with dom_z0 or dom_z1
+        # Prefer exact 2D QTEM edge port when external port is flush with any of the 4 board edges
         vp_qtem: np.ndarray | None = None
         eps_eff_q = eps_eff
         z0_q = ap_z0
-        if len(prism_layers) >= 2 and (
-            abs(ap_z - dom_z0) <= edge_tol_z or abs(ap_z - dom_z1) <= edge_tol_z
-        ):
-            y_flush = dom_z0 if abs(ap_z - dom_z0) <= edge_tol_z else dom_z1
+        flush_spec: tuple[Literal[0, 1], float, float, float, float] | None = None
+        if abs(ap_z - dom_z0) <= edge_tol_z:
+            flush_spec = (1, dom_z0, ap_x, dom_x0, dom_x1)
+        elif abs(ap_z - dom_z1) <= edge_tol_z:
+            flush_spec = (1, dom_z1, ap_x, dom_x0, dom_x1)
+        elif abs(ap_x - dom_x0) <= edge_tol_x:
+            flush_spec = (0, dom_x0, ap_z, dom_z0, dom_z1)
+        elif abs(ap_x - dom_x1) <= edge_tol_x:
+            flush_spec = (0, dom_x1, ap_z, dom_z0, dom_z1)
+        if len(prism_layers) >= 2 and flush_spec is not None:
+            norm_ax, y_flush, ap_t, dom_t0, dom_t1 = flush_spec
             w_inf, _ = _infer_port_width_and_dir(
                 ap_x, ap_z, ap_y, width_hint_m=ap_w, orient_deg_hint=ap_ang
             )
-            tr_lo = max(dom_x0, ap_x - 0.5 * w_inf)
-            tr_hi = min(dom_x1, ap_x + 0.5 * w_inf)
+            tr_lo = max(dom_t0, ap_t - 0.5 * w_inf)
+            tr_hi = min(dom_t1, ap_t + 0.5 * w_inf)
             tp_idx = int(np.argmin(np.abs(z_planes - ap_y)))
             tp_idx = max(1, min(tp_idx, len(z_planes) - 2))
             if tr_hi - tr_lo > 1.0e-5 and orig_plane_flags[tp_idx]:
+                cache_key_q = (int(norm_ax), tp_idx, int(round(w_inf * 1.0e7)))
+                cached_ee = qtem_diel_cache.get(cache_key_q)
                 try:
                     vp_cand, ee_cand, z0_cand = _build_port_qtem_mode_vector(
                         raw,
@@ -5917,13 +5976,15 @@ def build_prism_board_from_layout_ir(
                         y_flush,
                         (tr_lo, tr_hi),
                         tp_idx,
-                        compute_dielectric=(qtem_diel_cached_eps is None),
+                        compute_dielectric=(cached_ee is None),
+                        normal_axis=norm_ax,
                     )
                     if np.all(np.isfinite(vp_cand)) and np.any(vp_cand != 0.0) and z0_cand > 1.0:
                         vp_qtem = vp_cand
-                        if qtem_diel_cached_eps is None:
-                            qtem_diel_cached_eps = float(ee_cand)
-                        eps_eff_q = float(qtem_diel_cached_eps)
+                        if cached_ee is None:
+                            qtem_diel_cache[cache_key_q] = float(ee_cand)
+                            cached_ee = float(ee_cand)
+                        eps_eff_q = float(cached_ee)
                         z0_q = float(z0_cand)
                 except (ValueError, RuntimeError):
                     vp_qtem = None

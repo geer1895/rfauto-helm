@@ -50,43 +50,71 @@ from rfauto_helm.solver.sweep_engine import run_unified_frequency_sweep
 _ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def _make_ms_board_ir(*, flush_ports: bool = True, air_h_m: float = 4.0e-3) -> LayoutDesignIR:
-    """Build a minimal 50-Ohm microstrip LayoutDesignIR with thick air layer."""
+def _make_ms_board_ir(
+    *, flush_ports: bool = True, air_h_m: float = 4.0e-3, axis: str = "z"
+) -> LayoutDesignIR:
+    """Build a minimal 50-Ohm microstrip LayoutDesignIR with thick air layer along `z` or `x`."""
     sub_h = 0.508e-3
-    x_span = 10.0e-3
-    z_span = 12.0e-3
     w_tr = 1.15e-3
-    x0 = 0.5 * (x_span - w_tr)
-    x1 = 0.5 * (x_span + w_tr)
-    pz1 = 0.0 if flush_ports else 2.0e-3
-    pz2 = z_span if flush_ports else z_span - 2.0e-3
-    return LayoutDesignIR(
-        name="ms_v214_test",
-        x_span_m=x_span,
-        z_span_m=z_span,
-        layers=[
-            StackupLayer(name="sub", y_bot_m=0.0, y_top_m=sub_h, eps_r=3.48, tan_delta=0.0037),
-            StackupLayer(
-                name="air",
-                y_bot_m=sub_h,
-                y_top_m=sub_h + air_h_m,
-                eps_r=1.0,
-                tan_delta=0.0,
-            ),
-        ],
-        traces=[
-            TraceRect(
-                name="rf_line",
-                layer_name="F.Cu",
+    if axis == "x":
+        x_span = 12.0e-3
+        z_span = 10.0e-3
+        z0 = 0.5 * (z_span - w_tr)
+        z1 = 0.5 * (z_span + w_tr)
+        px1 = 0.0 if flush_ports else 2.0e-3
+        px2 = x_span if flush_ports else x_span - 2.0e-3
+        tr = TraceRect(
+            name="rf_line",
+            layer_name="F.Cu",
+            y_m=sub_h,
+            x_min_m=0.0,
+            x_max_m=x_span,
+            z_min_m=z0,
+            z_max_m=z1,
+            net="RF",
+        )
+        ports = [
+            AutoPortSpec(
+                port_id=1,
+                name="P1",
+                signal_net="RF",
+                ref_gnd_net="GND",
+                signal_xz_m=(px1, 0.5 * z_span),
+                ref_gnd_xz_m=(px1, 0.5 * z_span),
                 y_m=sub_h,
-                x_min_m=x0,
-                x_max_m=x1,
-                z_min_m=0.0,
-                z_max_m=z_span,
-                net="RF",
-            )
-        ],
-        ports=[
+                width_m=w_tr,
+                orientation_deg=0.0,
+            ),
+            AutoPortSpec(
+                port_id=2,
+                name="P2",
+                signal_net="RF",
+                ref_gnd_net="GND",
+                signal_xz_m=(px2, 0.5 * z_span),
+                ref_gnd_xz_m=(px2, 0.5 * z_span),
+                y_m=sub_h,
+                width_m=w_tr,
+                orientation_deg=0.0,
+            ),
+        ]
+    else:
+        x_span = 10.0e-3
+        z_span = 12.0e-3
+        x0 = 0.5 * (x_span - w_tr)
+        x1 = 0.5 * (x_span + w_tr)
+        pz1 = 0.0 if flush_ports else 2.0e-3
+        pz2 = z_span if flush_ports else z_span - 2.0e-3
+        tr = TraceRect(
+            name="rf_line",
+            layer_name="F.Cu",
+            y_m=sub_h,
+            x_min_m=x0,
+            x_max_m=x1,
+            z_min_m=0.0,
+            z_max_m=z_span,
+            net="RF",
+        )
+        ports = [
             AutoPortSpec(
                 port_id=1,
                 name="P1",
@@ -109,14 +137,31 @@ def _make_ms_board_ir(*, flush_ports: bool = True, air_h_m: float = 4.0e-3) -> L
                 width_m=w_tr,
                 orientation_deg=90.0,
             ),
+        ]
+    return LayoutDesignIR(
+        name=f"ms_v214_{axis}",
+        x_span_m=x_span,
+        z_span_m=z_span,
+        layers=[
+            StackupLayer(name="sub", y_bot_m=0.0, y_top_m=sub_h, eps_r=3.48, tan_delta=0.0037),
+            StackupLayer(
+                name="air",
+                y_bot_m=sub_h,
+                y_top_m=sub_h + air_h_m,
+                eps_r=1.0,
+                tan_delta=0.0,
+            ),
         ],
+        traces=[tr],
+        ports=ports,
     )
 
 
 def test_v214_2p5d_p2_current_sheet_qtem_flush_and_thick_air_pz2() -> None:
-    # 1. Flush external ports reuse exact 2D QTEM edge ports + thick air enables p_z=2 & split
+    # 1. Small coupon (max_2d_tris=500 -> n_t <= 750): flush QTEM + p_z=2 + copper split
     ir_flush = _make_ms_board_ir(flush_ports=True, air_h_m=4.0e-3)
-    model_q, _rcp_q = build_layout_ir_board(ir_flush)
+    model_q, _rcp_q = build_layout_ir_board(ir_flush, max_2d_tris=500)
+    assert model_q.snap_meta["n_2d_tris"] <= 750
     assert model_q.snap_meta["n_qtem_edge_ports"] == 2
     assert 2 in model_q.snap_meta["z_layer_pz"]
     assert model_q.snap_meta["copper_transition_split"] is True
@@ -127,9 +172,15 @@ def test_v214_2p5d_p2_current_sheet_qtem_flush_and_thick_air_pz2() -> None:
         max_sv = float(np.max(np.linalg.svd(s_mat, compute_uv=False)))
         assert max_sv <= 1.001, f"Flush QTEM board violated passivity at {f_hz}: {max_sv}"
 
+    # 1b. Larger mesh (n_t > 750): hard RSS guardrail keeps p_z=1 & skips copper split
+    model_q_lg, _ = build_layout_ir_board(ir_flush)
+    if model_q_lg.snap_meta["n_2d_tris"] > 750:
+        assert 2 not in model_q_lg.snap_meta["z_layer_pz"]
+        assert model_q_lg.snap_meta["copper_transition_split"] is False
+
     # 2. Interior ports use full-width P2 distributed vertical current sheet (with bubble DOFs!)
     ir_int = _make_ms_board_ir(flush_ports=False, air_h_m=4.0e-3)
-    model_i, _rcp_i = build_layout_ir_board(ir_int)
+    model_i, _rcp_i = build_layout_ir_board(ir_int, max_2d_tris=500)
     assert model_i.snap_meta["n_qtem_edge_ports"] == 0
     z_planes_i = np.array(
         [model_i.layers[0].z_bot_m] + [ly.z_top_m for ly in model_i.layers], dtype=np.float64
@@ -162,6 +213,39 @@ def test_v214_2p5d_p2_current_sheet_qtem_flush_and_thick_air_pz2() -> None:
         s_mat = model_i.solve_direct_ruiz(float(f_hz), precision="c64_direct")["s"]
         max_sv = float(np.max(np.linalg.svd(s_mat, compute_uv=False)))
         assert max_sv <= 1.001, f"Interior P2 sheet violated passivity at {f_hz}: {max_sv}"
+
+    # 3. Strict copper confinement: zero port weight leaks onto non-copper dielectric vertices!
+    cu_verts_i: set[int] = set()
+    for cp in model_i.copper_planes:
+        cu_tris = model_i.tris[np.asarray(cp.tri_mask, dtype=bool)]
+        cu_verts_i.update(int(v) for v in np.unique(cu_tris).tolist())
+    assert cu_verts_i
+    for p_idx in range(len(model_i.port_vecs)):
+        vp_chk = np.zeros(int(raw_i["n_vec_dofs"]), dtype=np.float64)
+        vp_chk[model_i.free_dofs] = np.asarray(model_i.port_vecs[p_idx], dtype=np.float64)
+        for v_idx in range(n_v):
+            d_v = int(lvd0[v_idx])
+            if abs(float(vp_chk[d_v])) > 0.0:
+                assert v_idx in cu_verts_i, f"Port {p_idx} leaked onto non-copper vertex {v_idx}"
+
+    # 4. Low-frequency 0.5 GHz thru transmission |S21| > 0.98 (both Z and X orientations)
+    s_05_z = model_i.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
+    assert abs(complex(s_05_z[1, 0])) > 0.98, f"Z-axis interior |S21|(0.5GHz)={abs(s_05_z[1, 0])}"
+    s_05_qz = model_q.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
+    assert abs(complex(s_05_qz[1, 0])) > 0.98, f"Z-axis flush |S21|(0.5GHz)={abs(s_05_qz[1, 0])}"
+
+    ir_flush_x = _make_ms_board_ir(flush_ports=True, air_h_m=4.0e-3, axis="x")
+    model_qx, _rcp_qx = build_layout_ir_board(ir_flush_x)
+    assert model_qx.snap_meta["n_qtem_edge_ports"] == 2
+    s_05_qx = model_qx.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
+    assert abs(complex(s_05_qx[1, 0])) > 0.98, f"X-axis flush |S21|(0.5GHz)={abs(s_05_qx[1, 0])}"
+    assert float(np.max(np.linalg.svd(s_05_qx, compute_uv=False))) <= 1.001
+
+    ir_int_x = _make_ms_board_ir(flush_ports=False, air_h_m=4.0e-3, axis="x")
+    model_ix, _rcp_ix = build_layout_ir_board(ir_int_x)
+    assert model_ix.snap_meta["n_qtem_edge_ports"] == 0
+    s_05_ix = model_ix.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
+    assert abs(complex(s_05_ix[1, 0])) > 0.98, f"X-axis interior |S21|(0.5GHz)={abs(s_05_ix[1, 0])}"
 
 
 def test_v214_snap_round_max_tris_cap_and_else_fallback() -> None:
