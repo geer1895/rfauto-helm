@@ -64,9 +64,9 @@ def build_combline_cavity_filter(
     z_len_m = 0.110
     eps_grid = np.ones((nz, nx), dtype=np.complex128)
     cx = nx / 2.0
-    # Three high-permittivity coupled resonator posts
+    # Three high-permittivity coupled resonator posts (symmetric rounding preserves z-mirror)
     for frac in (0.36, 0.50, 0.64):
-        z0 = int(nz * frac) - 2
+        z0 = int(round(nz * frac)) - 2
         for z_i in range(max(pml_cells + 2, z0), min(nz - pml_cells - 2, z0 + 4)):
             for x_i in range(nx):
                 if abs(x_i - (cx - 0.5)) <= nx * 0.22:

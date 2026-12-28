@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.15.1" src="https://img.shields.io/badge/Version-2.15.1-EA580C?style=flat-square" />
+  <img alt="Version: 2.16.0" src="https://img.shields.io/badge/Version-2.16.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,7 +119,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.15.1 — 共 19 项）
+## 通用默认开启 vs 专属按需插件架构（v2.16.0 — 共 19 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`14` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -145,10 +145,11 @@
 | 专属 | `electro_thermal` | 关闭 | 同网格纯 Rust `P1` 稳态/瞬态/辐射电热传导与 Robin 对流（`solve-thermal`） |
 | 专属 | `ddm_3d` | 关闭 | 3D 区域分解（`SubdomainSchur3D`、平衡 `ORASDDMSolver3D`、`EliminationTreeSchur3D`，`solve-ddm`） |
 
-## v2.15.1 核心能力
+## v2.16.0 核心能力
 
-| 模块（`v2.15.1`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.16.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
+| **FE-BI 60k 加速与共形 Floquet 网格（`v2.16.0`）** | 消除 MKL-vs-`rayon` `matvec` 争用（`n_edges <= 8192` 顺序无分配累加、`kr.sin_cos()`），新增贪婪降阶基 + 二阶 Galerkin-Roussopoulos 对偶门控跳过（`bw_frac <= 0.26` 护栏、尾系数认证实轴 Chebyshev `Delta_Y11` 配合 `5/5` 种子算子缓存命中、最差跳过频点精确算子复核）：无竞争 60,422 自由度 21f `8.5–10.5 GHz` **`48.00 s -> 21.41 s`**（`2.24×` vs 暴力解 / `2.36×` vs `50.56 s`，`exact=6, skip=15`，`E_max_dB=-123.05 dB`，`var_s=5.25e-4`，`peak_rss=2670.3 MB`），`9.0–10.0 GHz` **`45.28 s -> 18.12 s`**（`2.50×`，`E_max_dB=-147.46 dB`）；`floquet.py` 新增 `conformal_patch_grid=True`（`ms_ring_patch` `ring_w=0.4910 mm`，`inv=0, unmatch=0, max_sv <= 1 + 1e-12`）；修复 `combline_cavity`/`fdfd_2p5d` Z 镜面对称（`FSV_GDM: 0.548 -> 0.017`，`E_max_dB: -1.31 -> -24.45 dB`）。 |
 | **四大插件注册表与重型物理插件（`v2.15.0`–`v2.15.1`）** | 新增 4 大懒加载 `entry_points` 注册表（`backends`、`importers`、`hb_devices`、`solvers`），零急切 GPU/MKL 导入，坏 EP 显式告警、对齐 CAM 扩展名、工厂函数 `is_available()` 探测，模块化 `rfauto_helm.cli/`，以及 `solve-pixel`/`solve-thermal`/`solve-ddm` 与诚实 `strumpack_rocm`（`available=False`、`interface_only=True`）。 |
 | **Rust 边界安全、非互易伴随与热/DDM 加固（`v2.15.1`）** | `oras_ddm.rs` 与 `strumpack_bridge.rs` 增加完整 CSR/CSC 边界检查（返回 `PyValueError`，零 panic）；`diff_pixel_schur.py` 修复非互易 `G_bp` 前向与精确伴随梯度；`electro_thermal.py` 透传 `use_rust`、跳过零体积四面体并拒收纯 Neumann 奇异边界；统一 `ORASDDMSolver3D.apply_precond` 1D/2D 平衡两层公式，修复重建丢失参数与非 0 标签 `KeyError`；加固 CLI 校验并统一 `allow_nan=False` JSON（`schema_version: "3.0"`）。 |
 | **2.5D 端口 / FE-BI / Coax 精度与加速（`v2.14.0`）** | 全宽 P2 分布竖直电流片、外边界齐平 2D QTEM 边端口复用、厚空气层 `p_z=2` 与铜面薄过渡层、`max_tris` 上限；FE-BI 四重无损加速（P0–P3）；同轴 `curved_p2=True` 奇偶子空间门限 `1e-11` 与 Floquet `patch_rects_xz` 多矩形/环形贴片。 |
@@ -259,4 +260,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.15.1`（Cargo `2.15.1`，本地迭代领先于线上 `v2.3.0`），全面加固 `v2.15.0` 四大插件注册表与重型物理插件：在 `oras_ddm.rs` 与 `strumpack_bridge.rs` 补齐 CSR/CSC 边界检查（返回 `PyValueError`，消除 Rust panic）；修复 `diff_pixel_schur.py` 非互易 `G_bp` 前向与精确伴随梯度；修复 `electro_thermal.py` `use_rust` 透传、零体积四面体跳过与纯 Neumann 奇异边界拒收；统一 `ORASDDMSolver3D.apply_precond` 1D/2D 平衡两层公式，修复重建丢参及 `EliminationTreeSchur3D.mark_dirty` 非 0 标签 `KeyError`；消除坏 EP 静默吞错、修复工厂函数 `is_available()` 探测、对齐导入器扩展名、补齐 CLI/配置 `strumpack_rocm` 选项（诚实报错），并统一严格 `allow_nan=False` JSON（`schema_version: "3.0"`）。目前版本 v2.15.1（`66` 项 PyO3 导出：`60` 函数 + `6` 类；`19` 项插件 `5+14`；`13` 项 MCP 工具）。
+更新日志：本次更新了 `v2.16.0`（Cargo `2.16.0`，本地迭代领先于线上 `v2.3.0`）：消除 MKL-vs-`rayon` FE-BI `matvec` 争用（`HMatrixStorage::matvec` 顺序无分配 + `kr.sin_cos()`），新增贪婪降阶基 + 二阶 Galerkin-Roussopoulos 对偶门控跳过（`bw_frac <= 0.26` 单调护栏、尾系数认证实轴 Chebyshev `Delta_Y11` 配合 `5/5` 种子算子缓存命中、最差跳过频点精确算子复核——无竞争 60,422 自由度 21f `8.5–10.5 GHz` **`48.00 s -> 21.41 s`**，`2.24×` vs 暴力解 / `2.36×` vs `50.56 s`，`exact=6, skip=15`，`E_max_dB=-123.05 dB`，`var_s=5.25e-4`，`peak_rss=2670.3 MB`；`9.0–10.0 GHz` **`45.28 s -> 18.12 s`**，`2.50×`，`E_max_dB=-147.46 dB`），在 3D Bloch-Floquet（`floquet.py`）新增 `conformal_patch_grid=True`（`ms_ring_patch` `ring_w=0.4910 mm`，`inv=0, unmatch=0, max_sv <= 1 + 1e-12`），并修复 `combline_cavity`/`fdfd_2p5d` Z 镜面对称（`FSV_GDM: 0.548 -> 0.017`，`E_max_dB: -1.31 -> -24.45 dB`）。目前版本 v2.16.0（`66` 项 PyO3 导出：`60` 函数 + `6` 类；`19` 项插件 `5+14`；`13` 项 MCP 工具）。

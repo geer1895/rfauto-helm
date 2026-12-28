@@ -612,8 +612,7 @@ fn eval_half_rwg_pair(
                         i_sc += g_sm * w;
                     } else {
                         let kr = k0 * r;
-                        let ckr = kr.cos();
-                        let skr = kr.sin();
+                        let (skr, ckr) = kr.sin_cos();
                         let inv_r = INV_4PI / r;
                         let g_sm = Complex64::new((ckr - 1.0) * inv_r, -skr * inv_r);
                         i_vec += g_sm * (w * dot3(dm, dn));
@@ -621,7 +620,8 @@ fn eval_half_rwg_pair(
                         if fuse_k_7x7 {
                             let triple = dot3(dm, cross3(diff, dn));
                             let e_mjk = Complex64::new(ckr, -skr);
-                            let fac = Complex64::new(1.0, kr) * e_mjk * (inv_r / (r * r));
+                            let inv_r2 = 1.0 / (r * r);
+                            let fac = Complex64::new(1.0, kr) * e_mjk * (inv_r * inv_r2);
                             k_val += fac * (w * triple);
                         }
                     }
@@ -646,8 +646,11 @@ fn eval_half_rwg_pair(
                             continue;
                         }
                         let kr = k0 * r;
-                        let e_mjk = Complex64::new(kr.cos(), -kr.sin());
-                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI / (r * r * r));
+                        let (skr, ckr) = kr.sin_cos();
+                        let inv_r = 1.0 / r;
+                        let inv_r3 = inv_r * inv_r * inv_r;
+                        let e_mjk = Complex64::new(ckr, -skr);
+                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI * inv_r3);
                         k_val += fac * (w12_sq * triple);
                     }
                 }
@@ -671,8 +674,11 @@ fn eval_half_rwg_pair(
                             continue;
                         }
                         let kr = k0 * r;
-                        let e_mjk = Complex64::new(kr.cos(), -kr.sin());
-                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI / (r * r * r));
+                        let (skr, ckr) = kr.sin_cos();
+                        let inv_r = 1.0 / r;
+                        let inv_r3 = inv_r * inv_r * inv_r;
+                        let e_mjk = Complex64::new(ckr, -skr);
+                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI * inv_r3);
                         k_val += fac * (w12_sq * triple);
                     }
                 }
@@ -692,8 +698,11 @@ fn eval_half_rwg_pair(
                         let dn = sub3(rq, vn);
                         let triple = dot3(dm, cross3(diff, dn));
                         let kr = k0 * r;
-                        let e_mjk = Complex64::new(kr.cos(), -kr.sin());
-                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI / (r * r * r));
+                        let (skr, ckr) = kr.sin_cos();
+                        let inv_r = 1.0 / r;
+                        let inv_r3 = inv_r * inv_r * inv_r;
+                        let e_mjk = Complex64::new(ckr, -skr);
+                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI * inv_r3);
                         k_val += fac * (w * triple);
                     }
                 }
@@ -712,8 +721,10 @@ fn eval_half_rwg_pair(
                 let diff = sub3(rp, rq);
                 let r = norm3(diff);
                 let kr = k0 * r;
-                let e_mjk = Complex64::new(kr.cos(), -kr.sin());
-                let g = e_mjk * (INV_4PI / r);
+                let (skr, ckr) = kr.sin_cos();
+                let inv_r = 1.0 / r;
+                let e_mjk = Complex64::new(ckr, -skr);
+                let g = e_mjk * (INV_4PI * inv_r);
                 let dn = sub3(rq, vn);
                 if compute_l {
                     i_vec += g * (w * dot3(dm, dn));
@@ -721,7 +732,7 @@ fn eval_half_rwg_pair(
                 }
                 if !coplanar_far {
                     let triple = dot3(dm, cross3(diff, dn));
-                    let fac = Complex64::new(1.0, kr) * g / (r * r);
+                    let fac = Complex64::new(1.0, kr) * g * (inv_r * inv_r);
                     k_val += fac * (w * triple);
                 }
             }
@@ -1768,7 +1779,8 @@ impl HMatrixStorage {
             }
         };
 
-        let mut y = if crate::is_deterministic_mode() {
+        let use_seq = crate::is_deterministic_mode() || n_edges <= 8192;
+        let mut y = if use_seq {
             let mut acc = vec![Complex64::new(0.0, 0.0); n_edges];
             for blk in &self.dense_blocks {
                 accumulate_dense(&mut acc, blk);
@@ -1797,22 +1809,39 @@ impl HMatrixStorage {
 
         if self.use_h2 {
             // H2 forward transform: c_Y = Q_Y^T @ x_Y (non-conjugate!)
-            let c_vecs: Vec<Vec<Complex64>> = self
-                .h2_bases
-                .par_iter()
-                .map(|basis| {
-                    let m = basis.indices.len();
-                    let r = basis.rank;
-                    let mut c = vec![Complex64::new(0.0, 0.0); r];
-                    for i in 0..m {
-                        let xi = x[basis.indices[i]];
-                        for k in 0..r {
-                            c[k] += basis.q[i * r + k] * xi;
+            let c_vecs: Vec<Vec<Complex64>> = if use_seq {
+                self.h2_bases
+                    .iter()
+                    .map(|basis| {
+                        let m = basis.indices.len();
+                        let r = basis.rank;
+                        let mut c = vec![Complex64::new(0.0, 0.0); r];
+                        for i in 0..m {
+                            let xi = x[basis.indices[i]];
+                            for k in 0..r {
+                                c[k] += basis.q[i * r + k] * xi;
+                            }
                         }
-                    }
-                    c
-                })
-                .collect();
+                        c
+                    })
+                    .collect()
+            } else {
+                self.h2_bases
+                    .par_iter()
+                    .map(|basis| {
+                        let m = basis.indices.len();
+                        let r = basis.rank;
+                        let mut c = vec![Complex64::new(0.0, 0.0); r];
+                        for i in 0..m {
+                            let xi = x[basis.indices[i]];
+                            for k in 0..r {
+                                c[k] += basis.q[i * r + k] * xi;
+                            }
+                        }
+                        c
+                    })
+                    .collect()
+            };
 
             // H2 coupling accumulation: d_X += S_{XY} c_Y, d_Y += S_{XY}^T c_X
             let mut d_vecs: Vec<Vec<Complex64>> = self
@@ -1849,58 +1878,69 @@ impl HMatrixStorage {
                 }
             }
         } else {
-            let accumulate_lr = |acc: &mut [Complex64], b: &LowRankBlock| {
+            let accumulate_lr = |acc: &mut [Complex64],
+                                 b: &LowRankBlock,
+                                 vx: &mut Vec<Complex64>,
+                                 utx: &mut Vec<Complex64>| {
                 if b.rank == 0 {
                     return;
                 }
                 let m = b.rows.len();
                 let n = b.cols.len();
                 let r = b.rank;
-                let mut vx = vec![Complex64::new(0.0, 0.0); r];
-                for k in 0..r {
+                vx.clear();
+                vx.resize(r, Complex64::new(0.0, 0.0));
+                for (k, vx_k) in vx.iter_mut().enumerate().take(r) {
                     let mut s = Complex64::new(0.0, 0.0);
+                    let v_off = k * n;
                     for j in 0..n {
-                        s += b.v[k * n + j] * x[b.cols[j]];
+                        s += b.v[v_off + j] * x[b.cols[j]];
                     }
-                    vx[k] = s;
+                    *vx_k = s;
                 }
                 for i in 0..m {
                     let mut s = Complex64::new(0.0, 0.0);
-                    for k in 0..r {
-                        s += b.u[i * r + k] * vx[k];
+                    let u_off = i * r;
+                    for (k, &vx_k) in vx.iter().enumerate().take(r) {
+                        s += b.u[u_off + k] * vx_k;
                     }
                     acc[b.rows[i]] += s;
                 }
                 // Non-conjugate transpose: (U V)^T x = V^T (U^T x)
-                let mut utx = vec![Complex64::new(0.0, 0.0); r];
+                utx.clear();
+                utx.resize(r, Complex64::new(0.0, 0.0));
                 for i in 0..m {
                     let xi = x[b.rows[i]];
-                    for k in 0..r {
-                        utx[k] += b.u[i * r + k] * xi;
+                    let u_off = i * r;
+                    for (k, utx_k) in utx.iter_mut().enumerate().take(r) {
+                        *utx_k += b.u[u_off + k] * xi;
                     }
                 }
-                for k in 0..r {
-                    let wk = utx[k];
+                for (k, &wk) in utx.iter().enumerate().take(r) {
+                    let v_off = k * n;
                     for j in 0..n {
-                        acc[b.cols[j]] += b.v[k * n + j] * wk;
+                        acc[b.cols[j]] += b.v[v_off + j] * wk;
                     }
                 }
             };
-            if crate::is_deterministic_mode() {
+            if use_seq {
+                let mut vx = Vec::new();
+                let mut utx = Vec::new();
                 for b in &self.lr_blocks {
-                    accumulate_lr(&mut y, b);
+                    accumulate_lr(&mut y, b, &mut vx, &mut utx);
                 }
             } else {
                 let y_lr = self
                     .lr_blocks
                     .par_iter()
                     .fold(
-                        || vec![Complex64::new(0.0, 0.0); n_edges],
-                        |mut acc, b| {
-                            accumulate_lr(&mut acc, b);
-                            acc
+                        || (vec![Complex64::new(0.0, 0.0); n_edges], Vec::new(), Vec::new()),
+                        |(mut acc, mut vx, mut utx), b| {
+                            accumulate_lr(&mut acc, b, &mut vx, &mut utx);
+                            (acc, vx, utx)
                         },
                     )
+                    .map(|(acc, _, _)| acc)
                     .reduce(
                         || vec![Complex64::new(0.0, 0.0); n_edges],
                         |mut a, b| {

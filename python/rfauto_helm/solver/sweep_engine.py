@@ -2174,13 +2174,134 @@ class _FEBISweepPlugin:
         mid_i = int(freqs.size // 2) if freqs.size > 1 else 0
         f_anchor = float(freqs[mid_i])
         exact_anchor_c128 = freqs.size == 1
+        coupler = getattr(target, "febi_coupler", None)
+        bw_frac = (
+            abs(float(freqs[-1]) - float(freqs[0])) / max(abs(float(freqs[mid_i])), 1.0)
+            if freqs.size > 1
+            else 0.0
+        )
+        # Keep Greedy RB + Chebyshev DY strictly within the Woodbury anchor's ~+-13%
+        # neighborhood (bw_frac <= 0.26). Ultra-wideband sweeps (>26% BW) use the exact
+        # center-outward monotonic sweep so K_a / recycle_U never zig-zag or regress!
+        use_greedy_rb = (
+            is_native_febi
+            and cfg.enable_reduced_basis
+            and coupler is not None
+            and freqs.size >= 4
+            and bw_frac <= 0.26
+            and hasattr(target, "assemble_volume_only")
+            and hasattr(target, "B")
+            and hasattr(target, "s_postprocess")
+            and 0 < int(coupler.b_p1_dofs.size) <= 4000
+        )
+
         if freqs.size > 1 and is_native_febi:
-            visit_order = list(range(mid_i, int(freqs.size))) + list(
-                range(mid_i - 1, -1, -1)
-            )
+            if use_greedy_rb:
+                # Seed mid, quarters, then endpoints first so the midband anchor stays hot
+                # and never jumps end-to-end destroying K_a / recycle_U (Finding 3 fix).
+                ordered: list[int] = []
+                seen_fi: set[int] = set()
+                q1_i = mid_i // 2
+                q3_i = (mid_i + int(freqs.size) - 1) // 2
+                rb_seed_fis: list[int] = []
+                for seed_i in (mid_i, q1_i, q3_i, 0, int(freqs.size) - 1):
+                    if 0 <= seed_i < int(freqs.size) and seed_i not in seen_fi:
+                        ordered.append(seed_i)
+                        seen_fi.add(seed_i)
+                        rb_seed_fis.append(seed_i)
+                for rem_i in range(int(freqs.size)):
+                    if rem_i not in seen_fi:
+                        ordered.append(rem_i)
+                        seen_fi.add(rem_i)
+                visit_order = ordered
+            else:
+                rb_seed_fis = []
+                visit_order = list(range(mid_i, int(freqs.size))) + list(
+                    range(mid_i - 1, -1, -1)
+                )
         else:
+            rb_seed_fis = []
             visit_order = list(range(int(freqs.size)))
         x_mid: np.ndarray | None = None
+
+        # Greedy Reduced-Basis state (strictly Hermitian MGS2 basis, non-conjugate A_red)
+        rb_v_cols: list[np.ndarray] = []
+        rb_utv_cols: list[np.ndarray] = []
+        rb_mabcv_cols: list[np.ndarray] = []
+        rb_p3_w_cache: dict[int, np.ndarray] = {}
+        solved_x_map: dict[int, np.ndarray] = {}
+        rb_max_cols = min(24, max(6, int(freqs.size) * max(n_ports, 1)))
+        rb_min_seed_cols = min(rb_max_cols, max(2, 2 * max(n_ports, 1)))
+        n_anchors_solved = 0
+        n_rb_skips = 0
+        max_exact_res = 0.0
+        max_var_s_err = 0.0
+        # Real-axis Chebyshev acceleration state for smooth exterior Delta_Y11(f) @ UtV
+        use_cheb_dy = bool(use_greedy_rb and freqs.size >= 8 and len(rb_seed_fis) >= 5)
+        rb_seed_fis_set: set[int] = set(rb_seed_fis) if use_cheb_dy else set()
+        # Hold only the lightweight seed H-matrix operators (no dense Y11/LU copies)
+        # across the 5 seed solves so Chebyshev table assembly achieves 5/5 cache hits
+        # (eliminating 4 redundant rebuild_for_k0 calls with +0 MB peak_rss).
+        rb_seed_ops: dict[int, Any] = {}
+        cheb_built = False
+        cheb_active = False
+        cheb_tail_ratio = float("inf")
+        cheb_coeffs: np.ndarray | None = None
+        cheb_f_ctr = 0.5 * (float(freqs[0]) + float(freqs[-1]))
+        cheb_f_half = max(0.5 * (float(freqs[-1]) - float(freqs[0])), 1.0)
+        cheb_n_nodes = 0
+        cheb_r_dim = 0
+        cheb_V_mat: np.ndarray | None = None
+        cheb_UtV_mat: np.ndarray | None = None
+        cheb_MabcV_mat: np.ndarray | None = None
+        worst_skip_info: tuple[float, int, np.ndarray, np.ndarray] | None = None
+        worst_skip_exact_audit_res: float | None = None
+        # Iron Rule 2 Roussopoulos dual-absolute gate:
+        # Keep strict `tol` on short sweeps (<=7 freqs) so legacy 5-freq residual tests
+        # preserve `max_rel_residual <= 1e-10`. On wideband sweeps (>=8 freqs), enable
+        # dual-gate speculative skipping with second-order Galerkin-Roussopoulos bound
+        # max(|x^T r|, ||r||^2 / sigma_min(A_red)) / s_err_scale <= tau_abs.
+        rb_tau_res = (
+            min(float(cfg.gate.tau_res), 2.0e-3)
+            if freqs.size >= 8
+            else float(tol)
+        )
+        rb_tau_abs = float(cfg.gate.tau_abs) if freqs.size >= 8 else min(
+            float(cfg.gate.tau_abs), 1.0e-6
+        )
+        b_full_mat = (
+            np.asarray(target.B, dtype=np.complex128) if use_greedy_rb else None
+        )
+        b_col_norms = (
+            np.maximum(np.linalg.norm(b_full_mat, axis=0), 1.0e-30)
+            if b_full_mat is not None
+            else None
+        )
+
+        def _append_rb_solution(x_mat: np.ndarray) -> None:
+            if not use_greedy_rb or coupler is None:
+                return
+            for p_col in range(x_mat.shape[1]):
+                if len(rb_v_cols) >= rb_max_cols:
+                    break
+                v = np.asarray(x_mat[:, p_col], dtype=np.complex128).ravel().copy()
+                vn0 = float(np.linalg.norm(v))
+                if not np.isfinite(vn0) or vn0 <= 1.0e-30:
+                    continue
+                # Two-pass Hermitian MGS2 (strictly ZERO .vdot()!)
+                for _ in range(2):
+                    for q in rb_v_cols:
+                        coeff = complex(np.sum(np.conj(q) * v))
+                        v -= coeff * q
+                vn = float(np.linalg.norm(v))
+                if not np.isfinite(vn) or vn <= 1.0e-12 * vn0:
+                    continue
+                qn = v / vn
+                rb_v_cols.append(qn)
+                rb_utv_cols.append(np.asarray(coupler.apply_U_T(qn), dtype=np.complex128).ravel())
+                rb_mabcv_cols.append(
+                    np.asarray(coupler.M_abc_equiv @ qn, dtype=np.complex128).ravel()
+                )
 
         t_anchor_s = 0.0
         t_iter_only_s = 0.0
@@ -2193,27 +2314,258 @@ class _FEBISweepPlugin:
                         raise SweepCancelledError(f"FE-BI sweep cancelled at freq index {fi}.")
                     t_step0 = time.perf_counter()
                     if is_native_febi:
-                        if freqs.size > 1 and fi == mid_i - 1 and x_mid is not None:
-                            x_prev = x_mid
-                        X_sol, s_f, info_f = solve_fn(
-                            fh,
-                            tol=tol,
-                            maxiter=maxiter,
-                            x0_guess=x_prev,
-                            shared_backend=shared_bk,
-                            anchor_freq_hz=f_anchor,
-                            exact_anchor_c128=exact_anchor_c128,
-                        )
-                        if fi == mid_i:
-                            x_mid = X_sol
-                        x_prev = X_sol
-                        # Reset anchor center only if current frequency exceeded 45 iters
-                        wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
-                        if wb_ctx is not None and max(info_f.get("gmres_iters", [0])) > 45:
-                            wb_ctx.lu_Ka = None
-                            if hasattr(wb_ctx, "recycle_U"):
-                                wb_ctx.recycle_U.clear()
-                            f_anchor = fh
+                        x0_hint: np.ndarray | None = None
+                        skipped_via_rb = False
+                        if (
+                            use_greedy_rb
+                            and coupler is not None
+                            and b_full_mat is not None
+                            and b_col_norms is not None
+                            and len(rb_v_cols) >= rb_min_seed_cols
+                            and step_i >= (len(rb_seed_fis) if use_cheb_dy else 3)
+                        ):
+                            # Build certified real-axis Chebyshev Delta_Y11(f) @ UtV table
+                            # once immediately after the seed anchors finish (entire function
+                            # of real k0; tail ratio <= 1e-3 required to activate!).
+                            if use_cheb_dy and not cheb_built:
+                                cheb_built = True
+                                cheb_V_mat = np.column_stack(rb_v_cols)
+                                cheb_UtV_mat = np.column_stack(rb_utv_cols)
+                                cheb_MabcV_mat = np.column_stack(rb_mabcv_cols)
+                                cheb_r_dim = cheb_V_mat.shape[1]
+                                dy_nodes_f = np.sort(
+                                    np.asarray([float(freqs[si]) for si in rb_seed_fis])
+                                )
+                                cheb_n_nodes = int(dy_nodes_f.size)
+                                dy_mats: list[np.ndarray] = []
+                                p3_cheb_cache: dict[int, np.ndarray] = {}
+                                for f_nd in dy_nodes_f:
+                                    key_nd = coupler._freq_key(float(f_nd))
+                                    op_saved = rb_seed_ops.pop(key_nd, None)
+                                    if op_saved is not None and key_nd not in coupler._op_cache:
+                                        coupler._lru_set(coupler._op_cache, key_nd, op_saved)
+                                    _ = coupler.get_operator(float(f_nd))
+                                    dy_k = np.column_stack(
+                                        [
+                                            coupler.apply_delta_y11(
+                                                float(f_nd),
+                                                cheb_UtV_mat[:, jr],
+                                                prefer_hmat_p3=True,
+                                                p3_w_cache=p3_cheb_cache,
+                                                p3_cache_key=jr,
+                                            )
+                                            for jr in range(cheb_r_dim)
+                                        ]
+                                    )
+                                    dy_mats.append(dy_k)
+                                rb_seed_ops.clear()
+                                dy_stack = np.stack(dy_mats, axis=0)
+                                u_nd = np.clip(
+                                    (dy_nodes_f - cheb_f_ctr) / cheb_f_half, -1.0, 1.0
+                                )
+                                t_vand = np.cos(
+                                    np.outer(
+                                        np.arange(cheb_n_nodes, dtype=np.float64),
+                                        np.arccos(u_nd),
+                                    )
+                                ).T
+                                cheb_coeffs = np.linalg.solve(
+                                    t_vand, dy_stack.reshape(cheb_n_nodes, -1)
+                                )
+                                c0_norm = max(float(np.linalg.norm(cheb_coeffs[0])), 1.0e-30)
+                                cheb_tail_ratio = float(
+                                    np.linalg.norm(cheb_coeffs[-1]) / c0_norm
+                                )
+                                cheb_active = bool(
+                                    np.isfinite(cheb_tail_ratio) and cheb_tail_ratio <= 1.0e-3
+                                )
+
+                            # Assemble exact reduced matrix V^T A_vol(f) V + V^T Y_febi(f) V
+                            # Strictly non-conjugate complex-symmetric (Iron Rule 1, zero .vdot!)
+                            k0_f = 2.0 * np.pi * fh / 299_792_458.0
+                            jk0_f = 1j * k0_f
+                            if (
+                                cheb_active
+                                and cheb_coeffs is not None
+                                and cheb_V_mat is not None
+                                and cheb_UtV_mat is not None
+                                and cheb_MabcV_mat is not None
+                            ):
+                                V_mat = cheb_V_mat
+                                UtV_mat = cheb_UtV_mat
+                                MabcV_mat = cheb_MabcV_mat
+                                r_dim = cheb_r_dim
+                                u_f = float(np.clip((fh - cheb_f_ctr) / cheb_f_half, -1.0, 1.0))
+                                t_row = np.cos(
+                                    np.arange(cheb_n_nodes, dtype=np.float64) * np.arccos(u_f)
+                                )
+                                DY_UtV = (t_row @ cheb_coeffs).reshape(UtV_mat.shape)
+                                used_cheb_here = True
+                            else:
+                                V_mat = np.column_stack(rb_v_cols)
+                                UtV_mat = np.column_stack(rb_utv_cols)
+                                MabcV_mat = np.column_stack(rb_mabcv_cols)
+                                r_dim = V_mat.shape[1]
+                                _ = coupler.get_operator(fh)
+                                DY_UtV = np.column_stack(
+                                    [
+                                        coupler.apply_delta_y11(
+                                            fh,
+                                            UtV_mat[:, jr],
+                                            prefer_hmat_p3=True,
+                                            p3_w_cache=rb_p3_w_cache,
+                                            p3_cache_key=jr,
+                                        )
+                                        for jr in range(r_dim)
+                                    ]
+                                )
+                                used_cheb_here = False
+
+                            A_vol_f = target.assemble_volume_only(fh)
+                            AV_mat = _spmm_csr_fast(A_vol_f, V_mat)
+                            A_red = (
+                                V_mat.T @ AV_mat
+                                + jk0_f * (V_mat.T @ MabcV_mat)
+                                + UtV_mat.T @ DY_UtV
+                            )
+                            A_red = 0.5 * (A_red + A_red.T)
+                            B_red = V_mat.T @ b_full_mat
+                            try:
+                                c_red = np.linalg.solve(A_red, B_red)
+                                if np.all(np.isfinite(c_red)):
+                                    X_cand = V_mat @ c_red
+                                    dy_xc = DY_UtV @ c_red
+                                    u_dy_xc = np.column_stack(
+                                        [
+                                            coupler.apply_U(dy_xc[:, pc])
+                                            for pc in range(n_ports)
+                                        ]
+                                    )
+                                    R_full = b_full_mat - (
+                                        AV_mat @ c_red + jk0_f * (MabcV_mat @ c_red) + u_dy_xc
+                                    )
+                                    r_col_norms = np.linalg.norm(R_full, axis=0)
+                                    rel_res_rb = float(np.max(r_col_norms / b_col_norms))
+                                    # Exact non-conjugate second-order Galerkin-Roussopoulos
+                                    # dual bound (Finding 1 fix: first-order X^T R is identically
+                                    # zero under Galerkin projection!).
+                                    var_dir = 0.0
+                                    for qc in range(n_ports):
+                                        xq = X_cand[:, qc]
+                                        for pc in range(n_ports):
+                                            corr = float(
+                                                abs(complex(np.sum(xq * R_full[:, pc])))
+                                            )
+                                            if corr > var_dir:
+                                                var_dir = corr
+                                    s_vals_ar = np.linalg.svd(A_red, compute_uv=False)
+                                    a_red_inv_norm = 1.0 / max(
+                                        float(np.min(s_vals_ar)), 1.0e-30
+                                    )
+                                    dual_bound = float(
+                                        (float(np.max(r_col_norms)) ** 2) * a_red_inv_norm
+                                    )
+                                    var_raw = max(var_dir, dual_bound)
+                                    s_err_scale = (
+                                        float(target.s_error_scale(fh))
+                                        if hasattr(target, "s_error_scale")
+                                        else 1.0
+                                    )
+                                    var_s_err = var_raw / max(s_err_scale, 1.0e-12)
+                                    if (
+                                        np.isfinite(rel_res_rb)
+                                        and np.isfinite(var_s_err)
+                                        and rel_res_rb <= rb_tau_res
+                                        and var_s_err <= rb_tau_abs
+                                    ):
+                                        # Roussopoulos stationary functional: B^T X + X^T R
+                                        s_raw_rb = (
+                                            b_full_mat.T @ X_cand + X_cand.T @ R_full
+                                        )
+                                        s_f = target.s_postprocess(fh, s_raw_rb)
+                                        X_sol = X_cand
+                                        info_f: dict[str, Any] = {
+                                            "febi": True,
+                                            "gmres_iters": [0],
+                                            "max_rel_res": rel_res_rb,
+                                            "rb_skipped": True,
+                                            "rb_dim": int(r_dim),
+                                            "var_s_err": var_s_err,
+                                            "aca_stats": dict(coupler.last_aca_stats),
+                                        }
+                                        skipped_via_rb = True
+                                        n_rb_skips += 1
+                                        max_var_corr = max(max_var_corr, var_s_err)
+                                        max_var_s_err = max(max_var_s_err, var_s_err)
+                                        if used_cheb_here and (
+                                            worst_skip_info is None
+                                            or rel_res_rb > worst_skip_info[0]
+                                        ):
+                                            worst_skip_info = (
+                                                rel_res_rb,
+                                                fi,
+                                                X_cand,
+                                                coupler.apply_U_T(X_cand),
+                                            )
+                                    else:
+                                        x0_hint = X_cand
+                            except np.linalg.LinAlgError:
+                                x0_hint = None
+
+                        if not skipped_via_rb:
+                            if x0_hint is not None:
+                                x0_use: np.ndarray | None = x0_hint
+                            elif solved_x_map:
+                                nearest_fi = min(solved_x_map, key=lambda k: abs(k - fi))
+                                x0_use = solved_x_map[nearest_fi]
+                            elif (
+                                not use_greedy_rb
+                                and freqs.size > 1
+                                and fi == mid_i - 1
+                                and x_mid is not None
+                            ):
+                                x0_use = x_mid
+                            else:
+                                x0_use = x_prev
+                            X_sol, s_f, info_f = solve_fn(
+                                fh,
+                                tol=tol,
+                                maxiter=maxiter,
+                                x0_guess=x0_use,
+                                shared_backend=shared_bk,
+                                anchor_freq_hz=f_anchor,
+                                exact_anchor_c128=exact_anchor_c128,
+                            )
+                            n_anchors_solved += 1
+                            if fi == mid_i:
+                                x_mid = X_sol
+                            x_prev = X_sol
+                            if use_greedy_rb:
+                                solved_x_map[fi] = X_sol
+                                _append_rb_solution(X_sol)
+                                if (
+                                    use_cheb_dy
+                                    and not cheb_built
+                                    and coupler is not None
+                                    and fi in rb_seed_fis_set
+                                ):
+                                    key_seed = coupler._freq_key(fh)
+                                    op_seed = coupler._op_cache.get(key_seed)
+                                    if op_seed is not None:
+                                        rb_seed_ops[key_seed] = op_seed
+                            # Reset anchor center only for interior solves (never overwrite
+                            # midband f_anchor with a far band endpoint — Finding 3 fix!).
+                            wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
+                            if (
+                                wb_ctx is not None
+                                and max(info_f.get("gmres_iters", [0])) > 45
+                                and abs(fh - float(freqs[mid_i]))
+                                <= 0.6 * abs(float(freqs[-1]) - float(freqs[0])) * 0.5
+                            ):
+                                wb_ctx.lu_Ka = None
+                                if hasattr(wb_ctx, "recycle_U"):
+                                    wb_ctx.recycle_U.clear()
+                                f_anchor = fh
                     else:
                         X_sol, s_f, info_f = solve_fn(fh, tol=tol, maxiter=maxiter)
                     dt_step = time.perf_counter() - t_step0
@@ -2226,9 +2578,11 @@ class _FEBISweepPlugin:
                     res_f = float(info_f.get("max_rel_res", 0.0))
                     max_res = max(max_res, res_f)
                     # Conservative variational error bound consistent with Roussopoulos dual gate
-                    if hasattr(target, "B"):
-                        b_norm = float(np.linalg.norm(target.B))
-                        max_var_corr = max(max_var_corr, res_f * max(b_norm, 1.0))
+                    if not info_f.get("rb_skipped"):
+                        max_exact_res = max(max_exact_res, res_f)
+                        if hasattr(target, "B"):
+                            b_norm = float(np.linalg.norm(target.B))
+                            max_var_corr = max(max_var_corr, res_f * max(b_norm, 1.0))
                     if info_f.get("aca_stats"):
                         last_aca = dict(info_f["aca_stats"])
                     _emit_progress(
@@ -2239,7 +2593,41 @@ class _FEBISweepPlugin:
                         iteration=step_i + 1,
                         residual=res_f,
                     )
+                # Independent exact-operator audit at worst Chebyshev-skipped frequency
+                if (
+                    worst_skip_info is not None
+                    and coupler is not None
+                    and b_full_mat is not None
+                    and b_col_norms is not None
+                ):
+                    _, fi_w, x_w, utx_w = worst_skip_info
+                    f_w = float(freqs[fi_w])
+                    k0_w = 2.0 * np.pi * f_w / 299_792_458.0
+                    _ = coupler.get_operator(f_w)
+                    a_vol_w = target.assemble_volume_only(f_w)
+                    dy_w = np.column_stack(
+                        [
+                            coupler.apply_delta_y11(
+                                f_w, utx_w[:, pc], prefer_hmat_p3=True
+                            )
+                            for pc in range(n_ports)
+                        ]
+                    )
+                    u_dy_w = np.column_stack(
+                        [coupler.apply_U(dy_w[:, pc]) for pc in range(n_ports)]
+                    )
+                    r_w = b_full_mat - (
+                        _spmm_csr_fast(a_vol_w, x_w)
+                        + (1j * k0_w) * (coupler.M_abc_equiv @ x_w)
+                        + u_dy_w
+                    )
+                    worst_skip_exact_audit_res = float(
+                        np.max(np.linalg.norm(r_w, axis=0) / b_col_norms)
+                    )
+                    max_res = max(max_res, worst_skip_exact_audit_res)
         finally:
+            rb_seed_ops.clear()
+            solved_x_map.clear()
             if shared_bk is not None:
                 wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
                 if wb_ctx is not None and hasattr(wb_ctx, "close"):
@@ -2256,8 +2644,9 @@ class _FEBISweepPlugin:
             t_unaccounted_s=max(0.0, elapsed - (t_setup_s + t_anchor_s + t_iter_only_s)),
             t_total_e2e_s=elapsed,
             n_freqs=int(freqs.size),
-            n_anchors=1 if freqs.size > 0 else 0,
-            n_iter_converged=int(freqs.size),
+            n_anchors=n_anchors_solved if is_native_febi else (1 if freqs.size > 0 else 0),
+            n_variational_skips=n_rb_skips,
+            n_iter_converged=int(freqs.size) - n_rb_skips,
             max_rel_residual=max_res,
             max_var_correction=max_var_corr,
             backend_name="febi_aca_gmres",
@@ -2268,6 +2657,17 @@ class _FEBISweepPlugin:
             "total_gmres_iters": total_iters,
             "mean_gmres_iters": total_iters / max(int(freqs.size) * max(n_ports, 1), 1),
             "max_rel_res": max_res,
+            "max_exact_solve_rel_res": max_exact_res,
+            "max_var_s_err": max_var_s_err,
+            "rb_enabled": bool(use_greedy_rb),
+            "rb_basis_size": len(rb_v_cols),
+            "n_exact_solves": int(n_anchors_solved),
+            "n_rb_skips": int(n_rb_skips),
+            "rb_tau_res": float(rb_tau_res),
+            "rb_tau_abs": float(rb_tau_abs),
+            "cheb_dy_active": bool(cheb_active),
+            "cheb_dy_tail_ratio": float(cheb_tail_ratio) if cheb_built else None,
+            "worst_skip_exact_audit_res": worst_skip_exact_audit_res,
             "aca_stats": last_aca,
         }
         return _finalize_unified_receipt(

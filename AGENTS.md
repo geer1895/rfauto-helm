@@ -1,7 +1,7 @@
 # AGENTS.md — rfauto-helm 架构宪法与工程铁律
 
 ## AI Coding Agent 快速入口
-- **定位**：RFAuto 开源家族的物理算力层（`v2.15.1`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
+- **定位**：RFAuto 开源家族的物理算力层（`v2.16.0`，Apache-2.0，100% 独立可用，零 `import rfauto`，零 LLM，零 GPL/AGPL，零死孤岛）。
 - **常用命令（建议优先带 `--json`）**：
 
 | 任务 | 命令 |
@@ -24,7 +24,7 @@
 | 可选零 LLM stdio MCP 服务（13 项工具，含 `helm_solve_hb`、`helm_load_pull`、`helm_extract_poles_q`、`helm_mesh_gen`、`helm_solve_geom`、`helm_verify_cam_equiv`、`helm_deembed`） | `rfauto-helm mcp` |
 | 重型按需物理插件 CLI（经 `rfauto_helm.solvers` entry_points 派发）：3D 像素/可微 Schur、同网格 P1 稳态电热、3D DDM/ORAS-GenEO | `rfauto-helm solve-pixel --json` / `rfauto-helm solve-thermal --json` / `rfauto-helm solve-ddm --json` |
 | 60 秒公开擂台基准 / 进程外沙盒 | `python examples/public_arena_60s.py` / `python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101` |
-| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.15.1`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
+| 安装与可选扩展（永不发 PyPI，仅 GitHub Release `.whl` / 源码） | `pip install "rfauto-helm @ git+https://github.com/geer1895/rfauto-helm.git@v2.3.0"`（本地当前源码树 `2.16.0`；可选 `rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2`；可选 extra：`[cpu-mkl]`、`[gpu]`、`[mcp]`） |
 | 全量校验 | `cargo clippy --all-targets -- -D warnings`、`cargo test --workspace`、`ruff check python tests examples scripts`、`mypy python`、`pytest -v` |
 
 - **退出码契约**：`0` 成功 / 自检通过；`1` 自检数值或完整性失败；`2` CLI 参数非法。

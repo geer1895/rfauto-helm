@@ -1021,7 +1021,15 @@ class FEBIBoundaryCoupler:
         w_mat.sort_indices()
         return w_mat
 
-    def apply_delta_y11(self, freq_hz: float, u: np.ndarray) -> np.ndarray:
+    def apply_delta_y11(
+        self,
+        freq_hz: float,
+        u: np.ndarray,
+        *,
+        prefer_hmat_p3: bool = False,
+        p3_w_cache: dict[int, np.ndarray] | None = None,
+        p3_cache_key: int = 0,
+    ) -> np.ndarray:
         """Apply ``Delta Y_11(f) @ u = (Y_11(f) - j k0 M_11) @ u`` using cached dense/ACA."""
         k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
         key = self._freq_key(freq_hz)
@@ -1032,7 +1040,14 @@ class FEBIBoundaryCoupler:
                 dtype=np.complex128,
             )
         return np.asarray(
-            self._apply_y11_hmat(freq_hz, u) - (1j * k0) * (self._M11 @ u),
+            self._apply_y11_hmat(
+                freq_hz,
+                u,
+                prefer_hmat_p3=prefer_hmat_p3,
+                p3_w_cache=p3_w_cache,
+                p3_cache_key=p3_cache_key,
+            )
+            - (1j * k0) * (self._M11 @ u),
             dtype=np.complex128,
         )
 
@@ -1086,7 +1101,15 @@ class FEBIBoundaryCoupler:
                     self._anchor_l_lu = (float(freq_hz), lu_L)
         return y11
 
-    def _apply_y11_hmat(self, freq_hz: float, u1: np.ndarray) -> np.ndarray:
+    def _apply_y11_hmat(
+        self,
+        freq_hz: float,
+        u1: np.ndarray,
+        *,
+        prefer_hmat_p3: bool = False,
+        p3_w_cache: dict[int, np.ndarray] | None = None,
+        p3_cache_key: int = 0,
+    ) -> np.ndarray:
         """Apply exact ``Y_11(f) @ u1 = j k0 D_ell^{-1} (L + Q^T L^{-1} Q) D_ell^{-1} u1``
         using the Rust `rayon` ACA/H2 operator (`matvec_L` & `matvec_K`) directly!
         """
@@ -1147,22 +1170,63 @@ class FEBIBoundaryCoupler:
                                 matvec=_mv_rp,
                                 dtype=np.complex128,
                             )
-                            z_res, gmres_info = gmres(
-                                rp_op,
-                                qm_act,
-                                rtol=1.0e-11,
-                                atol=0.0,
-                                restart=min(15, max(1, n_act)),
-                                maxiter=1,
+                            p3_rtol = 1.0e-7 if prefer_hmat_p3 else 1.0e-11
+                            p3_restart = 25 if prefer_hmat_p3 else 15
+                            w_seed = (
+                                p3_w_cache.get(p3_cache_key)
+                                if (prefer_hmat_p3 and p3_w_cache is not None)
+                                else None
                             )
-                            if gmres_info == 0:
-                                w_rp = np.asarray(
-                                    linalg.lu_solve(lu_a, z_res, check_finite=False),
-                                    dtype=np.complex128,
+                            if w_seed is not None and w_seed.shape == (n_act,):
+                                if self._all_edges_active:
+                                    lw_seed = op.matvec_L(w_seed)
+                                else:
+                                    ws_f = np.zeros(op.n_edges, dtype=np.complex128)
+                                    ws_f[self.active_rwg_edges] = w_seed
+                                    lw_seed = op.matvec_L(ws_f)[self.active_rwg_edges]
+                                rhs_p3 = qm_act - lw_seed
+                                r0_norm = float(np.linalg.norm(rhs_p3))
+                                if r0_norm <= p3_rtol * qm_norm:
+                                    w_rp = w_seed
+                                else:
+                                    scaled_rtol = min(
+                                        max(p3_rtol * (qm_norm / max(r0_norm, 1.0e-30)), 1.0e-13),
+                                        1.0,
+                                    )
+                                    z_res, gmres_info = gmres(
+                                        rp_op,
+                                        rhs_p3,
+                                        rtol=scaled_rtol,
+                                        atol=0.0,
+                                        restart=min(p3_restart, max(1, n_act)),
+                                        maxiter=1,
+                                    )
+                                    if gmres_info == 0:
+                                        w_rp = w_seed + np.asarray(
+                                            linalg.lu_solve(lu_a, z_res, check_finite=False),
+                                            dtype=np.complex128,
+                                        )
+                            else:
+                                z_res, gmres_info = gmres(
+                                    rp_op,
+                                    qm_act,
+                                    rtol=p3_rtol,
+                                    atol=0.0,
+                                    restart=min(p3_restart, max(1, n_act)),
+                                    maxiter=1,
                                 )
+                                if gmres_info == 0:
+                                    w_rp = np.asarray(
+                                        linalg.lu_solve(lu_a, z_res, check_finite=False),
+                                        dtype=np.complex128,
+                                    )
+                            if w_rp is not None:
+                                if prefer_hmat_p3 and p3_w_cache is not None:
+                                    p3_w_cache[p3_cache_key] = w_rp
                                 # Cost guard: if GMRES needed >4 matvecs, amortize a cached
-                                # dense LU for all remaining RHS calls at this frequency.
-                                if gmres_iters[0] > 4:
+                                # dense LU for all remaining RHS calls at this frequency
+                                # (unless caller only needs a few RB matvecs).
+                                if not prefer_hmat_p3 and gmres_iters[0] > 4:
                                     l_dense = op.to_dense_L()
                                     l_sub = (
                                         l_dense

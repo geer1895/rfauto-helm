@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.15.1" src="https://img.shields.io/badge/Version-2.15.1-EA580C?style=flat-square" />
+  <img alt="Version: 2.16.0" src="https://img.shields.io/badge/Version-2.16.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,7 +119,7 @@ All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-
 
 *Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`).
 
-## Universal Default-ON vs Opt-In Specialized Plugins (v2.15.1 — 19 Total)
+## Universal Default-ON vs Opt-In Specialized Plugins (v2.16.0 — 19 Total)
 
 Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `14` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)` or listed via `rfauto-helm plugins --json`.
 
@@ -145,10 +145,11 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `electro_thermal` | OFF | Same-mesh pure-Rust `P1` steady/transient/radiation thermal conduction + Robin convection (`solve-thermal`) |
 | Specialized | `ddm_3d` | OFF | 3D Domain Decomposition (`SubdomainSchur3D`, balanced `ORASDDMSolver3D`, `EliminationTreeSchur3D`, `solve-ddm`) |
 
-## Key Capabilities in v2.15.1
+## Key Capabilities in v2.16.0
 
-| Pillar (`v2.15.1`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.16.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
 | :--- | :--- |
+| **FE-BI 60k Acceleration & Conformal Floquet Grid (`v2.16.0`)** | Eliminated MKL-vs-`rayon` matvec contention (`HMatrixStorage::matvec` sequential + zero-alloc scratch for `n_edges <= 8192`, `kr.sin_cos()`) and added Greedy RB + second-order Galerkin-Roussopoulos dual-gate skipping (`bw_frac <= 0.26` guard, tail-certified real-axis Chebyshev `Delta_Y11` with `5/5` seed op cache hits, worst-skip exact-operator audit), cutting unloaded 60,422-DOF 21f FE-BI `8.5–10.5 GHz` **`48.00 s -> 21.41 s`** (`2.24×` vs brute / `2.36×` vs `50.56 s`, `exact=6, skip=15`, `E_max_dB=-123.05 dB`, `var_s=5.25e-4`, `peak_rss=2670.3 MB`) and `9.0–10.0 GHz` **`45.28 s -> 18.12 s`** (`2.50×`, `E_max_dB=-147.46 dB`). Added `conformal_patch_grid=True` in `floquet.py` (`ms_ring_patch`, `ring_w=0.4910 mm`, `inv=0, unmatch=0, max_sv <= 1 + 1e-12`) and fixed `combline_cavity`/`fdfd_2p5d` Z-mirror symmetry (`FSV_GDM: 0.548 -> 0.017`, `E_max_dB: -1.31 -> -24.45 dB`). |
 | **Plugin Architecture & Heavyweight Physics (`v2.15.0`–`v2.15.1`)** | 4 lazy `entry_points`-backed registries (`backends`, `importers`, `hb_devices`, `solvers`) with zero eager GPU/MKL imports, diagnostic warnings on broken EPs, aligned CAM importer extensions, factory-EP `is_available()` probing, modular `rfauto_helm.cli/` package, and opt-in `solve-pixel`/`solve-thermal`/`solve-ddm` + honest `strumpack_rocm` (`available=False`, `interface_only=True`). |
 | **Rust Safety, Non-Reciprocal Adjoint & DDM/Thermal Hardening (`v2.15.1`)** | Bounds-checked CSR/CSC validation (`PyValueError` instead of panic) in `oras_ddm.rs` and `strumpack_bridge.rs`; exact non-reciprocal `G_bp` forward + adjoint solve in `diff_pixel_schur.py`; `use_rust` passthrough, zero-volume tet skip, and pure-Neumann singularity rejection in `electro_thermal.py`; unified 1D/2D balanced `ORASDDMSolver3D.apply_precond`, preserved `M_mass`/`alpha_2` on rebuild, and label-safe `EliminationTreeSchur3D.mark_dirty`; strict CLI validation and `allow_nan=False` JSON (`schema_version: "3.0"`). |
 | **2.5D Port/FE-BI/Coax Hardening (`v2.14.0`)** | Full-width P2 distributed vertical current sheets, flush 2D QTEM edge-port reuse, thick-air `p_z=2` with copper transition splits, `max_tris` cap; 4-stage lossless FE-BI acceleration (P0–P3); coax `curved_p2=True` parity skip threshold `1e-11` and Floquet `patch_rects_xz` multi-rect/ring patches. |
@@ -259,4 +260,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.15.1` (Cargo `2.15.1`, local build ahead of published `v2.3.0`) hardens the `v2.15.0` 4-registry plugin architecture and restored heavyweight physics plugins: bounds-checked CSR/CSC validation returning `PyValueError` in `oras_ddm.rs` and `strumpack_bridge.rs`; exact non-reciprocal `G_bp` forward/adjoint sensitivity in `diff_pixel_schur.py`; `use_rust` forwarding, zero-volume tet skipping, and pure-Neumann singularity rejection in `electro_thermal.py`; unified 1D/2D balanced `ORASDDMSolver3D.apply_precond`, preserved `ORAS` parameters on rebuild, and label-safe `EliminationTreeSchur3D.mark_dirty`; diagnostic warnings on broken `entry_points`, factory-function `is_available()` probing, aligned importer extensions, `strumpack_rocm` CLI/config parity (honest `RuntimeError` when unavailable), and strict `allow_nan=False` CLI JSON (`schema_version: "3.0"`). Current version: `v2.15.1` (`66` PyO3 exports: `60` fn + `6` class; `19` plugins `5+14`; `13` MCP tools).
+Release Notes: `rfauto-helm v2.16.0` (Cargo `2.16.0`, local build ahead of published `v2.3.0`) eliminates MKL-vs-`rayon` FE-BI matvec contention (`HMatrixStorage::matvec` sequential + zero-alloc scratch for `n_edges <= 8192`, `kr.sin_cos()`), adds Greedy Reduced-Basis + second-order Galerkin-Roussopoulos dual-gate skipping (`bw_frac <= 0.26` monotonic guard, tail-certified real-axis Chebyshev `Delta_Y11` with `5/5` seed op cache hits, worst-skip exact-operator audit — unloaded 60,422-DOF 21f `8.5–10.5 GHz`: **`48.00 s -> 21.41 s`**, `2.24×` vs brute / `2.36×` vs `50.56 s`, `exact=6, skip=15`, `E_max_dB=-123.05 dB`, `var_s=5.25e-4`, `peak_rss=2670.3 MB`; `9.0–10.0 GHz`: **`45.28 s -> 18.12 s`**, `2.50×`, `E_max_dB=-147.46 dB`), adds `conformal_patch_grid=True` in 3D Bloch-Floquet (`floquet.py`, `ms_ring_patch` `ring_w=0.4910 mm`, `inv=0, unmatch=0, max_sv <= 1 + 1e-12`), and fixes `combline_cavity`/`fdfd_2p5d` Z-mirror symmetry (`FSV_GDM: 0.548 -> 0.017`, `E_max_dB: -1.31 -> -24.45 dB`). Current version: `v2.16.0` (`66` PyO3 exports: `60` fn + `6` class; `19` plugins `5+14`; `13` MCP tools).

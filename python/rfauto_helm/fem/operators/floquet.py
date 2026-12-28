@@ -86,6 +86,7 @@ class BlochFloquetUnitCellSpec:
     patch_wx_m: float = 0.0
     patch_wz_m: float = 0.0
     patch_rects_xz: tuple[tuple[float, float, float, float], ...] = ()
+    conformal_patch_grid: bool = True
     n_harmonics_x: int = 1
     n_harmonics_z: int = 1
     feed_mode: str = "plane_wave"  # "plane_wave" | "lumped_probe"
@@ -93,6 +94,79 @@ class BlochFloquetUnitCellSpec:
     probe_height_m: float | None = None
     probe_z0_ohm: float = 50.0
     name: str = "floquet_unit_cell"
+
+
+def _build_conformal_axis_coords(
+    span: float,
+    n_base: int,
+    breaks: list[float],
+    *,
+    merge_rel_tol: float = 1.0e-9,
+    grade_ratio: float = 1.8,
+) -> np.ndarray:
+    """Build 1D strictly sorted coordinates on `[0, span]` snapping to all patch breaks.
+
+    Merges coordinates within ``merge_rel_tol * span`` while preserving exact periodic
+    endpoints ``0.0`` and ``span``. Larger spans are smoothly subdivided so adjacent cell
+    lengths grow gently without over-refining sub-millimeter ring traces.
+    """
+    L = float(span)
+    n_req = max(1, int(n_base))
+    h_target = L / float(n_req)
+    tol = float(merge_rel_tol) * max(L, 1.0e-12)
+
+    raw = [0.0, L]
+    for b in breaks:
+        bv = float(b)
+        if 0.0 < bv < L:
+            raw.append(bv)
+    raw.sort()
+
+    # Merge nearly-coincident breakpoints while locking exact 0.0 and L endpoints
+    snapped: list[float] = [0.0]
+    for val in raw[1:]:
+        if val >= L - tol:
+            continue
+        if val - snapped[-1] > tol:
+            snapped.append(val)
+    snapped.append(L)
+
+    if len(snapped) <= 2:
+        return np.linspace(0.0, L, n_req + 1, dtype=np.float64)
+
+    # Smoothly subdivide spans exceeding target spacing (capped geometric grading)
+    out: list[float] = [snapped[0]]
+    for i in range(len(snapped) - 1):
+        a = snapped[i]
+        b = snapped[i + 1]
+        w = b - a
+        if w <= 1.25 * h_target:
+            out.append(b)
+            continue
+        # Count sub-segments needed to keep step <= h_target (bounded per span for compactness)
+        n_seg = max(2, min(16, int(np.ceil(w / max(h_target, 1.0e-12)))))
+        # Symmetric geometric grading toward tighter neighboring span when ratio is large
+        left_h = (snapped[i] - snapped[i - 1]) if i > 0 else w
+        right_h = (snapped[i + 2] - snapped[i + 1]) if i + 2 < len(snapped) else w
+        if n_seg >= 3 and (w / float(n_seg)) > grade_ratio * min(left_h, right_h):
+            # Mild cosine-clustered spacing biased toward smaller neighbor(s)
+            t = np.linspace(0.0, 1.0, n_seg + 1, dtype=np.float64)
+            bias_l = left_h < right_h * 0.75
+            bias_r = right_h < left_h * 0.75
+            if bias_l and not bias_r:
+                s = t**1.35
+            elif bias_r and not bias_l:
+                s = 1.0 - (1.0 - t) ** 1.35
+            else:
+                s = 0.5 * (1.0 - np.cos(np.pi * t))
+            pts = a + w * s
+        else:
+            pts = np.linspace(a, b, n_seg + 1, dtype=np.float64)
+        for pv in pts[1:]:
+            out.append(float(pv))
+    out[0] = 0.0
+    out[-1] = L
+    return np.asarray(out, dtype=np.float64)
 
 
 def _build_periodic_kuhn_tet_mesh(
@@ -252,26 +326,36 @@ def _build_floquet_bloch_elimination(
     *,
     dx_m: float,
     dz_m: float,
-) -> tuple[int, list[tuple[int, int, int, int, float]]]:
+    min_spacing_m: float | None = None,
+) -> tuple[int, list[tuple[int, int, int, int, float]], int]:
     """Build exact 1-to-1 periodic master/slave DOF mapping for strong Bloch elimination.
 
-    Returns `(n_red, entries)` where each entry is `(free_row, red_col, shift_x, shift_z, sign)`.
+    Returns ``(n_red, entries, n_unmatched_periodic)`` where each entry is
+    ``(free_row, red_col, shift_x, shift_z, sign)``.
     """
     n_edges = int(edges.shape[0])
     n_faces = int(faces.shape[0])
     n_dofs = 2 * n_edges + 2 * n_faces
     tol_x = 1.0e-7 * max(dx_m, 1.0e-9)
     tol_z = 1.0e-7 * max(dz_m, 1.0e-9)
+    if min_spacing_m is not None and min_spacing_m > 0.0:
+        cap = 0.1 * float(min_spacing_m)
+        tol_x = min(tol_x, cap)
+        tol_z = min(tol_z, cap)
+    tol_x = max(tol_x, 1.0e-12)
+    tol_z = max(tol_z, 1.0e-12)
+    tol_y = max(min(tol_x, tol_z), 1.0e-12)
 
     def _quant_pos(p: np.ndarray) -> tuple[int, int, int]:
         return (
-            int(round(float(p[0]) / max(tol_x, 1.0e-12))),
-            int(round(float(p[1]) / max(min(tol_x, tol_z), 1.0e-12))),
-            int(round(float(p[2]) / max(tol_z, 1.0e-12))),
+            int(round(float(p[0]) / tol_x)),
+            int(round(float(p[1]) / tol_y)),
+            int(round(float(p[2]) / tol_z)),
         )
 
     master_map: dict[tuple[str, int, int, int, int], int] = {}
     slave_of: dict[int, tuple[int, int, int, float]] = {}
+    n_unmatched = 0
 
     # Edges: both Whitney (eid) and gradient (n_edges + eid)
     edge_mids = 0.5 * (verts[edges[:, 0]] + verts[edges[:, 1]])
@@ -287,6 +371,7 @@ def _build_floquet_bloch_elimination(
         else:
             m_eid = master_map.get(key)
             if m_eid is None:
+                n_unmatched += 1
                 continue
             d_s = verts[edges[eid, 1]] - verts[edges[eid, 0]]
             d_m = verts[edges[m_eid, 1]] - verts[edges[m_eid, 0]]
@@ -308,6 +393,7 @@ def _build_floquet_bloch_elimination(
         else:
             m_fid = master_map.get(key0)
             if m_fid is None:
+                n_unmatched += 1
                 continue
             slave_of[2 * n_edges + 2 * fid] = (2 * n_edges + 2 * m_fid, sx, sz, 1.0)
             slave_of[2 * n_edges + 2 * fid + 1] = (2 * n_edges + 2 * m_fid + 1, sx, sz, 1.0)
@@ -330,7 +416,7 @@ def _build_floquet_bloch_elimination(
             master_to_red[gd] = len(master_to_red)
         entries.append((f_row, master_to_red[gd], 0, 0, 1.0))
 
-    return len(master_to_red), entries
+    return len(master_to_red), entries, n_unmatched
 
 
 def solve_bloch_floquet_unit_cell(
@@ -370,8 +456,39 @@ def solve_bloch_floquet_unit_cell(
     ly = float(spec.length_y_m)
     h_sub = max(0.0, min(float(spec.sub_thickness_m), ly))
 
-    xs = np.linspace(0.0, dx, max(1, int(spec.nx)) + 1)
-    zs = np.linspace(0.0, dz, max(1, int(spec.nz)) + 1)
+    norm_patch_rects: tuple[tuple[float, float, float, float], ...] = tuple(
+        (
+            min(float(r[0]), float(r[1])),
+            max(float(r[0]), float(r[1])),
+            min(float(r[2]), float(r[3])),
+            max(float(r[2]), float(r[3])),
+        )
+        for r in spec.patch_rects_xz
+    )
+    if norm_patch_rects:
+        active_patch_rects = norm_patch_rects
+    elif spec.patch_wx_m > 0.0 and spec.patch_wz_m > 0.0:
+        active_patch_rects = (
+            (
+                0.5 * (dx - float(spec.patch_wx_m)),
+                0.5 * (dx + float(spec.patch_wx_m)),
+                0.5 * (dz - float(spec.patch_wz_m)),
+                0.5 * (dz + float(spec.patch_wz_m)),
+            ),
+        )
+    else:
+        active_patch_rects = ()
+    has_patch = bool(active_patch_rects) and h_sub > 0.0
+
+    use_conformal_grid = bool(spec.conformal_patch_grid and active_patch_rects)
+    if use_conformal_grid:
+        x_breaks = [b for r in active_patch_rects for b in (r[0], r[1])]
+        z_breaks = [b for r in active_patch_rects for b in (r[2], r[3])]
+        xs = _build_conformal_axis_coords(dx, int(spec.nx), x_breaks)
+        zs = _build_conformal_axis_coords(dz, int(spec.nz), z_breaks)
+    else:
+        xs = np.linspace(0.0, dx, max(1, int(spec.nx)) + 1)
+        zs = np.linspace(0.0, dz, max(1, int(spec.nz)) + 1)
     if 0.0 < h_sub < ly:
         ny_sub = max(1, int(round(int(spec.ny) * (h_sub / ly))))
         ny_air = max(1, int(spec.ny) - ny_sub)
@@ -383,6 +500,13 @@ def solve_bloch_floquet_unit_cell(
 
     verts, tets = _build_periodic_kuhn_tet_mesh(xs, ys, zs)
     n_tets = int(tets.shape[0])
+    # Verify strictly positive oriented tetrahedra (zero inversions)
+    p0 = verts[tets[:, 0]]
+    p1 = verts[tets[:, 1]]
+    p2 = verts[tets[:, 2]]
+    p3 = verts[tets[:, 3]]
+    tet_dets = np.einsum("ij,ij->i", p1 - p0, np.cross(p2 - p0, p3 - p0))
+    n_inverted = int(np.sum(tet_dets <= 0.0))
     centroids = verts[tets].mean(axis=1)
 
     eps_diag = np.ones((n_tets, 3), dtype=np.complex128)
@@ -428,30 +552,6 @@ def solve_bloch_floquet_unit_cell(
     top_tris_list: list[tuple[int, int, int]] = []
     on_pec = np.zeros(n_dofs, dtype=bool)
 
-    norm_patch_rects: tuple[tuple[float, float, float, float], ...] = tuple(
-        (
-            min(float(r[0]), float(r[1])),
-            max(float(r[0]), float(r[1])),
-            min(float(r[2]), float(r[3])),
-            max(float(r[2]), float(r[3])),
-        )
-        for r in spec.patch_rects_xz
-    )
-    if norm_patch_rects:
-        active_patch_rects = norm_patch_rects
-    elif spec.patch_wx_m > 0.0 and spec.patch_wz_m > 0.0:
-        active_patch_rects = (
-            (
-                0.5 * (dx - float(spec.patch_wx_m)),
-                0.5 * (dx + float(spec.patch_wx_m)),
-                0.5 * (dz - float(spec.patch_wz_m)),
-                0.5 * (dz + float(spec.patch_wz_m)),
-            ),
-        )
-    else:
-        active_patch_rects = ()
-    has_patch = bool(active_patch_rects) and h_sub > 0.0
-
     for e_i in range(n_tets):
         nd = tets[e_i]
         for fa, fb, fc in tet_faces:
@@ -496,8 +596,18 @@ def solve_bloch_floquet_unit_cell(
     M_f = M_full[free_dofs, :][:, free_dofs].tocsr()
     n_free = int(free_dofs.size)
 
-    n_red, bloch_entries = _build_floquet_bloch_elimination(
-        verts, tets, edges, faces, free_dofs, dx_m=dx, dz_m=dz
+    min_hx = float(np.min(np.diff(xs))) if xs.size > 1 else dx
+    min_hy = float(np.min(np.diff(ys))) if ys.size > 1 else ly
+    min_hz = float(np.min(np.diff(zs))) if zs.size > 1 else dz
+    n_red, bloch_entries, n_unmatched_periodic = _build_floquet_bloch_elimination(
+        verts,
+        tets,
+        edges,
+        faces,
+        free_dofs,
+        dx_m=dx,
+        dz_m=dz,
+        min_spacing_m=min(min_hx, min_hy, min_hz),
     )
     b_rows = np.asarray([e[0] for e in bloch_entries], dtype=np.int64)
     b_cols = np.asarray([e[1] for e in bloch_entries], dtype=np.int64)
@@ -758,6 +868,11 @@ def solve_bloch_floquet_unit_cell(
         "phi_deg": float(phi_deg),
         "n_dofs_full": int(n_free),
         "n_dofs_reduced": int(n_red),
+        "n_inverted_tets": int(n_inverted),
+        "unmatched_periodic_entities": int(n_unmatched_periodic),
+        "conformal_patch_grid": bool(use_conformal_grid),
+        "grid_xs_m": xs.tolist(),
+        "grid_zs_m": zs.tolist(),
         "s_matrices": s_arr,
         "r_te": np.asarray(r_te_list, dtype=np.complex128),
         "r_tm": np.asarray(r_tm_list, dtype=np.complex128),

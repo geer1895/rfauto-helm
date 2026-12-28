@@ -177,7 +177,12 @@ def _assemble_2p5d_system(
     sym_perm_x: np.ndarray | None = None
     sym_sign_x: np.ndarray | None = None
     idx_2d = np.arange(n_tot, dtype=np.int64).reshape(nz, nx)
-    if symmetric_z and (nz % 2 == 0):
+    if (
+        symmetric_z
+        and (nz % 2 == 0)
+        and (iz_port1 + iz_port2 == nz - 1)
+        and bool(np.allclose(eps_grid, eps_grid[::-1, :], rtol=0.0, atol=1e-13))
+    ):
         # Mirror z -> nz - 1 - z (exact signed permutation with +1 sign for Ey)
         sym_perm_z = np.ascontiguousarray(idx_2d[::-1, :].ravel())
         sym_sign_z = np.ones(n_tot, dtype=np.float64)
