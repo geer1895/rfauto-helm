@@ -1600,6 +1600,7 @@ def run_frequency_sweep(
                 gen_items = list(enumerate(active_subs))
                 use_par = (
                     cfg.enable_parallel_subspaces
+                    and not cfg.deterministic
                     and len(gen_items) >= 2
                     and B_all.shape[0] >= 12_000
                 )

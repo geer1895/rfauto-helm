@@ -2,6 +2,24 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.16.1] - 2026-12-28 — Cross-Platform CI Hardening, Sub-Micron Slit Fix, Lock-Free `.rfjit.op` Cache & `macos-15`
+
+- **Bug #1 — Sub-Micron Boundary Slit OOM Fix (`python/rfauto_helm/io/layout_ir.py`)**:
+  - Aligned `clean_layout_polygons_rs` `grid_m` from `1e-6` to `1e-9` (matching Rust default in `layout_boolean.rs`) and snapped PSLG loop vertices within `wall_snap = min(1.0e-6, 1.0e-4 * min(x_span, z_span))` flush onto `0.0`, `x_span`, and `z_span` without disturbing real `>= 10 µm` clearances.
+  - Under **no-MKL pure `faer`**, `kicad_blind_via` (`spade`) shrinks from `6,477` 2D tris / `116,626` tets / OOM to **`262` 2D tris / `4,638` tets / `1,636.6 MB` peak RSS / `5.14 s`** (`qa_pass=True`, `inv=0`, `hang=0`, `max_sv=0.997836 <= 1 + 1e-4`).
+- **Bug #2 — Cross-Platform `--deterministic` Bit-Exactness (`waveport_2d_fem.py`, `symmetry_p2.py`, `sweep_engine.py`, `determinism.py`, `__init__.py`, `cli/__init__.py`, `cli/__main__.py`, `tests/test_v240_accuracy_determinism_febi.py`)**:
+  - Added module-level `_EIGS_HAS_RNG` check passing `rng=np.random.default_rng(2026)` into `spla.eigs(...)` when supported.
+  - Replaced `np.linalg.svd` on small real symmetric orthogonal projectors in `symmetry_p2.py` with deterministic 2-pass Modified Gram-Schmidt (`_projector_basis_mgs2`, canonical first-nonzero sign `> 0`, `Q^T Q == I` check).
+  - Disabled parallel subspace dispatch in `general_symmetry_involutions` when `cfg.deterministic=True`.
+  - Unified `_THREAD_ENV_KEYS` across `__init__.py`, `cli/__init__.py`, and `determinism.py` (`VECLIB_MAXIMUM_THREADS`, `OPENBLAS_NUM_THREADS`, `GOTO_NUM_THREADS`, `MKL_NUM_THREADS`, `OMP_NUM_THREADS`, `BLIS_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS` + `MKL_CBWR=COMPATIBLE`) and added `("openblas_get_num_threads64_", "openblas_set_num_threads64_")` to `_OPENBLAS_SYM_PAIRS`.
+  - Fixed CLI discovery in `test_deterministic_cli_bit_exact_sha256` (Windows `Scripts/rfauto-helm.exe`, `shutil.which`, and runnable `python -m rfauto_helm.cli` fallback via `cli/__main__.py`) with first-diff-line reporting on any mismatch.
+- **Bug #3 — Lock-Free `.rfjit.op` Hotbox Companion Cache (`python/rfauto_helm/solver/rfjit_cache.py`, `python/rfauto_helm/fem/prism_board_solver.py`)**:
+  - Added optional `b_rhs` hashing to `compute_rfjit_key` (backward-compatible default `None`) and companion `<stem>.rfjit.op` + `.rfjit.op.json` sidecar (`save_hotbox_factors` / `load_hotbox_factors`, SHA-256 verified, atomic `os.replace`, zero lingering Windows file locks, does not match `*.rfjit` glob).
+  - Warm `.rfjit` hotbox hits skip `A_II` sparse factorization completely under **no-MKL pure `faer`**: **`1,932.05 ms -> 43.29 ms`** (`44.6×` faster, well below unchanged `250 ms` gate; `rel_s = 0.000e+00`, `rel_x = 0.000e+00`, clean corruption fallback).
+- **CI/Release Runner Migration (`.github/workflows/ci.yml`, `.github/workflows/release.yml`)**:
+  - Migrated `macos-latest` to `macos-15` (Apple Silicon arm64 Sequoia) and added `timeout-minutes: 30` to `release.yml` `build-wheels` (preserving `dtolnay/rust-toolchain@1.100.1`, `rfauto-contract@v1.9.1`, zero PyPI).
+- **Tests & Docs**: Added `tests/test_v2161_ci_hardening.py` and bumped Python, Cargo, version-pinning tests, `AGENTS.md`, `llms.txt`, `README*.md`, `docs/TECHNICAL_OVERVIEW*.md`, `docs/FIDELITY.md`, and byte-identical LF-only `SKILL.md` mirrors to `2.16.1`.
+
 ## [2.16.0] - 2026-12-28 — FE-BI Rust Matvec Livelock Fix, Greedy RB + Roussopoulos Dual Gate & Conformal Floquet Grid
 
 - **FE-BI 60,422-DOF 21-Freq Sweep Acceleration (`crates/helm_core/src/febi_aca.rs`, `python/rfauto_helm/radiation/febi_aca.py`, `python/rfauto_helm/solver/sweep_engine.py`)**:

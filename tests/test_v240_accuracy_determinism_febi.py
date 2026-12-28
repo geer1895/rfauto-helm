@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
 import numpy as np
-import pytest
 
 from rfauto_helm.config import SolverConfig
 from rfauto_helm.fem.rf_geometry import RectPatchAntennaSpec
@@ -96,18 +96,38 @@ def test_layout_ir_microstrip_eps_eff_matches_hammerstad_jensen() -> None:
     assert rel_err < 0.03, f"eps_eff_est={eps_eff_est:.4f} vs HJ={hj_eps:.4f} (rel={rel_err:.4%})"
 
 
+def _resolve_cli_cmd() -> list[str]:
+    py_path = Path(sys.executable)
+    for cand in (
+        py_path.with_name("rfauto-helm.exe"),
+        py_path.parent / "Scripts" / "rfauto-helm.exe",
+        py_path.with_name("rfauto-helm"),
+    ):
+        if cand.is_file():
+            return [str(cand)]
+    which_exe = shutil.which("rfauto-helm")
+    if which_exe:
+        return [which_exe]
+    return [sys.executable, "-m", "rfauto_helm.cli"]
+
+
+def _first_diff_line(a: bytes, b: bytes) -> str:
+    la = a.decode("utf-8", errors="replace").splitlines()
+    lb = b.decode("utf-8", errors="replace").splitlines()
+    for idx, (x, y) in enumerate(zip(la, lb, strict=False), start=1):
+        if x != y:
+            return f"line {idx}: {x!r} != {y!r}"
+    return f"length mismatch: {len(la)} vs {len(lb)} lines"
+
+
 def test_deterministic_cli_bit_exact_sha256(tmp_path: Path) -> None:
-    exe = Path(sys.executable).with_name("rfauto-helm.exe")
-    if not exe.exists():
-        exe = Path(sys.executable).with_name("rfauto-helm")
-    if not exe.exists():
-        pytest.skip("rfauto-helm CLI script not found next to Python executable")
+    cli_cmd = _resolve_cli_cmd()
 
     s2p_cmds = [
         (
             "benchmark",
             [
-                str(exe), "benchmark", "--case", "wr90_waveguide", "--n-freqs", "11",
+                *cli_cmd, "benchmark", "--case", "wr90_waveguide", "--n-freqs", "11",
                 "--deterministic", "--out",
             ],
             "wg.s2p",
@@ -115,7 +135,7 @@ def test_deterministic_cli_bit_exact_sha256(tmp_path: Path) -> None:
         (
             "solve-geom",
             [
-                str(exe), "solve-geom", "--archetype", "coax_ogrid", "--n-freqs", "7",
+                *cli_cmd, "solve-geom", "--archetype", "coax_ogrid", "--n-freqs", "7",
                 "--deterministic", "--out",
             ],
             "cx.s2p",
@@ -123,7 +143,7 @@ def test_deterministic_cli_bit_exact_sha256(tmp_path: Path) -> None:
         (
             "solve-board",
             [
-                str(exe), "solve-board", "--case", "microstrip_50ohm", "--n-freqs", "7",
+                *cli_cmd, "solve-board", "--case", "microstrip_50ohm", "--n-freqs", "7",
                 "--deterministic", "--out",
             ],
             "ms.s2p",
@@ -131,13 +151,19 @@ def test_deterministic_cli_bit_exact_sha256(tmp_path: Path) -> None:
     ]
     for label, prefix, fname in s2p_cmds:
         hashes: list[str] = []
+        blobs: list[bytes] = []
         for idx in range(2):
             out_p = tmp_path / f"{label}_{idx}_{fname}"
             cmd = [*prefix, str(out_p), "--json"]
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
             assert proc.returncode == 0, f"{label} run {idx} failed: {proc.stderr}"
-            hashes.append(hashlib.sha256(out_p.read_bytes()).hexdigest())
-        assert hashes[0] == hashes[1], f"{label} --deterministic SHA-256 mismatch: {hashes}"
+            raw = out_p.read_bytes()
+            blobs.append(raw)
+            hashes.append(hashlib.sha256(raw).hexdigest())
+        assert hashes[0] == hashes[1], (
+            f"{label} --deterministic SHA-256 mismatch: {hashes}; "
+            f"first diff: {_first_diff_line(blobs[0], blobs[1])}"
+        )
 
     # solve-hb embeds wall_time_ms/zip timestamps in .rfpack.zip; verify exact numerical JSON parity
     import json
@@ -146,7 +172,7 @@ def test_deterministic_cli_bit_exact_sha256(tmp_path: Path) -> None:
     for _idx in range(2):
         proc = subprocess.run(
             [
-                str(exe), "solve-hb", "--case", "diode_mixer_match", "--pin-dbm", "0.0",
+                *cli_cmd, "solve-hb", "--case", "diode_mixer_match", "--pin-dbm", "0.0",
                 "--deterministic", "--json",
             ],
             capture_output=True, text=True, timeout=120,

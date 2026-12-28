@@ -16,6 +16,7 @@ Strictly non-conjugate bilinear normalization `int (e_t . g_t) dS = 1` (ZERO `.v
 from __future__ import annotations
 
 import hashlib
+import inspect
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -29,6 +30,7 @@ from rfauto_helm.solver.bilin import bilin_dot
 
 MU0_H_PER_M = 4.0e-7 * np.pi
 _LOCAL_TRI_EDGES: tuple[tuple[int, int], ...] = ((0, 1), (1, 2), (2, 0))
+_EIGS_HAS_RNG = "rng" in inspect.signature(spla.eigs).parameters
 
 
 @dataclass(slots=True, frozen=True)
@@ -896,7 +898,20 @@ def _solve_port_at_freq(
                 else np.cos(np.arange(1, n_blk + 1, dtype=np.float64) * 0.73).astype(A_blk.dtype)
             )
             try:
-                evals, evecs = spla.eigs(A_blk, k=k_req, M=B_blk, sigma=sigma_lam, v0=v0, tol=1e-12)
+                if _EIGS_HAS_RNG:
+                    evals, evecs = spla.eigs(
+                        A_blk,
+                        k=k_req,
+                        M=B_blk,
+                        sigma=sigma_lam,
+                        v0=v0,
+                        tol=1e-12,
+                        rng=np.random.default_rng(2026),
+                    )
+                else:
+                    evals, evecs = spla.eigs(
+                        A_blk, k=k_req, M=B_blk, sigma=sigma_lam, v0=v0, tol=1e-12
+                    )
             except Exception:
                 continue
             picked = _filter_physical_modes(evals, k0_sq, asm.eps_t, asm.imu_t, tol_above=0.03)

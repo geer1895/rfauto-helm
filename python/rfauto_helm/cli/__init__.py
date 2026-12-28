@@ -935,13 +935,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         _det_keys = (
             "VECLIB_MAXIMUM_THREADS",
             "OPENBLAS_NUM_THREADS",
+            "GOTO_NUM_THREADS",
             "MKL_NUM_THREADS",
             "OMP_NUM_THREADS",
             "BLIS_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+            "RAYON_NUM_THREADS",
         )
-        _prev_det_env = {k: os.environ.get(k) for k in _det_keys}
+        _prev_det_env = {k: os.environ.get(k) for k in (*_det_keys, "MKL_CBWR")}
         for _k in _det_keys:
             os.environ[_k] = "1"
+        os.environ["MKL_CBWR"] = "COMPATIBLE"
     try:
         want_json = bool(norm_argv and "--json" in norm_argv)
         want_version = bool(

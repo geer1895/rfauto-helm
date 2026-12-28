@@ -33,6 +33,7 @@ def compute_rfjit_key(
     bg_dofs: np.ndarray,
     hot_dofs: np.ndarray,
     a_bg_csr: sparse.csr_matrix,
+    b_rhs: np.ndarray | None = None,
     metadata: Mapping[str, Any] | None = None,
     engine_version: str = __version__,
 ) -> str:
@@ -51,6 +52,12 @@ def compute_rfjit_key(
     h.update(np.ascontiguousarray(a_csr.indptr, dtype=np.int64).tobytes())
     h.update(np.ascontiguousarray(a_csr.indices, dtype=np.int64).tobytes())
     h.update(np.ascontiguousarray(a_csr.data, dtype=np.complex128).tobytes())
+    if b_rhs is not None:
+        b_arr = np.ascontiguousarray(b_rhs, dtype=np.complex128)
+        h.update(b"|RHS|")
+        h.update(np.int64(b_arr.ndim).tobytes())
+        h.update(np.asarray(b_arr.shape, dtype=np.int64).tobytes())
+        h.update(b_arr.tobytes())
     if metadata:
         meta_json = json.dumps(dict(metadata), sort_keys=True, separators=(",", ":"), default=str)
         h.update(b"|META|")
@@ -130,6 +137,105 @@ class RfJitSchurCache:
     def _paths(self, key_sha256: str) -> tuple[Path, Path]:
         stem = key_sha256[:32]
         return self.cache_dir / f"{stem}.rfjit", self.cache_dir / f"{stem}.rfjit.json"
+
+    def _hotbox_op_paths(self, key_sha256: str) -> tuple[Path, Path]:
+        """Companion sidecar paths (`.rfjit.op` intentionally does NOT match `*.rfjit`)."""
+        stem = key_sha256[:32]
+        return self.cache_dir / f"{stem}.rfjit.op", self.cache_dir / f"{stem}.rfjit.op.json"
+
+    def save_hotbox_factors(
+        self,
+        key_sha256: str,
+        x_bg_0: np.ndarray,
+        w_bg: np.ndarray,
+        b_gamma: np.ndarray,
+    ) -> dict[str, Any]:
+        """Atomically persist `(x_bg_0, w_bg, b_gamma)` to eliminate `A_II` re-factorization."""
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        op_path, meta_path = self._hotbox_op_paths(key_sha256)
+        x0_arr = np.ascontiguousarray(x_bg_0, dtype=np.complex128)
+        w_arr = np.ascontiguousarray(w_bg, dtype=np.complex128)
+        bg_arr = np.ascontiguousarray(b_gamma, dtype=np.complex128)
+        n_bg, n_ports = int(x0_arr.shape[0]), int(x0_arr.shape[1])
+        m = int(w_arr.shape[1])
+        if w_arr.shape != (n_bg, m) or bg_arr.shape != (m, n_ports):
+            raise ValueError(
+                f"hotbox factor shape mismatch: x_bg_0={x0_arr.shape}, w_bg={w_arr.shape}, "
+                f"b_gamma={bg_arr.shape}"
+            )
+        raw_bytes = x0_arr.tobytes() + w_arr.tobytes() + bg_arr.tobytes()
+        arr_sha = hashlib.sha256(raw_bytes).hexdigest()
+
+        tmp_op = op_path.with_name(f"{op_path.name}.tmp")
+        with tmp_op.open("wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_op, op_path)
+
+        manifest: dict[str, Any] = {
+            "schema_version": RFJIT_SCHEMA_VERSION,
+            "engine_version": __version__,
+            "key_sha256": key_sha256,
+            "array_sha256": arr_sha,
+            "n_bg": n_bg,
+            "m": m,
+            "n_ports": n_ports,
+            "dtype": "complex128",
+            "n_bytes": int(len(raw_bytes)),
+        }
+        tmp_meta = meta_path.with_name(f"{meta_path.name}.tmp")
+        tmp_meta.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp_meta, meta_path)
+        return manifest
+
+    def load_hotbox_factors(
+        self,
+        key_sha256: str,
+        n_bg: int,
+        m: int,
+        n_ports: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Load verified `(x_bg_0, w_bg, b_gamma)` copies with zero lingering Windows locks."""
+        op_path, meta_path = self._hotbox_op_paths(key_sha256)
+        if not op_path.is_file() or not meta_path.is_file():
+            return None
+        try:
+            manifest = json.loads(read_text_bom_safe(meta_path))
+            if not isinstance(manifest, dict):
+                return None
+            if manifest.get("schema_version") != RFJIT_SCHEMA_VERSION:
+                return None
+            if manifest.get("key_sha256") != key_sha256:
+                return None
+            if (
+                int(manifest.get("n_bg", -1)) != int(n_bg)
+                or int(manifest.get("m", -1)) != int(m)
+                or int(manifest.get("n_ports", -1)) != int(n_ports)
+                or str(manifest.get("dtype", "")) != "complex128"
+            ):
+                return None
+            n_x0 = int(n_bg) * int(n_ports)
+            n_w = int(n_bg) * int(m)
+            n_bg_rhs = int(m) * int(n_ports)
+            item_sz = np.dtype(np.complex128).itemsize
+            expected_bytes = (n_x0 + n_w + n_bg_rhs) * item_sz
+            if int(op_path.stat().st_size) != expected_bytes:
+                return None
+            raw = op_path.read_bytes()
+            if len(raw) != expected_bytes:
+                return None
+            if self.verify_sha256:
+                want_sha = str(manifest.get("array_sha256", ""))
+                if not want_sha or hashlib.sha256(raw).hexdigest() != want_sha:
+                    return None
+            flat = np.frombuffer(raw, dtype=np.complex128)
+            x0_arr = flat[:n_x0].reshape((int(n_bg), int(n_ports))).copy()
+            w_arr = flat[n_x0 : n_x0 + n_w].reshape((int(n_bg), int(m))).copy()
+            bg_arr = flat[n_x0 + n_w :].reshape((int(m), int(n_ports))).copy()
+            return x0_arr, w_arr, bg_arr
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return None
 
     def load(
         self,

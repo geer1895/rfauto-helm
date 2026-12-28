@@ -88,11 +88,21 @@ def _build_pslg_triangulation(
     pts: list[tuple[float, float]] = []
     segs: list[tuple[int, int]] = []
 
+    wall_snap = min(1.0e-6, 1.0e-4 * min(x_span, z_span))
+
     def _add_loop(loop_pts: list[tuple[float, float]]) -> None:
         clean: list[tuple[float, float]] = []
         for x, z in loop_pts:
             xc = min(max(float(x), 0.0), x_span)
             zc = min(max(float(z), 0.0), z_span)
+            if xc <= wall_snap:
+                xc = 0.0
+            elif x_span - xc <= wall_snap:
+                xc = x_span
+            if zc <= wall_snap:
+                zc = 0.0
+            elif z_span - zc <= wall_snap:
+                zc = z_span
             if not clean or (abs(xc - clean[-1][0]) + abs(zc - clean[-1][1]) > 1e-12):
                 clean.append((xc, zc))
         if (
@@ -331,7 +341,7 @@ def _build_pslg_triangulation(
 
         for pk, p_polys in sorted(plane_polys_map.items()):
             p_clips = plane_rlc_map.get(pk, [])
-            cu_clean = _helm_core.clean_layout_polygons_rs(p_polys, p_clips, 1e-6)
+            cu_clean = _helm_core.clean_layout_polygons_rs(p_polys, p_clips, 1e-9)
             for sh in cu_clean:
                 _add_loop([(float(p[0]), float(p[1])) for p in sh["outer"]])
                 for hl in sh["holes"]:
@@ -362,7 +372,7 @@ def _build_pslg_triangulation(
                     if ox1 > ox0 + 1e-12 and oz1 > oz0 + 1e-12:
                         exp_polys.append([(ox0, oz0), (ox1, oz0), (ox1, oz1), (ox0, oz1)])
                 if exp_polys:
-                    halo_clean = _helm_core.clean_layout_polygons_rs(exp_polys, [], 1e-6)
+                    halo_clean = _helm_core.clean_layout_polygons_rs(exp_polys, [], 1e-9)
                     for sh in halo_clean:
                         _add_loop([(float(p[0]), float(p[1])) for p in sh["outer"]])
                         for hl in sh["holes"]:

@@ -44,7 +44,7 @@ from rfauto_helm.spi import SParamData
 
 
 def test_v270_version_sync() -> None:
-    assert __version__ == "2.16.0"
+    assert __version__ == "2.16.1"
 
 
 def test_io01_chinese_path_mtx_hdf5_and_bom_msh(tmp_path: Path) -> None:
@@ -381,7 +381,7 @@ def test_hf_extrapolation_coerce_bool_and_cli_json_hygiene(
     help_payload = json.loads(capsys.readouterr().out)
     assert help_payload["ok"] is True
     assert help_payload["exit_code"] == 0
-    assert help_payload["engine_version"] == "2.16.0"
+    assert help_payload["engine_version"] == "2.16.1"
 
     # 4. schema --target mesh & arbitrary-N layout_ir schema
     rc_sch = main(["schema", "--target", "mesh"])

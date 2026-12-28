@@ -63,8 +63,8 @@ from rfauto_helm.spi import SParamData
 
 
 def test_r2_version_counts_and_no_bloat_exports() -> None:
-    assert rfauto_helm.__version__ == "2.16.0"
-    assert _helm_core.core_version() == "2.16.0"
+    assert rfauto_helm.__version__ == "2.16.1"
+    assert _helm_core.core_version() == "2.16.1"
 
     # Exactly 19 real wired plugins: 5 universal + 14 specialized
     n_univ = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "universal")

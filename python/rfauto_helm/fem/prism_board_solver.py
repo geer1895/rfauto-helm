@@ -3030,6 +3030,7 @@ class PrismBoardModel:
                 bg_dofs=bg_dofs,
                 hot_dofs=hot_dofs,
                 a_bg_csr=a_perm,
+                b_rhs=b_perm,
                 metadata=cache_metadata,
             )
             loaded = rfjit_cache.load(cache_key, expected_shape=(m, m))
@@ -3062,10 +3063,38 @@ class PrismBoardModel:
 
         s_hot = np.asarray(delta_a_hot, dtype=np.complex128)
 
-        # Factor A_II EXACTLY ONCE and reuse for both RHS condensation and back-substitution!
+        # Warm .rfjit companion sidecar skips A_II sparse factorization completely
+        if cache_hit and rfjit_cache is not None and cache_key is not None and n_bg > 0:
+            hotbox_op = rfjit_cache.load_hotbox_factors(cache_key, n_bg, m, self.n_ports)
+            if hotbox_op is not None:
+                x_bg_0, w_bg, b_gamma = hotbox_op
+                xgr, xgi = _helm_core.solve_schur_hotbox_rs(
+                    np.ascontiguousarray(s_bg.real, dtype=np.float64),
+                    np.ascontiguousarray(s_bg.imag, dtype=np.float64),
+                    np.ascontiguousarray(s_hot.real, dtype=np.float64),
+                    np.ascontiguousarray(s_hot.imag, dtype=np.float64),
+                    np.ascontiguousarray(b_gamma.real, dtype=np.float64),
+                    np.ascontiguousarray(b_gamma.imag, dtype=np.float64),
+                )
+                x_hot = np.asarray(xgr, dtype=np.float64) + 1j * np.asarray(xgi, dtype=np.float64)
+                x_full = np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
+                x_full[hot_dofs, :] = x_hot
+                x_full[bg_dofs, :] = x_bg_0 - w_bg @ x_hot
+                return {
+                    "x": x_full,
+                    "s": self.postprocess_s(freq_hz, x_full),
+                    "schur_backend": schur_backend,
+                    "s_bg": s_bg,
+                    "rfjit_cache_hit": cache_hit,
+                    "rfjit_key": cache_key,
+                }
+
+        # Factor A_II EXACTLY ONCE and reuse for RHS condensation, op cache, and back-substitution!
         b_bg = b_perm[:n_bg, :]
         b_hot = b_perm[n_bg:, :]
         pool_ii: Any = None
+        x_bg_0_cold: np.ndarray | None = None
+        w_bg_cold: np.ndarray | None = None
         if n_bg > 0:
             a_ii = a_perm[:n_bg, :n_bg].tocsr()
             a_gi = a_perm[n_bg:, :n_bg].tocsr()
@@ -3091,7 +3120,22 @@ class PrismBoardModel:
             x_bg_0 = np.asarray(res_bg["x_re"], dtype=np.float64) + 1j * np.asarray(
                 res_bg["x_im"], dtype=np.float64
             )
+            x_bg_0_cold = x_bg_0
             b_gamma = b_hot - a_gi @ x_bg_0
+            if (
+                rfjit_cache is not None
+                and cache_key is not None
+                and n_bg * m <= 2_000_000
+            ):
+                a_ig_dense = a_perm[:n_bg, n_bg:].toarray()
+                res_w = pool_ii.solve_rhs(
+                    np.ascontiguousarray(a_ig_dense.real, dtype=np.float64),
+                    np.ascontiguousarray(a_ig_dense.imag, dtype=np.float64),
+                )
+                w_bg_cold = np.asarray(res_w["x_re"], dtype=np.float64) + 1j * np.asarray(
+                    res_w["x_im"], dtype=np.float64
+                )
+                rfjit_cache.save_hotbox_factors(cache_key, x_bg_0, w_bg_cold, b_gamma)
         else:
             b_gamma = b_hot
 
@@ -3110,17 +3154,21 @@ class PrismBoardModel:
         x_full = np.zeros((self.n_free, self.n_ports), dtype=np.complex128)
         x_full[hot_dofs, :] = x_hot
         if n_bg > 0 and pool_ii is not None:
-            a_ig = a_perm[:n_bg, n_bg:].tocsr()
-            rhs_i = b_bg - a_ig @ x_hot
-            res_i = pool_ii.solve_rhs(
-                np.ascontiguousarray(rhs_i.real, dtype=np.float64),
-                np.ascontiguousarray(rhs_i.imag, dtype=np.float64),
-            )
-            pool_ii.clear()
-            x_bg = np.asarray(res_i["x_re"], dtype=np.float64) + 1j * np.asarray(
-                res_i["x_im"], dtype=np.float64
-            )
-            x_full[bg_dofs, :] = x_bg
+            if w_bg_cold is not None and x_bg_0_cold is not None:
+                pool_ii.clear()
+                x_full[bg_dofs, :] = x_bg_0_cold - w_bg_cold @ x_hot
+            else:
+                a_ig = a_perm[:n_bg, n_bg:].tocsr()
+                rhs_i = b_bg - a_ig @ x_hot
+                res_i = pool_ii.solve_rhs(
+                    np.ascontiguousarray(rhs_i.real, dtype=np.float64),
+                    np.ascontiguousarray(rhs_i.imag, dtype=np.float64),
+                )
+                pool_ii.clear()
+                x_bg = np.asarray(res_i["x_re"], dtype=np.float64) + 1j * np.asarray(
+                    res_i["x_im"], dtype=np.float64
+                )
+                x_full[bg_dofs, :] = x_bg
 
         return {
             "x": x_full,

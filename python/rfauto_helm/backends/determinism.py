@@ -27,15 +27,18 @@ _OPENBLAS_LIBS: list[ctypes.CDLL] = []
 _THREAD_ENV_KEYS: tuple[str, ...] = (
     "VECLIB_MAXIMUM_THREADS",
     "OPENBLAS_NUM_THREADS",
+    "GOTO_NUM_THREADS",
     "MKL_NUM_THREADS",
     "OMP_NUM_THREADS",
     "BLIS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
     "RAYON_NUM_THREADS",
 )
 
 _OPENBLAS_SYM_PAIRS: tuple[tuple[str, str], ...] = (
     ("scipy_openblas_get_num_threads64_", "scipy_openblas_set_num_threads64_"),
     ("scipy_openblas_get_num_threads", "scipy_openblas_set_num_threads"),
+    ("openblas_get_num_threads64_", "openblas_set_num_threads64_"),
     ("openblas_get_num_threads", "openblas_set_num_threads"),
 )
 

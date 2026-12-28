@@ -414,6 +414,34 @@ def _extract_local_submatrix(
     return loc
 
 
+def _projector_basis_mgs2(p_sig: np.ndarray, tol: float = 1e-6) -> np.ndarray:
+    """Deterministic 2-pass MGS orthonormal basis for a real symmetric orthogonal projector."""
+    k = int(p_sig.shape[0])
+    basis: list[np.ndarray] = []
+    for j in range(k):
+        v = np.array(p_sig[:, j], dtype=np.float64, copy=True)
+        if float(np.linalg.norm(v)) <= tol:
+            continue
+        for _ in range(2):
+            for q in basis:
+                v -= float(np.dot(q, v)) * q
+        nrm = float(np.linalg.norm(v))
+        if nrm <= tol:
+            continue
+        v /= nrm
+        nz = np.flatnonzero(np.abs(v) > 1e-12)
+        if nz.size > 0 and v[int(nz[0])] < 0.0:
+            v = -v
+        basis.append(v)
+    if not basis:
+        return np.zeros((k, 0), dtype=np.float64)
+    q_mat = np.column_stack(basis)
+    gram_err = float(np.max(np.abs(q_mat.T @ q_mat - np.eye(q_mat.shape[1]))))
+    if gram_err > 1e-10:
+        raise ValueError(f"symmetry_p2 MGS2 basis lost orthonormality: max_err={gram_err:.3e}")
+    return q_mat
+
+
 def build_general_parity_subspaces(
     components: Sequence[sparse.spmatrix],
     B_all: np.ndarray,
@@ -564,12 +592,7 @@ def build_general_parity_subspaces(
                                 chi *= float(sigma[m_idx])
                         p_sig += chi * mat_g
                     p_sig *= scale
-                    u_mat, sv, _ = np.linalg.svd(p_sig, full_matrices=False)
-                    keep = sv > 1e-6
-                    if np.any(keep):
-                        cached.append(u_mat[:, keep])
-                    else:
-                        cached.append(np.zeros((k, 0), dtype=np.float64))
+                    cached.append(_projector_basis_mgs2(p_sig, tol=1e-6))
                 basis_cache[key] = cached
 
             for p_idx, blk in enumerate(cached):

@@ -13,13 +13,15 @@ if "--deterministic" in _sys.argv[1:]:
     for _det_env_key in (
         "VECLIB_MAXIMUM_THREADS",
         "OPENBLAS_NUM_THREADS",
+        "GOTO_NUM_THREADS",
         "MKL_NUM_THREADS",
         "OMP_NUM_THREADS",
         "BLIS_NUM_THREADS",
+        "NUMEXPR_NUM_THREADS",
         "RAYON_NUM_THREADS",
     ):
         _os.environ[_det_env_key] = "1"
-    _os.environ.setdefault("MKL_CBWR", "COMPATIBLE")
+    _os.environ["MKL_CBWR"] = "COMPATIBLE"
 
 from rfauto_helm.config import GateConfig, RooflineConfig, SolverConfig
 from rfauto_helm.solver.bilin import bilin_dot, check_complex_symmetry
@@ -28,7 +30,7 @@ from rfauto_helm.solver.roussopoulos_gate import (
     evaluate_roussopoulos_gate,
 )
 
-__version__ = "2.16.0"
+__version__ = "2.16.1"
 
 __all__ = [
     "GateConfig",

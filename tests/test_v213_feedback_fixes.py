@@ -331,7 +331,7 @@ def test_helm02_memory_estimator_config_ooc_and_reduced_basis() -> None:
 def test_helm07_audit_mesh_cli_and_version(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert __version__ == "2.16.0"
+    assert __version__ == "2.16.1"
     from rfauto_helm.fem.rf_geometry import RectWaveguideIrisSpec
 
     mesh, mats, bcs = mesh_rect_waveguide_iris(RectWaveguideIrisSpec(nx=2, ny=1, nz=3))

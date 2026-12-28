@@ -35,6 +35,6 @@
 - `rfauto-helm solve-ddm [--spec spec.json] [--mode {dense,implicit_krylov,oras_robin}] --json`
 - `rfauto-helm mcp` (optional stdio MCP server, 13 tools, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — `v2.16.0`)
-- Published Release wheels (`v2.16.0`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.16.0
+## Installation (GitHub-Only, No PyPI — `v2.16.1`)
+- Published Release wheels (`v2.16.1`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.16.1
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`
