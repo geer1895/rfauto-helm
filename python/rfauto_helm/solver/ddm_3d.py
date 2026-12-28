@@ -477,23 +477,29 @@ class ORASDDMSolver3D:
                 return z0 + w - corr
             return self._apply_fine_oras_1d(rv)
 
-        # 2D batch path (n_dofs, nrhs)
-        if self._using_rust:
-            zr, zi = self._rust_pool.apply_oras_batch(
-                np.ascontiguousarray(arr.real, dtype=np.float64),
-                np.ascontiguousarray(arr.imag, dtype=np.float64),
-                False,
+        # 2D batch path (n_dofs, nrhs) — unified with 1D balanced two-level hybrid deflation
+        def _apply_fine_batch(mat: np.ndarray) -> np.ndarray:
+            if self._using_rust:
+                zr, zi = self._rust_pool.apply_oras_batch(
+                    np.ascontiguousarray(mat.real, dtype=np.float64),
+                    np.ascontiguousarray(mat.imag, dtype=np.float64),
+                    False,
+                )
+                return np.asarray(zr + 1j * zi, dtype=np.complex128)
+            return np.column_stack(
+                [self._apply_fine_oras_1d(mat[:, c]) for c in range(mat.shape[1])]
             )
-            Z_out = np.asarray(zr + 1j * zi, dtype=np.complex128)
-        else:
-            Z_out = np.column_stack(
-                [self._apply_fine_oras_1d(arr[:, c]) for c in range(arr.shape[1])]
-            )
+
         if self.Z_coarse is not None and self.Z_coarse_t is not None and self._E_lu is not None:
-            res_c = self.Z_coarse_t @ (arr - self.A @ Z_out)
-            c_sol = linalg.lu_solve(self._E_lu, res_c, check_finite=False)
-            Z_out = Z_out + self.Z_coarse @ c_sol
-        return Z_out
+            z0 = self.Z_coarse @ linalg.lu_solve(
+                self._E_lu, self.Z_coarse_t @ arr, check_finite=False
+            )
+            w = _apply_fine_batch(arr - self.A @ z0)
+            corr = self.Z_coarse @ linalg.lu_solve(
+                self._E_lu, self.Z_coarse_t @ (self.A @ w), check_finite=False
+            )
+            return z0 + w - corr
+        return _apply_fine_batch(arr)
 
     def solve(
         self,
@@ -605,6 +611,9 @@ class SubdomainSchur3D:
         self._A = A_csr
         self._B = B_arr
         self._part = part
+        self._M_mass = M_mass
+        self._alpha_2 = None
+        self._geneo_modes_per_sub = 4
         self.n_factorizations: int = 0
         self.last_krylov_iters: int = 0
         self._oras: ORASDDMSolver3D | None = None
@@ -621,7 +630,9 @@ class SubdomainSchur3D:
                 overlap_layers=overlap_layers,
                 k0=float(k0),
                 alpha_0=alpha0,
+                alpha_2=self._alpha_2,
                 use_geneo=use_geneo,
+                geneo_modes_per_sub=self._geneo_modes_per_sub,
                 use_rust=True,
             )
             self.gamma_idx = np.empty(0, dtype=np.int64)
@@ -975,14 +986,24 @@ class SubdomainSchur3D:
         """Re-factor ONLY `subdomain_idx` while reusing all untouched subdomains."""
         self._A = A_new.tocsr()
         if self.mode == "oras_robin" and self._oras is not None:
+            prev_m_mass = self._oras.M_mass if self._oras.M_mass is not None else self._M_mass
+            prev_alpha_0 = self._oras.alpha_0
+            prev_alpha_2 = self._oras.alpha_2
+            prev_k0 = self._oras.k0
+            prev_overlap = self._oras.overlap_layers
+            prev_geneo = self._oras.use_geneo
+            prev_geneo_modes = self._oras.geneo_modes_per_sub
             self._oras.close()
             self._oras = ORASDDMSolver3D(
                 self._A,
                 self._part,
-                overlap_layers=self._oras.overlap_layers,
-                k0=self._oras.k0,
-                alpha_0=self._oras.alpha_0,
-                use_geneo=self._oras.use_geneo,
+                M_mass=prev_m_mass,
+                overlap_layers=prev_overlap,
+                k0=prev_k0,
+                alpha_0=prev_alpha_0,
+                alpha_2=prev_alpha_2,
+                use_geneo=prev_geneo,
+                geneo_modes_per_sub=prev_geneo_modes,
                 use_rust=True,
             )
             self.n_factorizations += 1
@@ -1043,6 +1064,7 @@ class EliminationTreeSchur3D:
 
         # Map each DOF to its subdomain index 0..S-1
         lbl_to_id = {lbl: idx for idx, lbl in enumerate(self.sub_labels)}
+        self._lbl_to_sub_idx: dict[int, int] = lbl_to_id
         self._dof_sub = np.array([lbl_to_id[int(p)] for p in part], dtype=np.int64)
 
         if port_dofs_override is not None:
@@ -1220,9 +1242,19 @@ class EliminationTreeSchur3D:
         self.total_nodes_factored += factored
 
     def mark_dirty(self, subdomain_ids: list[int] | np.ndarray) -> None:
-        """Mark leaves in `subdomain_ids` and their ancestor paths to root as dirty."""
+        """Mark leaves in `subdomain_ids` (partition labels or 0-based indices) as dirty."""
         for sid in subdomain_ids:
-            nid: int | None = self._leaf_node_ids[int(sid)]
+            sid_int = int(sid)
+            if sid_int in self._lbl_to_sub_idx:
+                sub_idx = self._lbl_to_sub_idx[sid_int]
+            elif sid_int in self._leaf_node_ids:
+                sub_idx = sid_int
+            else:
+                raise KeyError(
+                    f"Unknown subdomain id {sid_int!r}; expected one of "
+                    f"labels={self.sub_labels} or 0..{self.n_subdomains - 1}"
+                )
+            nid: int | None = self._leaf_node_ids[sub_idx]
             while nid is not None:
                 self._nodes[nid].dirty = True
                 nid = self._nodes[nid].parent

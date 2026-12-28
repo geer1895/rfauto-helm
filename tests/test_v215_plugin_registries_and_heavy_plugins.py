@@ -104,11 +104,12 @@ def _build_1d_slab_mesh(
 
 def test_version_215_and_skill_mirror_parity() -> None:
     root = Path(__file__).resolve().parent.parent
-    assert rfauto_helm.__version__ == "2.15.0"
-    assert _helm_core.core_version() == "2.15.0"
+    assert rfauto_helm.__version__ == "2.15.1"
+    assert _helm_core.core_version() == "2.15.1"
     s1 = (root / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     s2 = (root / ".agents" / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     assert s1 == s2
+    assert b"\r\n" not in s1
 
 
 def test_zero_eager_heavy_imports_on_backends_package() -> None:
@@ -364,3 +365,298 @@ def test_cli_help_plugins_and_heavy_commands(capsys: pytest.CaptureFixture[str])
     assert cli_main(["solve-ddm", "--mode", "oras_robin", "--json"]) == 0
     ddm = json.loads(capsys.readouterr().out)
     assert ddm["ok"] is True and ddm["rel_err_vs_direct"] < 1e-11
+    assert ddm["schema_version"] == "3.0"
+
+
+def test_v2151_rust_bounds_safety_no_panic() -> None:
+    # 1. symmetric_gs_sweep_csr_soa rejects malformed indptr / out-of-range indices with ValueError
+    with pytest.raises(ValueError, match="indptr"):
+        _helm_core.symmetric_gs_sweep_csr_soa(
+            np.array([1, 2], dtype=np.int64),
+            np.array([0], dtype=np.int64),
+            np.array([1.0]),
+            np.array([0.0]),
+            np.array([0.0]),
+            np.array([0.0]),
+            np.array([1.0]),
+            np.array([0.0]),
+        )
+    with pytest.raises(ValueError, match="out of range"):
+        _helm_core.symmetric_gs_sweep_csr_soa(
+            np.array([0, 1, 2], dtype=np.int64),
+            np.array([0, 99], dtype=np.int64),
+            np.array([1.0, 1.0]),
+            np.array([0.0, 0.0]),
+            np.array([0.0, 0.0]),
+            np.array([0.0, 0.0]),
+            np.array([1.0, 1.0]),
+            np.array([0.0, 0.0]),
+        )
+
+    # 2. OrasSubdomainPool.add_subdomain rejects malformed col_ptr / row_idx with ValueError
+    pool = _helm_core.OrasSubdomainPool(4)
+    with pytest.raises(ValueError, match="col_ptr"):
+        pool.add_subdomain(
+            np.array([0, 1], dtype=np.int64),
+            np.array([1.0, 1.0]),
+            np.array([0, 2, 1], dtype=np.int64),
+            np.array([0], dtype=np.int64),
+            np.array([1.0]),
+            np.array([0.0]),
+        )
+    with pytest.raises(ValueError, match="row_idx"):
+        pool.add_subdomain(
+            np.array([0, 1], dtype=np.int64),
+            np.array([1.0, 1.0]),
+            np.array([0, 1, 1], dtype=np.int64),
+            np.array([5], dtype=np.int64),
+            np.array([1.0]),
+            np.array([0.0]),
+        )
+
+    # 3. solve_strumpack_rocm_csc_rs remains honest when absent (no panic/fake)
+    with pytest.raises(RuntimeError, match="unavailable"):
+        _helm_core.solve_strumpack_rocm_csc_rs(
+            2,
+            np.array([0, 1, 2], dtype=np.int64),
+            np.array([0, 1], dtype=np.int64),
+            np.array([2.0, 2.0]),
+            np.array([0.0, 0.0]),
+            np.array([[1.0], [1.0]]),
+            np.array([[0.0], [0.0]]),
+            lib_path="__definitely_missing_libstrumpack_xyz__.so",
+        )
+
+
+def test_v2151_non_reciprocal_pixel_adjoint_matches_fd() -> None:
+    n = 8
+    # Intentionally non-reciprocal complex matrix (upper != lower)
+    main = np.full(n, 2.6 + 0.12j, dtype=np.complex128)
+    upper = np.full(n - 1, -0.9 + 0.05j, dtype=np.complex128)
+    lower = np.full(n - 1, -1.25 - 0.08j, dtype=np.complex128)
+    a_base = sparse.diags([lower, main, upper], offsets=[-1, 0, 1], format="csc")
+    m_mat = sparse.eye(n, format="csc", dtype=np.complex128)
+    freqs = np.array([9.0e9, 10.5e9], dtype=np.float64)
+
+    def _assemble_bg(f_hz: float) -> sparse.spmatrix:
+        return (a_base - 0.4 * ((f_hz / 10.0e9) ** 2) * m_mat).tocsc()
+
+    B = np.zeros((n, 2), dtype=np.complex128)
+    B[0, 0] = 1.0
+    B[-1, 1] = 1.0
+    groups = [np.array([2], dtype=np.int64), np.array([4], dtype=np.int64)]
+    eng = DifferentiablePixelSchur(_assemble_bg, B, groups, freqs, y_max=40.0, simp_p=1.0)
+
+    def _loss(s_mat: np.ndarray) -> tuple[float, np.ndarray]:
+        # Asymmetric port weighting so non-reciprocity error cannot cancel
+        w = np.array([[1.0, 2.5], [0.4, 1.3]], dtype=np.float64)
+        val = float(np.sum(w * (np.abs(s_mat) ** 2)))
+        return val, 2.0 * w[np.newaxis, :, :] * np.conj(s_mat)
+
+    rho = np.array([0.4, 0.7], dtype=np.float64)
+    _, grad_adj, s_cont = eng.eval_continuous_with_grad(rho, _loss)
+
+    # Verify forward solve matches monolithic non-reciprocal matrix (A + Z_p diag(y) Z_p^T)
+    for fi, f_hz in enumerate(freqs):
+        a_f = _assemble_bg(float(f_hz)).toarray()
+        a_f[2, 2] += 40.0 * rho[0]
+        a_f[4, 4] += 40.0 * rho[1]
+        s_ref = B.T @ np.linalg.solve(a_f, B)
+        np.testing.assert_allclose(s_cont[fi], s_ref, rtol=1e-11, atol=1e-12)
+
+    eps = 1e-6
+    for k in range(2):
+        rp, rm = rho.copy(), rho.copy()
+        rp[k] += eps
+        rm[k] -= eps
+        lp, _, _ = eng.eval_continuous_with_grad(rp, _loss)
+        lm, _, _ = eng.eval_continuous_with_grad(rm, _loss)
+        fd = (lp - lm) / (2.0 * eps)
+        np.testing.assert_allclose(grad_adj[k], fd, rtol=1e-5, atol=1e-6)
+
+
+def test_v2151_electro_thermal_use_rust_degen_and_neumann_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    verts, tets, _ = _build_1d_slab_mesh(nx=2, length_m=0.01)
+    k_arr = np.full(tets.shape[0], 400.0, dtype=np.float64)
+    q_arr = np.full(tets.shape[0], 1.0e8, dtype=np.float64)
+    d_nodes = np.flatnonzero((np.abs(verts[:, 0]) <= 1e-12) | (np.abs(verts[:, 0] - 0.01) <= 1e-12))
+
+    # --no-rust / use_rust=False must NOT invoke Rust assemble_thermal_tet_p1_csr
+    def _boom(*_a, **_kw):
+        raise AssertionError("Rust thermal kernel must not be called when use_rust=False")
+
+    monkeypatch.setattr(_helm_core, "assemble_thermal_tet_p1_csr", _boom)
+    t_node, _ = solve_steady_state_thermal(
+        verts, tets, k_arr, q_arr, d_nodes, t_ambient_c=25.0, use_rust=False
+    )
+    assert np.all(np.isfinite(t_node))
+
+    # Degenerate zero-volume tet is skipped gracefully in reference assembler
+    verts_deg = np.vstack([verts, verts[0]])
+    tets_deg = np.vstack([tets, np.array([[0, 1, 2, verts.shape[0]]], dtype=np.int64)])
+    k_deg = np.append(k_arr, 400.0)
+    q_deg = np.append(q_arr, 1.0e8)
+    K_d, rhs_d = assemble_thermal_tet_p1_reference(verts_deg, tets_deg, k_deg, q_deg)
+    assert K_d.shape[0] == verts_deg.shape[0] and np.all(np.isfinite(rhs_d))
+
+    # Pure Neumann (no Dirichlet, no positive Robin) raises ValueError
+    with pytest.raises(ValueError, match="pure Neumann"):
+        solve_steady_state_thermal(verts, tets, k_arr, q_arr, dirichlet_nodes=None, use_rust=False)
+    with pytest.raises(ValueError, match="k_thermal"):
+        solve_steady_state_thermal(
+            verts, tets, np.zeros_like(k_arr), q_arr, d_nodes, use_rust=False
+        )
+
+
+def test_v2151_ddm_1d_2d_parity_update_and_elim_tree_labels() -> None:
+    from rfauto_helm.solver.ddm_3d import EliminationTreeSchur3D
+
+    n = 24
+    diag = np.full(n, 2.5 - 0.12j, dtype=np.complex128)
+    off = np.full(n - 1, -1.0 + 0.02j, dtype=np.complex128)
+    A = sparse.diags([off, diag, off], offsets=[-1, 0, 1], format="csr")
+    B = np.zeros((n, 2), dtype=np.complex128)
+    B[0, 0] = 1.0
+    B[-1, 1] = 1.0
+    part = np.arange(n, dtype=np.int64) // 8
+
+    # 1D and 2D batch apply_precond must match identically
+    with ORASDDMSolver3D(A, part, overlap_layers=2, use_geneo=True) as oras:
+        z_1d = oras.apply_precond(B[:, 0])
+        z_2d = oras.apply_precond(B)[:, 0]
+        np.testing.assert_allclose(z_1d, z_2d, rtol=1e-12, atol=1e-12)
+
+    # SubdomainSchur3D oras_robin update preserves M_mass & geneo_modes_per_sub
+    M = sparse.eye(n, format="csr", dtype=np.complex128) * 0.1
+    with SubdomainSchur3D(A, B, part, mode="oras_robin", M_mass=M, k0=2.0) as schur:
+        assert schur._oras is not None
+        schur._oras.geneo_modes_per_sub = 3
+        schur.update_subdomain_operator(0, A)
+        assert schur._oras.M_mass is M
+        assert schur._oras.geneo_modes_per_sub == 3
+
+    # EliminationTreeSchur3D accepts non-zero-based partition labels
+    labels = np.where(part == 0, 10, np.where(part == 1, 20, 30))
+    tree = EliminationTreeSchur3D(A, B, labels)
+    tree.mark_dirty([10])
+    A2 = A.copy().tocsr()
+    A2[0, 0] += 0.25
+    tree.update_dirty_subdomains([10], A2)
+    s_tree = tree.solve_raw_s()
+    s_ref = B.T @ spla.spsolve(A2.tocsc(), B)
+    np.testing.assert_allclose(s_tree, s_ref, rtol=1e-11, atol=1e-12)
+
+
+def test_v2151_registries_diagnostics_factory_probe_and_exts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rfauto_helm.io.importers.registry import ImporterSpec
+    from rfauto_helm.solver.plugin_dispatch import SolverPluginSpec
+
+    # Importer extension parity with cam_equiv
+    i_reg_builtin = LayoutImporterRegistry()
+    assert i_reg_builtin.resolve_for_path("job.zip").name == "gerber"
+    assert i_reg_builtin.resolve_for_path("board.ipc2581").name == "ipc2581"
+    assert i_reg_builtin.resolve_for_path("chip.gdsii").name == "gdsii"
+    assert i_reg_builtin.resolve_for_path("inner.g3").name == "gerber"
+
+    class _UnavailBackend:
+        @staticmethod
+        def is_available() -> bool:
+            return False
+
+    def _unavail_factory():
+        return _UnavailBackend()
+
+    def _bad_ep():
+        raise RuntimeError("boom")
+
+    def _fake_ep(group: str):
+        if group == "rfauto_helm.backends":
+            return [SimpleNamespace(name="unavail_fac", load=lambda: _unavail_factory)]
+        if group == "rfauto_helm.hb_devices":
+            return [
+                SimpleNamespace(name="broken_hb", load=_bad_ep),
+                SimpleNamespace(
+                    name="alias_hb",
+                    load=lambda: (
+                        lambda: HBDeviceSpec(
+                            name="wrong_inner_name",
+                            n_ports=1,
+                            description="Mismatched spec name",
+                            default_params_fn=dict,
+                        )
+                    ),
+                ),
+            ]
+        if group == "rfauto_helm.importers":
+            return [
+                SimpleNamespace(
+                    name="spec_imp",
+                    load=lambda: ImporterSpec(
+                        name="spec_imp",
+                        extensions=(".mycad",),
+                        loader=lambda p: {"p": str(p)},
+                        description="Spec EP",
+                    ),
+                )
+            ]
+        if group == "rfauto_helm.solvers":
+            return [
+                SimpleNamespace(
+                    name="spec_sol",
+                    load=lambda: SolverPluginSpec(
+                        name="spec_sol",
+                        runner=lambda **kw: {"plugin": "spec_sol", "kw": kw},
+                        description="Spec Solver EP",
+                    ),
+                )
+            ]
+        return []
+
+    monkeypatch.setattr(importlib.metadata, "entry_points", _fake_ep)
+
+    b_reg = BackendRegistry()
+    rows = {r["name"]: r for r in b_reg.probe_all()}
+    assert rows["unavail_fac"]["available"] is False
+
+    with pytest.warns(RuntimeWarning):
+        h_reg = HBDeviceRegistry()
+        assert h_reg.get("alias_hb").name == "alias_hb"
+    assert len(h_reg.discovery_errors) == 1
+    assert h_reg.discovery_errors[0]["name"] == "broken_hb"
+
+    i_reg = LayoutImporterRegistry()
+    assert i_reg.resolve_for_path("foo.mycad").name == "spec_imp"
+
+    s_reg = SolverModuleRegistry()
+    assert s_reg.dispatch("spec_sol", k=3) == {"plugin": "spec_sol", "kw": {"k": 3}}
+
+
+def test_v2151_cli_validation_and_strumpack_choice(capsys: pytest.CaptureFixture[str]) -> None:
+    from rfauto_helm.config import SolverConfig
+
+    # SolverConfig accepts strumpack_rocm so select_backend fails honestly with RuntimeError
+    cfg = SolverConfig(backend="strumpack_rocm")
+    assert cfg.backend == "strumpack_rocm"
+
+    # CLI accepts --backend strumpack_rocm on benchmark and fails loudly when unavailable
+    rc_bm = cli_main(["benchmark", "--backend", "strumpack_rocm", "--n-freqs", "3", "--json"])
+    assert rc_bm != 0
+    err_out = capsys.readouterr()
+    assert "not available" in (err_out.out + err_out.err).lower()
+
+    # Strict mask validation & numeric guards
+    assert cli_main(["solve-pixel", "--mask", "abc", "--json"]) == 2
+    assert cli_main(["solve-pixel", "--n-dofs", "2", "--json"]) == 2
+    assert cli_main(["solve-thermal", "--k-thermal", "-1", "--json"]) == 2
+    assert cli_main(["solve-thermal", "--nx", "0", "--json"]) == 2
+    assert cli_main(["solve-ddm", "--n-subdomains", "1", "--json"]) == 2
+    capsys.readouterr()
+
+    # plugins --json includes schema_version and ok
+    assert cli_main(["plugins", "--json"]) == 0
+    pl = json.loads(capsys.readouterr().out)
+    assert pl["schema_version"] == "3.0" and pl["ok"] is True

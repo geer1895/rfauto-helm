@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -22,7 +24,11 @@ def _build_demo_pixel_system(
 ) -> tuple[Any, np.ndarray, list[np.ndarray], np.ndarray]:
     """Build a compact complex-symmetric 1D coupled resonator chain for `solve-pixel`."""
     n = int(n_interior)
-    p = min(int(n_pixels), max(1, n - 2))
+    p = int(n_pixels)
+    if n < 3:
+        raise ValueError(f"n_interior / --n-dofs must be >= 3, got {n}")
+    if p < 1 or p > n - 2:
+        raise ValueError(f"n_pixels ({p}) must satisfy 1 <= n_pixels <= n_dofs - 2 ({n - 2})")
     main_base = np.full(n, 2.0 + 0.05j, dtype=np.complex128)
     off = np.full(n - 1, -1.0, dtype=np.complex128)
     k_mat = sparse.diags([off, main_base, off], offsets=[-1, 0, 1], format="csc")
@@ -43,29 +49,49 @@ def _build_demo_pixel_system(
 
 def _cmd_solve_pixel(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
-    if args.spec is not None:
-        spec = json.loads(read_text_bom_safe(args.spec))
-        n = int(spec.get("n_interior", 8))
-        n_pix = int(spec.get("n_pixels", 3))
-        freqs_hz = np.asarray(spec.get("freqs_hz", [9.5e9, 10.0e9, 10.5e9]), dtype=np.float64)
-        mask_raw = spec.get("binary_mask")
-        assemble_bg, b_ports, pixel_groups, _ = _build_demo_pixel_system(n, n_pix)
-    else:
-        assemble_bg, b_ports, pixel_groups, freqs_hz = _build_demo_pixel_system(
-            n_interior=int(args.n_dofs), n_pixels=int(args.n_pixels)
-        )
-        mask_raw = None
-
-    if args.mask:
-        mask = np.array([ch == "1" for ch in str(args.mask).strip()], dtype=bool)
-        if mask.size != len(pixel_groups):
-            raise ValueError(
-                f"--mask length {mask.size} does not match n_pixels={len(pixel_groups)}"
+    try:
+        if args.spec is not None:
+            spec = json.loads(read_text_bom_safe(args.spec))
+            n = int(spec.get("n_interior", 8))
+            n_pix = int(spec.get("n_pixels", 3))
+            freqs_hz = np.asarray(spec.get("freqs_hz", [9.5e9, 10.0e9, 10.5e9]), dtype=np.float64)
+            if (
+                freqs_hz.size == 0
+                or not bool(np.all(np.isfinite(freqs_hz)))
+                or bool(np.any(freqs_hz <= 0.0))
+            ):
+                raise ValueError("spec 'freqs_hz' must be non-empty positive finite frequencies")
+            mask_raw = spec.get("binary_mask")
+            assemble_bg, b_ports, pixel_groups, _ = _build_demo_pixel_system(n, n_pix)
+        else:
+            assemble_bg, b_ports, pixel_groups, freqs_hz = _build_demo_pixel_system(
+                n_interior=int(args.n_dofs), n_pixels=int(args.n_pixels)
             )
-    elif mask_raw is not None:
-        mask = np.asarray(mask_raw, dtype=bool)
-    else:
-        mask = np.array([i % 2 == 0 for i in range(len(pixel_groups))], dtype=bool)
+            mask_raw = None
+
+        if args.mask is not None:
+            raw_mask = str(args.mask).strip()
+            bad_chars = sorted(set(raw_mask) - {"0", "1"})
+            if not raw_mask or bad_chars:
+                raise ValueError(
+                    f"--mask must contain only '0'/'1' characters, got {args.mask!r}"
+                )
+            mask = np.array([ch == "1" for ch in raw_mask], dtype=bool)
+            if mask.size != len(pixel_groups):
+                raise ValueError(
+                    f"--mask length {mask.size} does not match n_pixels={len(pixel_groups)}"
+                )
+        elif mask_raw is not None:
+            mask = np.asarray(mask_raw, dtype=bool)
+            if mask.size != len(pixel_groups):
+                raise ValueError(
+                    f"binary_mask length {mask.size} does not match n_pixels={len(pixel_groups)}"
+                )
+        else:
+            mask = np.array([i % 2 == 0 for i in range(len(pixel_groups))], dtype=bool)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     res = solver_module_registry.dispatch(
         "pixel_schur_3d",
@@ -79,6 +105,7 @@ def _cmd_solve_pixel(args: argparse.Namespace) -> int:
     elapsed_s = time.perf_counter() - t0
     s_mat = np.asarray(res["s_matrix"], dtype=np.complex128)
     payload: dict[str, Any] = {
+        "schema_version": "3.0",
         "ok": True,
         "plugin": res["plugin"],
         "mode": res["mode"],
@@ -97,9 +124,9 @@ def _cmd_solve_pixel(args: argparse.Namespace) -> int:
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        out_p.write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, allow_nan=False, indent=2))
     else:
         print(
             f"solve-pixel ({res['mode']}): n_pixels={res['n_pixels']}, "
@@ -153,50 +180,84 @@ def _build_1d_slab_tet_mesh(
 
 def _cmd_solve_thermal(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
-    if args.spec is not None:
-        spec = json.loads(read_text_bom_safe(args.spec))
-        verts = np.asarray(spec["vertices"], dtype=np.float64)
-        tets = np.asarray(spec["tets"], dtype=np.int64)
-        k_val = spec["k_thermal"]
-        k_th = (
-            np.full(tets.shape[0], float(k_val), dtype=np.float64)
-            if np.ndim(k_val) == 0
-            else np.asarray(k_val, dtype=np.float64)
-        )
-        q_val = spec["q_vol"]
-        q_vol = (
-            np.full(tets.shape[0], float(q_val), dtype=np.float64)
-            if np.ndim(q_val) == 0
-            else np.asarray(q_val, dtype=np.float64)
-        )
-        d_nodes = np.asarray(spec.get("dirichlet_nodes", []), dtype=np.int64)
-        t_amb = float(spec.get("t_ambient_c", args.t_ambient_c))
-        analytic_err = None
-    else:
-        length_m = float(args.length_m)
-        k_scalar = float(args.k_thermal)
-        q_scalar = float(args.q_vol)
-        t_amb = float(args.t_ambient_c)
-        verts, tets = _build_1d_slab_tet_mesh(nx=int(args.nx), length_m=length_m)
-        k_th = np.full(tets.shape[0], k_scalar, dtype=np.float64)
-        q_vol = np.full(tets.shape[0], q_scalar, dtype=np.float64)
-        # Fixed T = T_amb at both x=0 and x=L -> exact 1D parabolic conduction profile:
-        # T(x) = T_amb + (q_vol / (2 * k)) * x * (L - x)
-        d_nodes = np.flatnonzero(
-            (np.abs(verts[:, 0]) <= 1e-12) | (np.abs(verts[:, 0] - length_m) <= 1e-12)
-        )
-        analytic_err = 0.0
+    conv_tris: np.ndarray | None = None
+    h_conv: float | np.ndarray = 0.0
+    q_surface_rhs: np.ndarray | None = None
+    try:
+        if args.spec is not None:
+            spec = json.loads(read_text_bom_safe(args.spec))
+            verts = np.asarray(spec["vertices"], dtype=np.float64)
+            tets = np.asarray(spec["tets"], dtype=np.int64)
+            k_val = spec["k_thermal"]
+            k_th = (
+                np.full(tets.shape[0], float(k_val), dtype=np.float64)
+                if np.ndim(k_val) == 0
+                else np.asarray(k_val, dtype=np.float64)
+            )
+            q_val = spec["q_vol"]
+            q_vol = (
+                np.full(tets.shape[0], float(q_val), dtype=np.float64)
+                if np.ndim(q_val) == 0
+                else np.asarray(q_val, dtype=np.float64)
+            )
+            d_nodes = np.asarray(spec.get("dirichlet_nodes", []), dtype=np.int64)
+            t_amb = float(spec.get("t_ambient_c", args.t_ambient_c))
+            if not math.isfinite(t_amb):
+                raise ValueError("t_ambient_c must be finite")
+            if spec.get("conv_tris") is not None:
+                conv_tris = np.asarray(spec["conv_tris"], dtype=np.int64)
+            if spec.get("h_conv") is not None:
+                h_raw = spec["h_conv"]
+                h_conv = (
+                    float(h_raw)
+                    if np.ndim(h_raw) == 0
+                    else np.asarray(h_raw, dtype=np.float64)
+                )
+            if spec.get("q_surface_rhs") is not None:
+                q_surface_rhs = np.asarray(spec["q_surface_rhs"], dtype=np.float64)
+            analytic_err = None
+        else:
+            nx = int(args.nx)
+            length_m = float(args.length_m)
+            k_scalar = float(args.k_thermal)
+            q_scalar = float(args.q_vol)
+            t_amb = float(args.t_ambient_c)
+            if nx < 1:
+                raise ValueError(f"--nx must be >= 1, got {nx}")
+            if not math.isfinite(length_m) or length_m <= 0.0:
+                raise ValueError(f"--length-m must be finite and > 0, got {length_m}")
+            if not math.isfinite(k_scalar) or k_scalar <= 0.0:
+                raise ValueError(f"--k-thermal must be finite and > 0, got {k_scalar}")
+            if not math.isfinite(q_scalar):
+                raise ValueError(f"--q-vol must be finite, got {q_scalar}")
+            if not math.isfinite(t_amb):
+                raise ValueError(f"--t-ambient-c must be finite, got {t_amb}")
+            verts, tets = _build_1d_slab_tet_mesh(nx=nx, length_m=length_m)
+            k_th = np.full(tets.shape[0], k_scalar, dtype=np.float64)
+            q_vol = np.full(tets.shape[0], q_scalar, dtype=np.float64)
+            # Fixed T = T_amb at both x=0 and x=L -> exact 1D parabolic conduction profile:
+            # T(x) = T_amb + (q_vol / (2 * k)) * x * (L - x)
+            d_nodes = np.flatnonzero(
+                (np.abs(verts[:, 0]) <= 1e-12) | (np.abs(verts[:, 0] - length_m) <= 1e-12)
+            )
+            analytic_err = 0.0
 
-    res = solver_module_registry.dispatch(
-        "electro_thermal",
-        vertices=verts,
-        tets=tets,
-        k_thermal=k_th,
-        q_vol=q_vol,
-        dirichlet_nodes=d_nodes,
-        t_ambient_c=t_amb,
-        use_rust=not bool(args.no_rust),
-    )
+        res = solver_module_registry.dispatch(
+            "electro_thermal",
+            vertices=verts,
+            tets=tets,
+            k_thermal=k_th,
+            q_vol=q_vol,
+            dirichlet_nodes=d_nodes,
+            t_ambient_c=t_amb,
+            conv_tris=conv_tris,
+            h_conv=h_conv,
+            q_surface_rhs=q_surface_rhs,
+            use_rust=not bool(args.no_rust),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     elapsed_s = time.perf_counter() - t0
     t_node = np.asarray(res["t_node_c"], dtype=np.float64)
     if analytic_err is not None:
@@ -207,6 +268,7 @@ def _cmd_solve_thermal(args: argparse.Namespace) -> int:
         analytic_err = float(np.max(np.abs(t_node - t_exact)))
 
     payload: dict[str, Any] = {
+        "schema_version": "3.0",
         "ok": True,
         "plugin": res["plugin"],
         "n_nodes": int(res["n_nodes"]),
@@ -220,9 +282,9 @@ def _cmd_solve_thermal(args: argparse.Namespace) -> int:
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        out_p.write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, allow_nan=False, indent=2))
     else:
         print(
             f"solve-thermal: n_nodes={payload['n_nodes']}, "
@@ -249,28 +311,39 @@ def _build_demo_ddm_system(
 
 def _cmd_solve_ddm(args: argparse.Namespace) -> int:
     t0 = time.perf_counter()
-    if args.spec is not None:
-        spec = json.loads(read_text_bom_safe(args.spec))
-        n = int(spec["dim"])
-        a_csr = sparse.csr_matrix(
-            (
-                np.asarray(spec["val_re"], dtype=np.float64)
-                + 1j * np.asarray(spec["val_im"], dtype=np.float64),
-                np.asarray(spec["indices"], dtype=np.int64),
-                np.asarray(spec["indptr"], dtype=np.int64),
-            ),
-            shape=(n, n),
-        )
-        b = np.asarray(spec["rhs_re"], dtype=np.float64) + 1j * np.asarray(
-            spec["rhs_im"], dtype=np.float64
-        )
-        if b.ndim == 1:
-            b = b[:, np.newaxis]
-        part = np.asarray(spec["dof_partition"], dtype=np.int64)
-    else:
-        a_csr, b, part = _build_demo_ddm_system(
-            n_per_sub=int(args.n_per_sub), n_sub=int(args.n_subdomains)
-        )
+    try:
+        if int(args.overlap_layers) < 1:
+            raise ValueError(f"--overlap-layers must be >= 1, got {args.overlap_layers}")
+        tol_val = float(args.tol)
+        if not math.isfinite(tol_val) or tol_val <= 0.0:
+            raise ValueError(f"--tol must be finite and > 0, got {args.tol}")
+        if args.spec is not None:
+            spec = json.loads(read_text_bom_safe(args.spec))
+            n = int(spec["dim"])
+            a_csr = sparse.csr_matrix(
+                (
+                    np.asarray(spec["val_re"], dtype=np.float64)
+                    + 1j * np.asarray(spec["val_im"], dtype=np.float64),
+                    np.asarray(spec["indices"], dtype=np.int64),
+                    np.asarray(spec["indptr"], dtype=np.int64),
+                ),
+                shape=(n, n),
+            )
+            b = np.asarray(spec["rhs_re"], dtype=np.float64) + 1j * np.asarray(
+                spec["rhs_im"], dtype=np.float64
+            )
+            if b.ndim == 1:
+                b = b[:, np.newaxis]
+            part = np.asarray(spec["dof_partition"], dtype=np.int64)
+        else:
+            if int(args.n_per_sub) < 2 or int(args.n_subdomains) < 2:
+                raise ValueError("--n-per-sub and --n-subdomains must both be >= 2")
+            a_csr, b, part = _build_demo_ddm_system(
+                n_per_sub=int(args.n_per_sub), n_sub=int(args.n_subdomains)
+            )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     res = solver_module_registry.dispatch(
         "ddm_3d",
@@ -283,13 +356,17 @@ def _cmd_solve_ddm(args: argparse.Namespace) -> int:
     )
     elapsed_s = time.perf_counter() - t0
     s_raw = np.asarray(res["s_raw"], dtype=np.complex128)
-    s_ref = b.T @ spla.spsolve(a_csr.tocsc(), b)
-    rel_err = float(np.linalg.norm(s_raw - s_ref) / max(float(np.linalg.norm(s_ref)), 1e-30))
+    n_dofs = int(a_csr.shape[0])
+    rel_err: float | None = None
+    if args.spec is None or n_dofs <= 256:
+        s_ref = b.T @ spla.spsolve(a_csr.tocsc(), b)
+        rel_err = float(np.linalg.norm(s_raw - s_ref) / max(float(np.linalg.norm(s_ref)), 1e-30))
     payload: dict[str, Any] = {
+        "schema_version": "3.0",
         "ok": True,
         "plugin": res["plugin"],
         "mode": res["mode"],
-        "n_dofs": int(a_csr.shape[0]),
+        "n_dofs": n_dofs,
         "n_subdomains": int(res["n_subdomains"]),
         "rel_err_vs_direct": rel_err,
         "elapsed_s": float(elapsed_s),
@@ -300,13 +377,14 @@ def _cmd_solve_ddm(args: argparse.Namespace) -> int:
     if args.out:
         out_p = Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        out_p.write_text(json.dumps(payload, allow_nan=False, indent=2) + "\n", encoding="utf-8")
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, allow_nan=False, indent=2))
     else:
+        err_s = f"{rel_err:.3e}" if rel_err is not None else "skipped(n>256)"
         print(
             f"solve-ddm ({res['mode']}): n_dofs={payload['n_dofs']}, "
-            f"n_sub={payload['n_subdomains']}, rel_err={rel_err:.3e}, elapsed={elapsed_s:.4f}s"
+            f"n_sub={payload['n_subdomains']}, rel_err={err_s}, elapsed={elapsed_s:.4f}s"
         )
     return 0
 

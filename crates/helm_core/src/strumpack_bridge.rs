@@ -201,13 +201,55 @@ pub fn solve_strumpack_rocm_csc_rs<'py>(
         )));
     }
     let resolved_path = info.library_path.unwrap();
-    let cp_v: Vec<usize> = col_ptr.as_slice()?.iter().map(|&v| v as usize).collect();
-    let ri_v: Vec<usize> = row_idx.as_slice()?.iter().map(|&v| v as usize).collect();
+    if dim == 0 || dim > i32::MAX as usize {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "dim must satisfy 1 <= dim <= {}, got {dim}",
+            i32::MAX
+        )));
+    }
+    let cp_slice = col_ptr.as_slice()?;
+    let ri_slice = row_idx.as_slice()?;
+    if cp_slice.len() != dim + 1 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "col_ptr length ({}) must equal dim + 1 ({})",
+            cp_slice.len(),
+            dim + 1
+        )));
+    }
+    if cp_slice[0] != 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "col_ptr[0] must be 0, got {}",
+            cp_slice[0]
+        )));
+    }
+    for w in cp_slice.windows(2) {
+        if w[0] < 0 || w[1] < w[0] {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "col_ptr must be non-negative and monotonically non-decreasing",
+            ));
+        }
+    }
+    if cp_slice[dim] != ri_slice.len() as i64 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "col_ptr[dim] ({}) must equal row_idx length ({})",
+            cp_slice[dim],
+            ri_slice.len()
+        )));
+    }
+    for &r in ri_slice {
+        if r < 0 || (r as usize) >= dim {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "row_idx entry {r} out of range 0..{dim}"
+            )));
+        }
+    }
+    let cp_v: Vec<usize> = cp_slice.iter().map(|&v| v as usize).collect();
+    let ri_v: Vec<usize> = ri_slice.iter().map(|&v| v as usize).collect();
     let vr = val_re.as_slice()?;
     let vi = val_im.as_slice()?;
-    if vr.len() != vi.len() {
+    if vr.len() != vi.len() || vr.len() != ri_v.len() {
         return Err(pyo3::exceptions::PyValueError::new_err(
-            "val_re and val_im length mismatch",
+            "val_re, val_im, and row_idx lengths must match",
         ));
     }
     let vals: Vec<Complex64> = vr
@@ -249,10 +291,20 @@ pub fn solve_strumpack_rocm_csc_rs<'py>(
                 }
             }
             let mut csr_ptr = vec![0i32; dim + 1];
+            let mut nnz_checked: usize = 0;
             for i in 0..dim {
-                csr_ptr[i + 1] = csr_ptr[i] + (row_counts[i] as i32);
+                nnz_checked = nnz_checked
+                    .checked_add(row_counts[i])
+                    .ok_or_else(|| "CSR nnz overflow".to_string())?;
+                if nnz_checked > i32::MAX as usize {
+                    return Err(format!(
+                        "Expanded CSR nnz ({nnz_checked}) exceeds i32::MAX ({})",
+                        i32::MAX
+                    ));
+                }
+                csr_ptr[i + 1] = nnz_checked as i32;
             }
-            let nnz_full = csr_ptr[dim] as usize;
+            let nnz_full = nnz_checked;
             let mut csr_col = vec![0i32; nnz_full];
             let mut csr_val = vec![Complex32::new(0.0, 0.0); nnz_full];
             let mut cursor: Vec<usize> = csr_ptr[..dim].iter().map(|&v| v as usize).collect();

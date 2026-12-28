@@ -396,14 +396,14 @@ def test_v214_floquet_multi_rect_ring_patch_and_cli_aliases() -> None:
 
 
 def test_v214_version_mirror_and_hygiene_gates() -> None:
-    assert __version__ == "2.15.0"
-    assert rfauto_helm.__version__ == "2.15.0"
-    assert _helm_core.core_version() == "2.15.0"
+    assert __version__ == "2.15.1"
+    assert rfauto_helm.__version__ == "2.15.1"
+    assert _helm_core.core_version() == "2.15.1"
 
     pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     cargo = (_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
-    assert re.search(r'^version\s*=\s*"2\.15\.0"', pyproject, re.M)
-    assert re.search(r'^version\s*=\s*"2\.15\.0"', cargo, re.M)
+    assert re.search(r'^version\s*=\s*"2\.15\.1"', pyproject, re.M)
+    assert re.search(r'^version\s*=\s*"2\.15\.1"', cargo, re.M)
 
     # Byte-identical SKILL.md mirrors
     s1 = (_ROOT / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()

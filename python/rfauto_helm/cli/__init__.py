@@ -102,6 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
             "scipy",
             "cudss",
             "rocm",
+            "strumpack_rocm",
         ),
         default="auto",
     )
@@ -154,6 +155,7 @@ def build_parser() -> argparse.ArgumentParser:
             "scipy",
             "cudss",
             "rocm",
+            "strumpack_rocm",
         ),
         default="auto",
     )
@@ -362,6 +364,7 @@ def build_parser() -> argparse.ArgumentParser:
             "scipy",
             "cudss",
             "rocm",
+            "strumpack_rocm",
         ),
         default="auto",
     )

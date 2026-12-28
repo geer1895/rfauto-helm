@@ -1,9 +1,10 @@
 """Operation True Gold Round 2 (v2.11.0) verification & regression locks.
 
 Covers:
-1. Part A hygiene invariants: 16 wired plugins (5 universal + 11 specialized), 61 active PyO3
-   exports (`UNUSED_PYO3=0`), 13 MCP tools (`helm_deembed`), zero `strumpack_rocm`, zero placebo
-   `AccelerationFlags` / `load_plugin()` / fake GPU mock pools.
+1. Part A hygiene invariants: 19 wired plugins (5 universal + 14 specialized), 66 active PyO3
+   exports (`UNUSED_PYO3=0`), 13 MCP tools (`helm_deembed`), zero `strumpack_rocm` in Rust
+   `list_sparse_direct_backends_rs()`, zero placebo `AccelerationFlags` / `load_plugin()` / fake
+   GPU mock pools.
 2. Part B.1: `RustMklSymbolicPool64::release_slot()` slot reuse (`active_slot_count()` returns 0)
    and `_MklSymPoolAdapter.solve_rhs()` zero-copy FP64 IR with `rel_backward_error_inf <= 1e-10`.
 3. Part B.2: FE-BI right-preconditioned GMRES true unpreconditioned residual stopping +
@@ -62,10 +63,10 @@ from rfauto_helm.spi import SParamData
 
 
 def test_r2_version_counts_and_no_bloat_exports() -> None:
-    assert rfauto_helm.__version__ == "2.15.0"
-    assert _helm_core.core_version() == "2.15.0"
+    assert rfauto_helm.__version__ == "2.15.1"
+    assert _helm_core.core_version() == "2.15.1"
 
-    # Exactly 16 real wired plugins: 5 universal + 11 specialized
+    # Exactly 19 real wired plugins: 5 universal + 14 specialized
     n_univ = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "universal")
     n_spec = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "specialized")
     assert (n_univ, n_spec, len(PLUGIN_REGISTRY)) == (5, 14, 19)
@@ -75,7 +76,7 @@ def test_r2_version_counts_and_no_bloat_exports() -> None:
     assert len(mcp_tools) == 13
     assert "helm_deembed" in mcp_tools
 
-    # strumpack_rocm declaration removed
+    # Rust list_sparse_direct_backends_rs() only lists built-in direct backends (not strumpack_rocm)
     bk_meta = _helm_core.list_sparse_direct_backends_rs()
     assert "strumpack_rocm" not in bk_meta
     assert set(bk_meta.keys()) == {"faer_sparse", "mkl_pardiso", "cudss"}

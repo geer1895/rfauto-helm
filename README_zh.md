@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.14.0" src="https://img.shields.io/badge/Version-2.14.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.15.1" src="https://img.shields.io/badge/Version-2.15.1-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,9 +119,9 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.14.0 — 共 16 项）
+## 通用默认开启 vs 专属按需插件架构（v2.15.1 — 共 19 项）
 
-对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`11` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
+对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`14` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
 | 分类 | 插件名称 | 默认状态 | 说明 |
 | :--- | :--- | :---: | :--- |
@@ -141,14 +141,17 @@
 | 专属 | `prism_2p5d_board_solver` | 关闭 | 板级 2.5D 共形三棱柱 FEM（Snap-Rounding、Voronoi LFS、GSTC 薄铜、Ruiz `c32/c64` GMRES-IR、`.rfjit`） |
 | 专属 | `affine_rational_krylov_rom` | 关闭 | DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 无源 SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 多端口单/双音分块谐波平衡（OSDI v0.3/v0.4、Doherty/平衡功放、自治振荡器）+ Load-Pull 与伴随 |
+| 专属 | `pixel_schur_3d` | 关闭 | 精确 3D 局部补丁与可微像素 Schur 重分析引擎（`solve-pixel`，支持精确非互易伴随） |
+| 专属 | `electro_thermal` | 关闭 | 同网格纯 Rust `P1` 稳态/瞬态/辐射电热传导与 Robin 对流（`solve-thermal`） |
+| 专属 | `ddm_3d` | 关闭 | 3D 区域分解（`SubdomainSchur3D`、平衡 `ORASDDMSolver3D`、`EliminationTreeSchur3D`，`solve-ddm`） |
 
-## v2.14.0 核心能力
+## v2.15.1 核心能力
 
-| 模块（`v2.14.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.15.1`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
-| **2.5D 端口与叠层精度 + 峰值 RSS 止血** | `_make_localized_port_vec` 升级为跨走线/焊盘全宽的 P2 分布竖直电流片（顶点 `0.5*dl/W`、边中点 `(1/6)*dl/W`）；外边界齐平端口优先复用 2D QTEM 边端口；厚空气层自动启用 `p_z=2` 并在预算内插薄过渡层 `min(0.24*h, 120 um)`；`snap_round_and_triangulate_2d_rs` 新增可选 `max_tris` 上限并在 `else` 分支自动重试或回退 `rf_roi_adaptive_2p5d`。 |
-| **FE-BI 四重无损加速（P0–P3）** | 移除 `_R12_dense` 预计算（消除每次 `311 MB` 临时阵复制）；将频率无关 `(M_rwg, G_cross)` 提升至 `FEBIBoundaryCoupler`；Rust 侧单遍融合 `(L, K)` 稠密块、`K`-only ACA 跳过 Wilton/`L` 积分，并通过 `rebuild_for_k0` 跨频复用静态网格/八叉树/Wilton `(w0, w1)` 缓存；锚点 `±15%` 频带内启用 `lu_L(f_a)` 右预条件内层 GMRES（`tol=1e-11`、`<= 15` 步，未收敛安全回退）。 |
-| **Coax 曲面 `p=2`、Floquet 多矩形与文档一致化** | 放宽零激励奇偶子空间跳过门限 `1e-14 -> 1e-11`（修复同轴 `curved_p2=True` 锚点爆炸）并在 `mesh_coax_ogrid` 加入纵横比 `n_z` 保护；`BlochFloquetUnitCellSpec` 新增 `patch_rects_xz` 原生支持多矩形/环形贴片；`patch_antenna` CLI 兼容 `feed_x_m`/`z0_ohm` 别名；统一全仓 PyO3 计数（`68` = `63` 函数 + `5` 类）与 MCP 工具计数（`13`）。 |
+| **四大插件注册表与重型物理插件（`v2.15.0`–`v2.15.1`）** | 新增 4 大懒加载 `entry_points` 注册表（`backends`、`importers`、`hb_devices`、`solvers`），零急切 GPU/MKL 导入，坏 EP 显式告警、对齐 CAM 扩展名、工厂函数 `is_available()` 探测，模块化 `rfauto_helm.cli/`，以及 `solve-pixel`/`solve-thermal`/`solve-ddm` 与诚实 `strumpack_rocm`（`available=False`、`interface_only=True`）。 |
+| **Rust 边界安全、非互易伴随与热/DDM 加固（`v2.15.1`）** | `oras_ddm.rs` 与 `strumpack_bridge.rs` 增加完整 CSR/CSC 边界检查（返回 `PyValueError`，零 panic）；`diff_pixel_schur.py` 修复非互易 `G_bp` 前向与精确伴随梯度；`electro_thermal.py` 透传 `use_rust`、跳过零体积四面体并拒收纯 Neumann 奇异边界；统一 `ORASDDMSolver3D.apply_precond` 1D/2D 平衡两层公式，修复重建丢失参数与非 0 标签 `KeyError`；加固 CLI 校验并统一 `allow_nan=False` JSON（`schema_version: "3.0"`）。 |
+| **2.5D 端口 / FE-BI / Coax 精度与加速（`v2.14.0`）** | 全宽 P2 分布竖直电流片、外边界齐平 2D QTEM 边端口复用、厚空气层 `p_z=2` 与铜面薄过渡层、`max_tris` 上限；FE-BI 四重无损加速（P0–P3）；同轴 `curved_p2=True` 奇偶子空间门限 `1e-11` 与 Floquet `patch_rects_xz` 多矩形/环形贴片。 |
 
 ### 前序版本亮点（`v2.12.0`–`v2.13.0`）
 | **多轮 `MaxDeltaS` 3D AMR 与 `layout_ir` 三连修复（`v2.12.0`）** | 新增 `run_adaptive_max_delta_s_3d()`（`solve-geom --max-delta-s --max-amr-passes`）复用 Rust `H(curl)` + NVB；在 `from_json` 与 `plugin.py` 透传 `port_kind`/`orientation`/`ref_y_m`，补齐 `schema --target geom`，在 2D PSLG 约束水平集总端口矩形并在厚铜下扣铜，未命中 `lumped_rlc` 显式抛 `ValueError`。 |
@@ -256,4 +259,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.14.0`（Cargo `2.14.0`，本地迭代领先于线上 `v2.3.0`），完成 2.5D 跨走线全宽 P2 分布竖直电流片、外边界齐平 2D QTEM 边端口复用、厚空气层 `p_z=2` 与铜面薄过渡层、`snap_round_and_triangulate_2d_rs` 的 `max_tris` 上限与 RSS 止血回退；落地 FE-BI 四重无损加速（P0 移除 `_R12_dense`、P1 缓存提升 `(M_rwg, G_cross)`、P2 融合 `(L, K)` 组装与跨频静态八叉树/Wilton 缓存复用、P3 锚点 `±15%` 右预条件 GMRES）；修复同轴 `curved_p2=True` 奇偶子空间门限（`1e-14 -> 1e-11`）并增加 `n_z` 纵横比保护；为 `BlochFloquetUnitCellSpec` 新增 `patch_rects_xz` 多矩形/环形贴片掩码并为 `patch_antenna` CLI 兼容 `feed_x_m`/`z0_ohm` 别名；同步统一全仓 PyO3 导出计数（`68` 项：`63` 函数 + `5` 类）与 `13` 项 MCP 工具文档。目前版本 v2.14.0。
+更新日志：本次更新了 `v2.15.1`（Cargo `2.15.1`，本地迭代领先于线上 `v2.3.0`），全面加固 `v2.15.0` 四大插件注册表与重型物理插件：在 `oras_ddm.rs` 与 `strumpack_bridge.rs` 补齐 CSR/CSC 边界检查（返回 `PyValueError`，消除 Rust panic）；修复 `diff_pixel_schur.py` 非互易 `G_bp` 前向与精确伴随梯度；修复 `electro_thermal.py` `use_rust` 透传、零体积四面体跳过与纯 Neumann 奇异边界拒收；统一 `ORASDDMSolver3D.apply_precond` 1D/2D 平衡两层公式，修复重建丢参及 `EliminationTreeSchur3D.mark_dirty` 非 0 标签 `KeyError`；消除坏 EP 静默吞错、修复工厂函数 `is_available()` 探测、对齐导入器扩展名、补齐 CLI/配置 `strumpack_rocm` 选项（诚实报错），并统一严格 `allow_nan=False` JSON（`schema_version: "3.0"`）。目前版本 v2.15.1（`66` 项 PyO3 导出：`60` 函数 + `6` 类；`19` 项插件 `5+14`；`13` 项 MCP 工具）。

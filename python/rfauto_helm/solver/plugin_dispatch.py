@@ -8,6 +8,7 @@ verified physics code.
 from __future__ import annotations
 
 import importlib.metadata
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -192,6 +193,7 @@ class SolverModuleRegistry:
     def __init__(self, *, load_builtins: bool = True) -> None:
         self._specs: dict[str, SolverPluginSpec] = {}
         self._ep_discovered: bool = False
+        self._ep_errors: list[dict[str, str]] = []
         if load_builtins:
             for spec in (
                 SolverPluginSpec(
@@ -222,6 +224,11 @@ class SolverModuleRegistry:
             ):
                 self._specs[spec.name] = spec
 
+    @property
+    def discovery_errors(self) -> list[dict[str, str]]:
+        """Return diagnostics for any `rfauto_helm.solvers` entry points that failed to load."""
+        return list(self._ep_errors)
+
     def register(self, spec: SolverPluginSpec, *, replace: bool = True) -> None:
         if not replace and spec.name in self._specs:
             return
@@ -237,6 +244,8 @@ class SolverModuleRegistry:
         if self._ep_discovered and not force:
             return []
         self._ep_discovered = True
+        if force:
+            self._ep_errors.clear()
         discovered: list[str] = []
         for ep in importlib.metadata.entry_points(group=group):
             ep_name = str(ep.name)
@@ -244,20 +253,38 @@ class SolverModuleRegistry:
                 discovered.append(ep_name)
                 continue
 
-            def _make_runner(entry_point: Any) -> Callable[..., dict[str, Any]]:
-                def _run(*args: Any, **kwargs: Any) -> dict[str, Any]:
-                    fn = entry_point.load()
-                    return fn(*args, **kwargs)
-
-                return _run
-
-            self._specs[ep_name] = SolverPluginSpec(
-                name=ep_name,
-                runner=_make_runner(ep),
-                description=f"Entry-point solver plugin discovered from {group}:{ep_name}.",
-                source=f"entry_point:{group}",
-            )
-            discovered.append(ep_name)
+            try:
+                loaded = ep.load()
+                if isinstance(loaded, SolverPluginSpec):
+                    self._specs[ep_name] = SolverPluginSpec(
+                        name=ep_name,
+                        runner=loaded.runner,
+                        description=loaded.description,
+                        cli_command=loaded.cli_command,
+                        source=f"entry_point:{group}",
+                    )
+                elif callable(loaded):
+                    self._specs[ep_name] = SolverPluginSpec(
+                        name=ep_name,
+                        runner=loaded,
+                        description=(
+                            f"Entry-point solver plugin discovered from {group}:{ep_name}."
+                        ),
+                        source=f"entry_point:{group}",
+                    )
+                else:
+                    raise TypeError(
+                        f"Expected SolverPluginSpec or callable, got {type(loaded).__name__}"
+                    )
+                discovered.append(ep_name)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._ep_errors.append({"name": ep_name, "group": group, "error": err_msg})
+                warnings.warn(
+                    f"Failed to load entry point {group}:{ep_name!r}: {err_msg}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return sorted(discovered)
 
     def get(self, name: str) -> SolverPluginSpec:

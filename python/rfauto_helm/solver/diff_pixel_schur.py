@@ -428,10 +428,12 @@ class DifferentiablePixelSchur(LocalPatchSchur3D):
         for fi, fh in enumerate(self._freqs):
             G_pp = self._G_pp[fi]
             G_pb = self._G_pb[fi]
+            G_bp = self._G_bp[fi]
             # (I + G_pp * diag(y)) U = G_pb  (strictly nonsingular even when y = 0!)
             M_sys = eye_k + G_pp * y_dof[np.newaxis, :]
             U = linalg.solve(M_sys, G_pb, check_finite=False)
-            s_raw = self._S_bb[fi] - (G_pb.T @ (y_dof[:, np.newaxis] * U))
+            # Exact for BOTH reciprocal (G_bp == G_pb.T) and non-reciprocal (A^T != A) systems!
+            s_raw = self._S_bb[fi] - (G_bp @ (y_dof[:, np.newaxis] * U))
             c_mat = self._post_scale_matrix(float(fh))
             S_all[fi] = self._s_post(float(fh), s_raw) if self._s_post is not None else s_raw
             U_cache.append(U)
@@ -444,10 +446,16 @@ class DifferentiablePixelSchur(LocalPatchSchur3D):
             c_mat = C_cache[fi]
             W = dL_dS_arr[fi] if c_mat is None else (dL_dS_arr[fi] * c_mat)
             U = U_cache[fi]
-            # Exact non-conjugate bilinear formula:
-            # Re(sum_{a,b} W[a,b] * (-U[j,a]*U[j,b])) = -Re(sum_a U[j,a] * (U @ W.T)[j,a])
-            UW = U @ W.T
-            dL_dy += -np.real(np.sum(U * UW, axis=1))
+            G_pp = self._G_pp[fi]
+            G_bp = self._G_bp[fi]
+            # Exact non-conjugate bilinear adjoint for general (including non-reciprocal) A:
+            # R = G_bp.T @ W; (I + diag(y) @ G_pp.T) V_adj = diag(y) @ R; P = R - G_pp.T @ V_adj
+            # Reduces identically to U @ W when A^T == A, ZERO `.vdot`!
+            R = G_bp.T @ W
+            M_adj = eye_k + y_dof[:, np.newaxis] * G_pp.T
+            V_adj = linalg.solve(M_adj, y_dof[:, np.newaxis] * R, check_finite=False)
+            P = R - (G_pp.T @ V_adj)
+            dL_dy += -np.real(np.sum(U * P, axis=1))
 
         grad_rho = np.zeros(self.n_pixels, dtype=np.float64)
         for g_idx, locs in enumerate(self._groups_local):

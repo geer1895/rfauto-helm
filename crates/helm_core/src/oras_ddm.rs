@@ -80,6 +80,33 @@ impl OrasSubdomainPool {
                 "val_re and val_im lengths must match row_idx length",
             ));
         }
+        if cp[0] != 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "col_ptr[0] must be 0, got {}",
+                cp[0]
+            )));
+        }
+        for w in cp.windows(2) {
+            if w[0] < 0 || w[1] < w[0] {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "col_ptr must be non-negative and monotonically non-decreasing",
+                ));
+            }
+        }
+        if cp[n_loc] != ri.len() as i64 {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "col_ptr[n_loc] ({}) must equal row_idx length ({})",
+                cp[n_loc],
+                ri.len()
+            )));
+        }
+        for &r in ri {
+            if r < 0 || (r as usize) >= n_loc {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "row_idx entry {r} out of range 0..{n_loc}"
+                )));
+            }
+        }
         for &g in ld {
             if g < 0 || (g as usize) >= self.n_global {
                 return Err(pyo3::exceptions::PyValueError::new_err(format!(
@@ -483,6 +510,38 @@ pub fn symmetric_gs_sweep_csr_soa<'py>(
         return Err(pyo3::exceptions::PyValueError::new_err(
             "x and b lengths must equal matrix row count n",
         ));
+    }
+    if vr.len() != idx.len() || vi.len() != idx.len() {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "val_re and val_im lengths must match indices length",
+        ));
+    }
+    if ip[0] != 0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "indptr[0] must be 0, got {}",
+            ip[0]
+        )));
+    }
+    for w in ip.windows(2) {
+        if w[0] < 0 || w[1] < w[0] {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "indptr must be non-negative and monotonically non-decreasing",
+            ));
+        }
+    }
+    if ip[n] != idx.len() as i64 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "indptr[n] ({}) must equal indices length ({})",
+            ip[n],
+            idx.len()
+        )));
+    }
+    for &c in idx {
+        if c < 0 || (c as usize) >= n {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "indices entry {c} out of range 0..{n}"
+            )));
+        }
     }
 
     let (xr, xi) = py.allow_threads(|| {

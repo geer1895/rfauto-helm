@@ -88,6 +88,7 @@ class SolverConfig:
         "auto",
         "cudss",
         "rocm",
+        "strumpack_rocm",
         "mkl_pardiso",
         "mkl_pardiso_64",
         "mkl_pardiso_64_ooc",
@@ -122,6 +123,7 @@ class SolverConfig:
             "auto",
             "cudss",
             "rocm",
+            "strumpack_rocm",
             "mkl_pardiso",
             "mkl_pardiso_64",
             "mkl_pardiso_64_ooc",
@@ -130,7 +132,7 @@ class SolverConfig:
         ):
             raise ValueError(
                 f"Unsupported backend {self.backend!r}; expected one of "
-                "'auto', 'cudss', 'rocm', 'mkl_pardiso', 'mkl_pardiso_64', "
+                "'auto', 'cudss', 'rocm', 'strumpack_rocm', 'mkl_pardiso', 'mkl_pardiso_64', "
                 "'mkl_pardiso_64_ooc', 'faer_sparse', 'scipy'."
             )
         if self.ooc_mode not in (0, 1, 2):

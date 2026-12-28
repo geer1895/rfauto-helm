@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -73,9 +74,15 @@ class HBDeviceRegistry:
     def __init__(self, *, load_builtins: bool = True) -> None:
         self._specs: dict[str, HBDeviceSpec] = {}
         self._ep_discovered: bool = False
+        self._ep_errors: list[dict[str, str]] = []
         if load_builtins:
             for spec in (shockley_diode_spec(), angelov_hemt_spec(), osdi_dynamic_spec()):
                 self._specs[spec.name] = spec
+
+    @property
+    def discovery_errors(self) -> list[dict[str, str]]:
+        """Return diagnostics for any `rfauto_helm.hb_devices` entry points that failed to load."""
+        return list(self._ep_errors)
 
     def register(self, spec: HBDeviceSpec, *, replace: bool = True) -> None:
         if not replace and spec.name in self._specs:
@@ -92,6 +99,8 @@ class HBDeviceRegistry:
         if self._ep_discovered and not force:
             return []
         self._ep_discovered = True
+        if force:
+            self._ep_errors.clear()
         discovered: list[str] = []
         for ep in importlib.metadata.entry_points(group=group):
             ep_name = str(ep.name)
@@ -102,8 +111,15 @@ class HBDeviceRegistry:
                 loaded = ep.load()
                 spec = loaded() if callable(loaded) else loaded
                 if isinstance(spec, HBDeviceSpec):
+                    if spec.name != ep_name:
+                        warnings.warn(
+                            f"Entry point {group}:{ep_name!r} returned HBDeviceSpec with "
+                            f"mismatched name {spec.name!r}; registering under {ep_name!r}.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                     self._specs[ep_name] = HBDeviceSpec(
-                        name=spec.name,
+                        name=ep_name,
                         n_ports=spec.n_ports,
                         description=spec.description,
                         default_params_fn=spec.default_params_fn,
@@ -119,8 +135,14 @@ class HBDeviceRegistry:
                         source=f"entry_point:{group}",
                     )
                 discovered.append(ep_name)
-            except Exception:  # noqa: BLE001
-                continue
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"{type(exc).__name__}: {exc}"
+                self._ep_errors.append({"name": ep_name, "group": group, "error": err_msg})
+                warnings.warn(
+                    f"Failed to load entry point {group}:{ep_name!r}: {err_msg}",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
         return sorted(discovered)
 
     def get(self, name: str) -> HBDeviceSpec:

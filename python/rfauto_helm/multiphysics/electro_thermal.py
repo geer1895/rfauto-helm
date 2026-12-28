@@ -87,7 +87,10 @@ def assemble_thermal_tet_p1_reference(
         vs = verts[nd]
         mat = np.ones((4, 4), dtype=np.float64)
         mat[:, 1:] = vs
-        vol = abs(float(np.linalg.det(mat))) / 6.0
+        det_m = float(np.linalg.det(mat))
+        if not np.isfinite(det_m) or abs(det_m) <= 1.0e-36:
+            continue
+        vol = abs(det_m) / 6.0
         grad_l = np.linalg.inv(mat)[1:, :].T
         k_loc = (kt[e] * vol) * (grad_l @ grad_l.T)
         for i in range(4):
@@ -107,22 +110,27 @@ def assemble_thermal_tet_p1(
     tets: np.ndarray,
     k_thermal: np.ndarray,
     q_vol: np.ndarray,
+    *,
+    use_rust: bool = True,
 ) -> tuple[sparse.csr_matrix, np.ndarray]:
     """Assemble ``P1`` thermal stiffness CSR + load vector using Rust ``helm_core`` if built."""
     v = np.ascontiguousarray(vertices, dtype=np.float64)
     t = np.ascontiguousarray(tets, dtype=np.int64)
     kt = np.ascontiguousarray(k_thermal, dtype=np.float64).ravel()
     qv = np.ascontiguousarray(q_vol, dtype=np.float64).ravel()
-    try:
-        from rfauto_helm import _helm_core
+    if use_rust:
+        try:
+            from rfauto_helm import _helm_core
 
-        if hasattr(_helm_core, "assemble_thermal_tet_p1_csr"):
-            out = _helm_core.assemble_thermal_tet_p1_csr(v, t, kt, qv)
-            n_v = int(v.shape[0])
-            K = sparse.csr_matrix((out["data"], out["indices"], out["indptr"]), shape=(n_v, n_v))
-            return K, np.asarray(out["rhs"], dtype=np.float64)
-    except ImportError:
-        pass
+            if hasattr(_helm_core, "assemble_thermal_tet_p1_csr"):
+                out = _helm_core.assemble_thermal_tet_p1_csr(v, t, kt, qv)
+                n_v = int(v.shape[0])
+                K = sparse.csr_matrix(
+                    (out["data"], out["indices"], out["indptr"]), shape=(n_v, n_v)
+                )
+                return K, np.asarray(out["rhs"], dtype=np.float64)
+        except ImportError:
+            pass
     return assemble_thermal_tet_p1_reference(v, t, kt, qv)
 
 
@@ -223,23 +231,33 @@ def solve_steady_state_thermal(
     use_rust: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Solve `-div(k_th grad T) = q_vol + q_surf` with Dirichlet and/or Robin convection BCs."""
-    K, rhs = assemble_thermal_tet_p1(vertices, tets, k_thermal, q_vol)
+    kt_arr = np.asarray(k_thermal, dtype=np.float64).ravel()
+    if kt_arr.size == 0 or not bool(np.all(np.isfinite(kt_arr))) or bool(np.any(kt_arr <= 0.0)):
+        raise ValueError("k_thermal must contain strictly positive finite values.")
+    K, rhs = assemble_thermal_tet_p1(vertices, tets, kt_arr, q_vol, use_rust=use_rust)
     n_v = int(vertices.shape[0])
     rhs_tot = rhs.copy()
     if q_surface_rhs is not None:
         rhs_tot += np.asarray(q_surface_rhs, dtype=np.float64).ravel()
 
     # In relative dT = T - t_ambient_c coordinates, Robin adds K_rob to LHS and 0 to RHS
+    has_positive_robin = False
     if conv_tris is not None and np.asarray(conv_tris).shape[0] > 0:
         K_rob, _ = assemble_thermal_robin_bc_p1(
             vertices, conv_tris, h_conv, t_ambient_c=t_ambient_c, use_rust=use_rust
         )
+        has_positive_robin = bool(K_rob.nnz > 0 and float(np.max(np.abs(K_rob.data))) > 0.0)
         K = (K + K_rob).tocsr()
 
     d_mask = np.zeros(n_v, dtype=bool)
     if dirichlet_nodes is not None and np.asarray(dirichlet_nodes).size > 0:
         d_mask[np.asarray(dirichlet_nodes, dtype=np.int64).ravel()] = True
     free = np.flatnonzero(~d_mask)
+    if free.size == n_v and not has_positive_robin:
+        raise ValueError(
+            "Steady-state thermal problem is singular (pure Neumann BC): "
+            "specify dirichlet_nodes or conv_tris with positive h_conv."
+        )
     T_node = np.full(n_v, float(t_ambient_c), dtype=np.float64)
     if free.size > 0:
         K_ff = K[free, :][:, free].tocsc()
@@ -309,7 +327,7 @@ def solve_transient_thermal(
     if dt <= 0.0:
         raise ValueError(f"dt_s must be > 0, got {dt}")
     n_v = int(np.asarray(vertices).shape[0])
-    K, rhs = assemble_thermal_tet_p1(vertices, tets, k_thermal, q_vol)
+    K, rhs = assemble_thermal_tet_p1(vertices, tets, k_thermal, q_vol, use_rust=use_rust)
     C_th = assemble_thermal_mass_p1(vertices, tets, rho_cp)
     rhs_tot = rhs.copy()
     if q_surface_rhs is not None:
@@ -387,7 +405,7 @@ def solve_radiation_thermal(
     """
     verts = np.asarray(vertices, dtype=np.float64)
     n_v = int(verts.shape[0])
-    K_lin, rhs = assemble_thermal_tet_p1(verts, tets, k_thermal, q_vol)
+    K_lin, rhs = assemble_thermal_tet_p1(verts, tets, k_thermal, q_vol, use_rust=use_rust)
     rhs_tot = rhs.copy()
     if q_surface_rhs is not None:
         rhs_tot += np.asarray(q_surface_rhs, dtype=np.float64).ravel()

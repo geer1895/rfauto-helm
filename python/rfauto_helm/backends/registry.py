@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.metadata
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -111,8 +112,14 @@ class BackendRegistry:
     def __init__(self, *, load_builtins: bool = True) -> None:
         self._specs: dict[str, BackendSpec] = {}
         self._ep_discovered: bool = False
+        self._ep_errors: list[dict[str, str]] = []
         if load_builtins:
             self._register_builtins()
+
+    @property
+    def discovery_errors(self) -> list[dict[str, str]]:
+        """Return diagnostics for any `rfauto_helm.backends` entry points that failed to probe."""
+        return list(self._ep_errors)
 
     def _register_builtins(self) -> None:
         builtins = (
@@ -207,6 +214,8 @@ class BackendRegistry:
         if self._ep_discovered and not force:
             return []
         self._ep_discovered = True
+        if force:
+            self._ep_errors.clear()
         discovered: list[str] = []
         eps = importlib.metadata.entry_points(group=group)
         for ep in eps:
@@ -222,14 +231,40 @@ class BackendRegistry:
 
                 return _build
 
-            def _make_ep_probe(entry_point: Any) -> Callable[[], bool]:
+            def _make_ep_probe(
+                entry_point: Any,
+                *,
+                _name: str = ep_name,
+                _group: str = group,
+            ) -> Callable[[], bool]:
                 def _check() -> bool:
                     try:
                         loaded = entry_point.load()
-                        if hasattr(loaded, "is_available") and callable(loaded.is_available):
-                            return bool(loaded.is_available())
+                        probe_fn = getattr(loaded, "is_available", None)
+                        if callable(probe_fn):
+                            return bool(probe_fn())
+                        if isinstance(loaded, type):
+                            return True
+                        if callable(loaded):
+                            # Factory function (mirrors `pyproject.toml` `create_*` pattern):
+                            # instantiate safely to inspect `instance.is_available()` if present.
+                            inst = loaded()
+                            try:
+                                inst_probe = getattr(inst, "is_available", None)
+                                return bool(inst_probe()) if callable(inst_probe) else True
+                            finally:
+                                close_fn = getattr(inst, "close", None)
+                                if callable(close_fn):
+                                    close_fn()
                         return True
-                    except Exception:  # noqa: BLE001
+                    except Exception as exc:  # noqa: BLE001
+                        err_msg = f"{type(exc).__name__}: {exc}"
+                        self._ep_errors.append({"name": _name, "group": _group, "error": err_msg})
+                        warnings.warn(
+                            f"Failed to probe entry point {_group}:{_name!r}: {err_msg}",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
                         return False
 
                 return _check

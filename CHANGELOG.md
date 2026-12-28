@@ -2,6 +2,24 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.15.1] - 2026-12-28 — Rust CSR/CSC Safety, Non-Reciprocal Pixel Adjoint, Thermal/DDM Hardening & Registry Diagnostics
+
+- **Rust Bounds Safety (`crates/helm_core/src/{oras_ddm.rs,strumpack_bridge.rs}`)**:
+  - Replaced out-of-bounds panic paths with explicit `PyValueError` checks for `col_ptr`/`indptr` monotonicity, `col_ptr[0] == 0`, length parity, non-negative/in-range indices, and `i32::MAX` overflow guards (`strumpack_rocm` remains strictly honest `available=False, interface_only=True`).
+- **Physics & Numerical Fixes (`diff_pixel_schur.py`, `electro_thermal.py`, `ddm_3d.py`)**:
+  - Fixed non-reciprocal (`A^T != A`) forward `S_raw` (using `self._G_bp[fi]`) and exact bilinear non-conjugate adjoint gradient (`R = G_bp.T @ W`, `(I + diag(y) G_pp.T) V_adj = diag(y) R`, `P = R - G_pp.T @ V_adj`, zero `.vdot`) in `DifferentiablePixelSchur.eval_continuous_with_grad`.
+  - Forwarded `use_rust` to `assemble_thermal_tet_p1` across steady/transient/radiation solvers (fixing `--no-rust`), skipped degenerate zero-volume tetrahedra in `assemble_thermal_tet_p1_reference`, validated strictly positive finite `k_thermal`, and rejected singular pure-Neumann steady-state thermal systems with `ValueError`.
+  - Unified `ORASDDMSolver3D.apply_precond` 1D and 2D batch paths to balanced two-level hybrid deflation, preserved `M_mass`/`alpha_2`/`geneo_modes_per_sub` in `SubdomainSchur3D.update_subdomain_operator`, and mapped non-zero-based partition labels in `EliminationTreeSchur3D.mark_dirty`.
+- **4 Registries, CLI Validation & Docs Parity (`backends/registry.py`, `io/importers/registry.py`, `solver/{hb_device_registry,plugin_dispatch}.py`, `config.py`, `cli/`)**:
+  - Replaced silent `except Exception` in `hb_device_registry.py` with `warnings.warn` + `discovery_errors` (same across all 4 registries) and fixed `spec.name != ep_name` key mismatch; fixed factory-function `is_available()` probing in `backends/registry.py`; aligned `gerber`/`.zip`/`.pho`/`.art`/`.g3`–`.g8`/`.gp1`–`.gp4`, `ipc2581`/`.ipc2581`, and `gdsii`/`.gdsii` extensions in `io/importers/registry.py` and unwrapped `ImporterSpec`/`SolverPluginSpec` external entry points.
+  - Added `"strumpack_rocm"` to `SolverConfig.backend` and `--backend` CLI choices (`benchmark`, `solve-mesh`, `solve-geom`) so it reaches `select_backend()` and fails loudly with honest `RuntimeError`.
+  - Hardened `cli/heavy_plugins.py` (`--mask` strict `0`/`1`, `--n-dofs`/`--n-pixels`/`--nx`/`--k-thermal`/`--length-m`/`--overlap-layers`/`--tol` guards, `solve-thermal --spec` forwarding `conv_tris`/`h_conv`/`q_surface_rhs`, `solve-ddm --spec` direct-ref gate for `n <= 256`) and added `"schema_version": "3.0"` + `allow_nan=False` to `plugins`/`solve-pixel`/`solve-thermal`/`solve-ddm` JSON.
+  - Updated stale test comments in `test_v2110_operation_true_gold_r2.py` & `test_v2100_operation_true_gold.py`, synced `README*.md`, `docs/TECHNICAL_OVERVIEW*.md`, `AGENTS.md`, `llms.txt`, and byte-identical LF-only `SKILL.md` mirrors to `2.15.1` (`66` PyO3 exports: `60` fn + `6` class; `19` plugins `5+14`; `13` MCP tools).
+
+## [2.15.0] - 2026-12-28 — 4 Lazy `entry_points` Registries, Modular `rfauto_helm.cli/` & Opt-In Heavyweight Physics Plugins
+
+- Added 4 lazy `entry_points`-backed plugin registries (`rfauto_helm.backends`, `rfauto_helm.importers`, `rfauto_helm.hb_devices`, `rfauto_helm.solvers`), split `cli.py` into 9 modular files under `python/rfauto_helm/cli/`, and restored callable opt-in `pixel_schur_3d` / `diff_pixel_schur` (`solve-pixel`), `thermal_cpu` / `electro_thermal` (`solve-thermal`), `oras_ddm` / `ddm_3d` (`solve-ddm`), and honest dynamic-FFI `strumpack_rocm` (`available=False`, `interface_only=True`).
+
 ## [2.4.0] - 2026-12-26 — Exact Woodbury FE-BI, 3D Arbitrary N-Port `layout_ir` with Lumped RLC & Via Backdrilling, Auto `c32` IR, Multi-Device OSDI HB + Platzker NDF, Honest E2E Timing & Cross-Platform `--deterministic`
 
 - **Exact End-to-End Timing Closure & Bit-Exact `--deterministic` (`python/rfauto_helm/backends/determinism.py`, `cli.py`, `config.py`, `plugin.py`, `fem/waveport_2d.py`, `fem/waveport_2d_fem.py`, `solver/sweep_engine.py`, `crates/helm_core/src/{lib.rs,febi_aca.rs}`)**:

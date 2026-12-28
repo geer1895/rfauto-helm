@@ -43,6 +43,8 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
         "rfauto_helm.solvers": solver_module_registry.describe_all(),
     }
     payload = {
+        "schema_version": "3.0",
+        "ok": True,
         "universal_default_on": universal,
         "specialized_opt_in": specialized,
         "n_universal": len(universal),
@@ -50,7 +52,7 @@ def _cmd_plugins(args: argparse.Namespace) -> int:
         "registries": registries,
     }
     if args.json:
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, allow_nan=False, indent=2))
     else:
         print(f"Universal default-ON plugins ({len(universal)}):")
         for item in universal:
