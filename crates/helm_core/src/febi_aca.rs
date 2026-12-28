@@ -1342,11 +1342,12 @@ impl HMatrixStorage {
             }
         }
 
-        let (h2_bases, h2_couplings, h2_entries) = if enable_h2 {
-            build_h2_nested_representation(&lr_blocks, tol)
-        } else {
-            (Vec::new(), Vec::new(), 0)
-        };
+        let (h2_bases, h2_couplings, h2_entries) =
+            if enable_h2 && mesh.edge_centers.len() >= 8000 {
+                build_h2_nested_representation(&lr_blocks, tol)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
         let use_h2 = h2_entries > 0;
 
         Self {

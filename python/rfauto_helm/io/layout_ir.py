@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -400,9 +401,15 @@ def _build_pslg_triangulation(
     for lp_r in lumped_loops:
         _add_loop(lp_r)
 
-    # 7. Interior vertical lumped port anchor segments (outer-wall ports already sit on outer_loop)
+    # 7. Interior vertical lumped port anchor segments & horizontal lumped port rectangles
     for lp_spec in lp_sheets_all:
-        if str(lp_spec["wall"]) != "interior":
+        wall_s = str(lp_spec["wall"])
+        if wall_s == "horizontal":
+            hp_rect = _horizontal_port_rect_xz(lp_spec, x_span, z_span)
+            if hp_rect is not None:
+                _add_loop(hp_rect)
+            continue
+        if wall_s != "interior":
             continue
         seg_p0, seg_p1 = lp_spec["p0"], lp_spec["p1"]
         b_i = len(pts)
@@ -735,6 +742,9 @@ class LayoutDesignIR:
                 orientation_deg=(
                     float(d["orientation_deg"]) if d.get("orientation_deg") is not None else None
                 ),
+                port_kind=str(d.get("port_kind", "auto")),
+                orientation=str(d.get("orientation", "vertical")),
+                ref_y_m=(float(d["ref_y_m"]) if d.get("ref_y_m") is not None else None),
             )
             for d in raw.get("ports", [])
         ]
@@ -873,6 +883,32 @@ def _nearest_ref_ground_y(ir: LayoutDesignIR, py: float, y_board_lo: float) -> f
     if iface_ys:
         return float(min(iface_ys, key=lambda y: abs(y - py)))
     return y_board_lo
+
+
+def _horizontal_port_rect_xz(
+    lp_spec: Mapping[str, Any],
+    x_span: float,
+    z_span: float,
+) -> list[tuple[float, float]] | None:
+    """Return clamped 4-corner `(x, z)` polygon for a horizontal in-plane lumped port sheet."""
+    p0x, p0z = float(lp_spec["p0"][0]), float(lp_spec["p0"][1])
+    p1x, p1z = float(lp_spec["p1"][0]), float(lp_spec["p1"][1])
+    dx, dz = p1x - p0x, p1z - p0z
+    slen = float(np.hypot(dx, dz))
+    if slen <= 1.0e-12:
+        return None
+    nx_s, nz_s = -dz / slen, dx / slen
+    hw = 0.5 * float(lp_spec["width_m"])
+    raw_corners = (
+        (p0x - nx_s * hw, p0z - nz_s * hw),
+        (p1x - nx_s * hw, p1z - nz_s * hw),
+        (p1x + nx_s * hw, p1z + nz_s * hw),
+        (p0x + nx_s * hw, p0z + nz_s * hw),
+    )
+    return [
+        (min(max(cx, 0.0), float(x_span)), min(max(cz, 0.0), float(z_span)))
+        for cx, cz in raw_corners
+    ]
 
 
 def _compute_lumped_port_sheets(ir: LayoutDesignIR) -> list[dict[str, Any]]:
@@ -1170,6 +1206,15 @@ def _mesh_layout_ir_unified(
         cy1 = min(y_hi, float(dc.y_top_m))
         if cy1 > cy0 + 1e-12:
             y_pts.update([cy0, cy1])
+    for pt_spec in ir.ports:
+        py_val = float(pt_spec.y_m)
+        if y_lo <= py_val <= y_hi:
+            y_pts.add(py_val)
+        ry_val = getattr(pt_spec, "ref_y_m", None)
+        if ry_val is not None:
+            ry_f = float(ry_val)
+            if y_lo <= ry_f <= y_hi:
+                y_pts.add(ry_f)
 
     def _dedupe_coords(vals: np.ndarray, tol_c: float = 1e-11) -> np.ndarray:
         s = np.sort(np.asarray(vals, dtype=np.float64))
@@ -1319,6 +1364,15 @@ def _mesh_layout_ir_unified(
         for st in lumped_rlc_strips:
             if abs(float(st["y_m"]) - y_plane) <= max(tol, 1e-9):
                 in_tr &= ~_points_in_polygon_2d(pts_xz, st["poly"])
+        for lp in lumped_port_sheets:
+            if lp.get("orientation") != "horizontal":
+                continue
+            if abs(float(lp["y_lo"]) - y_plane) <= max(tol, 1e-9):
+                hp_rect = _horizontal_port_rect_xz(
+                    lp, float(ir.x_span_m), float(ir.z_span_m)
+                )
+                if hp_rect is not None:
+                    in_tr &= ~_points_in_polygon_2d(pts_xz, hp_rect)
         return in_tr
 
     is_cu = np.zeros(n_all, dtype=bool)
@@ -1456,6 +1510,8 @@ def _mesh_layout_ir_unified(
         if not trace_y_planes:
             return False
         if _lumped_rlc_tag_for_face(pt) is not None:
+            return False
+        if _lumped_port_tag_for_face(pt) is not None:
             return False
         for yp in trace_y_planes:
             if np.all(np.abs(pt[:, 1] - yp) <= tol):
@@ -1929,17 +1985,21 @@ def build_layout_3d_system(
         if st is None:
             continue
         r_tag = 200 + rlc_idx
-        if bool(np.any(tri_tags == r_tag)):
-            kd = st["kind"]
-            bcs[r_tag] = BoundarySpec(
-                kind="lumped_rlc",
-                r_ohm=st["value_si"] if kd == "R" else None,
-                l_h=st["value_si"] if kd == "L" else None,
-                c_f=st["value_si"] if kd == "C" else None,
-                lumped_width_m=float(st["width_m"]),
-                lumped_height_m=float(st["length_m"]),
-                port_axis_dir=st["dir"],
+        if not bool(np.any(tri_tags == r_tag)):
+            raise ValueError(
+                f"Lumped RLC element {le.name!r} (kind={st['kind']}, surface tag {r_tag}) "
+                "matched zero mesh triangles; refine mesh or adjust pad coordinates/width."
             )
+        kd = st["kind"]
+        bcs[r_tag] = BoundarySpec(
+            kind="lumped_rlc",
+            r_ohm=st["value_si"] if kd == "R" else None,
+            l_h=st["value_si"] if kd == "L" else None,
+            c_f=st["value_si"] if kd == "C" else None,
+            lumped_width_m=float(st["width_m"]),
+            lumped_height_m=float(st["length_m"]),
+            port_axis_dir=st["dir"],
+        )
 
     use_curved = False
     if curved_p2 and ir_eff.vias:

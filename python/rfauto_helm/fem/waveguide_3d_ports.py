@@ -18,7 +18,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import numpy as np
 from scipy import sparse
@@ -742,39 +741,6 @@ def build_parallel_plate_3d_fem(
     )
 
 
-def build_waveguide_3d_from_gmsh_msh(
-    msh_path: str | Path,
-    *,
-    a_m: float = 0.02286,
-    b_m: float = 0.01016,
-    length_m: float = 0.040,
-    order: int = 2,
-    eps_r: float = 1.0,
-    z_ref_ohm: float | None = 50.0,
-    coord_scale_m: float = 1.0,
-) -> Waveguide3DPortSystem:
-    """Load an external Gmsh v4.1 ASCII tet mesh via Rust and build a 3D WR-90 modal port FEM."""
-    from rfauto_helm import _helm_core
-
-    verts, tets, _ = _helm_core.read_gmsh_v41_tet_mesh(str(msh_path))
-    verts = np.asarray(verts, dtype=np.float64) * float(coord_scale_m)
-    tets = np.asarray(tets, dtype=np.int64)
-    # Shift origin to [0, a] x [0, b] x [0, L] in case external mesh was centered
-    verts = verts - np.min(verts, axis=0)
-    return _build_port_system_from_mesh(
-        "wr90_3d_gmsh",
-        verts,
-        tets,
-        a_m=a_m,
-        b_m=b_m,
-        length_m=length_m,
-        order=order,
-        eps_r=eps_r,
-        z_ref_ohm=z_ref_ohm,
-        mode_type="te10",
-    )
-
-
 def build_wr90_dielectric_slab_3d_fem(
     nx: int = 6,
     ny: int = 6,
@@ -931,7 +897,6 @@ __all__ = [
     "ETA0_OHM",
     "Waveguide3DPortSystem",
     "build_parallel_plate_3d_fem",
-    "build_waveguide_3d_from_gmsh_msh",
     "build_wr90_dielectric_slab_3d_fem",
     "build_wr90_iris_filter_3d_fem",
     "build_wr90_waveguide_3d_fem",

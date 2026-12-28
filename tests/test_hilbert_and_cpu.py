@@ -251,16 +251,18 @@ def test_t08_hilbert_coloring_and_columnar_assembly_vs_golden(tmp_path: Path) ->
     assert lr.shape == (3,) and li.shape == (3,)
     assert np.all(np.isfinite(lr + 1j * li))
 
-    # 7. Gmsh .msh v4.1 ASCII parser smoke test
+    # 7. Gmsh .msh v4.1 ASCII tagged physical-group parser smoke test
     msh = tmp_path / "single.msh"
     msh.write_text(
         "$MeshFormat\n4.1 0 8\n$EndMeshFormat\n"
+        "$PhysicalNames\n1\n3 42 \"vol\"\n$EndPhysicalNames\n"
+        "$Entities\n0 0 0 1\n1 0 0 0 1 1 1 1 42 0\n$EndEntities\n"
         "$Nodes\n1 4 1 4\n3 1 0 4\n1\n2\n3\n4\n"
         "0 0 0\n1 0 0\n0 1 0\n0 0 1\n$EndNodes\n"
-        "$Elements\n1 1 1 1\n3 42 4 1\n1 1 2 3 4\n$EndElements\n",
+        "$Elements\n1 1 1 1\n3 1 4 1\n1 1 2 3 4\n$EndElements\n",
         encoding="utf-8",
     )
-    mv, mt, mtags = _helm_core.read_gmsh_v41_tet_mesh(str(msh))
-    assert mv.shape == (4, 3)
-    assert np.array_equal(mt, np.array([[0, 1, 2, 3]], dtype=np.int64))
-    assert np.array_equal(mtags, np.array([42], dtype=np.int64))
+    tagged = _helm_core.read_gmsh_v41_tagged_mesh(str(msh))
+    assert tagged["vertices"].shape == (4, 3)
+    assert np.array_equal(tagged["tets"], np.array([[0, 1, 2, 3]], dtype=np.int64))
+    assert np.array_equal(tagged["tet_tags"], np.array([42], dtype=np.int64))

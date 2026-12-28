@@ -85,8 +85,8 @@ def _minimal_rect_gerber(x0_mm: float, y0_mm: float, x1_mm: float, y1_mm: float)
 
 
 def test_v280_version_and_dxf_gerber_layer_filtering(tmp_path: Path) -> None:
-    assert __version__ == "2.11.0"
-    assert rfauto_helm.__version__ == "2.11.0"
+    assert __version__ == "2.12.0"
+    assert rfauto_helm.__version__ == "2.12.0"
 
     # NPTH must be checked BEFORE PTH!
     for nm in ("NPTH", "SLOT_NPTH", "NONPLATED_HOLE", "UNPLATED_DRILL"):

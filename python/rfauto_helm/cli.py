@@ -384,7 +384,20 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         return 2
     t_load_s = time.perf_counter() - t_load_0
 
-    freqs = np.linspace(8.2e9, 12.4e9, int(args.n_freqs), dtype=np.float64)
+    f_start_bm = float(args.f_start) if getattr(args, "f_start", None) is not None else 8.2e9
+    f_stop_bm = float(args.f_stop) if getattr(args, "f_stop", None) is not None else 12.4e9
+    if not (
+        math.isfinite(f_start_bm)
+        and math.isfinite(f_stop_bm)
+        and f_start_bm > 0.0
+        and f_stop_bm > f_start_bm
+    ):
+        print(
+            f"Error: require 0 < --f-start < --f-stop, got ({f_start_bm}, {f_stop_bm})",
+            file=sys.stderr,
+        )
+        return 2
+    freqs = np.linspace(f_start_bm, f_stop_bm, int(args.n_freqs), dtype=np.float64)
     cfg = SolverConfig(
         gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
         deterministic=bool(getattr(args, "deterministic", False)),
@@ -1343,6 +1356,8 @@ def _execute_solve_geom(
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
     cascadic_dwr: bool = False,
+    max_delta_s: float | None = None,
+    max_amr_passes: int = 4,
     hybrid_hp: bool = False,
     curved_p2: bool = False,
     cma_modes: int = 0,
@@ -1515,11 +1530,15 @@ def _execute_solve_geom(
         deterministic=bool(deterministic),
     )
     cascadic_summary: dict[str, Any] | None = None
+    amr_summary: dict[str, Any] | None = None
     captured_fields: dict[str, np.ndarray] = {}
     t_load_0 = time.perf_counter()
 
-    if cascadic_dwr:
-        from rfauto_helm.fem.error_estimator import run_cascadic_p1_to_p2_dwr
+    if cascadic_dwr or max_delta_s is not None:
+        from rfauto_helm.fem.error_estimator import (
+            run_adaptive_max_delta_s_3d,
+            run_cascadic_p1_to_p2_dwr,
+        )
         from rfauto_helm.fem.mesh_solver_3d import BoundarySpec, MaterialSpec
         from rfauto_helm.fem.rf_mesher import (
             mesh_coax_ogrid,
@@ -1585,23 +1604,44 @@ def _execute_solve_geom(
             }
             if bool(np.any(np.asarray(mesh_c["tri_tags"], dtype=np.int64) == 15)):
                 bcs_c[15] = BoundarySpec(kind="pec")
-        dwr_res = run_cascadic_p1_to_p2_dwr(
-            mesh_c,
-            mats_c,
-            bcs_c,
-            freqs,
-            name=arch,
-            screen_freq_hz=mode_freq,
-            config=cfg,
-            source=f"rfauto-helm:{__version__}:solve-geom:cascadic_dwr:{arch}",
-        )
-        t_load_s = time.perf_counter() - t_load_0
-        sys_em = dwr_res.sys_p2
-        mesh = dwr_res.mesh_refined
-        rec = dwr_res.receipt
-        acc = dwr_res.accounting
-        acc.t_load_s = float(max(0.0, t_load_s - float(acc.t_total_e2e_s)))
-        cascadic_summary = dwr_res.to_summary_dict()
+        if max_delta_s is not None:
+            amr_res = run_adaptive_max_delta_s_3d(
+                mesh_c,
+                mats_c,
+                bcs_c,
+                freqs,
+                name=arch,
+                max_delta_s=float(max_delta_s),
+                max_passes=int(max_amr_passes),
+                adapt_freq_hz=mode_freq,
+                config=cfg,
+                source=f"rfauto-helm:{__version__}:solve-geom:amr:{arch}",
+            )
+            t_load_s = time.perf_counter() - t_load_0
+            sys_em = amr_res.sys_p2
+            mesh = amr_res.mesh_refined
+            rec = amr_res.receipt
+            acc = amr_res.accounting
+            acc.t_load_s = float(max(0.0, t_load_s - float(acc.t_total_e2e_s)))
+            amr_summary = amr_res.to_summary_dict()
+        else:
+            dwr_res = run_cascadic_p1_to_p2_dwr(
+                mesh_c,
+                mats_c,
+                bcs_c,
+                freqs,
+                name=arch,
+                screen_freq_hz=mode_freq,
+                config=cfg,
+                source=f"rfauto-helm:{__version__}:solve-geom:cascadic_dwr:{arch}",
+            )
+            t_load_s = time.perf_counter() - t_load_0
+            sys_em = dwr_res.sys_p2
+            mesh = dwr_res.mesh_refined
+            rec = dwr_res.receipt
+            acc = dwr_res.accounting
+            acc.t_load_s = float(max(0.0, t_load_s - float(acc.t_total_e2e_s)))
+            cascadic_summary = dwr_res.to_summary_dict()
     else:
         if arch == "layout_ir":
             assert isinstance(target, LayoutDesignIR)
@@ -1668,6 +1708,8 @@ def _execute_solve_geom(
     new_conv["mesh_quality"] = qa
     if cascadic_summary is not None:
         new_conv["cascadic_dwr"] = cascadic_summary
+    if amr_summary is not None:
+        new_conv["adaptive_amr"] = amr_summary
     hybrid_stats = mesh.get("hybrid_hp_stats")
     if hybrid_stats is not None:
         new_conv["hybrid_hp"] = hybrid_stats
@@ -1949,6 +1991,7 @@ def _execute_solve_geom(
                     "geometry_spec": geom_spec,
                     "accounting": acc.to_dict(),
                     "accuracy_certificate": rec_final.convergence.get("accuracy_certificate", {}),
+                    "adaptive_amr": amr_summary,
                     "adjoint": adj_summary,
                     "farfield_summary": (
                         {
@@ -1994,6 +2037,8 @@ def _execute_solve_geom(
         payload["adjoint"] = adj_summary
     if cascadic_summary is not None:
         payload["cascadic_dwr"] = cascadic_summary
+    if amr_summary is not None:
+        payload["adaptive_amr"] = amr_summary
     if hybrid_stats is not None:
         payload["hybrid_hp"] = hybrid_stats
     if curved_stats_sg is not None:
@@ -2033,6 +2078,12 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 copper_thickness_um=float(args.copper_thickness_um),
                 use_voronoi_lfs=bool(getattr(args, "use_voronoi_lfs", False)),
                 cascadic_dwr=bool(getattr(args, "cascadic_dwr", False)),
+                max_delta_s=(
+                    float(args.max_delta_s)
+                    if getattr(args, "max_delta_s", None) is not None
+                    else None
+                ),
+                max_amr_passes=int(getattr(args, "max_amr_passes", 4)),
                 hybrid_hp=bool(getattr(args, "hybrid_hp", False)),
                 curved_p2=bool(getattr(args, "curved_p2", False)),
                 cma_modes=int(getattr(args, "cma", 0) or 0),
@@ -4020,8 +4071,43 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                                 },
                                 "source": {"type": "string", "default": "auto_connector"},
                                 "layer_name": {"type": "string"},
+                                "width_m": {
+                                    "type": ["number", "null"],
+                                    "exclusiveMinimum": 0.0,
+                                },
+                                "orientation_deg": {"type": ["number", "null"]},
+                                "port_kind": {
+                                    "type": "string",
+                                    "enum": ["auto", "waveport", "lumped"],
+                                    "default": "auto",
+                                },
+                                "orientation": {
+                                    "type": "string",
+                                    "enum": ["vertical", "horizontal"],
+                                    "default": "vertical",
+                                },
+                                "ref_y_m": {"type": ["number", "null"]},
                             },
                         },
+                    },
+                    "enclosure_kind": {
+                        "type": "string",
+                        "enum": ["pec", "abc", "febi", "upml", "cavity"],
+                        "default": "pec",
+                    },
+                    "floquet_unit_cell": {
+                        "type": "object",
+                        "description": (
+                            "Periodic Floquet unit-cell specification (kx/ky phase shift "
+                            "or incidence angle theta/phi)."
+                        ),
+                    },
+                    "adjoint_modes": {
+                        "type": "array",
+                        "description": (
+                            "Optional 3D harmonic-ALE adjoint shape-mode specifications."
+                        ),
+                        "items": {"type": "object"},
                     },
                 },
             },
@@ -4228,6 +4314,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         default="cavity_2p5d",
     )
+    p_bm.add_argument("--f-start", type=float, default=None)
+    p_bm.add_argument("--f-stop", type=float, default=None)
     p_bm.add_argument("--n-freqs", type=int, default=101)
     p_bm.add_argument("--out", type=str, default=None)
     p_bm.add_argument("--report", type=str, default=None)
@@ -4386,6 +4474,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--cascadic-dwr",
         action="store_true",
         help="Run p=1 coarse screening -> Reciprocal DWR -> Rust NVB -> p=2 signoff",
+    )
+    p_sg.add_argument(
+        "--max-delta-s",
+        type=float,
+        default=None,
+        help="Enable multi-pass 3D H(curl)+NVB AMR converging when max|Delta S| <= threshold",
+    )
+    p_sg.add_argument(
+        "--max-amr-passes",
+        type=int,
+        default=4,
+        help="Maximum adaptive refinement passes when --max-delta-s is set (default: 4)",
     )
     p_sg.add_argument(
         "--hybrid-hp",

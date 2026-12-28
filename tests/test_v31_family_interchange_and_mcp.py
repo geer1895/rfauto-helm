@@ -255,7 +255,7 @@ def test_contract_mask_fsi_early_kill_and_solver_hints(tmp_path: Path) -> None:
     }
     seed_ids, new_cfg, hmeta = apply_solver_hints(hints, freqs, SolverConfig())
     assert seed_ids is not None and len(seed_ids) == 2
-    assert "curved_isoparametric_tet" in hmeta["enabled_plugins"]
+    assert "curved_isoparametric_tet" in hmeta["recognized_plugins"]
     assert "nonexistent_magic_plugin" in hmeta["ignored_plugins"]
 
     # End-to-end plugin wiring

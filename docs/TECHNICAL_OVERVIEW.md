@@ -1,6 +1,6 @@
 # `rfauto-helm`: A Clean-Room Frequency-Domain EM Solver, Multi-Device Harmonic Balance, and CAM Verification Engine
 
-**Version:** `2.11.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
+**Version:** `2.12.0` · **License:** Apache-2.0 · **Stack:** Python 3.11+ & Portable Rust (`PyO3` / `rayon` / `faer`, zero OpenMP) · **Companion:** [简体中文版](TECHNICAL_OVERVIEW_zh.md)
 
 ## Abstract
 
@@ -132,4 +132,4 @@ Honest engineering means documenting what failed and why, instead of hiding dead
 - **Raw physics only**: `.s<N>p` outputs are never silently clamped or symmetrized. Opt-in passive SPICE `.subckt` ROMs never modify Touchstone outputs.
 - **No fake GPU paths**: `cudss` reports `available: false, interface_only: true` honestly when GPU libraries are absent; GPU backends are strictly thin hardware capability probes (`<45L`).
 - **License & CAD boundaries**: Zero GPL/AGPL linkage or source copying; zero runtime LLM calls. Complex arbitrary 3D STEP/IGES mechanical CAD enters via external Gmsh v4.1 `.msh` (`solve-mesh`).
-- **Deep references**: [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`ROCM_RX9070XT_GUIDE.md`](ROCM_RX9070XT_GUIDE.md).
+- **Deep references**: [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md).

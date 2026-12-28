@@ -1,9 +1,9 @@
-"""Solver-side `H(curl)` a posteriori error estimation, wavelength guardrails & Gmsh `.pos` export.
+"""Solver-side `H(curl)` a posteriori error estimation, AMR & cascading DWR loops.
 
 Strictly decoupled from mesh generation (zero `import gmsh`, zero CAD coupling): consumes a
 solved 3D `p=2` Nedelec field vector, delegates parallel face-jump estimation to Rust
-`compute_hcurl_error_indicators_p2`, flags under-resolved wavelength regions, and exports a
-neutral scalar background size field (`.pos`) for optional external remeshing.
+`compute_hcurl_error_indicators_p2`, and drives conforming NVB refinement via Rust
+`refine_tet_mesh_nvb_rs`.
 """
 
 from __future__ import annotations
@@ -290,7 +290,198 @@ def run_cascadic_p1_to_p2_dwr(
     )
 
 
+@dataclass(slots=True)
+class AdaptiveMaxDeltaSResult:
+    """Result of multi-pass `MaxDeltaS` 3D adaptive `H(curl)` mesh refinement loop."""
+
+    sys_p2: Any
+    mesh_refined: dict[str, Any]
+    receipt: Any
+    accounting: Any
+    converged: bool
+    n_passes: int
+    max_delta_s_target: float
+    final_delta_s: float | None
+    pass_history: list[dict[str, Any]]
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "converged": bool(self.converged),
+            "n_passes": int(self.n_passes),
+            "max_delta_s_target": float(self.max_delta_s_target),
+            "final_delta_s": (
+                None if self.final_delta_s is None else float(self.final_delta_s)
+            ),
+            "n_tets_final": int(self.mesh_refined["tets"].shape[0]),
+            "n_dofs_final": int(self.sys_p2.n_free_dofs),
+            "passes": list(self.pass_history),
+        }
+
+
+def run_adaptive_max_delta_s_3d(
+    mesh_initial: dict[str, Any],
+    materials_by_tag: dict[int, Any],
+    boundaries_by_tag: dict[int, Any],
+    freqs_hz: np.ndarray,
+    *,
+    name: str = "adaptive_amr",
+    max_delta_s: float = 0.02,
+    max_passes: int = 4,
+    dorfler_theta: float = 0.35,
+    max_marked_frac: float = 0.30,
+    adapt_freq_hz: float | None = None,
+    config: Any | None = None,
+    source: str | None = None,
+) -> AdaptiveMaxDeltaSResult:
+    """Multi-pass `MaxDeltaS` 3D adaptive `p=2` convergence loop via Rust `H(curl)` + NVB."""
+    import time
+
+    from rfauto_helm import _helm_core
+    from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+    from rfauto_helm.config import GateConfig, SolverConfig
+    from rfauto_helm.fem.amr_nvb_ref import refine_tet_mesh_nvb
+    from rfauto_helm.fem.mesh_solver_3d import build_general_3d_fem_from_tagged_mesh
+    from rfauto_helm.solver.sweep_engine import run_frequency_sweep
+
+    freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
+    if freqs.size < 2:
+        raise ValueError("freqs_hz must have at least 2 frequency points")
+    if max_delta_s <= 0.0 or not np.isfinite(max_delta_s):
+        raise ValueError(f"max_delta_s must be finite and > 0, got {max_delta_s!r}")
+    if max_passes < 1:
+        raise ValueError(f"max_passes must be >= 1, got {max_passes!r}")
+
+    f_lo, f_hi = float(freqs[0]), float(freqs[-1])
+    f_adapt = float(adapt_freq_hz) if adapt_freq_hz is not None else 0.5 * (f_lo + f_hi)
+    cfg = (
+        config
+        if config is not None
+        else SolverConfig(gate=GateConfig(tau_abs=1e-3, tau_res=2e-2))
+    )
+
+    cur_mesh = mesh_initial
+    prev_s: np.ndarray | None = None
+    history: list[dict[str, Any]] = []
+    converged = False
+    final_ds: float | None = None
+    sys_p2: Any = None
+    rec: Any = None
+    acc: Any = None
+
+    for p_idx in range(1, int(max_passes) + 1):
+        t0 = time.perf_counter()
+        sys_p2 = build_general_3d_fem_from_tagged_mesh(
+            cur_mesh,
+            materials_by_tag,
+            boundaries_by_tag,
+            name=f"{name}_pass{p_idx}",
+            mode_freq_hz=f_adapt,
+            port_freq_range_hz=(f_lo, f_hi),
+        )
+        rec, acc = run_frequency_sweep(
+            freqs,
+            sys_p2.assemble,
+            sys_p2.B,
+            port_z=sys_p2.port_z_refs,
+            config=cfg,
+            semi_affine_components=sys_p2.semi_affine_components,
+            coeff_fn=sys_p2.coeff_fn,
+            s_postprocess_fn=sys_p2.s_postprocess,
+            s_error_scale_fn=sys_p2.s_error_scale,
+            source=source or f"rfauto-helm:amr:{name}:p{p_idx}",
+        )
+        cur_s = np.asarray(rec.s_params.s_matrix, dtype=np.complex128)
+        delta_s: float | None = None
+        if prev_s is not None:
+            delta_s = float(np.max(np.abs(cur_s - prev_s)))
+            final_ds = delta_s
+        pass_ms = (time.perf_counter() - t0) * 1.0e3
+        history.append(
+            {
+                "pass": p_idx,
+                "n_tets": int(cur_mesh["tets"].shape[0]),
+                "n_free_dofs": int(sys_p2.n_free_dofs),
+                "delta_s": delta_s,
+                "pass_ms": float(pass_ms),
+            }
+        )
+        if delta_s is not None and delta_s <= float(max_delta_s):
+            converged = True
+            break
+        prev_s = cur_s
+        if p_idx >= int(max_passes):
+            break
+
+        # Compute H(curl) residual indicator at f_adapt via Rust kernel
+        a_mat = sys_p2.assemble(f_adapt)
+        bk = FaerSparseBackend()
+        bk.factorize(a_mat, is_complex_symmetric=True, precision="complex128")
+        x_all = np.asarray(
+            bk.solve(np.asfortranarray(sys_p2.B, dtype=np.complex128)),
+            dtype=np.complex128,
+        )
+        bk.close()
+        x_vec = x_all[:, 0] if x_all.ndim == 2 else x_all
+        sol_full = sys_p2.expand_full_field(x_vec)
+        n_tets = int(sys_p2.n_tets)
+        eps_3 = (
+            np.broadcast_to(
+                np.asarray(sys_p2.eps_diag, dtype=np.complex128)[:, np.newaxis],
+                (n_tets, 3),
+            )
+            if np.ndim(sys_p2.eps_diag) == 1
+            else np.asarray(sys_p2.eps_diag, dtype=np.complex128)
+        )
+        imu_3 = (
+            np.broadcast_to(
+                np.asarray(sys_p2.inv_mu_diag, dtype=np.complex128)[:, np.newaxis],
+                (n_tets, 3),
+            )
+            if np.ndim(sys_p2.inv_mu_diag) == 1
+            else np.asarray(sys_p2.inv_mu_diag, dtype=np.complex128)
+        )
+        out_ind = _helm_core.compute_hcurl_error_indicators_p2(
+            np.ascontiguousarray(sys_p2.vertices, dtype=np.float64),
+            np.ascontiguousarray(sys_p2.tets, dtype=np.int64),
+            np.ascontiguousarray(sys_p2.elem_dofs, dtype=np.int64),
+            np.ascontiguousarray(sys_p2.elem_signs, dtype=np.float64),
+            np.ascontiguousarray(eps_3.real, dtype=np.float64),
+            np.ascontiguousarray(eps_3.imag, dtype=np.float64),
+            np.ascontiguousarray(imu_3.real, dtype=np.float64),
+            np.ascontiguousarray(imu_3.imag, dtype=np.float64),
+            np.ascontiguousarray(sol_full.real, dtype=np.float64),
+            np.ascontiguousarray(sol_full.imag, dtype=np.float64),
+            float(f_adapt),
+        )
+        eta_sq = np.maximum(np.asarray(out_ind["eta_tet"], dtype=np.float64), 0.0) ** 2
+        tot_sq = float(np.sum(eta_sq))
+        marked = np.zeros(n_tets, dtype=bool)
+        if tot_sq > 1.0e-30:
+            order = np.argsort(-eta_sq)
+            cutoff = int(np.searchsorted(np.cumsum(eta_sq[order]), float(dorfler_theta) * tot_sq))
+            max_k = max(1, int(round(float(max_marked_frac) * n_tets)))
+            marked[order[: min(cutoff + 1, max_k, n_tets)]] = True
+        else:
+            marked[: max(1, min(4, n_tets))] = True
+        history[-1]["marked_tets"] = int(np.sum(marked))
+        cur_mesh = refine_tet_mesh_nvb(cur_mesh, marked)
+
+    return AdaptiveMaxDeltaSResult(
+        sys_p2=sys_p2,
+        mesh_refined=cur_mesh,
+        receipt=rec,
+        accounting=acc,
+        converged=converged,
+        n_passes=len(history),
+        max_delta_s_target=float(max_delta_s),
+        final_delta_s=final_ds,
+        pass_history=history,
+    )
+
+
 __all__ = [
+    "AdaptiveMaxDeltaSResult",
     "CascadicDWRResult",
+    "run_adaptive_max_delta_s_3d",
     "run_cascadic_p1_to_p2_dwr",
 ]

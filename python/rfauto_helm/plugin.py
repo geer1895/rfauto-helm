@@ -1942,6 +1942,9 @@ def _build_layout_ir_from_mapping(spec: Mapping[str, Any]) -> tuple[Any, float, 
                 orientation_deg=(
                     float(pt["orientation_deg"]) if pt.get("orientation_deg") is not None else None
                 ),
+                port_kind=str(pt.get("port_kind", "auto")),
+                orientation=str(pt.get("orientation", "vertical")),
+                ref_y_m=(float(pt["ref_y_m"]) if pt.get("ref_y_m") is not None else None),
             )
         )
 

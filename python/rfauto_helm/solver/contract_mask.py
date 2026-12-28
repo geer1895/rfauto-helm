@@ -384,7 +384,7 @@ def apply_solver_hints(
         "seed_anchors_hz": [float(freqs[i]) for i in seed_indices],
         "refinement_bands_hz": hints["refinement_bands_hz"],
         "suggested_tol_rel": suggested_tol_rel,
-        "enabled_plugins": valid_plugins,
+        "recognized_plugins": valid_plugins,
         "ignored_plugins": ignored_plugins,
         "source_asset_ids": hints["source_asset_ids"],
     }

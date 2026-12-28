@@ -866,6 +866,7 @@ class FEBIBoundaryCoupler:
                 self._S22_dense = np.ascontiguousarray(s22, dtype=np.float64)
 
         self.max_cached_freqs: int = 2
+        self._pinned_key: int | None = None
         self._op_cache: OrderedDict[int, RWGFEBIACAOperator] = OrderedDict()
         self._l_lu_cache: OrderedDict[int, tuple[np.ndarray, np.ndarray]] = OrderedDict()
         self._l_diag_cache: OrderedDict[int, np.ndarray] = OrderedDict()
@@ -932,11 +933,16 @@ class FEBIBoundaryCoupler:
 
     def clear_caches(self) -> None:
         """Release all bounded per-frequency FE-BI caches."""
+        self._pinned_key = None
         self._op_cache.clear()
         self._l_lu_cache.clear()
         self._l_diag_cache.clear()
         self._y11_cache.clear()
         self._csr_cache.clear()
+
+    def pin_anchor_freq(self, freq_hz: float) -> None:
+        """Pin anchor frequency caches against `max_cached_freqs` LRU eviction."""
+        self._pinned_key = self._freq_key(freq_hz)
 
     def _lru_get(self, cache: OrderedDict[int, Any], key: int) -> Any:
         val = cache.get(key)
@@ -949,7 +955,14 @@ class FEBIBoundaryCoupler:
         cache[key] = val
         cache.move_to_end(key)
         while len(cache) > limit:
-            cache.popitem(last=False)
+            evict_k: int | None = None
+            for k in cache:
+                if k != self._pinned_key:
+                    evict_k = k
+                    break
+            if evict_k is None:
+                break
+            del cache[evict_k]
 
     def build_sparse_W_m11(self) -> sparse.csc_matrix:
         """Build exact sparse `(n_aug, n1)` matrix `W = U M_11 = [M_11; M_12^T]` (complex128)."""

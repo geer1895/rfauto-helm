@@ -131,8 +131,7 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Full-vector tangential RWG EFIE/MFIE Wilton+Duffy & rayon octree ACA/H2 operator
     m.add_class::<febi_aca::RwgFebiAcaOperatorRs>()?;
 
-    // Gmsh .msh v4.1 ASCII mesh reader (legacy + tagged physical groups)
-    m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tet_mesh, m)?)?;
+    // Gmsh .msh v4.1 ASCII tagged physical-group mesh reader
     m.add_function(wrap_pyfunction!(mesh_io::read_gmsh_v41_tagged_mesh, m)?)?;
 
     // Universal fast topology extraction, tri->tet lookup, CSR slice & SoA axpby

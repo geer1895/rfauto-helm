@@ -141,23 +141,21 @@ def build_p2_curved_geometry_nodes(
 def _eval_tet10_min_keast_det_ratio(
     verts10: np.ndarray, tets10: np.ndarray, elem_ids: np.ndarray
 ) -> float:
-    """Compute min `det(J(q)) / det_lin` across all 24 order-6 quadrature points on curved tets."""
-    dN = _p2_geom_grad_shape(_KEAST_24_PTS)
-    min_ratio = float("inf")
-    for e in elem_ids:
-        coords = verts10[tets10[int(e)]]
-        det_lin = float(
-            np.dot(coords[1] - coords[0], np.cross(coords[2] - coords[0], coords[3] - coords[0]))
-        )
-        if abs(det_lin) <= 1e-36:
-            return -1.0
-        for q in range(24):
-            J = coords.T @ dN[q]
-            det_j = float(np.linalg.det(J))
-            ratio = det_j / det_lin
-            if ratio < min_ratio:
-                min_ratio = ratio
-    return min_ratio
+    """Compute min `det(J(q)) / det_lin` across all 24 order-6 quadrature points (vectorized)."""
+    ids = np.asarray(elem_ids, dtype=np.int64).ravel()
+    if ids.size == 0:
+        return float("inf")
+    coords = verts10[tets10[ids]]  # (N, 10, 3)
+    d1 = coords[:, 1] - coords[:, 0]
+    d2 = coords[:, 2] - coords[:, 0]
+    d3 = coords[:, 3] - coords[:, 0]
+    det_lin = np.einsum("ni,ni->n", d1, np.cross(d2, d3))
+    if bool(np.any(np.abs(det_lin) <= 1.0e-36)):
+        return -1.0
+    dN = _p2_geom_grad_shape(_KEAST_24_PTS)  # (24, 10, 3)
+    jac = np.einsum("nka,qkb->nqab", coords, dN, optimize=True)  # (N, 24, 3, 3)
+    det_j = np.linalg.det(jac)  # (N, 24)
+    return float(np.min(det_j / det_lin[:, np.newaxis]))
 
 
 def _ref_p2_tet_basis_and_curl(
@@ -592,23 +590,22 @@ class AnalyticCylinderSpec:
 
 
 def _count_keast_inversions(verts10: np.ndarray, tets10: np.ndarray, elem_ids: np.ndarray) -> int:
-    """Count curved tets with any non-positive `det(J(q)) / det_lin` across 11 Keast points."""
-    dN = _p2_geom_grad_shape(_KEAST_24_PTS)
-    n_inv = 0
-    for e in elem_ids:
-        coords = verts10[tets10[int(e)]]
-        det_lin = float(
-            np.dot(coords[1] - coords[0], np.cross(coords[2] - coords[0], coords[3] - coords[0]))
-        )
-        if abs(det_lin) <= 1e-36:
-            n_inv += 1
-            continue
-        for q in range(24):
-            det_j = float(np.linalg.det(coords.T @ dN[q]))
-            if det_j / det_lin <= 0.0:
-                n_inv += 1
-                break
-    return n_inv
+    """Count curved tets with any non-positive `det(J(q)) / det_lin` across 24 order-6 points."""
+    ids = np.asarray(elem_ids, dtype=np.int64).ravel()
+    if ids.size == 0:
+        return 0
+    coords = verts10[tets10[ids]]  # (N, 10, 3)
+    d1 = coords[:, 1] - coords[:, 0]
+    d2 = coords[:, 2] - coords[:, 0]
+    d3 = coords[:, 3] - coords[:, 0]
+    det_lin = np.einsum("ni,ni->n", d1, np.cross(d2, d3))
+    degen = np.abs(det_lin) <= 1.0e-36
+    safe_lin = np.where(degen, 1.0, det_lin)
+    dN = _p2_geom_grad_shape(_KEAST_24_PTS)  # (24, 10, 3)
+    jac = np.einsum("nka,qkb->nqab", coords, dN, optimize=True)  # (N, 24, 3, 3)
+    det_j = np.linalg.det(jac)  # (N, 24)
+    inv_mask = degen | np.any((det_j / safe_lin[:, np.newaxis]) <= 0.0, axis=1)
+    return int(np.sum(inv_mask))
 
 
 def curve_p2_mesh_analytic_cylinders(

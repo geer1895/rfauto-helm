@@ -19,9 +19,9 @@ For $d \in \{1, 2, 3\}$ commuting orthogonal mirror symmetries $S_m^2 = I$, $S_m
 $$A_\sigma = Q_\sigma^T A Q_\sigma, \quad b_\sigma = Q_\sigma^T b, \quad x = \sum_\sigma Q_\sigma x_\sigma$$
 Exact even for completely asymmetric single-port excitations ($\le 10^{-14}$ relative error in `T-07`).
 
-## 5. APF Schur Complement & Full-Term Adjoint (Iron Rules 1 & 9)
-- **Local Woodbury Reanalysis**: $S(\Delta) = S_0 - G_{po}(I + \Delta G_{oo})^{-1}\Delta G_{op}$ (`T-15`, $\le 10^{-12}$).
-- **Full-Term Adjoint**: $\partial S_{ji}/\partial\theta = (\partial C_j^T/\partial\theta)X_i + Y_j^T(\partial B_i/\partial\theta - (\partial A/\partial\theta)X_i)$ (`T-15`, verified against central FD).
+## 5. Right-Preconditioned Woodbury Anchor-Schur FE-BI & Curved `tet10` Quadrature
+- **Woodbury Anchor-Schur**: $K(f) = I + G_{\text{abc}}(f)\Delta Y_{11}(f)$ solved via right-preconditioned GMRES $K(P y) = u_0 - K u_{\text{init}}$ so the stopping criterion checks the true unpreconditioned residual $\|u_0 - K u\|_2 / \|u_0\|_2 \le 10^{-10}$. Within ±15% of anchor $f_a$, the pinned anchor dense $L$ LU factor right-preconditions inner EFIE GMRES instead of rebuilding full $L$ factorization at every frequency; nested $H^2$ compression activates only for $n_{\text{edges}} \ge 8000$.
+- **Positive-Weight Curved `tet10`**: 24-point order-6 volume quadrature (exact degree-6 monomials, all weights positive) paired with 12-point degree-6 Dunavant curved surface mass, guarded by vectorized $\det(J_K(q)) / \det_{\text{lin}} \ge \text{min\_det\_ratio}$ across all $(N, 24, 3, 3)$ Jacobians.
 
-## 6. Permanently Banned Mechanisms (19 Red-Flag Rejections)
-See root `AGENTS.md` §1 for the complete list of 19 numerically falsified approaches permanently banned from this repository (including `Muon`, spatial `MoD` residual freezing, `MXFP8` sparse LU/ILU, fractional `Schwinger`, `Complex-Detour`, `Pole-Tracking` homotopy, `sGMRES`/random port hashing, `wp.Tape` through sparse solves, etc.).
+## 6. Permanently Banned Mechanisms (21 Red-Flag Rejections)
+See root `AGENTS.md` §1 for the complete list of **21** numerically falsified approaches permanently banned from this repository (including `Muon`, spatial `MoD` residual freezing, `MXFP8`/`FP8`/`INT8` sparse LU/ILU, fractional `Schwinger`, `Complex-Detour`, `Pole-Tracking` homotopy, `sGMRES`/random port hashing, `wp.Tape` through sparse solves, `laser-omega`/`AlphaEvolve 48-mult` inside sparse FEM/Krylov loops, and `Gauss 3M` complex multiplication in outer FP64 residuals or high-Q systems).

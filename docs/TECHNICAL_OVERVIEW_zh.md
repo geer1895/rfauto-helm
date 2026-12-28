@@ -1,6 +1,6 @@
 # `rfauto-helm`：净室频域电磁求解、多器件谐波平衡与 CAM 等价校验技术白皮书
 
-**版本：** `2.11.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
+**版本：** `2.12.0` · **协议：** Apache-2.0 · **技术栈：** Python 3.11+ 与可移植 Rust（`PyO3` / `rayon` / `faer`，零 OpenMP） · **英文版：** [TECHNICAL_OVERVIEW.md](TECHNICAL_OVERVIEW.md)
 
 ## 摘要
 
@@ -132,4 +132,4 @@ $$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 - **原始物理不篡改**：默认导出原始 `.s<N>p`，绝不静默做无源强制；无源 SPICE `.subckt` 仅按需显式导出。
 - **零假 GPU 实现**：缺目标库时 `cudss` 诚实返回 `available: false, interface_only: true`，GPU 后端仅保留精简真实硬件探测。
 - **协议与 CAD 边界**：零 GPL/AGPL 代码或链接、零运行期大模型调用；任意复杂 3D STEP/IGES 机械 CAD 经外部 Gmsh v4.1 `.msh`（`solve-mesh`）接入。
-- **延伸阅读**：[`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md) · [`ROCM_RX9070XT_GUIDE.md`](ROCM_RX9070XT_GUIDE.md)。
+- **延伸阅读**：[`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md)。

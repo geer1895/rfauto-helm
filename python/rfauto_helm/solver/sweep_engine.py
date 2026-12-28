@@ -2337,16 +2337,6 @@ SWEEP_DISPATCH_REGISTRY: dict[str, SweepMethodPlugin] = {
 }
 
 
-def register_sweep_method(plugin: SweepMethodPlugin) -> None:
-    """Register or override a unified sweep dispatch method plugin."""
-    SWEEP_DISPATCH_REGISTRY[str(plugin.name)] = plugin
-
-
-def list_sweep_methods() -> tuple[str, ...]:
-    """Return all registered unified sweep method names."""
-    return tuple(SWEEP_DISPATCH_REGISTRY.keys())
-
-
 def run_unified_frequency_sweep(
     method: str,
     freqs_hz: np.ndarray,
@@ -2379,8 +2369,6 @@ __all__ = [
     "SweepCancelledError",
     "SweepMethodPlugin",
     "_SemiAffineSubspaceTemplate",
-    "list_sweep_methods",
-    "register_sweep_method",
     "run_frequency_sweep",
     "run_unified_frequency_sweep",
 ]

@@ -33,7 +33,10 @@ from scipy import sparse
 
 from rfauto_helm import _helm_core
 from rfauto_helm.backends.mkl_pardiso_backend import get_mkl_rt_path
-from rfauto_helm.fem.materials import resolve_dispersion_model
+from rfauto_helm.fem.materials import (
+    resolve_dispersion_model,
+    validate_material_passivity_causality,
+)
 from rfauto_helm.fem.operators.dispersive import DebyeModel, DjordjevicSarkarModel
 from rfauto_helm.signoff.poynting_audit import (
     PoyntingAuditCertificate,
@@ -5947,6 +5950,16 @@ def run_board_case(
         ov["dispersive"], (DjordjevicSarkarModel, DebyeModel)
     ):
         ov["dispersive"] = resolve_dispersion_model(ov["dispersive"])
+    if ov.get("dispersive") is not None:
+        f_lo_aud = max(float(freqs_hz[0]) if freqs_hz.size else 1.0e6, 1.0e6)
+        f_hi_aud = max(float(freqs_hz[-1]) if freqs_hz.size else 1.0e10, f_lo_aud * 10.0)
+        aud_d = validate_material_passivity_causality(
+            ov["dispersive"], np.geomspace(f_lo_aud, f_hi_aud, 16)
+        )
+        if not aud_d["passed"]:
+            raise ValueError(
+                f"Dispersive material failed passivity/causality audit: {aud_d['violations']}"
+            )
 
     if eff_layout is not None:
         from rfauto_helm.io.layout_importers import load_any_layout_or_cam_to_ir

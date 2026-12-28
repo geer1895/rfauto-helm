@@ -1,6 +1,6 @@
 """Optional zero-LLM read/compute MCP server for ``rfauto-helm`` (lazy ``mcp`` SDK import).
 
-All 12 tools are direct-callable deterministic Python functions returning JSON-serializable
+All 13 tools are direct-callable deterministic Python functions returning JSON-serializable
 dictionaries (safe with ``json.dumps(..., allow_nan=False)``) without requiring the ``mcp``
 package unless :func:`run_stdio_server` is invoked.
 """
@@ -127,17 +127,21 @@ def helm_export_rfpack(
     n_freqs: int = 21,
     *,
     compute_adjoint: bool = False,
+    deterministic: bool = False,
 ) -> dict[str, Any]:
     """Solve a built-in case and bundle results into a §10 ``.rfpack.zip`` archive."""
     if n_freqs < 2:
         raise ValueError("n_freqs must be >= 2")
     if f_stop_hz <= f_start_hz:
         raise ValueError("f_stop_hz must be > f_start_hz")
+    from rfauto_helm.backends.determinism import deterministic_execution
+
     freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
-    rec = rfauto_helm_solver.solve(
-        {"case": str(case), "freqs_hz": freqs},
-        compute_adjoint=bool(compute_adjoint),
-    )
+    with deterministic_execution(bool(deterministic)):
+        rec = rfauto_helm_solver.solve(
+            {"case": str(case), "freqs_hz": freqs, "deterministic": bool(deterministic)},
+            compute_adjoint=bool(compute_adjoint),
+        )
     import tempfile
 
     target_zip = Path(out_zip)
@@ -172,6 +176,11 @@ def helm_solve_board(
     emit_layout_patch: str | None = None,
     etch_corners_um: float | None = None,
     etch_out_dir: str | None = None,
+    optimize: bool = False,
+    homotopy_alpha: float | None = None,
+    rfjit_cache_dir: str | None = None,
+    out_noise: str | None = None,
+    max_anchors: int = 12,
     deterministic: bool = False,
     compute_adjoint: bool = False,
     compute_sensitivity_map: bool = False,
@@ -210,6 +219,12 @@ def helm_solve_board(
     if "case" in spec_overrides and isinstance(spec_overrides["case"], str):
         eff_case = str(spec_overrides["case"])
 
+    opt_alpha: float | None = None
+    if bool(optimize):
+        opt_alpha = float(homotopy_alpha) if homotopy_alpha is not None else 1.5e9
+    elif homotopy_alpha is not None:
+        opt_alpha = float(homotopy_alpha)
+
     freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
     res = run_board_case(
         eff_case,
@@ -222,12 +237,15 @@ def helm_solve_board(
         compute_adjoint=bool(compute_adjoint),
         compute_sensitivity_map=bool(compute_sensitivity_map),
         export_spice_subckt_path=out_spice,
+        max_anchors=int(max_anchors),
         spec_overrides=spec_overrides,
         use_voronoi_lfs=bool(use_voronoi_lfs),
         solver_hints=solver_hints,
         contract_mask=contract_mask,
+        optimize_homotopy_alpha=opt_alpha,
         etch_corners_um=None if etch_corners_um is None else float(etch_corners_um),
         etch_out_dir=etch_out_dir,
+        rfjit_cache_dir=rfjit_cache_dir,
     )
     model = res["model"]
     sw = res["sweep"]
@@ -253,6 +271,38 @@ def helm_solve_board(
         pp.parent.mkdir(parents=True, exist_ok=True)
         pp.write_text(json.dumps(poy_dict, allow_nan=False, indent=2) + "\n", encoding="utf-8")
         poy_written = str(pp)
+
+    noise_written: str | None = None
+    if out_noise is not None:
+        from rfauto_helm.signoff.thermal_noise import compute_twiss_bosma_noise_correlation
+
+        tb_res = compute_twiss_bosma_noise_correlation(
+            sw.freqs_hz,
+            sw.s_matrices,
+            t0_k=290.0,
+            require_passive=True,
+        )
+        np_path = Path(out_noise)
+        np_path.parent.mkdir(parents=True, exist_ok=True)
+        tb_json = {
+            "schema_version": tb_res["schema_version"],
+            "mode": tb_res["mode"],
+            "method": tb_res["method"],
+            "derived": True,
+            "passive_thermal_only": True,
+            "active_device_noise_included": False,
+            "disclaimer": tb_res["disclaimer"],
+            "t0_k": tb_res["t0_k"],
+            "n_ports": tb_res["n_ports"],
+            "freqs_hz": tb_res["freqs_hz"],
+            "cs_re_w_per_hz": tb_res["cs_w_per_hz"].real.tolist(),
+            "cs_im_w_per_hz": tb_res["cs_w_per_hz"].imag.tolist(),
+            "noise_temp_k_diag": tb_res["noise_temp_k_diag"],
+            "min_eig_w_per_hz": tb_res["min_eig_w_per_hz"],
+            "is_psd": tb_res["is_psd"],
+        }
+        np_path.write_text(json.dumps(tb_json, allow_nan=False, indent=2) + "\n", encoding="utf-8")
+        noise_written = str(np_path)
 
     layout_ports_dict = res.get("layout_ports")
     ports_written: str | None = None
@@ -364,6 +414,8 @@ def helm_solve_board(
         "fsi_early_kill": res.get("fsi_early_kill"),
         "touchstone_path": ts_written,
         "poynting_path": poy_written,
+        "noise_out": noise_written,
+        "rfjit_cache_dir": res.get("rfjit_cache_dir"),
         "ports_path": ports_written,
         "gradients_path": grad_written,
         "rfpack_path": rfp_written,
@@ -412,6 +464,7 @@ def helm_solve_hb(
     xparam_out: str | None = None,
     ndf_out: str | None = None,
     hb_noise_out: str | None = None,
+    deterministic: bool = False,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
     """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI).
@@ -464,28 +517,31 @@ def helm_solve_hb(
         osc_out["engine_version"] = __version__
         return osc_out
 
+    from rfauto_helm.backends.determinism import deterministic_execution
+
     df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
     n_harm_arg = None if n_harmonics is None else int(n_harmonics)
-    res = run_hb_case(
-        case=str(case),
-        spec=spec_path,
-        f0_hz=f0_hz_arg,
-        n_harmonics=n_harm_arg,
-        pin_dbm=pin_dbm,
-        pin_sweep=pin_sweep,
-        two_tone_df_hz=df_hz,
-        z_bb_ohm=z_bb_ohm,
-        compute_adjoint=bool(compute_adjoint),
-        osdi_lib=osdi_lib,
-        osdi_model=osdi_model,
-        osdi_params=osdi_params,
-        em_snp=em_snp,
-        rth_k_per_w=rth_k_per_w,
-        t_amb_c=t_amb_c,
-        cth_j_per_k=cth_j_per_k,
-        thermal_topology=str(thermal_topology),
-    )
+    with deterministic_execution(bool(deterministic)):
+        res = run_hb_case(
+            case=str(case),
+            spec=spec_path,
+            f0_hz=f0_hz_arg,
+            n_harmonics=n_harm_arg,
+            pin_dbm=pin_dbm,
+            pin_sweep=pin_sweep,
+            two_tone_df_hz=df_hz,
+            z_bb_ohm=z_bb_ohm,
+            compute_adjoint=bool(compute_adjoint),
+            osdi_lib=osdi_lib,
+            osdi_model=osdi_model,
+            osdi_params=osdi_params,
+            em_snp=em_snp,
+            rth_k_per_w=rth_k_per_w,
+            t_amb_c=t_amb_c,
+            cth_j_per_k=cth_j_per_k,
+            thermal_topology=str(thermal_topology),
+        )
     hb_receipt = res["hb_receipt"]
 
     rfp_written: str | None = None
@@ -632,10 +688,12 @@ def helm_load_pull(
     t_amb_c: float | None = None,
     cth_j_per_k: float | None = None,
     thermal_topology: str = "foster",
+    deterministic: bool = False,
     out_report_html: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
     """Run Smith-chart Load-Pull / Source-Pull with tangent continuation & adjoint gradients."""
+    from rfauto_helm.backends.determinism import deterministic_execution
     from rfauto_helm.report_html import write_load_pull_report_html
     from rfauto_helm.solver.piecewise_hb import run_hb_load_pull
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
@@ -643,27 +701,28 @@ def helm_load_pull(
     df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
     n_harm_arg = None if n_harmonics is None else int(n_harmonics)
-    lp = run_hb_load_pull(
-        case=str(case),
-        spec=spec_path,
-        f0_hz=f0_hz_arg,
-        n_harmonics=n_harm_arg,
-        pin_dbm=pin_dbm,
-        pull_mode=str(pull_mode),
-        gamma_max=float(gamma_max),
-        n_rings=int(n_rings),
-        n_angles=int(n_angles),
-        two_tone_df_hz=df_hz,
-        z_bb_ohm=z_bb_ohm,
-        osdi_lib=osdi_lib,
-        osdi_model=osdi_model,
-        osdi_params=osdi_params,
-        em_snp=em_snp,
-        rth_k_per_w=rth_k_per_w,
-        t_amb_c=t_amb_c,
-        cth_j_per_k=cth_j_per_k,
-        thermal_topology=str(thermal_topology),
-    )
+    with deterministic_execution(bool(deterministic)):
+        lp = run_hb_load_pull(
+            case=str(case),
+            spec=spec_path,
+            f0_hz=f0_hz_arg,
+            n_harmonics=n_harm_arg,
+            pin_dbm=pin_dbm,
+            pull_mode=str(pull_mode),
+            gamma_max=float(gamma_max),
+            n_rings=int(n_rings),
+            n_angles=int(n_angles),
+            two_tone_df_hz=df_hz,
+            z_bb_ohm=z_bb_ohm,
+            osdi_lib=osdi_lib,
+            osdi_model=osdi_model,
+            osdi_params=osdi_params,
+            em_snp=em_snp,
+            rth_k_per_w=rth_k_per_w,
+            t_amb_c=t_amb_c,
+            cth_j_per_k=cth_j_per_k,
+            thermal_topology=str(thermal_topology),
+        )
     report_written: str | None = None
     if out_report_html is not None:
         report_written = str(write_load_pull_report_html(out_report_html, lp))
@@ -748,6 +807,7 @@ def helm_extract_poles_q(
     subspace_dim: int | None = None,
     residual_tol: float = 1.0e-8,
     seed: int = 42,
+    deterministic: bool = False,
     out_json: str | None = None,
 ) -> dict[str, Any]:
     """Extract complex resonant frequencies `f_n` and unloaded `Q_u` via sparse CORK/FEAST."""
@@ -775,19 +835,22 @@ def helm_extract_poles_q(
     if not math.isfinite(f_lo) or not math.isfinite(f_hi) or f_lo <= 0.0 or f_hi <= f_lo:
         raise ValueError(f"Require 0 < f_start_hz < f_stop_hz, got ({f_lo}, {f_hi})")
 
+    from rfauto_helm.backends.determinism import deterministic_execution
+
     eff_method: Any = str(method)
-    modes = solve_nonlinear_eigen_cork(
-        comps,
-        coeff_fn,
-        (f_lo, f_hi),
-        n_modes=int(n_modes),
-        poly_deg=int(poly_deg),
-        residual_tol=float(residual_tol),
-        method=eff_method,
-        n_contour_pts=int(n_contour_pts),
-        subspace_dim=subspace_dim,
-        seed=int(seed),
-    )
+    with deterministic_execution(bool(deterministic)):
+        modes = solve_nonlinear_eigen_cork(
+            comps,
+            coeff_fn,
+            (f_lo, f_hi),
+            n_modes=int(n_modes),
+            poly_deg=int(poly_deg),
+            residual_tol=float(residual_tol),
+            method=eff_method,
+            n_contour_pts=int(n_contour_pts),
+            subspace_dim=subspace_dim,
+            seed=int(seed),
+        )
     mode_list: list[dict[str, Any]] = []
     for idx_m, m in enumerate(modes):
         fin_q = math.isfinite(m.q_unloaded)
@@ -829,24 +892,29 @@ def helm_mesh_gen(
     f_max_hz: float | None = None,
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
+    curved_p2: bool = False,
+    deterministic: bool = False,
     out_msh: str | None = None,
     out_quality_json: str | None = None,
     out_spec_json: str | None = None,
 ) -> dict[str, Any]:
     """Generate & audit a clean-room 3D RF tetrahedral mesh (archetype, CAD, or CAM layout)."""
+    from rfauto_helm.backends.determinism import deterministic_execution
     from rfauto_helm.cli import _execute_mesh_gen
 
-    return _execute_mesh_gen(
-        archetype=archetype,
-        spec=spec,
-        layout_file=layout_file,
-        f_max_hz=f_max_hz,
-        copper_thickness_um=float(copper_thickness_um),
-        use_voronoi_lfs=bool(use_voronoi_lfs),
-        out_msh=out_msh,
-        out_quality_json=out_quality_json,
-        out_spec_json=out_spec_json,
-    )
+    with deterministic_execution(bool(deterministic)):
+        return _execute_mesh_gen(
+            archetype=archetype,
+            spec=spec,
+            layout_file=layout_file,
+            f_max_hz=f_max_hz,
+            copper_thickness_um=float(copper_thickness_um),
+            use_voronoi_lfs=bool(use_voronoi_lfs),
+            curved_p2=bool(curved_p2),
+            out_msh=out_msh,
+            out_quality_json=out_quality_json,
+            out_spec_json=out_spec_json,
+        )
 
 
 def helm_solve_geom(
@@ -860,6 +928,13 @@ def helm_solve_geom(
     copper_thickness_um: float = 17.0,
     use_voronoi_lfs: bool = False,
     cascadic_dwr: bool = False,
+    max_delta_s: float | None = None,
+    max_amr_passes: int = 4,
+    hybrid_hp: bool = False,
+    curved_p2: bool = False,
+    cma_modes: int = 0,
+    cma_out: str | None = None,
+    cma_tags: Sequence[int] | None = None,
     renorm_ohm: float | str | None = None,
     compute_adjoint: bool = False,
     compute_farfield: bool = False,
@@ -872,29 +947,38 @@ def helm_solve_geom(
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
     """Run 3D RF geometry/layout p=2 sweep (`floquet_unit_cell` incl.), DWR, far-field & adjoint."""
+    from rfauto_helm.backends.determinism import deterministic_execution
     from rfauto_helm.cli import _execute_solve_geom
 
-    return _execute_solve_geom(
-        archetype=archetype,
-        spec=spec,
-        layout_file=layout_file,
-        f_start_hz=f_start_hz,
-        f_stop_hz=f_stop_hz,
-        n_freqs=int(n_freqs),
-        copper_thickness_um=float(copper_thickness_um),
-        use_voronoi_lfs=bool(use_voronoi_lfs),
-        cascadic_dwr=bool(cascadic_dwr),
-        renorm_ohm=renorm_ohm,
-        compute_adjoint=bool(compute_adjoint),
-        compute_farfield=bool(compute_farfield),
-        deterministic=bool(deterministic),
-        out_touchstone=out_touchstone,
-        out_farfield=out_farfield,
-        out_gradients=out_gradients,
-        out_report_html=out_report_html,
-        out_manifest=out_manifest,
-        out_rfpack=out_rfpack,
-    )
+    with deterministic_execution(bool(deterministic)):
+        return _execute_solve_geom(
+            archetype=archetype,
+            spec=spec,
+            layout_file=layout_file,
+            f_start_hz=f_start_hz,
+            f_stop_hz=f_stop_hz,
+            n_freqs=int(n_freqs),
+            copper_thickness_um=float(copper_thickness_um),
+            use_voronoi_lfs=bool(use_voronoi_lfs),
+            cascadic_dwr=bool(cascadic_dwr),
+            max_delta_s=max_delta_s,
+            max_amr_passes=int(max_amr_passes),
+            hybrid_hp=bool(hybrid_hp),
+            curved_p2=bool(curved_p2),
+            cma_modes=int(cma_modes),
+            cma_out=cma_out,
+            cma_tags=cma_tags,
+            renorm_ohm=renorm_ohm,
+            compute_adjoint=bool(compute_adjoint),
+            compute_farfield=bool(compute_farfield),
+            deterministic=bool(deterministic),
+            out_touchstone=out_touchstone,
+            out_farfield=out_farfield,
+            out_gradients=out_gradients,
+            out_report_html=out_report_html,
+            out_manifest=out_manifest,
+            out_rfpack=out_rfpack,
+        )
 
 
 def helm_verify_cam_equiv(

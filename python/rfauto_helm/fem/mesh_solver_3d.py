@@ -8,8 +8,7 @@ Supports:
   handles inhomogeneous microstrip, CPW, coaxial, ridge waveguide, and SISL cavities automatically.
 - First-order Silver-Muller ABC (`+j k0`), passive Leontovich SIBC (`+(1+j) omega mu0 / (2 Rs)`),
   uniform lumped ports, PEC, and PMC boundaries.
-- Clean-room parametric builders `build_sisl_line_3d_fem`, `build_sisl_pixel_patch_3d_fem`,
-  and `build_microstrip_3d_fem`.
+- Clean-room parametric builders `build_sisl_line_3d_fem` and `build_microstrip_3d_fem`.
 """
 
 from __future__ import annotations
@@ -29,6 +28,7 @@ from rfauto_helm.fem.materials import (
     build_eim_affine_decomposition,
     resolve_dispersion_model,
     resolve_roughness_model,
+    validate_material_passivity_causality,
 )
 from rfauto_helm.fem.nedelec_p2_ref import LOCAL_FACES, extract_tet_p2_dofs
 from rfauto_helm.fem.nedelec_ref import LOCAL_EDGES, build_graded_tet_box
@@ -900,6 +900,7 @@ class General3DPortSystem:
                         x_blk = self.solve(u_blk)
                         g_a[:, c0:c1] = cplr.apply_U_T(x_blk)
 
+                cplr.pin_anchor_freq(float(f_a))
                 dy_a = cplr.get_delta_y11_dense(float(f_a))
                 k_a = g_a @ dy_a
                 k_a[np.diag_indices(n1_loc)] += 1.0
@@ -1109,7 +1110,9 @@ class General3DPortSystem:
                         if r_init_norm / u0_norm <= float(tol):
                             u_p = u_init
                         else:
-                            scaled_rtol = float(tol) * (u0_norm / max(r_init_norm, 1.0e-30))
+                            scaled_rtol = (
+                                0.25 * float(tol) * (u0_norm / max(r_init_norm, 1.0e-30))
+                            )
                             y_p, _ = gmres(
                                 KP_op,
                                 r_init,
@@ -1693,6 +1696,39 @@ def build_general_3d_fem_from_tagged_mesh(
     centroids = verts[tets].mean(axis=1)
     disp_tags: dict[int, Any] = {}
     cfs_pml_tets: list[int] = []
+    for _mtag, _mspec in materials_by_tag.items():
+        _d_aud = _mspec.active_dispersion_model()
+        if _d_aud is not None:
+            _f_lo_a = (
+                max(float(port_freq_range_hz[0]), 1.0e6)
+                if port_freq_range_hz is not None
+                else max(float(mode_freq_hz) * 0.5, 1.0e6)
+            )
+            _f_hi_a = (
+                max(float(port_freq_range_hz[1]), _f_lo_a * 10.0)
+                if port_freq_range_hz is not None
+                else max(float(mode_freq_hz) * 2.0, _f_lo_a * 10.0)
+            )
+            _res_d = validate_material_passivity_causality(
+                _d_aud, np.geomspace(_f_lo_a, _f_hi_a, 16)
+            )
+            if not _res_d["passed"]:
+                raise ValueError(
+                    f"Material tag {_mtag} dispersive model failed passivity/causality audit: "
+                    f"{_res_d['violations']}"
+                )
+        if _mspec.roughness_model is not None:
+            _r_aud = resolve_roughness_model(_mspec.roughness_model)
+            _f_lo_r = max(float(mode_freq_hz) * 0.5, 1.0e6)
+            _res_r = validate_material_passivity_causality(
+                _r_aud, np.geomspace(_f_lo_r, max(float(mode_freq_hz) * 2.0, _f_lo_r * 10.0), 16)
+            )
+            if not _res_r["passed"]:
+                raise ValueError(
+                    f"Material tag {_mtag} roughness model failed passivity/causality audit: "
+                    f"{_res_r['violations']}"
+                )
+
     for e in range(n_tets):
         ttag = int(tet_tags[e])
         spec = materials_by_tag.get(ttag, def_mat)
@@ -2030,14 +2066,17 @@ def build_general_3d_fem_from_tagged_mesh(
                 bp_tem = map_curved_port_rhs_to_global(
                     asm_p, mode_c, edge_lookup, face_lookup, n_edges, n_dofs
                 )
-                z_tem = float(
-                    bspec.z_ref_ohm
-                    if bspec.z_ref_ohm is not None
-                    else (
-                        ETA0_OHM
-                        / (2.0 * np.pi * float(np.sqrt(max(float(eps_c.real), 1.0e-12))))
-                        * float(np.log(r_out_c / r_in_c))
-                    )
+                z_modal_tem = float(
+                    ETA0_OHM
+                    / (2.0 * np.pi * float(np.sqrt(max(float(eps_c.real), 1.0e-12))))
+                    * float(np.log(r_out_c / r_in_c))
+                )
+                z_ref_tem = (
+                    float(bspec.z_ref_ohm) if bspec.z_ref_ohm is not None else z_modal_tem
+                )
+                renorm_tem = bool(
+                    bspec.z_ref_ohm is not None
+                    and abs(z_ref_tem - z_modal_tem) > 1.0e-9 * max(z_modal_tem, 1.0)
                 )
                 k0_ref = 2.0 * np.pi * float(mode_freq_hz) / C0_M_PER_S
                 beta_tem = complex(k0_ref * np.sqrt(eps_c))
@@ -2045,7 +2084,7 @@ def build_general_3d_fem_from_tagged_mesh(
                     kind="waveguide",
                     eps_asym=eps_c,
                     kc_sq=0.0 + 0.0j,
-                    z0_sample_ohm=(z_tem,),
+                    z0_sample_ohm=(z_modal_tem,),
                 )
                 pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
                 port_entries.append(
@@ -2055,11 +2094,11 @@ def build_general_3d_fem_from_tagged_mesh(
                         bp_tem,
                         beta_tem,
                         eps_c,
-                        z_tem,
+                        z_ref_tem,
                         dspec_tem,
                         False,
                         float(bspec.deembed_length_m),
-                        False,
+                        renorm_tem,
                         ([float(mode_freq_hz)], bp_tem[:, np.newaxis]),
                     )
                 )
@@ -2302,6 +2341,16 @@ def build_general_3d_fem_from_tagged_mesh(
                     verts, tets, elem_dofs, elem_signs, n_dofs, tri_to_tet, t_sel
                 )
             sig_key = cond.signature()
+            if sig_key not in sibc_groups_raw:
+                _f_lo_s = max(float(mode_freq_hz) * 0.5, 1.0e6)
+                _res_s = validate_material_passivity_causality(
+                    cond, np.geomspace(_f_lo_s, max(float(mode_freq_hz) * 2.0, _f_lo_s * 10.0), 16)
+                )
+                if not _res_s["passed"]:
+                    raise ValueError(
+                        f"SIBC boundary tag {tag} failed passivity/causality audit: "
+                        f"{_res_s['violations']}"
+                    )
             if sig_key in sibc_groups_raw:
                 prev_c, prev_m = sibc_groups_raw[sig_key]
                 sibc_groups_raw[sig_key] = (prev_c, (prev_m + Ms).tocsr())
@@ -2830,169 +2879,8 @@ def build_sisl_line_3d_fem(
         mode_freq_hz=mode_freq_hz,
         port_freq_range_hz=port_freq_range_hz,
     )
-    # Return empty patch placeholder by default; pixel variant uses `build_sisl_pixel_patch_3d_fem`
+    # Return empty patch placeholder for uniform line geometry.
     return sys_obj, np.empty(0, dtype=np.int64)
-
-
-def build_sisl_pixel_patch_3d_fem(
-    *,
-    w_cav_m: float = 0.0022,
-    h_cav_m: float = 0.001620,
-    sub_h_m: float = 0.000254,
-    z_sub_bot_m: float = 0.000683,
-    w_trace_m: float = 0.00090,
-    length_m: float = 0.010,
-    patch_z_len_m: float = 0.006,
-    eps_r_sub: float = 3.66,
-    tan_delta_sub: float = 0.0037,
-    nx_side: int = 2,
-    nx_trace: int = 2,
-    ny_air_bot: int = 1,
-    ny_sub: int = 1,
-    ny_air_top: int = 1,
-    nz: int = 10,
-    mode_freq_hz: float = 28.0e9,
-    port_freq_range_hz: tuple[float, float] = (10.0e9, 40.0e9),
-) -> tuple[General3DPortSystem, list[np.ndarray]]:
-    """Build a 3D SISL cavity with switchable binary pixel-row DOFs on the central section.
-
-    Feed stubs remain fixed PEC (`[0, z_p0]` and `[z_p1, L]`), while the central plane
-    `z in [z_p0, z_p1]` is returned as a list of per-pixel DOF groups for `LocalPatchSchur3D`.
-    """
-    x_l = 0.5 * (w_cav_m - w_trace_m)
-    x_r = x_l + w_trace_m
-    y_sub_b = z_sub_bot_m
-    y_sub_t = z_sub_bot_m + sub_h_m
-    z_p0 = 0.5 * (length_m - patch_z_len_m)
-    z_p1 = z_p0 + patch_z_len_m
-
-    xs = np.concatenate(
-        [
-            np.linspace(0.0, x_l, nx_side + 1)[:-1],
-            np.linspace(x_l, x_r, nx_trace + 1)[:-1],
-            np.linspace(x_r, w_cav_m, nx_side + 1),
-        ]
-    )
-    ys = np.concatenate(
-        [
-            np.linspace(0.0, y_sub_b, ny_air_bot + 1)[:-1],
-            np.linspace(y_sub_b, y_sub_t, ny_sub + 1)[:-1],
-            np.linspace(y_sub_t, h_cav_m, ny_air_top + 1),
-        ]
-    )
-    zs = np.linspace(0.0, length_m, nz + 1)
-    verts, tets = build_graded_tet_box(xs, ys, zs, mirror_symmetric=True)
-    yc = verts[tets, 1].mean(axis=1)
-    tet_tags = np.where((yc > y_sub_b) & (yc < y_sub_t), 2, 1).astype(np.int64)
-
-    tol = 1e-9
-    tris_list: list[list[int]] = []
-    tags_list: list[int] = []
-    seen_strip: set[tuple[int, int, int]] = set()
-    for e in range(tets.shape[0]):
-        nd = tets[e]
-        for a, b, c in LOCAL_FACES:
-            tri = [int(nd[a]), int(nd[b]), int(nd[c])]
-            pts_t = verts[tri]
-            if np.all(np.abs(pts_t[:, 2] - 0.0) <= tol):
-                tris_list.append(tri)
-                tags_list.append(11)
-            elif np.all(np.abs(pts_t[:, 2] - length_m) <= tol):
-                tris_list.append(tri)
-                tags_list.append(12)
-            elif (
-                np.all(np.abs(pts_t[:, 0] - 0.0) <= tol)
-                or np.all(np.abs(pts_t[:, 0] - w_cav_m) <= tol)
-                or np.all(np.abs(pts_t[:, 1] - 0.0) <= tol)
-                or np.all(np.abs(pts_t[:, 1] - h_cav_m) <= tol)
-            ):
-                tris_list.append(tri)
-                tags_list.append(10)
-            elif (
-                np.all(np.abs(pts_t[:, 1] - y_sub_t) <= tol)
-                and np.all(pts_t[:, 0] >= x_l - tol)
-                and np.all(pts_t[:, 0] <= x_r + tol)
-                and (np.all(pts_t[:, 2] <= z_p0 + tol) or np.all(pts_t[:, 2] >= z_p1 - tol))
-            ):
-                key = tuple(sorted(tri))
-                if key not in seen_strip:
-                    seen_strip.add((key[0], key[1], key[2]))
-                    tris_list.append(tri)
-                    tags_list.append(13)
-
-    mesh = {
-        "vertices": verts,
-        "tets": tets,
-        "tet_tags": tet_tags,
-        "tris": np.asarray(tris_list, dtype=np.int64),
-        "tri_tags": np.asarray(tags_list, dtype=np.int64),
-    }
-    mats = {
-        1: MaterialSpec(eps_r=1.0, tan_delta=0.0),
-        2: MaterialSpec(eps_r=eps_r_sub, tan_delta=tan_delta_sub),
-    }
-    bcs = {
-        10: BoundarySpec(kind="pec"),
-        13: BoundarySpec(kind="pec"),
-        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
-    }
-    sys_obj = build_general_3d_fem_from_tagged_mesh(
-        mesh,
-        mats,
-        bcs,
-        name="sisl_pixel_patch_3d",
-        mode_freq_hz=mode_freq_hz,
-        port_freq_range_hz=port_freq_range_hz,
-    )
-
-    # Identify tunable pixel-plane DOFs (y = y_sub_t, strictly inside z in (z_p0, z_p1))
-    edges, faces, _, _, _ = extract_tet_p2_dofs(tets)
-    n_edges = int(edges.shape[0])
-    free_map = {int(g): loc for loc, g in enumerate(sys_obj.free_dofs)}
-    # Group DOFs into coarse (ix, iz) pixel cells on the y = y_sub_t plane
-    cell_groups: dict[tuple[int, int], set[int]] = {}
-    x_step = w_cav_m / 4.0
-    z_step = patch_z_len_m / 4.0
-    for ei in range(n_edges):
-        u, v = int(edges[ei, 0]), int(edges[ei, 1])
-        pu, pv = verts[u], verts[v]
-        if abs(pu[1] - y_sub_t) > tol or abs(pv[1] - y_sub_t) > tol:
-            continue
-        mid = 0.5 * (pu + pv)
-        if mid[2] <= z_p0 + tol or mid[2] >= z_p1 - tol:
-            continue
-        if mid[0] <= tol or mid[0] >= w_cav_m - tol:
-            continue
-        if ei not in free_map:
-            continue
-        ix = int(np.clip(np.floor(mid[0] / x_step), 0, 3))
-        iz = int(np.clip(np.floor((mid[2] - z_p0) / z_step), 0, 3))
-        grp = cell_groups.setdefault((ix, iz), set())
-        grp.add(free_map[ei])
-        if (n_edges + ei) in free_map:
-            grp.add(free_map[n_edges + ei])
-    for fi in range(faces.shape[0]):
-        tri_v = verts[faces[fi]]
-        if not np.all(np.abs(tri_v[:, 1] - y_sub_t) <= tol):
-            continue
-        cen = tri_v.mean(axis=0)
-        if cen[2] <= z_p0 + tol or cen[2] >= z_p1 - tol:
-            continue
-        if cen[0] <= tol or cen[0] >= w_cav_m - tol:
-            continue
-        g0 = 2 * n_edges + 2 * fi
-        if g0 not in free_map:
-            continue
-        ix = int(np.clip(np.floor(cen[0] / x_step), 0, 3))
-        iz = int(np.clip(np.floor((cen[2] - z_p0) / z_step), 0, 3))
-        grp = cell_groups.setdefault((ix, iz), set())
-        grp.add(free_map[g0])
-        if (g0 + 1) in free_map:
-            grp.add(free_map[g0 + 1])
-
-    pixel_dof_groups = [np.array(sorted(s), dtype=np.int64) for _, s in sorted(cell_groups.items())]
-    return sys_obj, pixel_dof_groups
 
 
 def build_microstrip_3d_fem(
@@ -3164,6 +3052,5 @@ __all__ = [
     "build_general_3d_fem_from_tagged_mesh",
     "build_microstrip_3d_fem",
     "build_sisl_line_3d_fem",
-    "build_sisl_pixel_patch_3d_fem",
     "read_tagged_gmsh_msh",
 ]

@@ -308,16 +308,6 @@ def load_vendor_snp_interpolated(
     return s_interp, port_z_arr
 
 
-def load_vendor_s2p_interpolated(
-    s2p_path: str | Path,
-    freqs_hz: np.ndarray,
-) -> tuple[np.ndarray, float]:
-    """Load real vendor `.s1p`/`.s2p`/`.sNp` Touchstone and interpolate onto `freqs_hz`."""
-    s_interp, port_z_arr = load_vendor_snp_interpolated(s2p_path, freqs_hz)
-    z0_dev = float(np.real(port_z_arr[0])) if port_z_arr.size > 0 else 50.0
-    return s_interp, z0_dev
-
-
 def _renorm_snp_batch_kurokawa(
     s_batch: np.ndarray,
     z_from: np.ndarray,
@@ -795,7 +785,6 @@ __all__ = [
     "SmdBindingSpec",
     "eval_rlc_1port_s_and_deriv",
     "eval_rlc_series_2port_s_and_deriv",
-    "load_vendor_s2p_interpolated",
     "load_vendor_snp_interpolated",
     "parse_smd_bindings_arg",
     "schur_cascade_sparams_and_gradients",

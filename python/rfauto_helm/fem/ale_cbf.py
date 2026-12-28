@@ -8,7 +8,7 @@ Provides:
   * canonical line-integral DOFs remain IDENTICAL after fixed-topology morphing (never apply
     double Piola `J^{-T}`!)
   * edge-length-normalized DOFs scale diagonally by `|e_old| / |e_new|`
-- Piecewise-affine subdomain decomposition helper for geometric `ParametricSweepSession`
+- Piecewise-affine subdomain decomposition helper for fixed-topology geometric morphing
 """
 
 from __future__ import annotations
