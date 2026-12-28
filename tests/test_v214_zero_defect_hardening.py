@@ -172,9 +172,12 @@ def test_v214_2p5d_p2_current_sheet_qtem_flush_and_thick_air_pz2() -> None:
         max_sv = float(np.max(np.linalg.svd(s_mat, compute_uv=False)))
         assert max_sv <= 1.001, f"Flush QTEM board violated passivity at {f_hz}: {max_sv}"
 
-    # 1b. Larger mesh (n_t > 750): hard RSS guardrail keeps p_z=1 & skips copper split
+    # 1b. Default clean coupon (poly_v <= 120, n_t <= 1200) also enables p_z=2 & copper split
     model_q_lg, _ = build_layout_ir_board(ir_flush)
-    if model_q_lg.snap_meta["n_2d_tris"] > 750:
+    if model_q_lg.snap_meta["n_2d_tris"] <= 1200:
+        assert 2 in model_q_lg.snap_meta["z_layer_pz"]
+        assert model_q_lg.snap_meta["copper_transition_split"] is True
+    else:
         assert 2 not in model_q_lg.snap_meta["z_layer_pz"]
         assert model_q_lg.snap_meta["copper_transition_split"] is False
 

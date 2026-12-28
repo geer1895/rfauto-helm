@@ -5382,10 +5382,11 @@ def build_prism_board_from_layout_ir(
     ref_sub_h = min(sub_heights) if sub_heights else 0.0
     raw_layer_count = len(sorted_layers)
     can_split_cu = (
-        raw_layer_count <= 4
+        total_poly_verts <= 120
+        and raw_layer_count <= 4
         and ref_sub_h > 1.0e-5
-        and n_t <= 750
-        and n_t * (raw_layer_count + 2) <= 3000
+        and n_t <= 1200
+        and n_t * (raw_layer_count + 2) <= 5000
     )
     did_cu_split = False
     prism_layers: list[PrismLayerSpec] = []
@@ -5400,7 +5401,10 @@ def build_prism_board_from_layout_ir(
         td_ly = float(ly.tan_delta)
         is_air = er_ly <= 1.05
         is_thick_air = (
-            is_air and n_t <= 750 and h_ly >= max(2.0 * max(ref_sub_h, 0.25e-3), 1.0e-3)
+            is_air
+            and total_poly_verts <= 120
+            and n_t <= 1200
+            and h_ly >= max(2.0 * max(ref_sub_h, 0.25e-3), 1.0e-3)
         )
 
         # Split bottom dielectric right below air layer and air layer right above copper interface
