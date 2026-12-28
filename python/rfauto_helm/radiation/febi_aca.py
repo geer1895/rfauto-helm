@@ -580,6 +580,8 @@ class RWGFEBIACAOperator:
         build_k: bool = True,
         enable_h2: bool = True,
         use_rust: bool = True,
+        gram_cache: tuple[sparse.csr_matrix, sparse.csr_matrix] | None = None,
+        _rs_op_override: Any = None,
     ) -> None:
         self.topo = topo
         self.n_edges = topo.n_edges
@@ -591,12 +593,12 @@ class RWGFEBIACAOperator:
         self.build_k = bool(build_k)
         self.enable_h2 = bool(enable_h2)
 
-        self._rs_op: Any = None
+        self._rs_op: Any = _rs_op_override
         self._dense_l_py: np.ndarray | None = None
         self._dense_k_py: np.ndarray | None = None
-        self._gram_cache: tuple[sparse.csr_matrix, sparse.csr_matrix] | None = None
+        self._gram_cache: tuple[sparse.csr_matrix, sparse.csr_matrix] | None = gram_cache
 
-        if use_rust and self.n_edges > 0:
+        if self._rs_op is None and use_rust and self.n_edges > 0:
             try:
                 from rfauto_helm import _helm_core
 
@@ -626,6 +628,38 @@ class RWGFEBIACAOperator:
             self._dense_l_py, self._dense_k_py = assemble_rwg_efie_mfie_gold_ref(
                 topo, self.k0, near_ratio=self.near_ratio, compute_k=self.build_k
             )
+
+    def rebuild_for_k0(self, k0: float, *, tol: float | None = None) -> RWGFEBIACAOperator:
+        """Rebuild operator at new `k0`, reusing static mesh, octree, Wilton & Gram caches."""
+        eff_tol = self.tol if tol is None else float(tol)
+        if self._rs_op is not None:
+            rebuild_fn = getattr(self._rs_op, "rebuild_for_k0", None)
+            if rebuild_fn is not None:
+                rs_new = rebuild_fn(float(k0), eff_tol)
+                return RWGFEBIACAOperator(
+                    self.topo,
+                    float(k0),
+                    tol=eff_tol,
+                    eta=self.eta,
+                    leaf_size=self.leaf_size,
+                    near_ratio=self.near_ratio,
+                    build_k=self.build_k,
+                    enable_h2=self.enable_h2,
+                    use_rust=False,
+                    gram_cache=self._gram_cache,
+                    _rs_op_override=rs_new,
+                )
+        return RWGFEBIACAOperator(
+            self.topo,
+            float(k0),
+            tol=eff_tol,
+            eta=self.eta,
+            leaf_size=self.leaf_size,
+            near_ratio=self.near_ratio,
+            build_k=self.build_k,
+            enable_h2=self.enable_h2,
+            gram_cache=self._gram_cache,
+        )
 
     @property
     def backend(self) -> str:
@@ -852,18 +886,17 @@ class FEBIBoundaryCoupler:
         else:
             self._M11_lu = None
 
-        # Precompute sparse-friendly projection R_12 = M_11^{-1} M_12 (up to 4000 p=1 DOFs)
-        # and Schur complement S_22 = M_22 - M_21 M_11^{-1} M_12 (keep dense S_22 <= 1500).
+        # P0: Avoid materializing dense R_12 (e.g. 155.5 MB float64 / 311 MB complex128 temp
+        # per apply_U/apply_U_T); all projections use sparse _M11_lu.solve + _M12/_M12_T_csc.
         self._R12_dense: np.ndarray | None = None
         self._S22_dense: np.ndarray | None = None
-        if self.b_p1_dofs.size > 0 and self.b_ho_dofs.size > 0 and self.b_p1_dofs.size <= 4000:
-            m12_d = self._M12.real.toarray()
-            r12 = self._M11_lu.solve(m12_d) if self._M11_lu is not None else np.zeros_like(m12_d)
-            self._R12_dense = np.ascontiguousarray(r12, dtype=np.float64)
-            if self.b_p1_dofs.size <= 1500:
-                s22 = self._M22.real.toarray() - (m12_d.T @ r12)
-                s22 = 0.5 * (s22 + s22.T)
-                self._S22_dense = np.ascontiguousarray(s22, dtype=np.float64)
+
+        # P1: Hoist frequency-independent (M_rwg, G_cross) Gram matrices onto coupler.
+        self._gram_cache: tuple[sparse.csr_matrix, sparse.csr_matrix] | None = None
+        # P2: Anchor Rust operator handle for cross-frequency static octree/Wilton cache reuse.
+        self._base_op: RWGFEBIACAOperator | None = None
+        # P3: Pinned anchor LU factorization of L(f_a) for +-15% right-preconditioned GMRES.
+        self._anchor_l_lu: tuple[float, tuple[np.ndarray, np.ndarray]] | None = None
 
         self.max_cached_freqs: int = 2
         self._pinned_key: int | None = None
@@ -934,6 +967,7 @@ class FEBIBoundaryCoupler:
     def clear_caches(self) -> None:
         """Release all bounded per-frequency FE-BI caches."""
         self._pinned_key = None
+        self._anchor_l_lu = None
         self._op_cache.clear()
         self._l_lu_cache.clear()
         self._l_diag_cache.clear()
@@ -1016,15 +1050,23 @@ class FEBIBoundaryCoupler:
         op = self._lru_get(self._op_cache, key)
         if op is None:
             k0 = 2.0 * np.pi * float(freq_hz) / C0_M_PER_S
-            op = RWGFEBIACAOperator(
-                self.topo,
-                k0,
-                tol=self.tol,
-                eta=self.eta,
-                leaf_size=self.leaf_size,
-                build_k=True,
-                enable_h2=self.enable_h2,
-            )
+            if self._base_op is not None:
+                op = self._base_op.rebuild_for_k0(k0, tol=self.tol)
+            else:
+                op = RWGFEBIACAOperator(
+                    self.topo,
+                    k0,
+                    tol=self.tol,
+                    eta=self.eta,
+                    leaf_size=self.leaf_size,
+                    build_k=True,
+                    enable_h2=self.enable_h2,
+                    gram_cache=self._gram_cache,
+                )
+                if self._gram_cache is None and op.n_edges > 0:
+                    self._gram_cache = op.gram_matrices()
+                if op._rs_op is not None:
+                    self._base_op = op
             self._lru_set(self._op_cache, key, op)
             self.last_aca_stats = op.compression_stats()
         return op
@@ -1040,6 +1082,8 @@ class FEBIBoundaryCoupler:
             self._lru_set(self._y11_cache, key, y11)
             if lu_L is not None:
                 self._lru_set(self._l_lu_cache, key, lu_L)
+                if self._anchor_l_lu is None or self._pinned_key == key:
+                    self._anchor_l_lu = (float(freq_hz), lu_L)
         return y11
 
     def _apply_y11_hmat(self, freq_hz: float, u1: np.ndarray) -> np.ndarray:
@@ -1064,22 +1108,87 @@ class FEBIBoundaryCoupler:
         qm_full = 0.5 * (g_cross @ m_full) - op.matvec_K(m_full)
         qm_act = qm_full if self._all_edges_active else qm_full[self.active_rwg_edges]
 
-        # Solve L_act @ w = qm_act (cached LAPACK LU for n_act <= threshold, else H-matrix GMRES)
+        # Solve L_act @ w = qm_act (cached LU, or P3 anchor-LU right-preconditioned GMRES
+        # within +-15% band with safe fresh-LU fallback, else H-matrix GMRES)
         n_act = int(self.active_rwg_edges.size)
         if n_act <= self._dense_lu_threshold:
             lu_pair = self._lru_get(self._l_lu_cache, key)
-            if lu_pair is None:
-                l_dense = op.to_dense_L()
-                l_sub = (
-                    l_dense
-                    if self._all_edges_active
-                    else l_dense[np.ix_(self.active_rwg_edges, self.active_rwg_edges)]
+            if lu_pair is not None:
+                w_act = np.asarray(
+                    linalg.lu_solve(lu_pair, qm_act, check_finite=False), dtype=np.complex128
                 )
-                lu_pair = linalg.lu_factor(l_sub, check_finite=False)
-                self._lru_set(self._l_lu_cache, key, lu_pair)
-            w_act = np.asarray(
-                linalg.lu_solve(lu_pair, qm_act, check_finite=False), dtype=np.complex128
-            )
+            else:
+                w_rp: np.ndarray | None = None
+                if self._anchor_l_lu is not None:
+                    f_a, lu_a = self._anchor_l_lu
+                    if abs(float(freq_hz) - f_a) / max(f_a, 1.0) <= 0.15:
+                        qm_norm = float(np.linalg.norm(qm_act))
+                        if qm_norm == 0.0:
+                            w_rp = np.zeros(n_act, dtype=np.complex128)
+                        else:
+                            from scipy.sparse.linalg import gmres
+
+                            gmres_iters = [0]
+
+                            def _mv_rp(z_act: np.ndarray) -> np.ndarray:
+                                gmres_iters[0] += 1
+                                y_act = np.asarray(
+                                    linalg.lu_solve(lu_a, z_act, check_finite=False),
+                                    dtype=np.complex128,
+                                )
+                                if self._all_edges_active:
+                                    return op.matvec_L(y_act)
+                                y_f = np.zeros(op.n_edges, dtype=np.complex128)
+                                y_f[self.active_rwg_edges] = y_act
+                                return op.matvec_L(y_f)[self.active_rwg_edges]
+
+                            rp_op = LinearOperator(
+                                shape=(n_act, n_act),
+                                matvec=_mv_rp,
+                                dtype=np.complex128,
+                            )
+                            z_res, gmres_info = gmres(
+                                rp_op,
+                                qm_act,
+                                rtol=1.0e-11,
+                                atol=0.0,
+                                restart=min(15, max(1, n_act)),
+                                maxiter=1,
+                            )
+                            if gmres_info == 0:
+                                w_rp = np.asarray(
+                                    linalg.lu_solve(lu_a, z_res, check_finite=False),
+                                    dtype=np.complex128,
+                                )
+                                # Cost guard: if GMRES needed >4 matvecs, amortize a cached
+                                # dense LU for all remaining RHS calls at this frequency.
+                                if gmres_iters[0] > 4:
+                                    l_dense = op.to_dense_L()
+                                    l_sub = (
+                                        l_dense
+                                        if self._all_edges_active
+                                        else l_dense[
+                                            np.ix_(self.active_rwg_edges, self.active_rwg_edges)
+                                        ]
+                                    )
+                                    lu_pair = linalg.lu_factor(l_sub, check_finite=False)
+                                    self._lru_set(self._l_lu_cache, key, lu_pair)
+                if w_rp is not None:
+                    w_act = w_rp
+                else:
+                    l_dense = op.to_dense_L()
+                    l_sub = (
+                        l_dense
+                        if self._all_edges_active
+                        else l_dense[np.ix_(self.active_rwg_edges, self.active_rwg_edges)]
+                    )
+                    lu_pair = linalg.lu_factor(l_sub, check_finite=False)
+                    self._lru_set(self._l_lu_cache, key, lu_pair)
+                    if self._anchor_l_lu is None or self._pinned_key == key:
+                        self._anchor_l_lu = (float(freq_hz), lu_pair)
+                    w_act = np.asarray(
+                        linalg.lu_solve(lu_pair, qm_act, check_finite=False), dtype=np.complex128
+                    )
         else:
             from scipy.sparse.linalg import gmres
 

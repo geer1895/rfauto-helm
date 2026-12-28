@@ -1315,8 +1315,23 @@ def _load_geometry_target(
                 feed_width_m=0.0008,
             )
         else:
+            pa_cfg = dict(clean_cfg)
+            if "feed_x_m" in pa_cfg:
+                feed_x_val = float(pa_cfg.pop("feed_x_m"))
+                if (
+                    "feed_inset_from_edge_m" not in pa_cfg
+                    or pa_cfg["feed_inset_from_edge_m"] is None
+                ):
+                    patch_l_val = float(
+                        pa_cfg.get("patch_length_m", 0.00781)
+                    )
+                    pa_cfg["feed_inset_from_edge_m"] = 0.5 * patch_l_val + feed_x_val
+            if "z0_ohm" in pa_cfg:
+                z0_val = float(pa_cfg.pop("z0_ohm"))
+                if "z_ref_ohm" not in pa_cfg or pa_cfg["z_ref_ohm"] is None:
+                    pa_cfg["z_ref_ohm"] = z0_val
             try:
-                sp_pa = RectPatchAntennaSpec(**clean_cfg)
+                sp_pa = RectPatchAntennaSpec(**pa_cfg)
             except TypeError as exc:
                 raise ValueError(f"Invalid patch_antenna spec field(s): {exc}") from exc
         return "patch_antenna", sp_pa, (8.8e9, 10.8e9), float(sp_pa.eps_r)
@@ -1630,6 +1645,10 @@ def _execute_solve_geom(
             grounded_slab=bool(raw_sp.get("grounded_slab", False)),
             patch_wx_m=float(raw_sp.get("patch_wx_m", 0.0)),
             patch_wz_m=float(raw_sp.get("patch_wz_m", 0.0)),
+            patch_rects_xz=tuple(
+                (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+                for r in raw_sp.get("patch_rects_xz", ())
+            ),
             n_harmonics_x=int(raw_sp.get("n_harmonics_x", 1)),
             n_harmonics_z=int(raw_sp.get("n_harmonics_z", 1)),
             name=str(raw_sp.get("name", "floquet_unit_cell")),

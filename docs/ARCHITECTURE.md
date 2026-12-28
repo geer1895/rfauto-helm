@@ -1,4 +1,4 @@
-# `rfauto-helm` Architecture (v2.12.0)
+# `rfauto-helm` Architecture (v2.14.0)
 
 `rfauto-helm` is the **Compute & Physics Plane** of the RFAuto open-source ecosystem. It is 100% standalone (Apache-2.0, zero `import rfauto`, zero LLM runtime, zero GPL/AGPL dependencies, zero dead islands).
 
@@ -6,7 +6,7 @@
 
 ```text
 Geometry / Layout (GDSII/OASIS/KiCad/IPC-2581/Gerber+Excellon/DXF/Gmsh) / Semi-Affine Components (A_q)
-  -> Rust helm_core (60 active PyO3 exports, portable, zero OpenMP, zero target-cpu=native):
+  -> Rust helm_core (68 active PyO3 exports: 63 fn + 5 class, portable, zero OpenMP, zero target-cpu=native):
      Hilbert ordering, Gather-by-DOF map (zero FP64 atomics),
      Kirby-Logg L1 reference-tensor p=2 assembly (6-scalar symmetric & 9-scalar non-reciprocal/bianisotropic),
      positive-weight 24-pt order-6 curved tet10 assembly & 12-pt Dunavant degree-6 curved surface mass,

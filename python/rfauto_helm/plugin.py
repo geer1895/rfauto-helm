@@ -189,6 +189,10 @@ class RfAutoHelmSolverPlugin:
                 grounded_slab=bool(spec.get("grounded_slab", False)),
                 patch_wx_m=float(spec.get("patch_wx_m", 0.0)),
                 patch_wz_m=float(spec.get("patch_wz_m", 0.0)),
+                patch_rects_xz=tuple(
+                    (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
+                    for r in spec.get("patch_rects_xz", ())
+                ),
                 n_harmonics_x=int(spec.get("n_harmonics_x", 1)),
                 n_harmonics_z=int(spec.get("n_harmonics_z", 1)),
                 name=str(spec.get("name", "floquet_unit_cell")),

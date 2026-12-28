@@ -9,7 +9,7 @@
 
 ## Technical Documentation
 - [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md): Paper-style illustrated monograph with blind benchmarks and falsification recaps (Chinese: [docs/TECHNICAL_OVERVIEW_zh.md](docs/TECHNICAL_OVERVIEW_zh.md)).
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module layout, 16 wired plugins (`5+11`), `60` PyO3 exports, `13` MCP tools, and hardware dispatch stack.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module layout, 16 wired plugins (`5+11`), `68` PyO3 exports (`63` fn + `5` class), `13` MCP tools, and hardware dispatch stack.
 - [docs/MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md): Variational, Krylov, FE-BI, curved `tet10`, and 21 red-flag derivations.
 - [docs/FIDELITY.md](docs/FIDELITY.md): Blind verification results, DC-GHz (2.5D) vs `>=10 MHz` (3D) boundaries, and honest limits.
 - [docs/BENCHMARKS_HARNESS_SPEC.md](docs/BENCHMARKS_HARNESS_SPEC.md): Out-of-process benchmark harness specification.
@@ -32,6 +32,6 @@
 - `rfauto-helm audit-snp out.s2p --json`
 - `rfauto-helm mcp` (optional stdio MCP server, 13 tools, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — Local `2.13.0`, Published `v2.3.0`)
+## Installation (GitHub-Only, No PyPI — Local `2.14.0`, Published `v2.3.0`)
 - Published Release wheels (`v2.3.0`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.3.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

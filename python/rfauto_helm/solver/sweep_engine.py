@@ -1542,8 +1542,8 @@ def run_frequency_sweep(
                 sub_obj
                 for sub_obj in gen_subs
                 if sub_obj.components
-                and float(np.max(np.abs(sub_obj.B[:, excited_cols]))) > 1e-14 * b_scale
-                and float(np.max(np.abs(sub_obj.C))) > 1e-14 * c_scale
+                and float(np.max(np.abs(sub_obj.B[:, excited_cols]))) > 1e-11 * b_scale
+                and float(np.max(np.abs(sub_obj.C))) > 1e-11 * c_scale
             ]
             if not active_subs:
                 S_total = np.zeros((freqs.size, n_ports, n_ports), dtype=np.complex128)

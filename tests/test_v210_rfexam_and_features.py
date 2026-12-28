@@ -102,7 +102,7 @@ SYNTHETIC_KICAD_PCB = """(kicad_pcb (version 20221018) (generator pcbnew)
 
 def test_v210_idea21_77_microstrip_edge_grading_and_idea83_board_symmetry() -> None:
     """IDEA-21/77 + IDEA-83: Edge-graded microstrip accuracy + exact PEC/PMC folding parity."""
-    assert __version__ == "2.13.0"
+    assert __version__ == "2.14.0"
     freqs = np.linspace(1.0e9, 10.0e9, 19, dtype=np.float64)
     model = build_prism_microstrip_50ohm(
         board_width_m=0.006,

@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.13.0" src="https://img.shields.io/badge/Version-2.13.0-EA580C?style=flat-square" />
+  <img alt="Version: 2.14.0" src="https://img.shields.io/badge/Version-2.14.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -56,7 +56,11 @@
 
 - **半仿射锚点复用**：仅对约 5–15% 的关键锚点频点执行均衡稀疏分解，零额外分解成本提取 Hermite 1/2 阶导数快照构建降阶基。
 - **高 Q 诚实门控**：严格区分非共轭双线性内积（`bilin_dot`，$A^T = A$）与厄米 Krylov 范数，通过 Roussopoulos 双绝对门控同时防除零与漏谐振。
-- **可移植纯 Rust 核心（30 个 `.rs` 模块、61 项 PyO3 导出，零 OpenMP）**：包含 Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、正权重 24 点 6 阶曲面 `p=2` 四面体与 12 点 Dunavant 6 阶曲面质量（仅边界柱/平面拟合）、自主 `spade` + `i_overlay` 整数版图布尔清洗与 CAD-vs-CAM 精确多边形 XOR/边界 Hausdorff/多层镀通孔直流连通性 LVS（`layout_boolean.rs`）+ 并行 3D Delaunay/CDT-3D（`delaunay_3d.rs`）+ Voronoi LFS + Dompierre 射频网格器、板级 2.5D 共形三棱柱 FEM（含逐端口 Kurokawa `Z0` 重整化的精确非均匀 2D QTEM 端口、SMD 集总 `R`/`L`/`C`、自动端口）+ 双面 GSTC 薄铜 + Ruiz `c32`/`c64` GMRES-IR + Woodbury/Schur 热盒、多端口单/双音分块谐波平衡 + 净室 OSDI v0.3/v0.4 动态加载（`osdi_ffi.rs`）+ 史密斯圆图 Load-Pull（`hb_kernel.rs`）、有界 LRU `faer` 符号池（`sparse_lu_faer.rs`）、纯 Rust PEC 锚定树-余树生成森林与相对离散上同调 `beta_1` 割集核（`ephi_asm.rs`）、全矢量 RWG FE-BI ACA/$\mathcal{H}^2$、双通道 Robin ORAS-DDM + GenEO、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `ROCm`/`STRUMPACK` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → 纯 Rust `faer` → `SciPy`）。
+- **可移植纯 Rust 核心（30 个 `.rs` 模块、68 项活跃 PyO3 导出：63 个函数 + 5 个类，零 OpenMP）**：
+  - **3D FEM 与曲面几何**：Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、正权重 24 点 6 阶曲面 `p=2` 四面体与 12 点 Dunavant 6 阶曲面质量。
+  - **网格与 CAD/CAM 清洗**：自主 `spade` + `i_overlay` 整数版图布尔清洗与 CAD-vs-CAM 精确多边形 XOR/边界 Hausdorff/多层镀通孔直流连通性 LVS（`layout_boolean.rs`）、并行 3D Delaunay/CDT-3D（`delaunay_3d.rs`）、Voronoi LFS 与 Dompierre 射频网格器。
+  - **板级 2.5D 与 FE-BI**：共形三棱柱 FEM（逐端口 Kurokawa `Z0` 重整化 2D QTEM 端口、跨走线全宽 P2 竖直电流片、厚空气层 `p_z=2`、`max_tris` 上限保护）、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR、Woodbury/Schur 热盒，以及融合 `(L, K)` 组装与跨频 Wilton/Gram/八叉树复用的全矢量 RWG FE-BI ACA/$\mathcal{H}^2$（`febi_aca.rs`）。
+  - **非线性 HB 与求解器路由**：多端口单/双音分块谐波平衡与净室 OSDI v0.3/v0.4 动态加载（`osdi_ffi.rs`）及史密斯圆图 Load-Pull（`hb_kernel.rs`）、有界 LRU `faer` 符号池（`sparse_lu_faer.rs`）、树-余树/离散上同调 `beta_1` 割集核（`ephi_asm.rs`）、PEC/PMC 奇偶模折叠与运行期自动路由（`cuDSS` → `MKL PARDISO` `i64`/OOC/`iparm[35]` → 纯 Rust `faer` → `SciPy`）。
 - **延伸阅读**：查看图文版 [核心架构与技术细节概览](docs/TECHNICAL_OVERVIEW_zh.md)（完整推导见 [MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md) 与 [FIDELITY.md](docs/FIDELITY.md)）。
 
 ---
@@ -115,7 +119,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.13.0 — 共 16 项）
+## 通用默认开启 vs 专属按需插件架构（v2.14.0 — 共 16 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`11` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -138,15 +142,20 @@
 | 专属 | `affine_rational_krylov_rom` | 关闭 | DC 锚点实正交仿射有理 Krylov 扫频 + 在线复坡印廷自检 + 无源 SPICE `.subckt` |
 | 专属 | `piecewise_harmonic_balance` | 关闭 | 多端口单/双音分块谐波平衡（OSDI v0.3/v0.4、Doherty/平衡功放、自治振荡器）+ Load-Pull 与伴随 |
 
-## v2.13.0 核心能力
+## v2.14.0 核心能力
 
-| 模块（`v2.13.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.14.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
 | :--- | :--- |
-| **多轮 `MaxDeltaS` 3D AMR 与 `layout_ir` 三连修复** | 新增 `run_adaptive_max_delta_s_3d()`（`solve-geom --max-delta-s --max-amr-passes`）复用 Rust `H(curl)` + NVB；在 `from_json` 与 `plugin.py` 透传 `port_kind`/`orientation`/`ref_y_m`，补齐 `schema --target geom`，在 2D PSLG 约束水平集总端口矩形并在厚铜下扣铜，未命中 `lumped_rlc` 显式抛 `ValueError`。 |
-| **曲面 `tet10` `Z0` 重整化与向量化雅可比** | 修复 `CoaxOGridSpec(z_ref_ohm=..., curved_p2=True)`，计算真实曲面同轴模阻抗并开启 `port_renorm_enabled=(True, True)` 输出真实 Kurokawa 失配反射；向量化 24 点 6 阶 `(N, 24, 3, 3)` 雅可比检测（误差 `< 1e-14`）。 |
-| **FE-BI 加速、材料审计与 13 项 MCP 对齐** | 将 `build_h2_nested_representation` 门控至 `n_edges >= 8000`；锁定锚点缓存免受 LRU 淘汰并在 ±15% 频带内复用锚点 `lu_L(f_a)` 右预条件内层 GMRES（`max_rel_res <= 1e-10`）；将 `validate_material_passivity_causality` 接入 3D/2.5D 色散/粗糙度构造（零静默钳制）；新增 `benchmark --f-start --f-stop`；重命名 `recognized_plugins`；清理 ~1,180 行死代码（`60` 项 PyO3 导出、`UNUSED_PYO3=0`）；对齐全部 `13` 项 MCP 工具参数。 |
+| **2.5D 端口与叠层精度 + 峰值 RSS 止血** | `_make_localized_port_vec` 升级为跨走线/焊盘全宽的 P2 分布竖直电流片（顶点 `0.5*dl/W`、边中点 `(1/6)*dl/W`）；外边界齐平端口优先复用 2D QTEM 边端口；厚空气层自动启用 `p_z=2` 并在预算内插薄过渡层 `min(0.24*h, 120 um)`；`snap_round_and_triangulate_2d_rs` 新增可选 `max_tris` 上限并在 `else` 分支自动重试或回退 `rf_roi_adaptive_2p5d`。 |
+| **FE-BI 四重无损加速（P0–P3）** | 移除 `_R12_dense` 预计算（消除每次 `311 MB` 临时阵复制）；将频率无关 `(M_rwg, G_cross)` 提升至 `FEBIBoundaryCoupler`；Rust 侧单遍融合 `(L, K)` 稠密块、`K`-only ACA 跳过 Wilton/`L` 积分，并通过 `rebuild_for_k0` 跨频复用静态网格/八叉树/Wilton `(w0, w1)` 缓存；锚点 `±15%` 频带内启用 `lu_L(f_a)` 右预条件内层 GMRES（`tol=1e-11`、`<= 15` 步，未收敛安全回退）。 |
+| **Coax 曲面 `p=2`、Floquet 多矩形与文档一致化** | 放宽零激励奇偶子空间跳过门限 `1e-14 -> 1e-11`（修复同轴 `curved_p2=True` 锚点爆炸）并在 `mesh_coax_ogrid` 加入纵横比 `n_z` 保护；`BlochFloquetUnitCellSpec` 新增 `patch_rects_xz` 原生支持多矩形/环形贴片；`patch_antenna` CLI 兼容 `feed_x_m`/`z0_ohm` 别名；统一全仓 PyO3 计数（`68` = `63` 函数 + `5` 类）与 MCP 工具计数（`13`）。 |
 
-### 前序版本亮点（`v2.9.0`）
+### 前序版本亮点（`v2.12.0`–`v2.13.0`）
+| **多轮 `MaxDeltaS` 3D AMR 与 `layout_ir` 三连修复（`v2.12.0`）** | 新增 `run_adaptive_max_delta_s_3d()`（`solve-geom --max-delta-s --max-amr-passes`）复用 Rust `H(curl)` + NVB；在 `from_json` 与 `plugin.py` 透传 `port_kind`/`orientation`/`ref_y_m`，补齐 `schema --target geom`，在 2D PSLG 约束水平集总端口矩形并在厚铜下扣铜，未命中 `lumped_rlc` 显式抛 `ValueError`。 |
+| **曲面 `tet10` `Z0` 重整化与向量化雅可比（`v2.12.0`）** | 修复 `CoaxOGridSpec(z_ref_ohm=..., curved_p2=True)`，计算真实曲面同轴模阻抗并开启 `port_renorm_enabled=(True, True)` 输出真实 Kurokawa 失配反射；向量化 24 点 6 阶 `(N, 24, 3, 3)` 雅可比检测（误差 `< 1e-14`）。 |
+| **FE-BI 加速、材料审计与 13 项 MCP 对齐（`v2.12.0`–`v2.13.0`）** | 将 `build_h2_nested_representation` 门控至 `n_edges >= 8000`；锁定锚点缓存免受 LRU 淘汰；将 `validate_material_passivity_causality` 接入 3D/2.5D 色散/粗糙度构造（零静默钳制）；新增 `benchmark --f-start --f-stop`；重命名 `recognized_plugins`；清理 ~1,180 行死代码（`UNUSED_PYO3=0`）；对齐全部 `13` 项 MCP 工具参数。 |
+
+### 前序版本亮点（`v2.7.0`–`v2.9.0`）
 | **Windows 非 ASCII/中文路径全流程加固（`IO-01`）** | `write_matrix_market`/`read_matrix_market` 与 `write_sparse_hdf5`/`read_sparse_hdf5` 改用 Python 二进制文件对象；`mkl_bridge.rs:configure_ooc_env` 增加 Win32 `GetShortPathNameW` 与 ASCII 临时目录回退；`mesh_io.rs` 自动剥离 UTF-8 BOM `\u{feff}`。 |
 | **诚实分阶段计时与分块秩截断降阶基（`EM-01`）** | `SweepAccounting` 新增 `t_template_setup_s`/`t_anchor_solve_s`/`t_hermite_s`/`t_rb_update_s`/`t_pole_scan_s`/`t_postprocess_s`；64 列 Fortran 分块取代 2 倍倍增缓冲；Gram/列主元 QR 截断丢弃线性相关冗余列（`sigma <= 1e-13 * sigma_max`）；实值 CSR 走多线程 Rust `csr_spmm_soa_complex128`；复用 `inv_norm_est` 消除 96 次稠密 SVD；增量 RHS 缓存与 `live_cap=1` MKL 符号池淘汰瘦身。 |
 | **外部 `.msh` 多端口可用性与 `0.0 Hz` 直流端口修复（`EM-01`/`EM-02`）** | `waveport_2d_fem.py` 过滤非有限特征值消除除零警告；下限夹紧 `f_lo_port = max(f_lo, 1e-3 * f_hi, 1e6)`；`align_dir=None` 下仍按信号导体岛质心执行规范多极性对齐；按外边界边拓扑识别地/信号岛并暴露 `z_consistency_rel`；`solve-mesh` 集成 `terminate_lumped_ports` Schur 级联与 `audit_external_mesh_and_ports` 诊断。 |
@@ -247,4 +256,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.13.0`（Cargo `2.13.0`，本地迭代领先于线上 `v2.3.0`），完整落地 HELM-01..HELM-08 八项工程升级：缓存 `PortDispersionSpec` PCHIP 插值、`PortModeReport`、变分 Ampère-Dunavant `Z_pi` 与 64 点 Gauss-Legendre `Z_pv`、3+ 导体岛合并地与差分奇/偶模识别、以及 `integration_line`/`polarity_hint` 有损防翻号极性锁定（HELM-03/06）；3D `lumped_rlc` 支持 `series`/`parallel`/`admittance_fn`/自动推导 `(h,w)`/`retune_loads` 与 `ports.json` 的 `lumped_rlc_tags`/`febi_tags`，并升级 2.5D 分布式端口片与对齐间隙边加权（HELM-04）；修复并行子空间耗时叠加失真、补齐 `t_symmetry_fold_s`/`t_fallback_solve_s`/`t_thread_cpu_s`/`t_unaccounted_s`，并修复 `solve-mesh`/`solve-board` 端接或级联后的无源性证书重算（HELM-05）；多端口/多频点 `run_adaptive_max_delta_s_3d` 尊重 `config.backend`、支持 `max_dofs`/`max_memory_gb` 安全帽与轻量中间扫频（HELM-01）；放开 `mkl_pardiso_64`/`mkl_pardiso_64_ooc` 配置与 CLI 参数、新增 `estimate_peak_memory` 与分块/纯实阵优化的 `reduced_basis`（HELM-02）；新增 `audit-mesh` CLI 与 `audit_tagged_mesh` 向量化二面角/表面统计/导体岛检查（HELM-07）；升级 Touchstone v1.1 `DB`/`RI`/`MA` 换行与 `port_names`/`z0_notes` 注释，修复 `.rfjit.json.tmp` 多后缀路径 bug（HELM-08）。目前版本 v2.13.0。
+更新日志：本次更新了 `v2.14.0`（Cargo `2.14.0`，本地迭代领先于线上 `v2.3.0`），完成 2.5D 跨走线全宽 P2 分布竖直电流片、外边界齐平 2D QTEM 边端口复用、厚空气层 `p_z=2` 与铜面薄过渡层、`snap_round_and_triangulate_2d_rs` 的 `max_tris` 上限与 RSS 止血回退；落地 FE-BI 四重无损加速（P0 移除 `_R12_dense`、P1 缓存提升 `(M_rwg, G_cross)`、P2 融合 `(L, K)` 组装与跨频静态八叉树/Wilton 缓存复用、P3 锚点 `±15%` 右预条件 GMRES）；修复同轴 `curved_p2=True` 奇偶子空间门限（`1e-14 -> 1e-11`）并增加 `n_z` 纵横比保护；为 `BlochFloquetUnitCellSpec` 新增 `patch_rects_xz` 多矩形/环形贴片掩码并为 `patch_antenna` CLI 兼容 `feed_x_m`/`z0_ohm` 别名；同步统一全仓 PyO3 导出计数（`68` 项：`63` 函数 + `5` 类）与 `13` 项 MCP 工具文档。目前版本 v2.14.0。

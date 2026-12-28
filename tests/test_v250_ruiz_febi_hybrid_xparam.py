@@ -156,7 +156,7 @@ def _make_open_layout_probe_patch() -> LayoutDesignIR:
 
 
 def test_v250_symmetric_ruiz_equilibration_and_sticky_fp64() -> None:
-    assert __version__ == "2.13.0"
+    assert __version__ == "2.14.0"
     rng = np.random.default_rng(2501)
     n = 40
     # Build block-diagonal ill-conditioned complex-symmetric sparse matrix spanning > 1e12

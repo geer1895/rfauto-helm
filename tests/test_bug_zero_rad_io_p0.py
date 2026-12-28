@@ -136,14 +136,23 @@ def test_p0_32_febi_coupler_b_ho_and_partial_active_gmres() -> None:
     assert coupler.b_p1_dofs.size > 0
     assert not coupler._all_edges_active
 
-    # 1. Compare assemble_boundary_csr with dense _R12_dense vs forced _R12_dense = None
-    assert coupler._R12_dense is not None
-    y_with_dense = coupler.assemble_boundary_csr(f0).toarray()
-
-    coupler._R12_dense = None
-    coupler._S22_dense = None
+    # 1. Verify _R12_dense is intentionally NOT precomputed (P0 v2.14.0) and sparse path
+    #    matches explicit M_11^{-1} M_12 projection without dropping b_ho_dofs.
+    assert coupler._R12_dense is None
+    assert coupler._S22_dense is None
     coupler._csr_cache.clear()
     y_without_dense = coupler.assemble_boundary_csr(f0).toarray()
+
+    m12_d = coupler._M12.real.toarray()
+    r12_ref = coupler._M11_lu.solve(m12_d)
+    s22_ref = coupler._M22.real.toarray() - (m12_d.T @ r12_ref)
+    s22_ref = 0.5 * (s22_ref + s22_ref.T)
+    coupler._R12_dense = np.ascontiguousarray(r12_ref, dtype=np.float64)
+    coupler._S22_dense = np.ascontiguousarray(s22_ref, dtype=np.float64)
+    coupler._csr_cache.clear()
+    y_with_dense = coupler.assemble_boundary_csr(f0).toarray()
+    coupler._R12_dense = None
+    coupler._S22_dense = None
 
     rel_diff = float(
         np.linalg.norm(y_without_dense - y_with_dense) / np.linalg.norm(y_with_dense)

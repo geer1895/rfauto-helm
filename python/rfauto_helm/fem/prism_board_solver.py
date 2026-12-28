@@ -5265,57 +5265,225 @@ def build_prism_board_from_layout_ir(
             }
     else:
         max_area_target = (x_span * z_span) / float(max(min(eff_max_2d_tris, 1400), 64))
-        snap = _helm_core.snap_round_and_triangulate_2d_rs(
-            0.0,
-            x_span,
-            0.0,
-            z_span,
-            all_polys_raw,
-            eff_eps_snap,
-            1.8,
-            0,
-            22.0,
-            max_area_target,
-            bool(use_voronoi_lfs),
-            1.0,
-        )
-        verts_2d = np.asarray(snap["vertices"], dtype=np.float64)
-        tris = np.asarray(snap["tris"], dtype=np.int64)
-        snap_meta = {
-            "mesher": "i_overlay_snap_cdt_2p5d",
-            "decimated_to_ram_budget": False,
-            "rf_roi_cropped": False,
-            "roi_bounds_m": [0.0, x_span, 0.0, z_span],
-            "raw_polygon_count": len(all_polys_raw),
-            "raw_vertex_count": total_poly_verts,
-            "min_angle_deg": float(snap["min_angle_deg"]),
-            "n_snapped_merges": int(snap["n_snapped_merges"]),
-            "n_2d_tris": int(tris.shape[0]),
-            "n_2d_verts": int(verts_2d.shape[0]),
-        }
+        cap_tris = int(eff_max_2d_tris * 1.4)
+        snap_ok = False
+        snap_else: dict[str, Any] = {}
+        for attempt_ang, attempt_eps, attempt_area in (
+            (22.0, eff_eps_snap, max_area_target),
+            (14.0, max(eff_eps_snap * 2.0, 2.0e-5 * span_max), max_area_target * 1.8),
+        ):
+            try:
+                cand_snap = _helm_core.snap_round_and_triangulate_2d_rs(
+                    0.0,
+                    x_span,
+                    0.0,
+                    z_span,
+                    all_polys_raw,
+                    attempt_eps,
+                    1.8,
+                    0,
+                    attempt_ang,
+                    attempt_area,
+                    bool(use_voronoi_lfs),
+                    1.0,
+                    cap_tris,
+                )
+                cand_v = np.asarray(cand_snap["vertices"], dtype=np.float64)
+                cand_t = np.asarray(cand_snap["tris"], dtype=np.int64)
+                if int(cand_t.shape[0]) <= cap_tris:
+                    verts_2d, tris = cand_v, cand_t
+                    snap_else = cand_snap
+                    snap_ok = True
+                    break
+            except RuntimeError:
+                continue
+
+        if snap_ok:
+            snap_meta = {
+                "mesher": "i_overlay_snap_cdt_2p5d",
+                "decimated_to_ram_budget": False,
+                "rf_roi_cropped": False,
+                "roi_bounds_m": [0.0, x_span, 0.0, z_span],
+                "raw_polygon_count": len(all_polys_raw),
+                "raw_vertex_count": total_poly_verts,
+                "min_angle_deg": float(snap_else["min_angle_deg"]),
+                "n_snapped_merges": int(snap_else["n_snapped_merges"]),
+                "n_2d_tris": int(tris.shape[0]),
+                "n_2d_verts": int(verts_2d.shape[0]),
+            }
+        else:
+            decimated_budget = True
+            n_side = int(math.sqrt(max(min(eff_max_2d_tris, 320) // 2, 36)))
+            nx_g = max(8, min(n_side, 14))
+            ny_g = max(8, min(n_side, 14))
+            xs_set = {float(v) for v in np.linspace(0.0, x_span, nx_g + 1)}
+            ys_set = {float(v) for v in np.linspace(0.0, z_span, ny_g + 1)}
+            for pt in active_ports:
+                xs_set.add(min(max(float(pt.signal_xz_m[0]), 0.0), x_span))
+                ys_set.add(min(max(float(pt.signal_xz_m[1]), 0.0), z_span))
+            for poly_s in all_polys_raw[:24]:
+                pxs_s = [p[0] for p in poly_s]
+                pzs_s = [p[1] for p in poly_s]
+                xs_set.update([min(pxs_s), max(pxs_s)])
+                ys_set.update([min(pzs_s), max(pzs_s)])
+            xs_arr = np.array(sorted(xs_set), dtype=np.float64)
+            ys_arr = np.array(sorted(ys_set), dtype=np.float64)
+            min_dx = 0.55 * x_span / max(nx_g, 1)
+            min_dy = 0.55 * z_span / max(ny_g, 1)
+            xs_clean = [float(xs_arr[0])]
+            for v in xs_arr[1:]:
+                if float(v) - xs_clean[-1] >= min_dx or abs(float(v) - x_span) < 1e-12:
+                    xs_clean.append(float(v))
+            if xs_clean[-1] < x_span - 1e-12:
+                xs_clean.append(x_span)
+            ys_clean = [float(ys_arr[0])]
+            for v in ys_arr[1:]:
+                if float(v) - ys_clean[-1] >= min_dy or abs(float(v) - z_span) < 1e-12:
+                    ys_clean.append(float(v))
+            if ys_clean[-1] < z_span - 1e-12:
+                ys_clean.append(z_span)
+            verts_2d, tris = _build_structured_2d_grid(
+                np.asarray(xs_clean, dtype=np.float64), np.asarray(ys_clean, dtype=np.float64)
+            )
+            snap_meta = {
+                "mesher": "rf_roi_adaptive_2p5d",
+                "decimated_to_ram_budget": decimated_budget,
+                "rf_roi_cropped": False,
+                "roi_bounds_m": [0.0, x_span, 0.0, z_span],
+                "raw_polygon_count": len(all_polys_raw),
+                "raw_vertex_count": total_poly_verts,
+                "n_2d_tris": int(tris.shape[0]),
+                "n_2d_verts": int(verts_2d.shape[0]),
+            }
 
     # 2. Build stackup PrismLayerSpecs & z_planes
-    prism_layers = [
-        PrismLayerSpec(
-            z_bot_m=float(ly.y_bot_m),
-            z_top_m=float(ly.y_top_m),
-            p_z=1,
-            eps_r=float(ly.eps_r),
-            tan_delta=float(ly.tan_delta),
-        )
+    #    Auto-enable p_z=2 on thick air layers and optionally insert thin transition layers
+    #    min(0.24*h, 120 um) bracketing dielectric/air copper interfaces when DOF budget allows.
+    n_t = int(tris.shape[0])
+    sub_heights = [
+        float(ly.y_top_m) - float(ly.y_bot_m)
         for ly in sorted_layers
+        if float(ly.eps_r) > 1.05 and (float(ly.y_top_m) - float(ly.y_bot_m)) > 0.0
     ]
+    ref_sub_h = min(sub_heights) if sub_heights else 0.0
+    raw_layer_count = len(sorted_layers)
+    can_split_cu = (
+        raw_layer_count <= 4
+        and ref_sub_h > 1.0e-5
+        and n_t * (raw_layer_count + 2) <= 4800
+    )
+    did_cu_split = False
+    prism_layers: list[PrismLayerSpec] = []
+    # Track which plane indices belong to original stackup interfaces (never classify split planes!)
+    orig_plane_flags: list[bool] = [True]
+
+    for idx_ly, ly in enumerate(sorted_layers):
+        zb = float(ly.y_bot_m)
+        zt = float(ly.y_top_m)
+        h_ly = zt - zb
+        er_ly = float(ly.eps_r)
+        td_ly = float(ly.tan_delta)
+        is_air = er_ly <= 1.05
+        is_thick_air = is_air and h_ly >= max(2.0 * max(ref_sub_h, 0.25e-3), 1.0e-3)
+
+        # Split bottom dielectric right below air layer and air layer right above copper interface
+        next_is_thick_air = (
+            can_split_cu
+            and not did_cu_split
+            and not is_air
+            and idx_ly + 1 < raw_layer_count
+            and float(sorted_layers[idx_ly + 1].eps_r) <= 1.05
+        )
+        prev_was_split_sub = (
+            did_cu_split
+            and is_air
+            and idx_ly > 0
+            and abs(zb - float(sorted_layers[idx_ly - 1].y_top_m)) <= 1.0e-9
+            and len(prism_layers) >= 2
+            and not orig_plane_flags[-2]
+        )
+        if next_is_thick_air:
+            h_air_next = float(sorted_layers[idx_ly + 1].y_top_m) - float(
+                sorted_layers[idx_ly + 1].y_bot_m
+            )
+            z_split = min(0.24 * h_ly, 120.0e-6, 0.25 * h_air_next)
+            if z_split > 1.0e-6 and h_ly > 2.2 * z_split and h_air_next > 2.2 * z_split:
+                prism_layers.append(
+                    PrismLayerSpec(
+                        z_bot_m=zb,
+                        z_top_m=zt - z_split,
+                        p_z=1,
+                        eps_r=er_ly,
+                        tan_delta=td_ly,
+                    )
+                )
+                orig_plane_flags.append(False)
+                prism_layers.append(
+                    PrismLayerSpec(
+                        z_bot_m=zt - z_split,
+                        z_top_m=zt,
+                        p_z=1,
+                        eps_r=er_ly,
+                        tan_delta=td_ly,
+                    )
+                )
+                orig_plane_flags.append(True)
+                did_cu_split = True
+                continue
+        if prev_was_split_sub:
+            h_sub_prev = float(sorted_layers[idx_ly - 1].y_top_m) - float(
+                sorted_layers[idx_ly - 1].y_bot_m
+            )
+            z_split = min(0.24 * h_sub_prev, 120.0e-6, 0.25 * h_ly)
+            if z_split > 1.0e-6 and h_ly > 2.2 * z_split:
+                prism_layers.append(
+                    PrismLayerSpec(
+                        z_bot_m=zb,
+                        z_top_m=zb + z_split,
+                        p_z=1,
+                        eps_r=er_ly,
+                        tan_delta=td_ly,
+                    )
+                )
+                orig_plane_flags.append(False)
+                prism_layers.append(
+                    PrismLayerSpec(
+                        z_bot_m=zb + z_split,
+                        z_top_m=zt,
+                        p_z=2 if is_thick_air else 1,
+                        eps_r=er_ly,
+                        tan_delta=td_ly,
+                    )
+                )
+                orig_plane_flags.append(True)
+                continue
+
+        prism_layers.append(
+            PrismLayerSpec(
+                z_bot_m=zb,
+                z_top_m=zt,
+                p_z=2 if is_thick_air else 1,
+                eps_r=er_ly,
+                tan_delta=td_ly,
+            )
+        )
+        orig_plane_flags.append(True)
+
     z_planes = np.array(
         [prism_layers[0].z_bot_m] + [ly.z_top_m for ly in prism_layers], dtype=np.float64
     )
-    layer_pz = np.ones(len(prism_layers), dtype=np.int64)
+    layer_pz = np.array([int(ly.p_z) for ly in prism_layers], dtype=np.int64)
+    snap_meta["z_layer_pz"] = [int(p) for p in layer_pz.tolist()]
+    snap_meta["copper_transition_split"] = bool(did_cu_split)
 
     # 3. Classify interior copper planes (1..n_layers-1) with cutouts & antipads
     tri_cens = verts_2d[tris].mean(axis=1)  # (n_t, 2)
-    n_t = int(tris.shape[0])
-    y_tol = max(1e-6, 0.02 * (z_planes[-1] - z_planes[0]))
+    min_dz = float(np.min(np.diff(z_planes))) if z_planes.size >= 2 else 1.0e-4
+    y_tol = min(max(1e-6, 0.02 * (z_planes[-1] - z_planes[0])), 0.45 * max(min_dz, 1e-6))
     copper_planes: list[CopperPlaneSpec] = []
     for p_idx in range(1, len(z_planes) - 1):
+        if not orig_plane_flags[p_idx]:
+            continue
         yp = float(z_planes[p_idx])
         mask = np.zeros(n_t, dtype=bool)
         for tr in ir.traces:
@@ -5523,28 +5691,167 @@ def build_prism_board_from_layout_ir(
     sub_er = max(float(prism_layers[sub_ell].eps_r), 1.0)
     eps_eff = 0.5 * (sub_er + 1.0)
 
+    def _infer_port_width_and_dir(
+        px: float,
+        pz: float,
+        y_port: float,
+        *,
+        width_hint_m: float | None = None,
+        orient_deg_hint: float | None = None,
+    ) -> tuple[float, tuple[float, float]]:
+        """Infer transverse current-sheet width `W` and unit transverse vector `(tx, tz)`."""
+        # Direction along the trace propagation axis (perpendicular to cross-section sheet).
+        if orient_deg_hint is not None:
+            ang = math.radians(float(orient_deg_hint))
+            # Cross-section is perpendicular to trace axis
+            t_hat = (-math.sin(ang), math.cos(ang))
+        else:
+            t_hat = (1.0, 0.0)
+        w_found = float(width_hint_m) if width_hint_m is not None and width_hint_m > 0.0 else 0.0
+        if w_found <= 0.0:
+            # Check nearby trace rectangles on `y_port`
+            for tr in ir.traces:
+                if abs(float(tr.y_m) - y_port) <= max(y_tol * 2.0, 1.0e-5):
+                    dx_tr = float(tr.x_max_m) - float(tr.x_min_m)
+                    dz_tr = float(tr.z_max_m) - float(tr.z_min_m)
+                    if (
+                        float(tr.x_min_m) - 2.0e-4 <= px <= float(tr.x_max_m) + 2.0e-4
+                        and float(tr.z_min_m) - 2.0e-4 <= pz <= float(tr.z_max_m) + 2.0e-4
+                    ):
+                        if dz_tr >= dx_tr:
+                            w_found = dx_tr
+                            if orient_deg_hint is None:
+                                t_hat = (1.0, 0.0)
+                        else:
+                            w_found = dz_tr
+                            if orient_deg_hint is None:
+                                t_hat = (0.0, 1.0)
+                        break
+        if w_found <= 0.0:
+            # Check nearby trace_polys bbox on `y_port`
+            for tp in ir.trace_polys:
+                if (
+                    abs(float(tp.y_m) - y_port) <= max(y_tol * 2.0, 1.0e-5)
+                    and len(tp.vertices_xz_m) >= 3
+                ):
+                    pxs_t = [float(p[0]) for p in tp.vertices_xz_m]
+                    pzs_t = [float(p[1]) for p in tp.vertices_xz_m]
+                    if (
+                        min(pxs_t) - 2.0e-4 <= px <= max(pxs_t) + 2.0e-4
+                        and min(pzs_t) - 2.0e-4 <= pz <= max(pzs_t) + 2.0e-4
+                    ):
+                        dx_p = max(pxs_t) - min(pxs_t)
+                        dz_p = max(pzs_t) - min(pzs_t)
+                        w_found = min(dx_p, dz_p)
+                        if orient_deg_hint is None:
+                            t_hat = (1.0, 0.0) if dz_p >= dx_p else (0.0, 1.0)
+                        break
+        if w_found <= 0.0:
+            w_found = max(2.5e-4, 0.03 * max(dom_x1 - dom_x0, dom_z1 - dom_z0))
+        return w_found, t_hat
+
     def _make_localized_port_vec(
-        px: float, pz: float, y_port: float, *, exclude_dofs: set[int] | None = None
+        px: float,
+        pz: float,
+        y_port: float,
+        *,
+        exclude_dofs: set[int] | None = None,
+        width_m: float | None = None,
+        orientation_deg: float | None = None,
     ) -> np.ndarray | None:
-        d2 = (verts_2d[:, 0] - px) ** 2 + (verts_2d[:, 1] - pz) ** 2
-        order_v = np.argsort(d2)
+        """Build a full-width P2 distributed vertical current sheet across trace/pad width.
+
+        Selects 2D mesh edges aligned with the transverse cross-section across width `W`,
+        applying exact Galerkin P2 weights `0.5 * dl / W` to vertex vertical DOFs and
+        `(1/6) * dl / W` to edge-midpoint bubble vertical DOFs `layer_vert_dofs[ell][0][n_v+eid]`.
+        Falls back cleanly to a local positive-weight vertex cluster if no free edge matches.
+        """
         # Find spanned layers from z_bot up to y_port (at least layer 0)
         ell_hi = 0
         for ell, ly in enumerate(prism_layers):
-            if ly.z_top_m <= y_port + y_tol:
+            if ly.z_top_m <= y_port + max(y_tol, 1.0e-6):
                 ell_hi = ell
         v_p = np.zeros(n_vec_total, dtype=np.float64)
         ex_set = exclude_dofs or set()
-        # Select multiple free vertices within a local radius to form a distributed current sheet.
-        # Parallel column weights w_i >= 0 sum to 1; each vertical layer keeps w_i (no sqrt(N)).
-        r_loc = max(2.5e-4, 0.03 * max(dom_x1 - dom_x0, dom_z1 - dom_z0))
+        w_sheet, (tx, tz) = _infer_port_width_and_dir(
+            px, pz, y_port, width_hint_m=width_m, orient_deg_hint=orientation_deg
+        )
+        # Normal to transverse sheet (along trace propagation axis)
+        nx_s, nz_s = -tz, tx
+
+        # 1. Preferred: full-width P2 edge-based vertical current sheet
+        if edges_2d.shape[0] > 0:
+            va_all = edges_2d[:, 0]
+            vb_all = edges_2d[:, 1]
+            pa_all = verts_2d[va_all]
+            pb_all = verts_2d[vb_all]
+            ev_all = pb_all - pa_all
+            el_all = np.linalg.norm(ev_all, axis=1)
+            em_all = 0.5 * (pa_all + pb_all)
+            rel_m = em_all - np.array([px, pz], dtype=np.float64)[np.newaxis, :]
+            proj_t = np.abs(rel_m[:, 0] * tx + rel_m[:, 1] * tz)
+            proj_n = np.abs(rel_m[:, 0] * nx_s + rel_m[:, 1] * nz_s)
+            align_t = np.abs(ev_all[:, 0] * tx + ev_all[:, 1] * tz) / np.maximum(el_all, 1.0e-30)
+            min_el = float(np.min(el_all)) if el_all.size > 0 else 1.0e-4
+            half_w = 0.65 * max(w_sheet, min_el * 0.8)
+            half_n = max(0.35 * max(w_sheet, min_el), 0.75 * min_el)
+
+            cand_mask = (
+                (proj_t <= half_w) & (proj_n <= half_n) & (align_t >= 0.5) & (el_all > 1.0e-12)
+            )
+            cand_eids = np.flatnonzero(cand_mask)
+            # Keep only edges on the closest transverse slice (single cross-section strip)
+            if cand_eids.size > 0:
+                blocked = wall_pec_set | via_pec_dofs | ex_set
+                best_n = float(np.min(proj_n[cand_eids]))
+                slice_tol = max(0.25 * min_el, 5.0e-5)
+                slice_eids = cand_eids[proj_n[cand_eids] <= best_n + slice_tol]
+                selected_edges: list[tuple[int, int, int, float]] = []
+                for eid in slice_eids.tolist():
+                    va = int(edges_2d[eid, 0])
+                    vb = int(edges_2d[eid, 1])
+                    dl = float(el_all[eid])
+                    # Verify at least one spanned layer has free vertical DOFs on this edge
+                    has_free = False
+                    for ell in range(ell_hi + 1):
+                        lvd0 = layer_vert_dofs[ell][0]
+                        da, db, de = int(lvd0[va]), int(lvd0[vb]), int(lvd0[n_v2 + eid])
+                        if da not in blocked or db not in blocked or de not in blocked:
+                            has_free = True
+                            break
+                    if has_free:
+                        selected_edges.append((eid, va, vb, dl))
+
+                if selected_edges:
+                    # Normalize by total cross-section length so uniform E_z gives v^T d = V
+                    w_eff = max(sum(dl for _, _, _, dl in selected_edges), 1.0e-30)
+                    for eid, va, vb, dl in selected_edges:
+                        wv = 0.5 * dl / w_eff
+                        wm = (1.0 / 6.0) * dl / w_eff
+                        for ell in range(ell_hi + 1):
+                            lvd0 = layer_vert_dofs[ell][0]
+                            da = int(lvd0[va])
+                            db = int(lvd0[vb])
+                            de = int(lvd0[n_v2 + eid])
+                            if da not in blocked:
+                                v_p[da] += wv
+                            if db not in blocked:
+                                v_p[db] += wv
+                            if de not in blocked:
+                                v_p[de] += wm
+                    if np.any(v_p != 0.0):
+                        return v_p
+
+        # 2. Fallback: local positive-weight vertex cluster (parallel columns, sum w_i = 1)
+        d2 = (verts_2d[:, 0] - px) ** 2 + (verts_2d[:, 1] - pz) ** 2
+        order_v = np.argsort(d2)
+        r_loc = max(2.5e-4, 0.5 * w_sheet)
         r_loc_sq = r_loc * r_loc
         col_entries: list[tuple[float, list[int]]] = []
         for vi in order_v[: min(24, n_v2)]:
             if col_entries and float(d2[int(vi)]) > r_loc_sq:
                 break
             dof_cands = [int(layer_vert_dofs[ell][0][int(vi)]) for ell in range(ell_hi + 1)]
-            # Keep port DOF strictly disjoint from PEC walls, via barrels, and excluded ports!
             free_cands = [
                 d
                 for d in dof_cands
@@ -5569,12 +5876,75 @@ def build_prism_board_from_layout_ir(
 
     used_ports_meta: list[Any] = []
     used_port_dofs: set[int] = set()
+    # Track per-port kind tuple: ("ext"|"qtem"|"smd_gap"|"smd_pad", z0_ohm, eps_eff_qtem)
+    port_kinds: list[tuple[str, float, float]] = []
+    edge_tol_z = max(1.0e-4, 0.02 * max(dom_z1 - dom_z0, 1.0e-4))
+    qtem_diel_cached_eps: float | None = None
+
     for ap in active_ports:
+        ap_x = float(ap.signal_xz_m[0])
+        ap_z = float(ap.signal_xz_m[1])
+        ap_y = float(ap.y_m)
+        ap_z0 = float(getattr(ap, "z0_ohm", 50.0) or 50.0)
+        ap_w = getattr(ap, "width_m", None)
+        ap_ang = getattr(ap, "orientation_deg", None)
+
+        # Prefer exact 2D QTEM edge port when external port is flush with dom_z0 or dom_z1
+        vp_qtem: np.ndarray | None = None
+        eps_eff_q = eps_eff
+        z0_q = ap_z0
+        if len(prism_layers) >= 2 and (
+            abs(ap_z - dom_z0) <= edge_tol_z or abs(ap_z - dom_z1) <= edge_tol_z
+        ):
+            y_flush = dom_z0 if abs(ap_z - dom_z0) <= edge_tol_z else dom_z1
+            w_inf, _ = _infer_port_width_and_dir(
+                ap_x, ap_z, ap_y, width_hint_m=ap_w, orient_deg_hint=ap_ang
+            )
+            tr_lo = max(dom_x0, ap_x - 0.5 * w_inf)
+            tr_hi = min(dom_x1, ap_x + 0.5 * w_inf)
+            tp_idx = int(np.argmin(np.abs(z_planes - ap_y)))
+            tp_idx = max(1, min(tp_idx, len(z_planes) - 2))
+            if tr_hi - tr_lo > 1.0e-5 and orig_plane_flags[tp_idx]:
+                try:
+                    vp_cand, ee_cand, z0_cand = _build_port_qtem_mode_vector(
+                        raw,
+                        verts_2d,
+                        tris,
+                        prism_layers,
+                        z_planes,
+                        layer_pz,
+                        pec_walls_tuple,
+                        y_flush,
+                        (tr_lo, tr_hi),
+                        tp_idx,
+                        compute_dielectric=(qtem_diel_cached_eps is None),
+                    )
+                    if np.all(np.isfinite(vp_cand)) and np.any(vp_cand != 0.0) and z0_cand > 1.0:
+                        vp_qtem = vp_cand
+                        if qtem_diel_cached_eps is None:
+                            qtem_diel_cached_eps = float(ee_cand)
+                        eps_eff_q = float(qtem_diel_cached_eps)
+                        z0_q = float(z0_cand)
+                except (ValueError, RuntimeError):
+                    vp_qtem = None
+
+        if vp_qtem is not None:
+            port_vecs.append(vp_qtem)
+            port_kinds.append(("qtem", z0_q, eps_eff_q))
+            used_ports_meta.append(ap)
+            used_port_dofs.update(int(i) for i in np.flatnonzero(np.abs(vp_qtem) > 0.0))
+            continue
+
         vp = _make_localized_port_vec(
-            float(ap.signal_xz_m[0]), float(ap.signal_xz_m[1]), float(ap.y_m)
+            ap_x,
+            ap_z,
+            ap_y,
+            width_m=float(ap_w) if ap_w is not None else None,
+            orientation_deg=float(ap_ang) if ap_ang is not None else None,
         )
         if vp is not None:
             port_vecs.append(vp)
+            port_kinds.append(("ext", ap_z0, eps_eff))
             used_ports_meta.append(ap)
             used_port_dofs.update(int(i) for i in np.flatnonzero(np.abs(vp) > 0.0))
 
@@ -5586,12 +5956,11 @@ def build_prism_board_from_layout_ir(
             vp = _make_localized_port_vec(px_f, pz_f, prism_layers[0].z_top_m)
             if vp is not None:
                 port_vecs.append(vp)
+                port_kinds.append(("ext", 50.0, eps_eff))
                 used_port_dofs.update(int(i) for i in np.flatnonzero(np.abs(vp) > 0.0))
 
     n_ext_ports = len(port_vecs)
     # Append internal SMD Schur ports (1-port gap or 2-port pad-pair) after external ports!
-    # Each entry in `port_kinds`: ("ext", z0) | ("smd_gap", z0) | ("smd_pad", z0)
-    port_kinds: list[tuple[str, float]] = [("ext", 50.0)] * n_ext_ports
     smd_schur_slots: list[tuple[SmdBindingSpec, tuple[int, ...]]] = []
     int_cursor = 0
 
@@ -5599,16 +5968,18 @@ def build_prism_board_from_layout_ir(
         if float(np.linalg.norm(v_l)) <= 0.0:
             continue
         port_vecs.append(v_l)
-        port_kinds.append(("smd_gap", float(bspec.z0_ohm)))
+        port_kinds.append(("smd_gap", float(bspec.z0_ohm), eps_eff))
         smd_schur_slots.append((bspec, (int_cursor,)))
         int_cursor += 1
 
     for bspec, le in promoted_smd_2p_specs:
+        le_w = float(getattr(le, "width_m", 0.0) or 0.0) or None
         vp1 = _make_localized_port_vec(
             float(le.pad1_xz_m[0]),
             float(le.pad1_xz_m[1]),
             float(le.y_m),
             exclude_dofs=used_port_dofs,
+            width_m=le_w,
         )
         if vp1 is None:
             continue
@@ -5618,6 +5989,7 @@ def build_prism_board_from_layout_ir(
             float(le.pad2_xz_m[1]),
             float(le.y_m),
             exclude_dofs=used_port_dofs | d1,
+            width_m=le_w,
         )
         if vp2 is None:
             continue
@@ -5625,8 +5997,8 @@ def build_prism_board_from_layout_ir(
         used_port_dofs.update(d1 | d2)
         port_vecs.append(vp1)
         port_vecs.append(vp2)
-        port_kinds.append(("smd_pad", float(bspec.z0_ohm)))
-        port_kinds.append(("smd_pad", float(bspec.z0_ohm)))
+        port_kinds.append(("smd_pad", float(bspec.z0_ohm), eps_eff))
+        port_kinds.append(("smd_pad", float(bspec.z0_ohm), eps_eff))
         smd_schur_slots.append((bspec, (int_cursor, int_cursor + 1)))
         int_cursor += 2
 
@@ -5652,11 +6024,17 @@ def build_prism_board_from_layout_ir(
         loc_vecs: list[np.ndarray] = []
         loc_dofs: set[int] = set()
         for pr in sel_pads:
+            pr_w_raw = pr.get("width_m") or pr.get("pad_width_m")
+            pr_w = float(pr_w_raw) if pr_w_raw is not None and float(pr_w_raw) > 0.0 else None
+            pr_ang_raw = pr.get("orientation_deg")
+            pr_ang = float(pr_ang_raw) if pr_ang_raw is not None else None
             vp_n = _make_localized_port_vec(
                 float(pr["xz"][0]),
                 float(pr["xz"][1]),
                 float(pr["y_m"]),
                 exclude_dofs=used_port_dofs | loc_dofs,
+                width_m=pr_w,
+                orientation_deg=pr_ang,
             )
             if vp_n is None:
                 break
@@ -5667,31 +6045,40 @@ def build_prism_board_from_layout_ir(
             slot_ids = tuple(range(int_cursor, int_cursor + target_np))
             for vp_n in loc_vecs:
                 port_vecs.append(vp_n)
-                port_kinds.append(("smd_pad", float(bspec.z0_ohm)))
+                port_kinds.append(("smd_pad", float(bspec.z0_ohm), eps_eff))
             smd_schur_slots.append((bspec, slot_ids))
             int_cursor += target_np
 
     def _alpha_fn(f_hz: float) -> list[complex]:
         omega = 2.0 * math.pi * float(f_hz)
+        k0_hat = omega * L0_METERS / C0_M_PER_S
         out_a: list[complex] = []
-        for _pk, z0_p in port_kinds:
-            out_a.append(complex(max(omega * MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6), 1e-12)))
+        for pk, z0_p, ee_p in port_kinds:
+            if pk == "qtem":
+                out_a.append(complex(max(k0_hat * math.sqrt(max(ee_p, 1.0)), 1e-12)))
+            else:
+                out_a.append(complex(max(omega * MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6), 1e-12)))
         return out_a
 
     def _dalpha_fn(_f_hz: float) -> list[complex]:
+        dk0_dw = L0_METERS / C0_M_PER_S
         out_da: list[complex] = []
-        for _pk, z0_p in port_kinds:
-            out_da.append(complex(MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6)))
+        for pk, z0_p, ee_p in port_kinds:
+            if pk == "qtem":
+                out_da.append(complex(dk0_dw * math.sqrt(max(ee_p, 1.0))))
+            else:
+                out_da.append(complex(MU0_H_PER_M * L0_METERS / max(z0_p, 1e-6)))
         return out_da
 
     snap_meta["n_vias_bound"] = n_vias_bound
     snap_meta["n_lumped_elements"] = len(lumped_board_elems)
     snap_meta["n_auto_ports"] = n_ext_ports
     snap_meta["n_ext_ports"] = n_ext_ports
+    snap_meta["n_qtem_edge_ports"] = sum(1 for pk, _, _ in port_kinds if pk == "qtem")
     snap_meta["n_smd_internal_ports"] = int_cursor
     snap_meta["smd_schur_slots"] = smd_schur_slots
 
-    port_z_list = [float(z0_p) for _pk, z0_p in port_kinds]
+    port_z_list = [float(z0_p) for _pk, z0_p, _ee in port_kinds]
     ext_z0 = float(port_z_list[0]) if port_z_list else 50.0
     model = PrismBoardModel(
         name=str(ir.name),
@@ -5707,6 +6094,7 @@ def build_prism_board_from_layout_ir(
         lumped_elements=lumped_board_elems,
         z0_ohms=ext_z0,
         port_z0_ohms=port_z_list if port_z_list else None,
+        port_modal_z0_ohms=port_z_list if port_z_list else None,
         reference_eps_eff=eps_eff,
         length_m=max(dom_z1 - dom_z0, 1.0e-4),
         snap_meta=snap_meta,

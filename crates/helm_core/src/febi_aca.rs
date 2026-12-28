@@ -13,8 +13,9 @@ use numpy::{
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 const INV_4PI: f64 = 1.0 / (4.0 * PI);
 
@@ -178,8 +179,138 @@ struct RwgMeshData {
     edge_tri_neg: Vec<Option<usize>>,
     edge_free_pos: Vec<[f64; 3]>,
     edge_free_neg: Vec<[f64; 3]>,
+    edge_free_pos_slot: Vec<u8>,
+    edge_free_neg_slot: Vec<u8>,
     edge_lengths: Vec<f64>,
     edge_centers: Vec<[f64; 3]>,
+}
+
+#[inline]
+fn find_vert_slot(v_idx: [i64; 3], target: i64) -> u8 {
+    if v_idx[0] == target {
+        0
+    } else if v_idx[1] == target {
+        1
+    } else if v_idx[2] == target {
+        2
+    } else {
+        0
+    }
+}
+
+/// Frequency-independent Wilton (1984) singular potentials for a directed triangle pair
+/// `(t_out, t_in)`: `(isc, iv[v_out_slot][v_in_slot])`, already scaled by `1 / (4*pi*area_in)`.
+type WiltonTriEntry = (f64, [[f64; 3]; 3]);
+type NearWiltonCache = HashMap<(usize, usize), WiltonTriEntry>;
+
+struct StaticFebiCache {
+    mesh: RwgMeshData,
+    tasks: Vec<BlockTask>,
+    near_ratio: f64,
+    wilton_near: NearWiltonCache,
+}
+
+fn compute_wilton_tri_pair(t_out: &TriGeom, t_in: &TriGeom) -> (f64, [[f64; 3]; 3]) {
+    let inv_area_in = 1.0 / t_in.area.max(1e-30);
+    let mut isc = 0.0f64;
+    let mut iv = [[0.0f64; 3]; 3];
+    for p in 0..7 {
+        let rp = t_out.pts7[p];
+        let wp = DUN7_WT[p];
+        let (w0, w1, r_proj) = wilton_tri_potentials(rp, t_in.verts, t_in.normal);
+        let j_sc = w0 * INV_4PI;
+        isc += wp * j_sc;
+        let dm = [
+            sub3(rp, t_out.verts[0]),
+            sub3(rp, t_out.verts[1]),
+            sub3(rp, t_out.verts[2]),
+        ];
+        for ni in 0..3 {
+            let j_vec = scale3(add3(w1, scale3(sub3(r_proj, t_in.verts[ni]), w0)), INV_4PI);
+            for mo in 0..3 {
+                iv[mo][ni] += wp * dot3(dm[mo], j_vec);
+            }
+        }
+    }
+    isc *= inv_area_in;
+    for row in &mut iv {
+        for val in row {
+            *val *= inv_area_in;
+        }
+    }
+    (isc, iv)
+}
+
+fn build_static_febi_cache(
+    mesh: RwgMeshData,
+    leaf_size: usize,
+    eta: f64,
+    near_ratio: f64,
+) -> StaticFebiCache {
+    let n_edges = mesh.n_edges();
+    let mut tasks = Vec::new();
+    if n_edges > 0 {
+        let mut counter = 0usize;
+        let root = build_octree_rs(
+            &mesh.edge_centers,
+            (0..n_edges).collect(),
+            leaf_size.max(4),
+            &mut counter,
+        );
+        collect_block_tasks(&root, &root, eta, &mut tasks);
+    }
+
+    // Collect all unique directed near-field triangle pairs touched by non-admissible blocks.
+    let mut pair_set: HashSet<(usize, usize)> = HashSet::new();
+    for task in &tasks {
+        if task.admissible {
+            continue;
+        }
+        for &m in &task.rows {
+            let m0 = mesh.edge_tri_pos[m];
+            let m1 = mesh.edge_tri_neg[m];
+            for &n in &task.cols {
+                let n0 = mesh.edge_tri_pos[n];
+                let n1 = mesh.edge_tri_neg[n];
+                let m_tris = [Some(m0), m1];
+                let n_tris = [Some(n0), n1];
+                for mt_opt in m_tris {
+                    let Some(mt) = mt_opt else { continue };
+                    let tm = &mesh.tris[mt];
+                    for nt_opt in n_tris {
+                        let Some(nt) = nt_opt else { continue };
+                        let tn = &mesh.tris[nt];
+                        let same_tri = mt == nt;
+                        let is_near = same_tri
+                            || count_shared_verts(tm.v_idx, tn.v_idx) > 0
+                            || norm3(sub3(tm.center, tn.center))
+                                <= near_ratio * tm.h_max.max(tn.h_max).max(1e-12);
+                        if is_near {
+                            pair_set.insert((mt, nt));
+                            pair_set.insert((nt, mt));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let pairs_vec: Vec<(usize, usize)> = pair_set.into_iter().collect();
+    let computed: Vec<((usize, usize), WiltonTriEntry)> = pairs_vec
+        .into_par_iter()
+        .map(|(tm_i, tn_i)| {
+            let val = compute_wilton_tri_pair(&mesh.tris[tm_i], &mesh.tris[tn_i]);
+            ((tm_i, tn_i), val)
+        })
+        .collect();
+    let wilton_near: NearWiltonCache = computed.into_iter().collect();
+
+    StaticFebiCache {
+        mesh,
+        tasks,
+        near_ratio,
+        wilton_near,
+    }
 }
 
 impl RwgMeshData {
@@ -278,20 +409,31 @@ impl RwgMeshData {
         let mut t_neg = Vec::with_capacity(n_e);
         let mut f_pos = Vec::with_capacity(n_e);
         let mut f_neg = Vec::with_capacity(n_e);
+        let mut f_pos_slot = Vec::with_capacity(n_e);
+        let mut f_neg_slot = Vec::with_capacity(n_e);
         let mut centers = Vec::with_capacity(n_e);
         for m in 0..n_e {
-            t_pos.push(edge_tri_pos[m] as usize);
-            t_neg.push(if edge_tri_neg[m] >= 0 {
+            let tp = edge_tri_pos[m] as usize;
+            let tn = if edge_tri_neg[m] >= 0 {
                 Some(edge_tri_neg[m] as usize)
             } else {
                 None
-            });
+            };
+            t_pos.push(tp);
+            t_neg.push(tn);
             f_pos.push(get_v(edge_free_pos[m]));
-            f_neg.push(if edge_free_neg[m] >= 0 {
-                get_v(edge_free_neg[m])
+            f_pos_slot.push(find_vert_slot(tris[tp].v_idx, edge_free_pos[m]));
+            if let Some(tn_i) = tn {
+                f_neg.push(if edge_free_neg[m] >= 0 {
+                    get_v(edge_free_neg[m])
+                } else {
+                    [0.0, 0.0, 0.0]
+                });
+                f_neg_slot.push(find_vert_slot(tris[tn_i].v_idx, edge_free_neg[m]));
             } else {
-                [0.0, 0.0, 0.0]
-            });
+                f_neg.push([0.0, 0.0, 0.0]);
+                f_neg_slot.push(0);
+            }
             centers.push([
                 edge_centers_flat[3 * m],
                 edge_centers_flat[3 * m + 1],
@@ -305,6 +447,8 @@ impl RwgMeshData {
             edge_tri_neg: t_neg,
             edge_free_pos: f_pos,
             edge_free_neg: f_neg,
+            edge_free_pos_slot: f_pos_slot,
+            edge_free_neg_slot: f_neg_slot,
             edge_lengths: edge_lengths.to_vec(),
             edge_centers: centers,
         })
@@ -345,17 +489,26 @@ fn is_coplanar(tm: &TriGeom, tn: &TriGeom) -> bool {
 /// Strictly non-conjugate complex symmetric (`pair(m, n) == pair(n, m)`).
 #[allow(clippy::too_many_arguments)]
 fn eval_half_rwg_pair(
+    tm_idx: usize,
     tm: &TriGeom,
     vm: [f64; 3],
+    vm_slot: usize,
     sm_ell: f64,
+    tn_idx: usize,
     tn: &TriGeom,
     vn: [f64; 3],
+    vn_slot: usize,
     sn_ell: f64,
-    same_tri: bool,
     k0: f64,
     near_ratio: f64,
+    compute_l: bool,
     compute_k: bool,
+    wilton_near: Option<&NearWiltonCache>,
 ) -> (Complex64, Complex64) {
+    let same_tri = tm_idx == tn_idx;
+    if !compute_l && (!compute_k || same_tri || is_coplanar(tm, tn)) {
+        return (Complex64::new(0.0, 0.0), Complex64::new(0.0, 0.0));
+    }
     let shared = if same_tri {
         3
     } else {
@@ -375,69 +528,133 @@ fn eval_half_rwg_pair(
     let mut k_val = Complex64::new(0.0, 0.0);
 
     if is_near {
-        // 1. Exact Wilton (1984) singular 1/(4*pi*R) integral, symmetrized across (tm, tn)
-        let eval_wilton_dir = |t_out: &TriGeom,
-                               v_out: [f64; 3],
-                               t_in: &TriGeom,
-                               v_in: [f64; 3]|
-         -> (f64, f64) {
-            let inv_area_in = 1.0 / t_in.area.max(1e-30);
-            let mut iv = 0.0f64;
-            let mut isc = 0.0f64;
-            for p in 0..7 {
-                let rp = t_out.pts7[p];
-                let wp = DUN7_WT[p];
-                let (w0, w1, r_proj) = wilton_tri_potentials(rp, t_in.verts, t_in.normal);
-                let j_sc = w0 * INV_4PI;
-                let j_vec = scale3(add3(w1, scale3(sub3(r_proj, v_in), w0)), INV_4PI);
-                let dm = sub3(rp, v_out);
-                iv += wp * dot3(dm, j_vec);
-                isc += wp * j_sc;
-            }
-            (iv * inv_area_in, isc * inv_area_in)
-        };
-
-        let same_vert = same_tri
-            && (vm[0] - vn[0]).abs() <= 1e-15 * h_ref
-            && (vm[1] - vn[1]).abs() <= 1e-15 * h_ref
-            && (vm[2] - vn[2]).abs() <= 1e-15 * h_ref;
-        let (iv_s, isc_s) = if same_vert {
-            eval_wilton_dir(tm, vm, tn, vn)
-        } else {
-            let (iv1, isc1) = eval_wilton_dir(tm, vm, tn, vn);
-            let (iv2, isc2) = eval_wilton_dir(tn, vn, tm, vm);
-            (0.5 * (iv1 + iv2), 0.5 * (isc1 + isc2))
-        };
-        i_vec += Complex64::new(iv_s, 0.0);
-        i_sc += Complex64::new(isc_s, 0.0);
-
-        // 2. Smooth remainder (exp(-j k0 R) - 1) / (4*pi*R) via 7x7 Dunavant
-        for p in 0..7 {
-            let rp = tm.pts7[p];
-            let wp = DUN7_WT[p];
-            let dm = sub3(rp, vm);
-            for q in 0..7 {
-                let rq = tn.pts7[q];
-                let w = wp * DUN7_WT[q];
-                let diff = sub3(rp, rq);
-                let r = norm3(diff);
-                let g_sm = if r <= 1e-14 * h_ref {
-                    // Taylor limit: (exp(-j k R) - 1)/(4 pi R) = -j k/(4 pi) - k^2 R/(8 pi)
-                    Complex64::new(-0.5 * k0 * k0 * r * INV_4PI, -k0 * INV_4PI)
+        if compute_l {
+            // 1. Exact Wilton (1984) singular 1/(4*pi*R) integral, symmetrized across (tm, tn)
+            let same_vert = same_tri && vm_slot == vn_slot;
+            let (iv_s, isc_s) = if let Some(cache) = wilton_near {
+                if let Some((isc_mn, iv_mn)) = cache.get(&(tm_idx, tn_idx)) {
+                    if same_vert {
+                        (iv_mn[vm_slot][vn_slot], *isc_mn)
+                    } else if let Some((isc_nm, iv_nm)) = cache.get(&(tn_idx, tm_idx)) {
+                        (
+                            0.5 * (iv_mn[vm_slot][vn_slot] + iv_nm[vn_slot][vm_slot]),
+                            0.5 * (*isc_mn + *isc_nm),
+                        )
+                    } else {
+                        let (isc_mn2, iv_mn2) = compute_wilton_tri_pair(tm, tn);
+                        let (isc_nm2, iv_nm2) = compute_wilton_tri_pair(tn, tm);
+                        (
+                            0.5 * (iv_mn2[vm_slot][vn_slot] + iv_nm2[vn_slot][vm_slot]),
+                            0.5 * (isc_mn2 + isc_nm2),
+                        )
+                    }
                 } else {
-                    let kr = k0 * r;
-                    Complex64::new((kr.cos() - 1.0) * INV_4PI / r, -kr.sin() * INV_4PI / r)
+                    let (isc_mn2, iv_mn2) = compute_wilton_tri_pair(tm, tn);
+                    if same_vert {
+                        (iv_mn2[vm_slot][vn_slot], isc_mn2)
+                    } else {
+                        let (isc_nm2, iv_nm2) = compute_wilton_tri_pair(tn, tm);
+                        (
+                            0.5 * (iv_mn2[vm_slot][vn_slot] + iv_nm2[vn_slot][vm_slot]),
+                            0.5 * (isc_mn2 + isc_nm2),
+                        )
+                    }
+                }
+            } else {
+                let eval_wilton_dir = |t_out: &TriGeom,
+                                       v_out: [f64; 3],
+                                       t_in: &TriGeom,
+                                       v_in: [f64; 3]|
+                 -> (f64, f64) {
+                    let inv_area_in = 1.0 / t_in.area.max(1e-30);
+                    let mut iv = 0.0f64;
+                    let mut isc = 0.0f64;
+                    for p in 0..7 {
+                        let rp = t_out.pts7[p];
+                        let wp = DUN7_WT[p];
+                        let (w0, w1, r_proj) = wilton_tri_potentials(rp, t_in.verts, t_in.normal);
+                        let j_sc = w0 * INV_4PI;
+                        let j_vec = scale3(add3(w1, scale3(sub3(r_proj, v_in), w0)), INV_4PI);
+                        let dm = sub3(rp, v_out);
+                        iv += wp * dot3(dm, j_vec);
+                        isc += wp * j_sc;
+                    }
+                    (iv * inv_area_in, isc * inv_area_in)
                 };
-                let dn = sub3(rq, vn);
-                i_vec += g_sm * (w * dot3(dm, dn));
-                i_sc += g_sm * w;
-            }
-        }
+                if same_vert {
+                    eval_wilton_dir(tm, vm, tn, vn)
+                } else {
+                    let (iv1, isc1) = eval_wilton_dir(tm, vm, tn, vn);
+                    let (iv2, isc2) = eval_wilton_dir(tn, vn, tm, vm);
+                    (0.5 * (iv1 + iv2), 0.5 * (isc1 + isc2))
+                }
+            };
+            i_vec += Complex64::new(iv_s, 0.0);
+            i_sc += Complex64::new(isc_s, 0.0);
 
-        // 3. MFIE K kernel for non-coplanar near pairs (vanishes identically on coplanar/self!)
-        if compute_k && !same_tri && !is_coplanar(tm, tn) {
+            // 2. Smooth remainder (exp(-j k0 R) - 1) / (4*pi*R) via 7x7 Dunavant
+            //    When non-coplanar non-shared K is also requested, fuse both kernels in one pass!
+            let fuse_k_7x7 = compute_k && !same_tri && shared == 0 && !is_coplanar(tm, tn);
+            for p in 0..7 {
+                let rp = tm.pts7[p];
+                let wp = DUN7_WT[p];
+                let dm = sub3(rp, vm);
+                for q in 0..7 {
+                    let rq = tn.pts7[q];
+                    let w = wp * DUN7_WT[q];
+                    let diff = sub3(rp, rq);
+                    let r = norm3(diff);
+                    let dn = sub3(rq, vn);
+                    if r <= 1e-14 * h_ref {
+                        // Taylor limit: (exp(-j k R) - 1)/(4 pi R) = -j k/(4 pi) - k^2 R/(8 pi)
+                        let g_sm = Complex64::new(-0.5 * k0 * k0 * r * INV_4PI, -k0 * INV_4PI);
+                        i_vec += g_sm * (w * dot3(dm, dn));
+                        i_sc += g_sm * w;
+                    } else {
+                        let kr = k0 * r;
+                        let ckr = kr.cos();
+                        let skr = kr.sin();
+                        let inv_r = INV_4PI / r;
+                        let g_sm = Complex64::new((ckr - 1.0) * inv_r, -skr * inv_r);
+                        i_vec += g_sm * (w * dot3(dm, dn));
+                        i_sc += g_sm * w;
+                        if fuse_k_7x7 {
+                            let triple = dot3(dm, cross3(diff, dn));
+                            let e_mjk = Complex64::new(ckr, -skr);
+                            let fac = Complex64::new(1.0, kr) * e_mjk * (inv_r / (r * r));
+                            k_val += fac * (w * triple);
+                        }
+                    }
+                }
+            }
+
+            // 3. MFIE K kernel for shared-edge/vertex non-coplanar near pairs
+            if compute_k && !same_tri && shared > 0 && !is_coplanar(tm, tn) {
+                let w12 = 1.0 / 12.0;
+                let w12_sq = w12 * w12;
+                for &rp in &tm.pts12 {
+                    let dm = sub3(rp, vm);
+                    for &rq in &tn.pts12 {
+                        let diff = sub3(rp, rq);
+                        let r = norm3(diff);
+                        if r <= 1e-15 * h_ref {
+                            continue;
+                        }
+                        let dn = sub3(rq, vn);
+                        let triple = dot3(dm, cross3(diff, dn));
+                        if triple.abs() <= 1e-30 {
+                            continue;
+                        }
+                        let kr = k0 * r;
+                        let e_mjk = Complex64::new(kr.cos(), -kr.sin());
+                        let fac = Complex64::new(1.0, kr) * e_mjk * (INV_4PI / (r * r * r));
+                        k_val += fac * (w12_sq * triple);
+                    }
+                }
+            }
+        } else if compute_k && !same_tri && !is_coplanar(tm, tn) {
+            // K-only near pair (skip all Wilton and L smooth-remainder work!)
             if shared > 0 {
-                // 12x12 Duffy-subdivided symmetric quadrature for shared-edge/vertex 90-deg pairs
                 let w12 = 1.0 / 12.0;
                 let w12_sq = w12 * w12;
                 for &rp in &tm.pts12 {
@@ -498,8 +715,10 @@ fn eval_half_rwg_pair(
                 let e_mjk = Complex64::new(kr.cos(), -kr.sin());
                 let g = e_mjk * (INV_4PI / r);
                 let dn = sub3(rq, vn);
-                i_vec += g * (w * dot3(dm, dn));
-                i_sc += g * w;
+                if compute_l {
+                    i_vec += g * (w * dot3(dm, dn));
+                    i_sc += g * w;
+                }
                 if !coplanar_far {
                     let triple = dot3(dm, cross3(diff, dn));
                     let fac = Complex64::new(1.0, kr) * g / (r * r);
@@ -509,11 +728,20 @@ fn eval_half_rwg_pair(
         }
     }
 
-    let l_pair = jk0 * (i_vec * coeff_vec) + inv_jk0 * (i_sc * coeff_sc);
-    let k_pair = k_val * coeff_vec;
+    let l_pair = if compute_l {
+        jk0 * (i_vec * coeff_vec) + inv_jk0 * (i_sc * coeff_sc)
+    } else {
+        Complex64::new(0.0, 0.0)
+    };
+    let k_pair = if compute_k {
+        k_val * coeff_vec
+    } else {
+        Complex64::new(0.0, 0.0)
+    };
     (l_pair, k_pair)
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_rwg_entry(
     mesh: &RwgMeshData,
@@ -521,22 +749,24 @@ fn eval_rwg_entry(
     n: usize,
     k0: f64,
     near_ratio: f64,
+    compute_l: bool,
     compute_k: bool,
+    wilton_near: Option<&NearWiltonCache>,
 ) -> (Complex64, Complex64) {
     let ell_m = mesh.edge_lengths[m];
     let ell_n = mesh.edge_lengths[n];
 
-    let mut m_halves = [(mesh.edge_tri_pos[m], mesh.edge_free_pos[m], ell_m); 2];
+    let mut m_halves = [(mesh.edge_tri_pos[m], mesh.edge_free_pos[m], mesh.edge_free_pos_slot[m] as usize, ell_m); 2];
     let m_cnt = if let Some(tn) = mesh.edge_tri_neg[m] {
-        m_halves[1] = (tn, mesh.edge_free_neg[m], -ell_m);
+        m_halves[1] = (tn, mesh.edge_free_neg[m], mesh.edge_free_neg_slot[m] as usize, -ell_m);
         2
     } else {
         1
     };
 
-    let mut n_halves = [(mesh.edge_tri_pos[n], mesh.edge_free_pos[n], ell_n); 2];
+    let mut n_halves = [(mesh.edge_tri_pos[n], mesh.edge_free_pos[n], mesh.edge_free_pos_slot[n] as usize, ell_n); 2];
     let n_cnt = if let Some(tn) = mesh.edge_tri_neg[n] {
-        n_halves[1] = (tn, mesh.edge_free_neg[n], -ell_n);
+        n_halves[1] = (tn, mesh.edge_free_neg[n], mesh.edge_free_neg_slot[n] as usize, -ell_n);
         2
     } else {
         1
@@ -544,21 +774,26 @@ fn eval_rwg_entry(
 
     let mut l_tot = Complex64::new(0.0, 0.0);
     let mut k_tot = Complex64::new(0.0, 0.0);
-    for &(tm_idx, vm, sm) in &m_halves[..m_cnt] {
+    for &(tm_idx, vm, vm_slot, sm) in &m_halves[..m_cnt] {
         let tm = &mesh.tris[tm_idx];
-        for &(tn_idx, vn, sn) in &n_halves[..n_cnt] {
+        for &(tn_idx, vn, vn_slot, sn) in &n_halves[..n_cnt] {
             let tn = &mesh.tris[tn_idx];
             let (lp, kp) = eval_half_rwg_pair(
+                tm_idx,
                 tm,
                 vm,
+                vm_slot,
                 sm,
+                tn_idx,
                 tn,
                 vn,
+                vn_slot,
                 sn,
-                tm_idx == tn_idx,
                 k0,
                 near_ratio,
+                compute_l,
                 compute_k,
+                wilton_near,
             );
             l_tot += lp;
             k_tot += kp;
@@ -936,6 +1171,7 @@ fn aca_rwg_block(
     near_ratio: f64,
     is_k_op: bool,
     tol: f64,
+    wilton_near: Option<&NearWiltonCache>,
 ) -> Option<(usize, Vec<Complex64>, Vec<Complex64>)> {
     let m = rows.len();
     let n = cols.len();
@@ -945,7 +1181,16 @@ fn aca_rwg_block(
     }
 
     let eval_entry = |i_loc: usize, j_loc: usize| -> Complex64 {
-        let (lv, kv) = eval_rwg_entry(mesh, rows[i_loc], cols[j_loc], k0, near_ratio, is_k_op);
+        let (lv, kv) = eval_rwg_entry(
+            mesh,
+            rows[i_loc],
+            cols[j_loc],
+            k0,
+            near_ratio,
+            !is_k_op,
+            is_k_op,
+            wilton_near,
+        );
         if is_k_op { kv } else { lv }
     };
 
@@ -1252,47 +1497,156 @@ struct HMatrixStorage {
 }
 
 impl HMatrixStorage {
-    fn build(
-        mesh: &RwgMeshData,
-        tasks: &[BlockTask],
-        k0: f64,
-        near_ratio: f64,
-        is_k_op: bool,
+    fn finalize(
+        dense_blocks: Vec<DenseBlock>,
+        lr_blocks: Vec<LowRankBlock>,
+        n_edges: usize,
         tol: f64,
         enable_h2: bool,
     ) -> Self {
-        enum Built {
-            Dense(DenseBlock),
-            LowRank(LowRankBlock),
+        let (h2_bases, h2_couplings, h2_entries) =
+            if enable_h2 && n_edges >= 8000 {
+                build_h2_nested_representation(&lr_blocks, tol)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
+        let use_h2 = h2_entries > 0;
+        Self {
+            dense_blocks,
+            lr_blocks,
+            h2_bases,
+            h2_couplings,
+            use_h2,
+        }
+    }
+
+    /// Single-pass fused `(L, K)` assembly sharing the static mesh, octree, and Wilton cache.
+    #[allow(clippy::too_many_arguments)]
+    fn build_fused(
+        cache: &StaticFebiCache,
+        k0: f64,
+        build_k: bool,
+        tol: f64,
+        enable_h2: bool,
+    ) -> (Self, Option<Self>) {
+        struct LowRankPairOut {
+            l_lr: Option<LowRankBlock>,
+            l_dense: Option<DenseBlock>,
+            k_lr: Option<LowRankBlock>,
+            k_dense: Option<DenseBlock>,
+        }
+        enum BuiltPair {
+            DenseL(DenseBlock),
+            DenseLK(DenseBlock, DenseBlock),
+            LowRank(Box<LowRankPairOut>),
         }
 
-        let built: Vec<Built> = tasks
+        let mesh = &cache.mesh;
+        let near_ratio = cache.near_ratio;
+        let wilton_opt = Some(&cache.wilton_near);
+
+        let built: Vec<BuiltPair> = cache
+            .tasks
             .par_iter()
             .map(|task| {
-                if task.admissible {
-                    if let Some((rank, u, v)) = aca_rwg_block(
-                        mesh,
-                        &task.rows,
-                        &task.cols,
-                        k0,
-                        near_ratio,
-                        is_k_op,
-                        tol,
-                    ) {
-                        return Built::LowRank(LowRankBlock {
-                            nx_id: task.nx_id,
-                            ny_id: task.ny_id,
-                            rows: task.rows.clone(),
-                            cols: task.cols.clone(),
-                            rank,
-                            u,
-                            v,
-                        });
-                    }
-                }
                 let m = task.rows.len();
                 let n = task.cols.len();
-                let mut data = vec![Complex64::new(0.0, 0.0); m * n];
+                if task.admissible {
+                    let lr_l = aca_rwg_block(
+                        mesh, &task.rows, &task.cols, k0, near_ratio, false, tol, wilton_opt,
+                    );
+                    let lr_k = if build_k {
+                        aca_rwg_block(
+                            mesh, &task.rows, &task.cols, k0, near_ratio, true, tol, wilton_opt,
+                        )
+                    } else {
+                        None
+                    };
+                    let need_dl = lr_l.is_none();
+                    let need_dk = build_k && lr_k.is_none();
+                    let mut dl_opt = None;
+                    let mut dk_opt = None;
+                    if need_dl || need_dk {
+                        let mut data_l = if need_dl {
+                            vec![Complex64::new(0.0, 0.0); m * n]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut data_k = if need_dk {
+                            vec![Complex64::new(0.0, 0.0); m * n]
+                        } else {
+                            Vec::new()
+                        };
+                        for i in 0..m {
+                            for j in 0..n {
+                                let (lv, kv) = eval_rwg_entry(
+                                    mesh,
+                                    task.rows[i],
+                                    task.cols[j],
+                                    k0,
+                                    near_ratio,
+                                    need_dl,
+                                    need_dk,
+                                    wilton_opt,
+                                );
+                                if need_dl {
+                                    data_l[i * n + j] = lv;
+                                }
+                                if need_dk {
+                                    data_k[i * n + j] = kv;
+                                }
+                            }
+                        }
+                        if need_dl {
+                            dl_opt = Some(DenseBlock {
+                                rows: task.rows.clone(),
+                                cols: task.cols.clone(),
+                                data: data_l,
+                                is_diag: task.is_diag,
+                            });
+                        }
+                        if need_dk {
+                            dk_opt = Some(DenseBlock {
+                                rows: task.rows.clone(),
+                                cols: task.cols.clone(),
+                                data: data_k,
+                                is_diag: task.is_diag,
+                            });
+                        }
+                    }
+                    let l_lr_blk = lr_l.map(|(rank, u, v)| LowRankBlock {
+                        nx_id: task.nx_id,
+                        ny_id: task.ny_id,
+                        rows: task.rows.clone(),
+                        cols: task.cols.clone(),
+                        rank,
+                        u,
+                        v,
+                    });
+                    let k_lr_blk = lr_k.map(|(rank, u, v)| LowRankBlock {
+                        nx_id: task.nx_id,
+                        ny_id: task.ny_id,
+                        rows: task.rows.clone(),
+                        cols: task.cols.clone(),
+                        rank,
+                        u,
+                        v,
+                    });
+                    return BuiltPair::LowRank(Box::new(LowRankPairOut {
+                        l_lr: l_lr_blk,
+                        l_dense: dl_opt,
+                        k_lr: k_lr_blk,
+                        k_dense: dk_opt,
+                    }));
+                }
+
+                // Non-admissible near-field dense block: fused single-pass (L, K) assembly!
+                let mut data_l = vec![Complex64::new(0.0, 0.0); m * n];
+                let mut data_k = if build_k {
+                    vec![Complex64::new(0.0, 0.0); m * n]
+                } else {
+                    Vec::new()
+                };
                 if task.is_diag {
                     for i in 0..m {
                         for j in i..n {
@@ -1302,11 +1656,16 @@ impl HMatrixStorage {
                                 task.cols[j],
                                 k0,
                                 near_ratio,
-                                is_k_op,
+                                true,
+                                build_k,
+                                wilton_opt,
                             );
-                            let val = if is_k_op { kv } else { lv };
-                            data[i * n + j] = val;
-                            data[j * n + i] = val;
+                            data_l[i * n + j] = lv;
+                            data_l[j * n + i] = lv;
+                            if build_k {
+                                data_k[i * n + j] = kv;
+                                data_k[j * n + i] = kv;
+                            }
                         }
                     }
                 } else {
@@ -1318,45 +1677,72 @@ impl HMatrixStorage {
                                 task.cols[j],
                                 k0,
                                 near_ratio,
-                                is_k_op,
+                                true,
+                                build_k,
+                                wilton_opt,
                             );
-                            data[i * n + j] = if is_k_op { kv } else { lv };
+                            data_l[i * n + j] = lv;
+                            if build_k {
+                                data_k[i * n + j] = kv;
+                            }
                         }
                     }
                 }
-                Built::Dense(DenseBlock {
+                let blk_l = DenseBlock {
                     rows: task.rows.clone(),
                     cols: task.cols.clone(),
-                    data,
+                    data: data_l,
                     is_diag: task.is_diag,
-                })
+                };
+                if build_k {
+                    let blk_k = DenseBlock {
+                        rows: task.rows.clone(),
+                        cols: task.cols.clone(),
+                        data: data_k,
+                        is_diag: task.is_diag,
+                    };
+                    BuiltPair::DenseLK(blk_l, blk_k)
+                } else {
+                    BuiltPair::DenseL(blk_l)
+                }
             })
             .collect();
 
-        let mut dense_blocks = Vec::new();
-        let mut lr_blocks = Vec::new();
+        let mut d_l = Vec::new();
+        let mut lr_l = Vec::new();
+        let mut d_k = Vec::new();
+        let mut lr_k = Vec::new();
         for item in built {
             match item {
-                Built::Dense(d) => dense_blocks.push(d),
-                Built::LowRank(lr) => lr_blocks.push(lr),
+                BuiltPair::DenseL(bl) => d_l.push(bl),
+                BuiltPair::DenseLK(bl, bk) => {
+                    d_l.push(bl);
+                    d_k.push(bk);
+                }
+                BuiltPair::LowRank(pair) => {
+                    if let Some(b) = pair.l_lr {
+                        lr_l.push(b);
+                    }
+                    if let Some(b) = pair.l_dense {
+                        d_l.push(b);
+                    }
+                    if let Some(b) = pair.k_lr {
+                        lr_k.push(b);
+                    }
+                    if let Some(b) = pair.k_dense {
+                        d_k.push(b);
+                    }
+                }
             }
         }
-
-        let (h2_bases, h2_couplings, h2_entries) =
-            if enable_h2 && mesh.edge_centers.len() >= 8000 {
-                build_h2_nested_representation(&lr_blocks, tol)
-            } else {
-                (Vec::new(), Vec::new(), 0)
-            };
-        let use_h2 = h2_entries > 0;
-
-        Self {
-            dense_blocks,
-            lr_blocks,
-            h2_bases,
-            h2_couplings,
-            use_h2,
-        }
+        let n_edges = mesh.edge_centers.len();
+        let op_l = Self::finalize(d_l, lr_l, n_edges, tol, enable_h2);
+        let op_k = if build_k {
+            Some(Self::finalize(d_k, lr_k, n_edges, tol, enable_h2))
+        } else {
+            None
+        };
+        (op_l, op_k)
     }
 
     /// Strict non-conjugate complex-symmetric matvec `y = H @ x` (Iron Rule 1: `H^T = H`).
@@ -1646,6 +2032,8 @@ pub struct RwgFebiAcaOperatorRs {
     eta: f64,
     leaf_size: usize,
     has_k: bool,
+    enable_h2: bool,
+    static_cache: Arc<StaticFebiCache>,
     op_l: HMatrixStorage,
     op_k: Option<HMatrixStorage>,
 }
@@ -1693,27 +2081,10 @@ impl RwgFebiAcaOperatorRs {
         let n_edges = mesh.n_edges();
         let leaf_sz = leaf_size.max(4);
 
-        let (op_l, op_k) = py.allow_threads(|| {
-            let mut tasks = Vec::new();
-            if n_edges > 0 {
-                let mut counter = 0usize;
-                let root = build_octree_rs(
-                    &mesh.edge_centers,
-                    (0..n_edges).collect(),
-                    leaf_sz,
-                    &mut counter,
-                );
-                collect_block_tasks(&root, &root, eta, &mut tasks);
-            }
-            let ol = HMatrixStorage::build(&mesh, &tasks, k0, near_ratio, false, tol, enable_h2);
-            let ok = if build_k {
-                Some(HMatrixStorage::build(
-                    &mesh, &tasks, k0, near_ratio, true, tol, enable_h2,
-                ))
-            } else {
-                None
-            };
-            (ol, ok)
+        let (static_cache, op_l, op_k) = py.allow_threads(|| {
+            let cache = Arc::new(build_static_febi_cache(mesh, leaf_sz, eta, near_ratio));
+            let (ol, ok) = HMatrixStorage::build_fused(&cache, k0, build_k, tol, enable_h2);
+            (cache, ol, ok)
         });
 
         Ok(Self {
@@ -1723,6 +2094,32 @@ impl RwgFebiAcaOperatorRs {
             eta,
             leaf_size: leaf_sz,
             has_k: build_k,
+            enable_h2,
+            static_cache,
+            op_l,
+            op_k,
+        })
+    }
+
+    /// Rebuild `(L, K)` at a new wavenumber `k0` reusing the static mesh, octree, and Wilton cache.
+    #[pyo3(signature = (k0, tol=None))]
+    fn rebuild_for_k0(&self, py: Python<'_>, k0: f64, tol: Option<f64>) -> PyResult<Self> {
+        let eff_tol = tol.unwrap_or(self.tol);
+        let cache = Arc::clone(&self.static_cache);
+        let build_k = self.has_k;
+        let enable_h2 = self.enable_h2;
+        let (op_l, op_k) = py.allow_threads(|| {
+            HMatrixStorage::build_fused(&cache, k0, build_k, eff_tol, enable_h2)
+        });
+        Ok(Self {
+            n_edges: self.n_edges,
+            k0,
+            tol: eff_tol,
+            eta: self.eta,
+            leaf_size: self.leaf_size,
+            has_k: build_k,
+            enable_h2,
+            static_cache: cache,
             op_l,
             op_k,
         })
@@ -1966,7 +2363,7 @@ mod tests {
         )
         .unwrap();
         let k0 = 2.0 * PI * 10.0e9 / 299_792_458.0;
-        let (l00, k00) = eval_rwg_entry(&mesh, 0, 0, k0, 1.5, true);
+        let (l00, k00) = eval_rwg_entry(&mesh, 0, 0, k0, 1.5, true, true, None);
         // EFIE radiation resistance Re(L_00) must be strictly positive (passive!)
         assert!(l00.re > 0.0, "Expected passive Re(L_00) > 0, got {:?}", l00);
         assert!(l00.is_finite() && k00.is_finite());

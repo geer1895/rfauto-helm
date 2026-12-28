@@ -294,9 +294,9 @@ def test_v2100_balanced_pa_dispersive_branch_line_hybrid() -> None:
 
 def test_v2100_modular_importers_facade_and_version_parity() -> None:
     """`layout_importers.py` is a thin facade over `io/importers/` & versions match 2.12.0."""
-    assert __version__ == "2.13.0"
-    assert rfauto_helm.__version__ == "2.13.0"
-    assert str(_helm_core.core_version()) == "2.13.0"
+    assert __version__ == "2.14.0"
+    assert rfauto_helm.__version__ == "2.14.0"
+    assert str(_helm_core.core_version()) == "2.14.0"
 
     facade = Path(layout_importers.__file__)
     assert len(facade.read_text(encoding="utf-8").splitlines()) < 100

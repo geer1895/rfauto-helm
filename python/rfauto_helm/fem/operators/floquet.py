@@ -85,6 +85,7 @@ class BlochFloquetUnitCellSpec:
     grounded_slab: bool = False
     patch_wx_m: float = 0.0
     patch_wz_m: float = 0.0
+    patch_rects_xz: tuple[tuple[float, float, float, float], ...] = ()
     n_harmonics_x: int = 1
     n_harmonics_z: int = 1
     feed_mode: str = "plane_wave"  # "plane_wave" | "lumped_probe"
@@ -427,11 +428,29 @@ def solve_bloch_floquet_unit_cell(
     top_tris_list: list[tuple[int, int, int]] = []
     on_pec = np.zeros(n_dofs, dtype=bool)
 
-    has_patch = spec.patch_wx_m > 0.0 and spec.patch_wz_m > 0.0 and h_sub > 0.0
-    px_lo = 0.5 * (dx - float(spec.patch_wx_m))
-    px_hi = 0.5 * (dx + float(spec.patch_wx_m))
-    pz_lo = 0.5 * (dz - float(spec.patch_wz_m))
-    pz_hi = 0.5 * (dz + float(spec.patch_wz_m))
+    norm_patch_rects: tuple[tuple[float, float, float, float], ...] = tuple(
+        (
+            min(float(r[0]), float(r[1])),
+            max(float(r[0]), float(r[1])),
+            min(float(r[2]), float(r[3])),
+            max(float(r[2]), float(r[3])),
+        )
+        for r in spec.patch_rects_xz
+    )
+    if norm_patch_rects:
+        active_patch_rects = norm_patch_rects
+    elif spec.patch_wx_m > 0.0 and spec.patch_wz_m > 0.0:
+        active_patch_rects = (
+            (
+                0.5 * (dx - float(spec.patch_wx_m)),
+                0.5 * (dx + float(spec.patch_wx_m)),
+                0.5 * (dz - float(spec.patch_wz_m)),
+                0.5 * (dz + float(spec.patch_wz_m)),
+            ),
+        )
+    else:
+        active_patch_rects = ()
+    has_patch = bool(active_patch_rects) and h_sub > 0.0
 
     for e_i in range(n_tets):
         nd = tets[e_i]
@@ -456,7 +475,11 @@ def solve_bloch_floquet_unit_cell(
                 top_tris_list.append((va, vb, vc))
             elif has_patch and float(np.max(np.abs(ys_f - h_sub))) <= tol_y:
                 cen = verts[[va, vb, vc]].mean(axis=0)
-                if px_lo <= float(cen[0]) <= px_hi and pz_lo <= float(cen[2]) <= pz_hi:
+                cx_f, cz_f = float(cen[0]), float(cen[2])
+                if any(
+                    rx0 <= cx_f <= rx1 and rz0 <= cz_f <= rz1
+                    for rx0, rx1, rz0, rz1 in active_patch_rects
+                ):
                     for a, b in ((va, vb), (vb, vc), (vc, va)):
                         key = (a, b) if a < b else (b, a)
                         eid = edge_lookup[key]

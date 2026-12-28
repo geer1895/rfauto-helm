@@ -1,4 +1,4 @@
-"""Comprehensive regression tests for rfauto-helm v2.13.0 (HELM-01..HELM-08)."""
+"""Comprehensive regression tests for rfauto-helm v2.14.0 (HELM-01..HELM-08)."""
 
 from __future__ import annotations
 
@@ -331,7 +331,7 @@ def test_helm02_memory_estimator_config_ooc_and_reduced_basis() -> None:
 def test_helm07_audit_mesh_cli_and_version(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert __version__ == "2.13.0"
+    assert __version__ == "2.14.0"
     from rfauto_helm.fem.rf_geometry import RectWaveguideIrisSpec
 
     mesh, mats, bcs = mesh_rect_waveguide_iris(RectWaveguideIrisSpec(nx=2, ny=1, nz=3))

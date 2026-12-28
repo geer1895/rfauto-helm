@@ -1254,6 +1254,7 @@ fn point_in_polygon_2d(px: f64, py: f64, poly: &[[f64; 2]]) -> bool {
     max_area_m2 = 0.0,
     use_voronoi_lfs = false,
     lfs_scale = 1.0,
+    max_tris = None,
 ))]
 pub fn snap_round_and_triangulate_2d_rs<'py>(
     py: Python<'py>,
@@ -1269,10 +1270,16 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
     max_area_m2: f64,
     use_voronoi_lfs: bool,
     lfs_scale: f64,
+    max_tris: Option<usize>,
 ) -> PyResult<Bound<'py, PyDict>> {
     if x_max <= x_min || y_max <= y_min || eps_snap_m <= 0.0 {
         return Err(pyo3::exceptions::PyValueError::new_err(
             "Invalid domain bounds or non-positive eps_snap_m",
+        ));
+    }
+    if matches!(max_tris, Some(0)) {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "max_tris must be positive when provided",
         ));
     }
 
@@ -1434,15 +1441,39 @@ pub fn snap_round_and_triangulate_2d_rs<'py>(
                 (canon_pts, clean_segs, None)
             };
 
+            let (eff_min_ang, eff_max_area_opt, eff_max_add) = match max_tris {
+                Some(mt) => {
+                    let v_cap = (mt / 2).saturating_add(8);
+                    if cdt_in_pts.len() >= v_cap {
+                        (0.0, None, 1usize)
+                    } else {
+                        (
+                            min_angle_deg.max(0.0),
+                            Some(eff_max_area),
+                            v_cap.saturating_sub(cdt_in_pts.len()).max(1),
+                        )
+                    }
+                }
+                None => (min_angle_deg.max(22.0), Some(eff_max_area), 0usize),
+            };
             let (pts_cdt, tris_cdt, _ok, min_ang, max_ang) = triangulate_pslg_2d_core(
                 &cdt_in_pts,
                 &cdt_in_segs,
-                min_angle_deg.max(22.0),
-                Some(eff_max_area),
+                eff_min_ang,
+                eff_max_area_opt,
                 None,
-                0,
+                eff_max_add,
                 false,
             )?;
+            if let Some(mt) = max_tris {
+                if tris_cdt.len() > mt {
+                    return Err(format!(
+                        "2D CDT exceeded max_tris cap ({} > {})",
+                        tris_cdt.len(),
+                        mt
+                    ));
+                }
+            }
 
             // 7. Classify triangles against SNAPPED polygons (P0-20: prevents shifted edge misclassification!)
             let mut poly_masks: Vec<Vec<bool>> = Vec::with_capacity(snapped_polys.len());

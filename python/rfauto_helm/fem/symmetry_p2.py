@@ -606,8 +606,8 @@ def build_general_parity_subspaces(
         B_sig = np.ascontiguousarray(Q_t @ B_all, dtype=np.complex128)
         C_sig = np.ascontiguousarray(Q_t @ C_all, dtype=np.complex128)
         if skip_unexcited and (
-            float(np.max(np.abs(B_sig[:, exc_idx]))) <= 1e-14 * b_scale
-            or float(np.max(np.abs(C_sig))) <= 1e-14 * c_scale
+            float(np.max(np.abs(B_sig[:, exc_idx]))) <= 1e-11 * b_scale
+            or float(np.max(np.abs(C_sig))) <= 1e-11 * c_scale
         ):
             sub_comps: list[sparse.csr_matrix] = []
             Q_keep = sparse.csc_matrix((n, nr), dtype=np.float64)

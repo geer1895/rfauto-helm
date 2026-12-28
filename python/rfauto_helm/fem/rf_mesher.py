@@ -630,9 +630,21 @@ def mesh_coax_ogrid(
     spec: CoaxOGridSpec,
     *,
     hilbert_order: bool = True,
+    curved_p2: bool = False,
 ) -> tuple[dict[str, Any], dict[int, MaterialSpec], dict[int, BoundarySpec]]:
     """Archetype 3: CFD butterfly O-Grid coaxial line / package via via Rust kernel."""
     from rfauto_helm import _helm_core
+
+    n_z_eff = int(spec.n_z)
+    if curved_p2 and n_z_eff >= 6:
+        dr = (float(spec.r_outer_m) - float(spec.r_inner_m)) / float(max(int(spec.n_radial), 1))
+        d_theta = 0.5 * math.pi / float(max(int(spec.n_theta_per_quad), 1))
+        r_mid = 0.5 * (float(spec.r_inner_m) + float(spec.r_outer_m))
+        h_t = max(min(dr, r_mid * d_theta), 1.0e-9)
+        dz = float(spec.length_m) / float(max(n_z_eff, 1))
+        if dz / h_t > 10.0:
+            n_z_target = int(math.ceil(float(spec.length_m) / (10.0 * h_t)))
+            n_z_eff = max(n_z_eff, min(n_z_target, 32))
 
     raw = _helm_core.generate_coax_ogrid_tet_mesh_rs(
         float(spec.r_inner_m),
@@ -640,7 +652,7 @@ def mesh_coax_ogrid(
         float(spec.length_m),
         int(spec.n_radial),
         int(spec.n_theta_per_quad),
-        int(spec.n_z),
+        n_z_eff,
         float(spec.radial_grading),
         bool(spec.include_center_post),
         float(spec.r_core_frac),
@@ -1140,7 +1152,9 @@ def build_rf_system_from_spec(
     elif isinstance(spec, MultilayerMicrostripSpec):
         mesh, mats, bcs = mesh_multilayer_microstrip(spec, hilbert_order=hilbert_order)
     elif isinstance(spec, CoaxOGridSpec):
-        mesh, mats, bcs = mesh_coax_ogrid(spec, hilbert_order=hilbert_order)
+        mesh, mats, bcs = mesh_coax_ogrid(
+            spec, hilbert_order=hilbert_order, curved_p2=curved_p2
+        )
     elif isinstance(spec, RectPatchAntennaSpec):
         mesh, mats, bcs = mesh_rect_patch_antenna(spec, hilbert_order=hilbert_order)
     else:
