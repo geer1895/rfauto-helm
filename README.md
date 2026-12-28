@@ -56,7 +56,7 @@ Think of **`rfauto-helm`** as **a fast, license-free frequency-domain EM solver,
 
 - **Semi-affine anchor reuse**: equilibrates and factorizes only ~5–15% anchor frequencies, extracting Hermite order-1/2 derivative snapshots at zero extra LU cost.
 - **High-Q honest gating**: strictly separates non-conjugate bilinear inner products (`bilin_dot`, $A^T = A$) from Hermitian Krylov norms, accepting skips only under Roussopoulos dual-absolute bounds.
-- **Portable Rust core (30 `.rs` modules, 68 active PyO3 exports: 63 fn + 5 class, zero OpenMP)**:
+- **Portable Rust core (33 `.rs` files, 66 active PyO3 exports: 60 fn + 6 class, zero OpenMP)**:
   - **3D FEM & curved geometry**: Hilbert ordering, Kirby-Logg L1 reference-tensor 3D `p=2` assembly (6-scalar symmetric & 9-scalar non-reciprocal/bianisotropic), positive-weight 24-pt order-6 curved `p=2` tets, and 12-pt Dunavant degree-6 curved surface mass.
   - **Meshing & CAD/CAM cleaning**: autonomous `spade` + `i_overlay` integer layout boolean cleaning, exact CAD-vs-CAM polygon XOR / boundary Hausdorff / plated-via DC LVS (`layout_boolean.rs`), parallel 3D Delaunay/CDT-3D (`delaunay_3d.rs`), Voronoi LFS, and Dompierre RF mesher.
   - **Board 2.5D & FE-BI**: conforming prism FEM (exact inhomogeneous 2D QTEM ports with Kurokawa `Z0` renorm, full-width P2 vertical current sheets, thick-air `p_z=2`, `max_tris` cap), dual-sided GSTC thin copper, Ruiz `c32`/`c64` GMRES-IR, Woodbury/Schur hotbox, and full-vector RWG FE-BI ACA/H² with fused `(L, K)` assembly and cross-frequency Wilton/Gram/octree caching (`febi_aca.rs`).
@@ -147,7 +147,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ## Key Capabilities in v2.16.0
 
-| Pillar (`v2.16.0`, local build ahead of published `v2.3.0`) | Key Upgrade |
+| Pillar (`v2.16.0`) | Key Upgrade |
 | :--- | :--- |
 | **FE-BI 60k Acceleration & Conformal Floquet Grid (`v2.16.0`)** | Eliminated MKL-vs-`rayon` matvec contention (`HMatrixStorage::matvec` sequential + zero-alloc scratch for `n_edges <= 8192`, `kr.sin_cos()`) and added Greedy RB + second-order Galerkin-Roussopoulos dual-gate skipping (`bw_frac <= 0.26` guard, tail-certified real-axis Chebyshev `Delta_Y11` with `5/5` seed op cache hits, worst-skip exact-operator audit), cutting unloaded 60,422-DOF 21f FE-BI `8.5–10.5 GHz` **`48.00 s -> 21.41 s`** (`2.24×` vs brute / `2.36×` vs `50.56 s`, `exact=6, skip=15`, `E_max_dB=-123.05 dB`, `var_s=5.25e-4`, `peak_rss=2670.3 MB`) and `9.0–10.0 GHz` **`45.28 s -> 18.12 s`** (`2.50×`, `E_max_dB=-147.46 dB`). Added `conformal_patch_grid=True` in `floquet.py` (`ms_ring_patch`, `ring_w=0.4910 mm`, `inv=0, unmatch=0, max_sv <= 1 + 1e-12`) and fixed `combline_cavity`/`fdfd_2p5d` Z-mirror symmetry (`FSV_GDM: 0.548 -> 0.017`, `E_max_dB: -1.31 -> -24.45 dB`). |
 | **Plugin Architecture & Heavyweight Physics (`v2.15.0`–`v2.15.1`)** | 4 lazy `entry_points`-backed registries (`backends`, `importers`, `hb_devices`, `solvers`) with zero eager GPU/MKL imports, diagnostic warnings on broken EPs, aligned CAM importer extensions, factory-EP `is_available()` probing, modular `rfauto_helm.cli/` package, and opt-in `solve-pixel`/`solve-thermal`/`solve-ddm` + honest `strumpack_rocm` (`available=False`, `interface_only=True`). |
@@ -172,7 +172,7 @@ Universal optimizations run by default for every device (mathematically lossless
 - **Multi-step symmetric Ruiz equilibration & sticky `complex128` (`v2.5.0`)**: pre-factorization `dyn_ratio > 1e11` promotion (`n_fp64_promotions`, zero `c64` warnings), recycled FE-BI Krylov (`1.69×` MKL / `2.17×` `faer`), conformal `--hybrid-hp` (`-25.14%` DOFs), 5-wall Huygens `+y -> +z` far-field, and phase-referenced PHD / X-parameters (`--xparam-out`).
 - **Exact Woodbury Anchor-Schur FE-BI, 3D N-port `layout_ir`, RLC/Backdrill & Bit-Exact `--deterministic` (`v2.4.0`)**: `60,422`-DOF FE-BI patch (`0.96%` `f0`, `0.155 dB` `D`, `0.25 dB` `F/B` vs `openEMS v0.37`), local PMC edge-port collars, `i_overlay` unioned halos (`102k–134k -> 12.9k–14.1k` tets), auto `c32_gmres_ir` (`-27.4%` heap), dual-`asmhemt.osdi` push-pull PA (`0.059 / 0.123 dB` IM3 vs `ngspice-46`), and Platzker NDF (`--ndf-out`).
 
-## Key Capabilities in v2.3.0
+### Previous Highlights (`v2.3.0` and earlier)
 - **Clean-Room CAM Polygon Reconstruction (Gerber RS-274X/X2, Excellon `.drl`, ASCII DXF), Exact `i_overlay` CAD-vs-CAM Equivalence (`cam-equiv`), Kurokawa `Z0` Renorm, Pure Standard SPICE ROM, 2D Sphere Far-Field & 12-Tool MCP Parity (`v2.3.0`, `C-230HELM-CAM-EQUIV`)**:
   - **Raster-Free CAM Reconstruction & `cam-equiv` Geometric + DC-LVS Referee (`layout_boolean.rs`, `layout_importers.py`, `cli.py`, `mcp_server.py`)**: adds Rust PyO3 kernels `polygon_xor_and_hausdorff_rs` and `extract_dc_net_connectivity_rs` (`74` active PyO3 exports / `0` unused); reconstructs exact copper polygons + holes from **Gerber RS-274X/X2** (`%ADD` `C/R/O/P`, `ast`-safe `%AM` macros, sequential `%LPD*%`/`%LPC*%` antipad subtraction, `G74` 4-candidate & `G75` arcs, `G36/G37` regions, `.gbrjob`), **Excellon `.drl`** (PTH/NPTH + `G85` slots), and **ASCII DXF** closed loops (`$INSUNITS`, bulge `LWPOLYLINE`, chained `LINE`+`ARC` + holes) across `solve-board`, `mesh-gen`, `solve-geom`, and `eigen --layout-file`; exposes CLI `rfauto-helm cam-equiv` and MCP `helm_verify_cam_equiv` catching `25.4x`/`1000x` unit errors, mirror chirality flips (`det = -1`), missing layers, `> tol` Hausdorff offsets, and plated-via DC LVS shorts/opens/port-swaps.
   - **Precision, Interop, Honest Naming & 12-Tool MCP Parity (`H-1`..`H-5`, `H-F1`/`H-F2`)**: applies exact Kurokawa power-wave reference-impedance scaling (`port_modal_z0_ohms -> port_z0_ohms` / `port_z0_ohm`) in `PrismBoardModel` (`95 Ω` line reports true `|S11| ~ -9.8 dB` with `0 Hz` DC continuity & exact Poynting balance); models finite-width `stripline_50ohm` with lateral fringing & `b_ground_spacing_m` alias; exports pure standard Berkeley SPICE (`R`, `C`, 4-node linear `G` VCCS, zero `VALUE={...}`, `< -100 dB` MNA parity with `D != 0`) and renames `check_hamiltonian_passivity` (`2n x 2n` `h_full`); evaluates `max_directivity_dbi` over a `37 × 72` 2D `(theta, phi)` sphere grid with `>= 120°` rear-cone `front_to_back_db`; prunes legacy pre-`i_overlay` fallbacks & `5.58 GB` lazy Gram properties; and expands MCP to **12 tools** (`helm_mesh_gen`, `helm_solve_geom`, `helm_verify_cam_equiv`, plus `helm_solve_board` `spec`/`etch_corners_um`).
@@ -204,7 +204,7 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.3.0/rfauto_helm-2.3.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.0/rfauto_helm-2.16.0-cp311-abi3-win_amd64.whl
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -241,13 +241,14 @@ rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.
 rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json
 rfauto-helm deembed out.s2p --delay-ps 12.5 --out out_deembed.s2p --json
 
-# 7. Run 60s public arena benchmark, out-of-process harness, or RX 9070 XT STRUMPACK probe
+# 7. Run 60s public arena benchmark, out-of-process harness, or hardware/plugin probes
 python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
-python scripts/verify_rx9070xt_strumpack.py
+rfauto-helm info --json
+rfauto-helm plugins --json
 
 # Optional: install physics referee rfauto-contract from GitHub (not published to PyPI)
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.9.1"
 ```
 
 ## Documentation
@@ -260,4 +261,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.16.0` (Cargo `2.16.0`, local build ahead of published `v2.3.0`) eliminates MKL-vs-`rayon` FE-BI matvec contention (`HMatrixStorage::matvec` sequential + zero-alloc scratch for `n_edges <= 8192`, `kr.sin_cos()`), adds Greedy Reduced-Basis + second-order Galerkin-Roussopoulos dual-gate skipping (`bw_frac <= 0.26` monotonic guard, tail-certified real-axis Chebyshev `Delta_Y11` with `5/5` seed op cache hits, worst-skip exact-operator audit — unloaded 60,422-DOF 21f `8.5–10.5 GHz`: **`48.00 s -> 21.41 s`**, `2.24×` vs brute / `2.36×` vs `50.56 s`, `exact=6, skip=15`, `E_max_dB=-123.05 dB`, `var_s=5.25e-4`, `peak_rss=2670.3 MB`; `9.0–10.0 GHz`: **`45.28 s -> 18.12 s`**, `2.50×`, `E_max_dB=-147.46 dB`), adds `conformal_patch_grid=True` in 3D Bloch-Floquet (`floquet.py`, `ms_ring_patch` `ring_w=0.4910 mm`, `inv=0, unmatch=0, max_sv <= 1 + 1e-12`), and fixes `combline_cavity`/`fdfd_2p5d` Z-mirror symmetry (`FSV_GDM: 0.548 -> 0.017`, `E_max_dB: -1.31 -> -24.45 dB`). Current version: `v2.16.0` (`66` PyO3 exports: `60` fn + `6` class; `19` plugins `5+14`; `13` MCP tools).
+Release Notes: `rfauto-helm v2.16.0` (Cargo `2.16.0`) adds `conformal_patch_grid=True` in 3D Bloch-Floquet (`floquet.py`, `ms_ring_patch` `ring_w=0.4910 mm`, `inv=0, unmatch=0, max_sv <= 1 + 1e-12`) and Greedy Reduced-Basis + second-order Galerkin-Roussopoulos dual-gate skipping (`bw_frac <= 0.26` monotonic guard, tail-certified real-axis Chebyshev `Delta_Y11` with `5/5` seed op cache hits, worst-skip exact-operator audit), eliminates MKL-vs-`rayon` FE-BI matvec contention (`HMatrixStorage::matvec` sequential + zero-alloc scratch for `n_edges <= 8192`, `kr.sin_cos()` — unloaded 60,422-DOF 21f `8.5–10.5 GHz`: **`48.00 s -> 21.41 s`**, `2.24×` vs brute / `2.36×` vs `50.56 s`, `exact=6, skip=15`, `E_max_dB=-123.05 dB`, `var_s=5.25e-4`, `peak_rss=2670.3 MB`; `9.0–10.0 GHz`: **`45.28 s -> 18.12 s`**, `2.50×`, `E_max_dB=-147.46 dB`), fixes `combline_cavity`/`fdfd_2p5d` Z-mirror symmetry (`FSV_GDM: 0.548 -> 0.017`, `E_max_dB: -1.31 -> -24.45 dB`), and updates release pins (`rfauto-contract@v1.9.1`), Quickstart docs, and architecture SVGs (`19` plugins `5+14`, `4` lazy EP registries). Current version: `v2.16.0` (`66` PyO3 exports: `60` fn + `6` class; `19` plugins `5+14`; `13` MCP tools).

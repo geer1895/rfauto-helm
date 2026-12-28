@@ -56,7 +56,7 @@
 
 - **半仿射锚点复用**：仅对约 5–15% 的关键锚点频点执行均衡稀疏分解，零额外分解成本提取 Hermite 1/2 阶导数快照构建降阶基。
 - **高 Q 诚实门控**：严格区分非共轭双线性内积（`bilin_dot`，$A^T = A$）与厄米 Krylov 范数，通过 Roussopoulos 双绝对门控同时防除零与漏谐振。
-- **可移植纯 Rust 核心（30 个 `.rs` 模块、68 项活跃 PyO3 导出：63 个函数 + 5 个类，零 OpenMP）**：
+- **可移植纯 Rust 核心（33 个 `.rs` 文件、66 项活跃 PyO3 导出：60 个函数 + 6 个类，零 OpenMP）**：
   - **3D FEM 与曲面几何**：Hilbert 重排、Kirby-Logg L1 参考张量 3D `p=2` 组装（6 标量对称与 9 标量非互易/双各向异性）、正权重 24 点 6 阶曲面 `p=2` 四面体与 12 点 Dunavant 6 阶曲面质量。
   - **网格与 CAD/CAM 清洗**：自主 `spade` + `i_overlay` 整数版图布尔清洗与 CAD-vs-CAM 精确多边形 XOR/边界 Hausdorff/多层镀通孔直流连通性 LVS（`layout_boolean.rs`）、并行 3D Delaunay/CDT-3D（`delaunay_3d.rs`）、Voronoi LFS 与 Dompierre 射频网格器。
   - **板级 2.5D 与 FE-BI**：共形三棱柱 FEM（逐端口 Kurokawa `Z0` 重整化 2D QTEM 端口、跨走线全宽 P2 竖直电流片、厚空气层 `p_z=2`、`max_tris` 上限保护）、双面 GSTC 薄铜、Ruiz `c32`/`c64` GMRES-IR、Woodbury/Schur 热盒，以及融合 `(L, K)` 组装与跨频 Wilton/Gram/八叉树复用的全矢量 RWG FE-BI ACA/$\mathcal{H}^2$（`febi_aca.rs`）。
@@ -147,7 +147,7 @@
 
 ## v2.16.0 核心能力
 
-| 模块（`v2.16.0`，本地领先于已发布 `v2.3.0`） | 核心升级 |
+| 模块（`v2.16.0`） | 核心升级 |
 | :--- | :--- |
 | **FE-BI 60k 加速与共形 Floquet 网格（`v2.16.0`）** | 消除 MKL-vs-`rayon` `matvec` 争用（`n_edges <= 8192` 顺序无分配累加、`kr.sin_cos()`），新增贪婪降阶基 + 二阶 Galerkin-Roussopoulos 对偶门控跳过（`bw_frac <= 0.26` 护栏、尾系数认证实轴 Chebyshev `Delta_Y11` 配合 `5/5` 种子算子缓存命中、最差跳过频点精确算子复核）：无竞争 60,422 自由度 21f `8.5–10.5 GHz` **`48.00 s -> 21.41 s`**（`2.24×` vs 暴力解 / `2.36×` vs `50.56 s`，`exact=6, skip=15`，`E_max_dB=-123.05 dB`，`var_s=5.25e-4`，`peak_rss=2670.3 MB`），`9.0–10.0 GHz` **`45.28 s -> 18.12 s`**（`2.50×`，`E_max_dB=-147.46 dB`）；`floquet.py` 新增 `conformal_patch_grid=True`（`ms_ring_patch` `ring_w=0.4910 mm`，`inv=0, unmatch=0, max_sv <= 1 + 1e-12`）；修复 `combline_cavity`/`fdfd_2p5d` Z 镜面对称（`FSV_GDM: 0.548 -> 0.017`，`E_max_dB: -1.31 -> -24.45 dB`）。 |
 | **四大插件注册表与重型物理插件（`v2.15.0`–`v2.15.1`）** | 新增 4 大懒加载 `entry_points` 注册表（`backends`、`importers`、`hb_devices`、`solvers`），零急切 GPU/MKL 导入，坏 EP 显式告警、对齐 CAM 扩展名、工厂函数 `is_available()` 探测，模块化 `rfauto_helm.cli/`，以及 `solve-pixel`/`solve-thermal`/`solve-ddm` 与诚实 `strumpack_rocm`（`available=False`、`interface_only=True`）。 |
@@ -172,7 +172,7 @@
 - **多步对称 Ruiz 平衡与粘性 `complex128`（`v2.5.0`）**：分解前 `dyn_ratio > 1e11` 静默升阶（`n_fp64_promotions`），回收 FE-BI Krylov（MKL **`1.69×`** / `faer` **`2.17×`**），共形 `--hybrid-hp`（DOFs `-25.14%`），5 开放壁惠更斯 `+y -> +z` 远场及相位参考 PHD / X 参数（`--xparam-out`）。
 - **精确 Woodbury Anchor-Schur FE-BI、3D 任意 N 端口、RLC/背钻与位级 `--deterministic`（`v2.4.0`）**：`60,422` DOFs 贴片（较 `openEMS v0.37` `f0` 差 `0.96%`、`D` 差 `0.155 dB`、`F/B` 差 `0.25 dB`），局部 PMC 端口套环，`i_overlay` 联合加密环（`102k–134k -> 12.9k–14.1k`），自动 `c32_gmres_ir`（净堆 `-27.4%`），双 `asmhemt.osdi` 推挽功放（较 `ngspice-46` IM3 差 `0.059 / 0.123 dB`）与 Platzker NDF（`--ndf-out`）。
 
-## v2.3.0 核心能力
+### 前序里程碑要点（`v2.3.0` 及更早）
 - **净室 CAM 矢量多边形重构（Gerber RS-274X/X2、Excellon `.drl`、ASCII DXF）、`i_overlay` 精确 CAD-vs-CAM 等价性校验（`cam-equiv`）、Kurokawa `Z0` 重整化、纯标准 SPICE 宏模型、全球面天线远场与 13 项 MCP 对齐（`v2.3.0`，`C-230HELM-CAM-EQUIV`）**：
   - **零栅格化 CAM 矢量重构与 `cam-equiv` 几何 + 直流 LVS 终审（`layout_boolean.rs`、`layout_importers.py`、`cli.py`、`mcp_server.py`）**：新增纯 Rust `i_overlay` 核 `polygon_xor_and_hausdorff_rs` 与 `extract_dc_net_connectivity_rs`（共 `74` 项活跃 PyO3 导出零未使用）；净室解析 **Gerber RS-274X/X2**（`%ADD` `C/R/O/P`、`ast` 安全 `%AM` 宏、顺序 `%LPD*%`/`%LPC*%` 抗焊盘扣洞、`G74` 四候选单象限与 `G75` 多象限圆弧、`G36/G37` 区域、`.gbrjob` 叠层）、**Excellon `.drl`**（PTH/NPTH + `G85` 铣槽）与 **ASCII DXF** 闭合环（`$INSUNITS`、凸度 `LWPOLYLINE`、首尾链合 `LINE`+`ARC` 与孔洞分解）并全量接入 `solve-board`、`mesh-gen`、`solve-geom` 与 `eigen --layout-file`；提供 CLI `rfauto-helm cam-equiv` 与 MCP `helm_verify_cam_equiv`，精准拦截 `25.4x`/`1000x` 单位失配、镜像翻转（`det = -1`）、漏层、超容差边界 Hausdorff 偏移与跨层镀通孔直流短路/断路/端口互换。
   - **物理精度、标准 SPICE 互操作、诚实命名、精简去重与 13 项 MCP 对齐（`H-1`..`H-5`、`H-F1`/`H-F2`）**：在 `PrismBoardModel` 施加精确 Kurokawa 功率波参考阻抗缩放（`port_modal_z0_ohms -> port_z0_ohms`/`port_z0_ohm`，`95 Ω` 失配线准确报告 `|S11| ~ -9.8 dB` 且与 `0 Hz` 直流连续、严格保持复坡印廷能量守恒）；`build_prism_stripline_50ohm` 建模有限宽中心带线横向边缘场并支持 `b_ground_spacing_m` 别名；`export_passive_spice_subckt` 输出纯标准 Berkeley SPICE（仅用 `R`、`C` 与 4 节点线性 `G` VCCS，零 PSpice `VALUE={...}`，`D != 0` 下 MNA 精度 `< -100 dB`），并将哈密顿无源检验诚实命名为 `check_hamiltonian_passivity`（`2n x 2n` `h_full`）；`compute_antenna_farfield_metrics` 在 `37 × 72` 2D `(theta, phi)` 全球面搜索峰值方向性并以 `>= 120°` 背锥最大值计算 `front_to_back_db`；移除旧版 KiCad pre-`i_overlay` 分支与 `AffineGramResidualCertifier` 惰性 `5.58 GB` `gram_blocks`/`w_blocks` 属性；MCP 工具扩充至 **12 项**（新增 `helm_mesh_gen`、`helm_solve_geom`、`helm_verify_cam_equiv`，并为 `helm_solve_board` 补齐 `spec` 与 `etch_corners_um`）。
@@ -204,7 +204,7 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.3.0/rfauto_helm-2.3.0-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.0/rfauto_helm-2.16.0-cp311-abi3-win_amd64.whl
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -241,13 +241,14 @@ rfauto-helm solve-mesh model.msh --ports ports.json --f-start 8.2e9 --f-stop 12.
 rfauto-helm corners --case wr90_3d_fem --n-corners 5 --sigma-frac 0.02 --out-dir corners_out --json
 rfauto-helm deembed out.s2p --delay-ps 12.5 --out out_deembed.s2p --json
 
-# 7. 运行 60 秒公开擂台基准、进程外沙盒或 RX 9070 XT STRUMPACK 探测
+# 7. 运行 60 秒公开擂台基准、进程外沙盒或硬件/插件探测
 python examples/public_arena_60s.py
 python examples/oop_benchmark_runner.py --case cavity_2p5d --n-freqs 101
-python scripts/verify_rx9070xt_strumpack.py
+rfauto-helm info --json
+rfauto-helm plugins --json
 
 # 可选：从 GitHub 安装物理裁判 rfauto-contract（未发布至 PyPI）
-# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.4.2"
+# pip install "rfauto-contract @ git+https://github.com/geer1895/rfauto-contract.git@v1.9.1"
 ```
 
 ## 文档索引
@@ -260,4 +261,4 @@ python scripts/verify_rx9070xt_strumpack.py
 
 ## 更新日志
 
-更新日志：本次更新了 `v2.16.0`（Cargo `2.16.0`，本地迭代领先于线上 `v2.3.0`）：消除 MKL-vs-`rayon` FE-BI `matvec` 争用（`HMatrixStorage::matvec` 顺序无分配 + `kr.sin_cos()`），新增贪婪降阶基 + 二阶 Galerkin-Roussopoulos 对偶门控跳过（`bw_frac <= 0.26` 单调护栏、尾系数认证实轴 Chebyshev `Delta_Y11` 配合 `5/5` 种子算子缓存命中、最差跳过频点精确算子复核——无竞争 60,422 自由度 21f `8.5–10.5 GHz` **`48.00 s -> 21.41 s`**，`2.24×` vs 暴力解 / `2.36×` vs `50.56 s`，`exact=6, skip=15`，`E_max_dB=-123.05 dB`，`var_s=5.25e-4`，`peak_rss=2670.3 MB`；`9.0–10.0 GHz` **`45.28 s -> 18.12 s`**，`2.50×`，`E_max_dB=-147.46 dB`），在 3D Bloch-Floquet（`floquet.py`）新增 `conformal_patch_grid=True`（`ms_ring_patch` `ring_w=0.4910 mm`，`inv=0, unmatch=0, max_sv <= 1 + 1e-12`），并修复 `combline_cavity`/`fdfd_2p5d` Z 镜面对称（`FSV_GDM: 0.548 -> 0.017`，`E_max_dB: -1.31 -> -24.45 dB`）。目前版本 v2.16.0（`66` 项 PyO3 导出：`60` 函数 + `6` 类；`19` 项插件 `5+14`；`13` 项 MCP 工具）。
+更新日志：本次更新了 3D Bloch-Floquet 共形贴片网格（`conformal_patch_grid=True`，`ms_ring_patch` `ring_w=0.4910 mm`，`inv=0, unmatch=0, max_sv <= 1 + 1e-12`）与贪婪降阶基加二阶 Galerkin-Roussopoulos 对偶门控 FE-BI 跳过（`bw_frac <= 0.26` 护栏、尾系数认证实轴 Chebyshev `Delta_Y11`、`5/5` 种子算子缓存命中与最差跳过频点精确算子复核），优化了 FE-BI 60k 扫频性能并消除 MKL-vs-`rayon` `matvec` 争用（`HMatrixStorage::matvec` 顺序无分配与 `kr.sin_cos()`，无竞争 60,422 自由度 21f `8.5–10.5 GHz` **`48.00 s -> 21.41 s`**，`2.24×` vs 暴力解 / `2.36×` vs `50.56 s`，`exact=6, skip=15`，`E_max_dB=-123.05 dB`，`var_s=5.25e-4`，`peak_rss=2670.3 MB`；`9.0–10.0 GHz` **`45.28 s -> 18.12 s`**，`2.50×`，`E_max_dB=-147.46 dB`），以及对于 `combline_cavity`/`fdfd_2p5d` Z 镜面对称（`FSV_GDM: 0.548 -> 0.017`，`E_max_dB: -1.31 -> -24.45 dB`）、`README` 安装与 `rfauto-contract@v1.9.1` 依赖锁定及架构图示（`19` 项插件 `5+14` / `4` 组惰性 EP 注册表）实现了更改。目前版本 v2.16.0（`66` 项 PyO3 导出：`60` 函数 + `6` 类；`19` 项插件 `5+14`；`13` 项 MCP 工具）。
