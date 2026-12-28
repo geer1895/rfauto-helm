@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "rfauto-helm"
-version = "2.14.0"
+version = "2.15.0"
 description = "Apache-2.0 clean-room frequency-domain Maxwell/Helmholtz electromagnetic acceleration engine"
 readme = "README.md"
 license = "Apache-2.0"
@@ -53,6 +53,35 @@ rfauto-helm = "rfauto_helm.cli:main"
 
 [project.entry-points."rfauto.solvers"]
 rfauto_helm = "rfauto_helm.plugin:rfauto_helm_solver"
+
+[project.entry-points."rfauto_helm.backends"]
+cudss = "rfauto_helm.backends.registry:create_cudss_backend"
+rocm = "rfauto_helm.backends.registry:create_rocm_backend"
+strumpack_rocm = "rfauto_helm.backends.registry:create_strumpack_rocm_backend"
+mkl_pardiso = "rfauto_helm.backends.registry:create_mkl_pardiso_backend"
+mkl_pardiso_64 = "rfauto_helm.backends.registry:create_mkl_pardiso_64_backend"
+mkl_pardiso_64_ooc = "rfauto_helm.backends.registry:create_mkl_pardiso_64_ooc_backend"
+faer_sparse = "rfauto_helm.backends.registry:create_faer_sparse_backend"
+scipy = "rfauto_helm.backends.registry:create_scipy_backend"
+
+[project.entry-points."rfauto_helm.importers"]
+kicad = "rfauto_helm.io.importers.kicad:import_kicad_pcb_to_layout_ir"
+ipc2581 = "rfauto_helm.io.importers.ipc2581:import_ipc2581_to_layout_ir"
+gerber = "rfauto_helm.io.importers.gerber:import_gerber_cam_job_to_layout_ir"
+dxf = "rfauto_helm.io.importers.dxf:import_dxf_to_layout_ir"
+gdsii = "rfauto_helm.io.importers.gds_oasis:import_gdsii_to_layout_ir"
+oasis = "rfauto_helm.io.importers.gds_oasis:import_oasis_to_layout_ir"
+gmsh = "rfauto_helm.fem.mesh_solver_3d:read_tagged_gmsh_msh"
+
+[project.entry-points."rfauto_helm.hb_devices"]
+shockley_diode = "rfauto_helm.solver.hb_device_registry:shockley_diode_spec"
+angelov_hemt = "rfauto_helm.solver.hb_device_registry:angelov_hemt_spec"
+osdi_dynamic = "rfauto_helm.solver.hb_device_registry:osdi_dynamic_spec"
+
+[project.entry-points."rfauto_helm.solvers"]
+pixel_schur_3d = "rfauto_helm.solver.plugin_dispatch:pixel_schur_3d_plugin"
+electro_thermal = "rfauto_helm.solver.plugin_dispatch:electro_thermal_plugin"
+ddm_3d = "rfauto_helm.solver.plugin_dispatch:ddm_3d_plugin"
 
 [project.urls]
 Homepage = "https://github.com/geer1895/rfauto-helm"

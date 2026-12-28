@@ -117,7 +117,7 @@ def test_ast_zero_vdot_and_zero_rfauto_in_v31_modules() -> None:
         "python/rfauto_helm/solver/contract_mask.py",
         "python/rfauto_helm/io/rfpack.py",
         "python/rfauto_helm/mcp_server.py",
-        "python/rfauto_helm/cli.py",
+        "python/rfauto_helm/cli/__init__.py",
         "python/rfauto_helm/report_html.py",
     ):
         p = REPO_ROOT / rel

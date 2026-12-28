@@ -1,55 +1,61 @@
-"""Progressive sparse linear solver backends (SciPy / faer / MKL PARDISO / ROCm / cuDSS)."""
+"""Progressive sparse linear solver backends (lazy `entry_points`-backed registry).
+
+Strictly zero eager imports of optional GPU/MKL/STRUMPACK modules at package import time.
+All public backend classes remain 100% accessible via lazy module-level ``__getattr__``.
+"""
 
 from __future__ import annotations
 
+import importlib
+from typing import TYPE_CHECKING, Any
+
 from rfauto_helm.backends.base import LinearBackend, assert_fortran_rhs
-from rfauto_helm.backends.cudss_backend import CuDSSBackend
-from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
-from rfauto_helm.backends.mkl_pardiso_backend import MKLPardiso64Backend, MKLPardisoBackend
-from rfauto_helm.backends.rocm_backend import ROCmBackend
-from rfauto_helm.backends.scipy_fallback import SciPyFallbackBackend
+from rfauto_helm.backends.registry import (
+    BACKEND_ENTRY_POINT_GROUP,
+    BackendRegistry,
+    BackendSpec,
+    backend_registry,
+)
+
+if TYPE_CHECKING:
+    from rfauto_helm.backends.cudss_backend import CuDSSBackend
+    from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+    from rfauto_helm.backends.mkl_pardiso_backend import MKLPardiso64Backend, MKLPardisoBackend
+    from rfauto_helm.backends.rocm_backend import ROCmBackend
+    from rfauto_helm.backends.scipy_fallback import SciPyFallbackBackend
+    from rfauto_helm.backends.strumpack_backend import StrumpackROCmBackend
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "CuDSSBackend": ("rfauto_helm.backends.cudss_backend", "CuDSSBackend"),
+    "FaerSparseBackend": ("rfauto_helm.backends.faer_sparse_backend", "FaerSparseBackend"),
+    "MKLPardiso64Backend": ("rfauto_helm.backends.mkl_pardiso_backend", "MKLPardiso64Backend"),
+    "MKLPardisoBackend": ("rfauto_helm.backends.mkl_pardiso_backend", "MKLPardisoBackend"),
+    "ROCmBackend": ("rfauto_helm.backends.rocm_backend", "ROCmBackend"),
+    "SciPyFallbackBackend": ("rfauto_helm.backends.scipy_fallback", "SciPyFallbackBackend"),
+    "StrumpackROCmBackend": ("rfauto_helm.backends.strumpack_backend", "StrumpackROCmBackend"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_path, attr_name = target
+    mod = importlib.import_module(mod_path)
+    value = getattr(mod, attr_name)
+    globals()[name] = value
+    return value
 
 
 def select_backend(name: str = "auto") -> LinearBackend:
-    """Select an available sparse direct anchor backend with graceful portable fallback."""
-    if name == "cudss":
-        if not CuDSSBackend.is_available():
-            raise RuntimeError("Requested backend 'cudss' is not available in this environment.")
-        return CuDSSBackend()
-    if name == "rocm":
-        if not ROCmBackend.is_available():
-            raise RuntimeError("Requested backend 'rocm' is not available in this environment.")
-        return ROCmBackend()
-    if name == "mkl_pardiso_64":
-        return MKLPardiso64Backend()
-    if name == "mkl_pardiso_64_ooc":
-        return MKLPardiso64Backend(ooc_mode=2)
-    if name == "mkl_pardiso":
-        if not MKLPardisoBackend.is_available():
-            raise RuntimeError(
-                "Requested backend 'mkl_pardiso' is not available in this environment."
-            )
-        return MKLPardisoBackend()
-    if name == "faer_sparse":
-        if not FaerSparseBackend.is_available():
-            raise RuntimeError(
-                "Requested backend 'faer_sparse' is not available in this environment."
-            )
-        return FaerSparseBackend()
-    if name == "scipy":
-        return SciPyFallbackBackend()
-    if name == "auto":
-        if CuDSSBackend.is_available():
-            return CuDSSBackend()
-        if MKLPardisoBackend.is_available():
-            return MKLPardisoBackend()
-        if FaerSparseBackend.is_available():
-            return FaerSparseBackend()
-        return SciPyFallbackBackend()
-    raise ValueError(f"Unknown backend name: {name!r}")
+    """Select an available sparse direct anchor backend via the lazy `backend_registry`."""
+    return backend_registry.select(name)
 
 
 __all__ = [
+    "BACKEND_ENTRY_POINT_GROUP",
+    "BackendRegistry",
+    "BackendSpec",
     "CuDSSBackend",
     "FaerSparseBackend",
     "LinearBackend",
@@ -57,6 +63,8 @@ __all__ = [
     "MKLPardisoBackend",
     "ROCmBackend",
     "SciPyFallbackBackend",
+    "StrumpackROCmBackend",
     "assert_fortran_rhs",
+    "backend_registry",
     "select_backend",
 ]

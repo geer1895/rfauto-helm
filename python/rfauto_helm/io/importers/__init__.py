@@ -26,8 +26,17 @@ from rfauto_helm.io.importers.kicad import (
     import_kicad_pcb_to_layout_ir,
     parse_kicad_sexpr,
 )
+from rfauto_helm.io.importers.registry import (
+    IMPORTER_ENTRY_POINT_GROUP,
+    ImporterSpec,
+    LayoutImporterRegistry,
+    importer_registry,
+)
 
 __all__ = [
+    "IMPORTER_ENTRY_POINT_GROUP",
+    "ImporterSpec",
+    "LayoutImporterRegistry",
     "apply_kicad_layout_patch",
     "import_dxf_to_layout_ir",
     "import_gdsii_to_layout_ir",
@@ -35,6 +44,7 @@ __all__ = [
     "import_ipc2581_to_layout_ir",
     "import_kicad_pcb_to_layout_ir",
     "import_oasis_to_layout_ir",
+    "importer_registry",
     "load_any_layout_or_cam_to_ir",
     "parse_excellon_drill_file",
     "parse_gerber_rs274x_layer",

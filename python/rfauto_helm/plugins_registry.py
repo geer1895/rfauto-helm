@@ -176,6 +176,41 @@ PLUGIN_REGISTRY: dict[str, PluginDescriptor] = {
         when_to_enable="Nonlinear RF PAs, mixers, multipliers, P1dB/PAE/IMD3 & layout adjoints.",
         potential_overhead="Evaluates Y_EM(k*omega_0) at k=0..H and runs compact dense HB Newton.",
     ),
+    "pixel_schur_3d": PluginDescriptor(
+        name="pixel_schur_3d",
+        category="specialized",
+        default_enabled=False,
+        summary=(
+            "Exact 3D Local Patch & Differentiable Pixel Schur reanalysis engine for "
+            "reconfigurable irises, pixelated filters, and etch-robust topology optimization."
+        ),
+        when_to_enable="Binary pixel mask sweeps or continuous SIMP topology design in 3D FEM.",
+        potential_overhead="Precomputes background Green's operator G_pp/G_pb at anchor freqs.",
+    ),
+    "electro_thermal": PluginDescriptor(
+        name="electro_thermal",
+        category="specialized",
+        default_enabled=False,
+        summary=(
+            "Same-mesh pure-Rust P1 steady/transient thermal conduction + Robin convection "
+            "coupled with ALE thermal expansion and EM dielectric/conductor loss projection."
+        ),
+        when_to_enable="High-power RF cavities, filters, and packages needing delta-f0(T) drift.",
+        potential_overhead=(
+            "Assembles P1 thermal stiffness and optional fixed-point EM-thermal loop."
+        ),
+    ),
+    "ddm_3d": PluginDescriptor(
+        name="ddm_3d",
+        category="specialized",
+        default_enabled=False,
+        summary=(
+            "3D Domain Decomposition (SubdomainSchur3D, ORAS-GenEO with Rust rayon pool & "
+            "symmetric GS smoother, and iSAM2-style EliminationTreeSchur3D)."
+        ),
+        when_to_enable="Large multi-subdomain 3D FEM problems or localized dirty-leaf updates.",
+        potential_overhead="Subdomain overlap/interface setup and GenEO coarse-space extraction.",
+    ),
 }
 
 

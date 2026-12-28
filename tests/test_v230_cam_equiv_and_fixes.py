@@ -163,7 +163,7 @@ def _simulate_standard_spice_subckt_mna(
 @pytest.mark.rust_ext
 def test_v230_h1_kurokawa_port_renorm_95ohm_mismatch_and_dc_continuity(tmp_path: Path) -> None:
     """H-1: ~95-Ohm microstrip referenced to 50 Ohm reports |S11| ~ -9.8 dB & DC continuity."""
-    assert __version__ == "2.14.0"
+    assert __version__ == "2.15.0"
     model_95 = build_prism_microstrip_50ohm(
         board_width_m=0.006,
         trace_width_m=0.00022,

@@ -62,13 +62,13 @@ from rfauto_helm.spi import SParamData
 
 
 def test_r2_version_counts_and_no_bloat_exports() -> None:
-    assert rfauto_helm.__version__ == "2.14.0"
-    assert _helm_core.core_version() == "2.14.0"
+    assert rfauto_helm.__version__ == "2.15.0"
+    assert _helm_core.core_version() == "2.15.0"
 
     # Exactly 16 real wired plugins: 5 universal + 11 specialized
     n_univ = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "universal")
     n_spec = sum(1 for d in PLUGIN_REGISTRY.values() if d.category == "specialized")
-    assert (n_univ, n_spec, len(PLUGIN_REGISTRY)) == (5, 11, 16)
+    assert (n_univ, n_spec, len(PLUGIN_REGISTRY)) == (5, 14, 19)
 
     # 13 MCP tools (including helm_deembed)
     mcp_tools = [n for n in mcp_all if n.startswith("helm_")]
@@ -90,7 +90,7 @@ def test_r2_version_counts_and_no_bloat_exports() -> None:
         for p in (root / "python").rglob("*.py")
     )
     unused = [sym for sym in exports if sym not in py_corpus]
-    assert len(exports) == 60
+    assert len(exports) == 66
     assert unused == []
 
 

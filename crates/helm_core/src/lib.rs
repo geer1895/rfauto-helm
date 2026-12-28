@@ -21,6 +21,7 @@ pub mod hilbert;
 pub mod layout_boolean;
 pub mod mesh_io;
 pub mod mkl_bridge;
+pub mod oras_ddm;
 pub mod osdi_ffi;
 pub mod prism_2p5d;
 pub mod rf_mesher;
@@ -29,8 +30,10 @@ pub mod schur_hotbox;
 pub mod simd_kernels;
 pub mod small_dense;
 pub mod sparse_lu_faer;
+pub mod strumpack_bridge;
 pub mod surface_asm;
 pub mod symmetry;
+pub mod thermal_cpu;
 pub mod topology_p2;
 
 use pyo3::prelude::*;
@@ -128,6 +131,14 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(curved_p2::assemble_curved_surface_mass_p2_rs, m)?)?;
     m.add_function(wrap_pyfunction!(ephi_asm::compute_tree_cotree_gauge_rs, m)?)?;
 
+    // Same-mesh pure-Rust P1 steady-state thermal conduction + Robin convection
+    m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_tet_p1_csr, m)?)?;
+    m.add_function(wrap_pyfunction!(thermal_cpu::assemble_thermal_robin_bc_p1_rs, m)?)?;
+
+    // rayon-parallel ORAS subdomain pool & complex128 symmetric Gauss-Seidel smoother
+    m.add_class::<oras_ddm::OrasSubdomainPool>()?;
+    m.add_function(wrap_pyfunction!(oras_ddm::symmetric_gs_sweep_csr_soa, m)?)?;
+
     // Full-vector tangential RWG EFIE/MFIE Wilton+Duffy & rayon octree ACA/H2 operator
     m.add_class::<febi_aca::RwgFebiAcaOperatorRs>()?;
 
@@ -192,6 +203,8 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(layout_boolean::polygon_xor_and_hausdorff_rs, m)?)?;
     m.add_function(wrap_pyfunction!(layout_boolean::extract_dc_net_connectivity_rs, m)?)?;
     m.add_function(wrap_pyfunction!(delaunay_3d::tetrahedralize_3d_delaunay_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(strumpack_bridge::probe_strumpack_rocm_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(strumpack_bridge::solve_strumpack_rocm_csc_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_multi_device_hb_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_conversion_matrix_rs, m)?)?;
     Ok(())
