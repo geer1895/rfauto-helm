@@ -19,15 +19,19 @@ jobs:
           - os: ubuntu-latest
             args: --release --out dist --compatibility manylinux_2_28
             manylinux: auto
+            target: ""
           - os: ubuntu-24.04-arm
             args: --release --out dist --compatibility manylinux_2_28
             manylinux: auto
+            target: ""
           - os: windows-latest
             args: --release --out dist
             manylinux: ""
-          - os: macos-15
+            target: ""
+          - os: macos-15-intel
             args: --release --out dist
             manylinux: ""
+            target: universal2-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,12 +44,16 @@ jobs:
             echo "ERROR: target-cpu=native breaks portable binary distribution!"
             exit 1
           fi
+      - name: Install Rust macOS universal2 targets
+        if: matrix.target == 'universal2-apple-darwin'
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
       - name: Build portable abi3 wheel
         uses: PyO3/maturin-action@v1
         with:
           command: build
           args: ${{ matrix.args }}
           manylinux: ${{ matrix.manylinux }}
+          target: ${{ matrix.target }}
       - name: Upload wheel artifact
         uses: actions/upload-artifact@v4
         with:
