@@ -208,9 +208,9 @@ def test_v214_2p5d_p2_current_sheet_qtem_flush_and_thick_air_pz2() -> None:
     vert_dofs = [int(d) for d in lvd0[:n_v]]
     bubble_sum = float(np.sum(vp[bubble_dofs]))
     vert_sum = float(np.sum(vp[vert_dofs]))
-    # Exact P2 Galerkin weights: vertex sum = 1.0, midpoint bubble sum = 1/6 (when sheet uses edges)
-    assert vert_sum == pytest.approx(1.0, rel=1e-6)
-    assert bubble_sum == pytest.approx(1.0 / 6.0, rel=1e-6)
+    # Exact pure copper-vertex anisotropic Gaussian weights: vertex sum = 1.0, zero bubble DOFs
+    assert vert_sum == pytest.approx(1.0, rel=1e-12)
+    assert bubble_sum == pytest.approx(0.0, abs=1e-15)
 
     for f_hz in freqs:
         s_mat = model_i.solve_direct_ruiz(float(f_hz), precision="c64_direct")["s"]
@@ -231,24 +231,24 @@ def test_v214_2p5d_p2_current_sheet_qtem_flush_and_thick_air_pz2() -> None:
             if abs(float(vp_chk[d_v])) > 0.0:
                 assert v_idx in cu_verts_i, f"Port {p_idx} leaked onto non-copper vertex {v_idx}"
 
-    # 4. Low-frequency 0.5 GHz thru transmission |S21| > 0.98 (both Z and X orientations)
+    # 4. Low-frequency 0.5 GHz thru transmission |S21| > 0.99 (both Z and X orientations)
     s_05_z = model_i.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
-    assert abs(complex(s_05_z[1, 0])) > 0.98, f"Z-axis interior |S21|(0.5GHz)={abs(s_05_z[1, 0])}"
+    assert abs(complex(s_05_z[1, 0])) > 0.99, f"Z-axis interior |S21|(0.5GHz)={abs(s_05_z[1, 0])}"
     s_05_qz = model_q.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
-    assert abs(complex(s_05_qz[1, 0])) > 0.98, f"Z-axis flush |S21|(0.5GHz)={abs(s_05_qz[1, 0])}"
+    assert abs(complex(s_05_qz[1, 0])) > 0.99, f"Z-axis flush |S21|(0.5GHz)={abs(s_05_qz[1, 0])}"
 
     ir_flush_x = _make_ms_board_ir(flush_ports=True, air_h_m=4.0e-3, axis="x")
     model_qx, _rcp_qx = build_layout_ir_board(ir_flush_x)
     assert model_qx.snap_meta["n_qtem_edge_ports"] == 2
     s_05_qx = model_qx.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
-    assert abs(complex(s_05_qx[1, 0])) > 0.98, f"X-axis flush |S21|(0.5GHz)={abs(s_05_qx[1, 0])}"
+    assert abs(complex(s_05_qx[1, 0])) > 0.99, f"X-axis flush |S21|(0.5GHz)={abs(s_05_qx[1, 0])}"
     assert float(np.max(np.linalg.svd(s_05_qx, compute_uv=False))) <= 1.001
 
     ir_int_x = _make_ms_board_ir(flush_ports=False, air_h_m=4.0e-3, axis="x")
     model_ix, _rcp_ix = build_layout_ir_board(ir_int_x)
     assert model_ix.snap_meta["n_qtem_edge_ports"] == 0
     s_05_ix = model_ix.solve_direct_ruiz(0.5e9, precision="c64_direct")["s"]
-    assert abs(complex(s_05_ix[1, 0])) > 0.98, f"X-axis interior |S21|(0.5GHz)={abs(s_05_ix[1, 0])}"
+    assert abs(complex(s_05_ix[1, 0])) > 0.99, f"X-axis interior |S21|(0.5GHz)={abs(s_05_ix[1, 0])}"
 
 
 def test_v214_snap_round_max_tris_cap_and_else_fallback() -> None:

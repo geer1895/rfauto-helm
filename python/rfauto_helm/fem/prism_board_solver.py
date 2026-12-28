@@ -5788,13 +5788,15 @@ def build_prism_board_from_layout_ir(
         width_m: float | None = None,
         orientation_deg: float | None = None,
     ) -> np.ndarray | None:
-        """Build a full-width P2 distributed vertical current sheet across trace/pad width.
+        """Build a pure copper-vertex anisotropic Gaussian vertical current sheet.
 
-        Selects 2D mesh edges aligned with the transverse cross-section across width `W`,
-        strictly confined to copper vertices on the port plane when present, applying exact
-        Galerkin P2 weights `0.5 * dl / W` to vertex vertical DOFs and `(1/6) * dl / W` to
-        edge-midpoint bubble vertical DOFs `layer_vert_dofs[ell][0][n_v+eid]`.
-        Falls back cleanly to a local positive-weight vertex cluster if no free edge matches.
+        Strictly confines weights to copper vertices on the port plane when present
+        (zero edge selection, avoiding staggered diagonal edge bias across meshes):
+          `sigma_n = max(0.14 * w_sheet, 0.12e-3)`
+          `sigma_t = max(0.45 * w_sheet, 0.30e-3)`
+          `d2 = (proj_n / sigma_n)**2 + (proj_t / sigma_t)**2`
+        Selects free vertices with `d2 <= 18.0` (falling back to top-4 smallest `d2`),
+        weighted by `exp(-0.5 * d2)` and normalized per layer so `sum == 1.0`.
         """
         # Find spanned layers from z_bot up to y_port (at least layer 0)
         ell_hi = 0
@@ -5808,126 +5810,59 @@ def build_prism_board_from_layout_ir(
                 cu_verts = cu_plane_verts[p_near]
         v_p = np.zeros(n_vec_total, dtype=np.float64)
         ex_set = exclude_dofs or set()
+        blocked = wall_pec_set | via_pec_dofs | ex_set
         w_sheet, (tx, tz) = _infer_port_width_and_dir(
             px, pz, y_port, width_hint_m=width_m, orient_deg_hint=orientation_deg
         )
         # Normal to transverse sheet (along trace propagation axis)
         nx_s, nz_s = -tz, tx
+        sigma_n = max(0.14 * w_sheet, 0.12e-3)
+        sigma_t = max(0.45 * w_sheet, 0.30e-3)
+        rel_v = verts_2d - np.array([px, pz], dtype=np.float64)[np.newaxis, :]
+        proj_t = np.abs(rel_v[:, 0] * tx + rel_v[:, 1] * tz)
+        proj_n = np.abs(rel_v[:, 0] * nx_s + rel_v[:, 1] * nz_s)
+        d2_all = (proj_n / sigma_n) ** 2 + (proj_t / sigma_t) ** 2
 
-        # 1. Preferred: full-width P2 edge-based vertical current sheet
-        if edges_2d.shape[0] > 0:
-            va_all = edges_2d[:, 0]
-            vb_all = edges_2d[:, 1]
-            pa_all = verts_2d[va_all]
-            pb_all = verts_2d[vb_all]
-            ev_all = pb_all - pa_all
-            el_all = np.linalg.norm(ev_all, axis=1)
-            em_all = 0.5 * (pa_all + pb_all)
-            rel_m = em_all - np.array([px, pz], dtype=np.float64)[np.newaxis, :]
-            proj_t = np.abs(rel_m[:, 0] * tx + rel_m[:, 1] * tz)
-            proj_n = np.abs(rel_m[:, 0] * nx_s + rel_m[:, 1] * nz_s)
-            align_t = np.abs(ev_all[:, 0] * tx + ev_all[:, 1] * tz) / np.maximum(el_all, 1.0e-30)
-            min_el = float(np.min(el_all)) if el_all.size > 0 else 1.0e-4
-            half_w = 0.65 * max(w_sheet, min_el * 0.8)
-            half_n = max(0.35 * max(w_sheet, min_el), 0.75 * min_el)
-
-            base_mask = (proj_t <= half_w) & (proj_n <= half_n) & (el_all > 1.0e-12)
-            if cu_verts:
-                cu_edge_mask = np.fromiter(
-                    (
-                        (int(va) in cu_verts and int(vb) in cu_verts)
-                        for va, vb in zip(va_all.tolist(), vb_all.tolist(), strict=True)
-                    ),
-                    dtype=bool,
-                    count=int(va_all.shape[0]),
-                )
-                base_mask &= cu_edge_mask
-            # Prefer edges strictly orthogonal to propagation axis (avoid 60-deg diagonal zigzags)
-            cand_eids = np.flatnonzero(base_mask & (align_t >= 0.85))
-            if cand_eids.size == 0:
-                cand_eids = np.flatnonzero(base_mask & (align_t >= 0.5))
-            if cand_eids.size > 0:
-                blocked = wall_pec_set | via_pec_dofs | ex_set
-                sigma_n = max(0.18 * w_sheet, 0.12e-3)
-                best_n = float(np.min(proj_n[cand_eids]))
-                slice_tol = max(0.35 * min_el, 1.0 * sigma_n)
-                slice_eids = cand_eids[proj_n[cand_eids] <= best_n + slice_tol]
-                selected_edges: list[tuple[int, int, int, float]] = []
-                for eid in slice_eids.tolist():
-                    va = int(edges_2d[eid, 0])
-                    vb = int(edges_2d[eid, 1])
-                    dl = float(el_all[eid])
-                    pn_i = float(proj_n[eid])
-                    g_n = math.exp(-0.5 * (pn_i / sigma_n) ** 2)
-                    # Verify at least one spanned layer has free vertical DOFs on this edge
-                    has_free = False
-                    for ell in range(ell_hi + 1):
-                        lvd0 = layer_vert_dofs[ell][0]
-                        da, db, de = int(lvd0[va]), int(lvd0[vb]), int(lvd0[n_v2 + eid])
-                        if da not in blocked or db not in blocked or de not in blocked:
-                            has_free = True
-                            break
-                    if has_free:
-                        selected_edges.append((eid, va, vb, dl * g_n))
-
-                if selected_edges:
-                    # Normalize by weighted cross-section length so uniform E_z gives v^T d = V
-                    # and anisotropic Gaussian g_n locks the reference plane centroid to (px, pz).
-                    w_eff = max(sum(w_e for _, _, _, w_e in selected_edges), 1.0e-30)
-                    for eid, va, vb, w_e in selected_edges:
-                        wv = 0.5 * w_e / w_eff
-                        wm = (1.0 / 6.0) * w_e / w_eff
-                        for ell in range(ell_hi + 1):
-                            lvd0 = layer_vert_dofs[ell][0]
-                            da = int(lvd0[va])
-                            db = int(lvd0[vb])
-                            de = int(lvd0[n_v2 + eid])
-                            if da not in blocked:
-                                v_p[da] += wv
-                            if db not in blocked:
-                                v_p[db] += wv
-                            if de not in blocked:
-                                v_p[de] += wm
-                    if np.any(v_p != 0.0):
-                        return v_p
-
-        # 2. Fallback: local positive-weight vertex cluster (strictly copper vertices when present)
-        d2 = (verts_2d[:, 0] - px) ** 2 + (verts_2d[:, 1] - pz) ** 2
-        order_v = np.argsort(d2)
-        r_loc = max(2.5e-4, 0.5 * w_sheet)
-        r_loc_sq = r_loc * r_loc
-        col_entries: list[tuple[float, list[int]]] = []
-        vertex_pools: tuple[set[int] | None, ...] = (cu_verts, None) if cu_verts else (None,)
+        vertex_pools: tuple[list[int], ...] = (
+            (sorted(cu_verts), list(range(n_v2))) if cu_verts else (list(range(n_v2)),)
+        )
+        used_any = False
         for pool in vertex_pools:
-            col_entries = []
-            for vi in order_v[: min(48, n_v2)]:
-                vi_i = int(vi)
-                if pool is not None and vi_i not in pool:
-                    continue
-                if col_entries and float(d2[vi_i]) > r_loc_sq:
-                    break
-                dof_cands = [int(layer_vert_dofs[ell][0][vi_i]) for ell in range(ell_hi + 1)]
-                free_cands = [
-                    d
-                    for d in dof_cands
-                    if d not in wall_pec_set and d not in via_pec_dofs and d not in ex_set
+            if not pool:
+                continue
+            pool_arr = np.asarray(pool, dtype=np.int64)
+            layer_assigned = False
+            for ell in range(ell_hi + 1):
+                lvd0 = layer_vert_dofs[ell][0]
+                free_list = [
+                    int(vi)
+                    for vi in pool_arr.tolist()
+                    if int(lvd0[int(vi)]) not in blocked
                 ]
-                if free_cands:
-                    col_entries.append((float(d2[vi_i]), free_cands))
-                    if len(col_entries) >= 4:
-                        break
-            if col_entries:
+                if not free_list:
+                    continue
+                free_arr = np.asarray(free_list, dtype=np.int64)
+                d2_sub = d2_all[free_arr]
+                keep = d2_sub <= 18.0
+                if np.any(keep):
+                    sel_vi = free_arr[keep]
+                    sel_d2 = d2_sub[keep]
+                else:
+                    order_k = np.argsort(d2_sub)[: min(4, free_arr.size)]
+                    sel_vi = free_arr[order_k]
+                    sel_d2 = d2_sub[order_k]
+                raw_w = np.exp(-0.5 * sel_d2)
+                w_sum = float(np.sum(raw_w))
+                if w_sum <= 1.0e-30:
+                    continue
+                norm_w = raw_w / w_sum
+                for vi_i, w_i in zip(sel_vi.tolist(), norm_w.tolist(), strict=True):
+                    v_p[int(lvd0[vi_i])] = w_i
+                layer_assigned = True
+                used_any = True
+            if layer_assigned:
                 break
-        if not col_entries:
-            return None
-        sigma_sq = max(r_loc_sq, float(col_entries[0][0]) + 1.0e-12)
-        raw_w = np.array([math.exp(-0.5 * d2_i / sigma_sq) for d2_i, _ in col_entries])
-        w_sum = max(float(np.sum(raw_w)), 1.0e-30)
-        norm_w = raw_w / w_sum
-        for w_i, (_d2_i, free_cands) in zip(norm_w.tolist(), col_entries, strict=True):
-            for d in free_cands:
-                v_p[d] = w_i
-        if not np.any(v_p != 0.0):
+        if not used_any or not np.any(v_p != 0.0):
             return None
         return v_p
 
