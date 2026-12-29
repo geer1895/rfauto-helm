@@ -243,15 +243,17 @@ def detect_hardware_profile() -> HardwareProfile:
         avail.append("faer_sparse")
     avail.append("scipy")
 
-    # Universal portable recommendation (zero hardcoded host assumptions)
+    # Universal portable recommendation (zero hardcoded host assumptions;
+    # measured on RX 9070 XT gfx1201: CPU MKL Pardiso still beats STRUMPACK-HIP
+    # by 1.8x-7.3x up to 359k DOF, while STRUMPACK-HIP beats faer_sparse by 4x-18x).
     if "cudss" in avail:
         rec_backend = "cudss"
         rec_prec = "complex64"
-    elif "strumpack_rocm" in avail:
-        rec_backend = "strumpack_rocm"
-        rec_prec = "complex64"
     elif "mkl_pardiso" in avail:
         rec_backend = "mkl_pardiso"
+        rec_prec = "complex128"
+    elif "strumpack_rocm" in avail:
+        rec_backend = "strumpack_rocm"
         rec_prec = "complex128"
     elif "faer_sparse" in avail:
         rec_backend = "faer_sparse"
@@ -276,8 +278,10 @@ def detect_hardware_profile() -> HardwareProfile:
     if amd_gpu_name and "strumpack_rocm" not in avail:
         guidance.append(
             f"Detected AMD GPU ({amd_gpu_name}); rocm backend is probe-only (rocSOLVER lacks "
-            "complex-symmetric sparse direct LU). Build BSD-3 STRUMPACK with HIP/ROCm and set "
-            "RFAUTO_HELM_STRUMPACK_LIB to enable GPU-accelerated BLR sparse direct solves."
+            "complex-symmetric sparse direct LU). Note: CPU [cpu-mkl] remains 1.8x-7.3x faster "
+            "than STRUMPACK-HIP up to 359k DOF; STRUMPACK-HIP (default compression='none', "
+            "precision='complex128'; GPU solve requires TPL_ENABLE_MAGMA=ON) speeds up 60k-359k+ "
+            "DOF by 4x-18x vs faer_sparse when RFAUTO_HELM_STRUMPACK_LIB is set."
         )
 
     rec_workers = min(max(physical // 2, 1), 4) if physical >= 4 else 1

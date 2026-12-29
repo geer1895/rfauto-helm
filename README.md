@@ -207,7 +207,8 @@ Universal optimizations run by default for every device (mathematically lossless
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
 # pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl
 # Strongly recommended on x86_64 CPUs: add Intel oneMKL for 2x-6x faster 3D p=2 sweeps (up to 9.4x
-# on 60k+ DOF) and 3x-6x lower RAM vs default pure-Rust faer_sparse (tiny <5k DOF runs see ~1.9 s MKL load):
+# on 60k+ DOF) and 3x-6x lower RAM vs default pure-Rust faer_sparse (tiny <5k DOF runs see ~1.9 s MKL load).
+# Auto-detected on both Windows (mkl_rt.3.dll) and Linux (libmkl_rt.so.3):
 # pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl"
 # pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
 # Optional NVIDIA CUDA GPU (nvmath-python cuDSS direct LU; verify active backend via `rfauto-helm info --json`):
@@ -219,7 +220,8 @@ maturin develop --release
 #   --order 1      fast coarse preview (order-1 Whitney edges only; large error on resonant patches)
 #   --order mixed  true on-demand conformal hybrid p=1/p=2 (alias: --hybrid-hp; p=2 on dielectric/ports, p=1 in far-field air)
 #   --order 2      full 2nd-order signoff (default); pair with --max-delta-s 0.02 --renorm-ohm 50 for HFSS parity
-#   Note: patch_antenna defaults to enclosure_kind='abc' (f0 ~2% above 'febi'); heavy --adjoint / AMR cost extra time & RAM.
+#   Note: patch_antenna defaults to enclosure_kind='abc' (f0 ~2% above 'febi'); heavy --adjoint / AMR cost extra time & RAM
+#   (e.g. 4-pass patch AMR: ~46 s / 4.1 GB with [cpu-mkl], >50 GB without MKL).
 
 # 1. Check detected hardware/backends, plugins, CLI --spec JSON schemas, and built-in self-test
 rfauto-helm info --json

@@ -206,7 +206,8 @@
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
 # pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl
-# x86_64 CPU 强烈建议安装 Intel oneMKL（3D p=2 提速 2x-6x、60k+ DOF 可达 9.4x、内存降 3x-6x，对比默认纯 Rust faer_sparse；极小 <5k DOF 有约 1.9 s MKL 加载税）：
+# x86_64 CPU 强烈建议安装 Intel oneMKL（3D p=2 提速 2x-6x、60k+ DOF 可达 9.4x、内存降 3x-6x，对比默认纯 Rust faer_sparse；极小 <5k DOF 有约 1.9 s MKL 加载税）。
+# Windows（mkl_rt.3.dll）与 Linux（libmkl_rt.so.3）均自动探测：
 # pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl"
 # pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
 # 可选 NVIDIA CUDA GPU（nvmath-python cuDSS 稀疏直解；用 `rfauto-helm info --json` 核验当前实际后端）：
@@ -218,7 +219,8 @@ maturin develop --release
 #   --order 1      快速粗预估（仅一阶 Whitney 棱边元；谐振贴片误差大）
 #   --order mixed  按需真混合 p=1/p=2 组装（别名 --hybrid-hp；介质/端口保留 p=2，远场空气仅 p=1）
 #   --order 2      全二阶签核（默认）；对齐 HFSS 建议搭配 --max-delta-s 0.02 --renorm-ohm 50
-#   注：patch_antenna 默认 enclosure_kind='abc'（f0 比 'febi' 约高 2%）；--adjoint / AMR 耗时与内存显著增加。
+#   注：patch_antenna 默认 enclosure_kind='abc'（f0 比 'febi' 约高 2%）；--adjoint / AMR 耗时与内存显著增加
+#   （例如 4 轮贴片 AMR：[cpu-mkl] 约 46 s / 4.1 GB，纯 faer_sparse 可超 50 GB RAM）。
 
 # 1. 探测硬件/后端、查看插件、导出 --spec JSON Schema 并运行内置自检
 rfauto-helm info --json

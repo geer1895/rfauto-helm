@@ -144,10 +144,10 @@ class BackendRegistry:
                 is_available=_lazy_probe(
                     "rfauto_helm.backends.strumpack_backend", "StrumpackROCmBackend"
                 ),
-                priority=25,
+                priority=38,
                 description=(
                     "Dynamic libloading bridge for BSD-3 STRUMPACK "
-                    "(ROCm-HIP/BLR, persistent handle)."
+                    "(ROCm-HIP/CPU, default NONE/c128; opt-in BLR/HSS/c64 IR)."
                 ),
                 honest_probe_only=False,
             ),

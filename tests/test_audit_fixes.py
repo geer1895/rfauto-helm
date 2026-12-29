@@ -245,3 +245,133 @@ def test_audit_9070xt_round2_regressions(
         for ln in (repo_root / name).read_text(encoding="utf-8").splitlines():
             if ln.strip().startswith("rfauto-helm solve-hb"):
                 assert not ("--pin-sweep" in ln and "--load-pull" in ln), ln
+
+
+def test_strumpack_route_b_defaults_validation_and_priority(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rfauto_helm import _helm_core
+    from rfauto_helm.backends import mkl_pardiso_backend, strumpack_backend
+    from rfauto_helm.backends.strumpack_backend import probe_strumpack_rocm
+
+    # (1) Honest probe exposes default none/complex128 + disable_gpu + MAGMA note
+    info = probe_strumpack_rocm(lib_path="__missing_strumpack_route_b__.so")
+    assert info["available"] is False
+    assert info["default_compression"] == "none"
+    assert info["default_precision"] == "complex128"
+    assert info["has_disable_gpu_symbol"] is False
+    assert "none" in info["supported_compressions"]
+    assert "complex128" in info["supported_precisions"]
+    assert "MAGMA" in info["gpu_solve_note"]
+    assert "NONE" in info["compression_mode"]
+
+    # (2) Invalid compression / precision / tolerances rejected loudly
+    with pytest.raises(ValueError, match="compression"):
+        StrumpackROCmBackend(compression="hodlr")
+    with pytest.raises(ValueError, match="blr_rel_tol"):
+        StrumpackROCmBackend(blr_rel_tol=0.0)
+    with pytest.raises(ValueError, match="tol_backward"):
+        StrumpackROCmBackend(tol_backward=-1e-6)
+    with pytest.raises(ValueError, match="max_ir_iters"):
+        StrumpackROCmBackend(max_ir_iters=0)
+
+    bk_bad = StrumpackROCmBackend()
+    A = sparse.eye(2, format="csc", dtype=np.complex128)
+    with pytest.raises(ValueError, match="precision"):
+        bk_bad.factorize(A, is_complex_symmetric=True, precision="fp16")
+
+    # (3) factorize forwards compression/precision/enable_gpu; solve preserves last_solve_stats
+    captured: dict[str, object] = {}
+
+    class _FakeHandle:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            _ = args
+            captured.update(kwargs)
+            self.fail_next = False
+
+        def solve(self, rhs_re: np.ndarray, rhs_im: np.ndarray) -> dict[str, object]:
+            if self.fail_next:
+                return {
+                    "x_re": rhs_re,
+                    "x_im": rhs_im,
+                    "rel_backward_error_inf": 0.125,
+                    "converged": False,
+                    "ir_iters": 3,
+                    "ir_steps": 3,
+                    "compression": captured["compression"],
+                    "precision": captured["precision"],
+                    "enable_gpu_requested": captured["enable_gpu"],
+                    "gpu_enabled_effective": False,
+                }
+            return {
+                "x_re": rhs_re,
+                "x_im": rhs_im,
+                "rel_backward_error_inf": 1.0e-14,
+                "converged": True,
+                "ir_iters": 1,
+                "ir_steps": 1,
+                "compression": captured["compression"],
+                "precision": captured["precision"],
+                "enable_gpu_requested": captured["enable_gpu"],
+                "gpu_enabled_effective": False,
+            }
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        strumpack_backend,
+        "probe_strumpack_rocm",
+        lambda lib_path=None: {"available": True, "reason": "fake"},
+    )
+    monkeypatch.setattr(_helm_core, "StrumpackRocmFactorHandle", _FakeHandle)
+
+    bk = StrumpackROCmBackend(
+        compression="none",
+        enable_gpu=False,
+        tol_backward=1.0e-10,
+        max_ir_iters=3,
+    )
+    bk.factorize(A, is_complex_symmetric=True, precision="complex128")
+    assert captured["compression"] == "none"
+    assert captured["precision"] == "complex128"
+    assert captured["enable_gpu"] is False
+
+    x_ok = bk.solve(np.array([1.0 + 0.0j, 2.0 + 0.0j]))
+    assert x_ok.shape == (2,)
+    assert bk.last_solve_stats is not None
+    assert bk.last_solve_stats["converged"] is True
+    assert bk.last_solve_stats["ir_iters"] == 1
+    assert bk.last_solve_stats["gpu_enabled_effective"] is False
+
+    bk._handle.fail_next = True
+    with pytest.raises(RuntimeError, match="did not converge"):
+        bk.solve(np.array([1.0 + 0.0j, 2.0 + 0.0j]))
+    assert bk.last_solve_stats is not None
+    assert bk.last_solve_stats["converged"] is False
+    assert bk.last_solve_stats["ir_iters"] == 3
+    assert bk.last_solve_stats["rel_backward_error_inf"] == pytest.approx(0.125)
+
+    # (4) Backend priority & hardware recommendation prefer mkl_pardiso over strumpack_rocm
+    rows = {r["name"]: r for r in backend_registry.probe_all()}
+    assert rows["mkl_pardiso"]["priority"] < rows["strumpack_rocm"]["priority"]
+    assert rows["mkl_pardiso_64_ooc"]["priority"] < rows["strumpack_rocm"]["priority"]
+    assert rows["strumpack_rocm"]["priority"] < rows["faer_sparse"]["priority"]
+
+    monkeypatch.setattr(
+        mkl_pardiso_backend.MKLPardisoBackend,
+        "is_available",
+        staticmethod(lambda: True),
+    )
+    monkeypatch.setattr(
+        strumpack_backend.StrumpackROCmBackend,
+        "is_available",
+        staticmethod(lambda: True),
+    )
+    detect_hardware_profile.cache_clear()
+    try:
+        prof = detect_hardware_profile()
+        assert prof.recommended_backend == "mkl_pardiso"
+        assert prof.recommended_precision == "complex128"
+    finally:
+        detect_hardware_profile.cache_clear()
