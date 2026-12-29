@@ -306,6 +306,16 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     bm_ooc = bool(getattr(args, "ooc", False))
     if bm_ooc and bm_backend == "auto":
         bm_backend = "mkl_pardiso_64_ooc"
+    if bm_backend != "auto":
+        from rfauto_helm.backends import select_backend
+
+        try:
+            _probe_bk = select_backend(bm_backend)
+            if hasattr(_probe_bk, "close"):
+                _probe_bk.close()
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error selecting backend {bm_backend!r}: {exc}", file=sys.stderr)
+            return 2
     cfg = SolverConfig(
         backend=bm_backend,  # type: ignore[arg-type]
         anchor_precision=str(getattr(args, "anchor_precision", "auto") or "auto"),  # type: ignore[arg-type]
@@ -471,10 +481,13 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
     acc.t_load_s = float(t_load_s)
     acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
     acc.finalize_e2e_wall_time(t_cmd_0)
+    n_free_bm = int(sys_em.B.shape[0]) if hasattr(sys_em, "B") else None
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": True,
         "case": args.case,
+        "backend_name": acc.backend_name,
+        "n_free_dofs": n_free_bm,
         "accounting": acc.to_dict(),
     }
     if rec.warnings:

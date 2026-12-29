@@ -21,6 +21,8 @@ use std::ffi::{c_char, c_double, c_int, c_void, CString};
 const STRUMPACK_FLOATCOMPLEX: c_int = 2;
 const STRUMPACK_MT: c_int = 0;
 const STRUMPACK_BLR: c_int = 2;
+const STRUMPACK_DIRECT: c_int = 1;
+const STRUMPACK_NO_CONVERGENCE: c_int = 4;
 
 #[repr(C)]
 struct StrumpackSparseSolver {
@@ -39,6 +41,7 @@ type InitMtFn = unsafe extern "C" fn(
 );
 type DestroyFn = unsafe extern "C" fn(*mut StrumpackSparseSolver);
 type SetCompressionFn = unsafe extern "C" fn(StrumpackSparseSolver, c_int);
+type SetKrylovSolverFn = unsafe extern "C" fn(StrumpackSparseSolver, c_int);
 type SetCompressionRelTolFn = unsafe extern "C" fn(StrumpackSparseSolver, c_double);
 type SetCsrMatrixFn = unsafe extern "C" fn(
     StrumpackSparseSolver,
@@ -94,6 +97,7 @@ fn candidate_library_names(explicit_path: Option<&str>) -> Vec<String> {
         cands.push("libstrumpack.so".to_string());
         cands.push("libstrumpack.so.7".to_string());
         cands.push("libstrumpack.so.8".to_string());
+        cands.push("libstrumpack.so.9".to_string());
     }
     cands
 }
@@ -323,6 +327,11 @@ impl StrumpackRocmFactorHandle {
         let set_comp: SetCompressionFn =
             *unsafe { lib.get::<SetCompressionFn>(b"STRUMPACK_set_compression\0") }
                 .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_set_compression: {e}")))?;
+        let set_krylov: Option<SetKrylovSolverFn> = unsafe {
+            lib.get::<SetKrylovSolverFn>(b"STRUMPACK_set_Krylov_solver\0")
+                .ok()
+                .map(|s| *s)
+        };
         let set_rel_tol: Option<SetCompressionRelTolFn> = unsafe {
             lib.get::<SetCompressionRelTolFn>(b"STRUMPACK_set_compression_rel_tol\0")
                 .ok()
@@ -374,6 +383,17 @@ impl StrumpackRocmFactorHandle {
                 },
                 STRUMPACK_BLR,
             );
+            // Disable inner float32 Krylov-IR so outer complex128 Ruiz-IR owns convergence.
+            if let Some(f_krylov) = set_krylov {
+                f_krylov(
+                    StrumpackSparseSolver {
+                        solver: s.solver,
+                        precision: s.precision,
+                        interface: s.interface,
+                    },
+                    STRUMPACK_DIRECT,
+                );
+            }
             if let Some(f_tol) = set_rel_tol {
                 f_tol(
                     StrumpackSparseSolver {
@@ -511,9 +531,12 @@ impl StrumpackRocmFactorHandle {
                     )
                 };
                 if src != 0 {
-                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "STRUMPACK_solve returned error code {src}"
-                    )));
+                    let all_finite = dx_c32.iter().all(|v| v.re.is_finite() && v.im.is_finite());
+                    if !(src == STRUMPACK_NO_CONVERGENCE && all_finite) {
+                        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                            "STRUMPACK_solve returned error code {src}"
+                        )));
+                    }
                 }
                 for i in 0..dim {
                     x[i] += Complex64::new(dx_c32[i].re as f64, dx_c32[i].im as f64)

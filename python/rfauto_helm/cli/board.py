@@ -16,6 +16,7 @@ import numpy as np
 from rfauto_helm import __version__
 from rfauto_helm.cli.common import (
     _write_touchstone_cli,
+    resolve_spec_path,
 )
 from rfauto_helm.cli.schemas import _build_cli_spec_schemas
 from rfauto_helm.io.text_io import get_peak_rss_mb, read_text_bom_safe
@@ -36,7 +37,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     case_name = str(args.case)
     if args.spec:
         try:
-            raw_spec = json.loads(read_text_bom_safe(args.spec))
+            raw_spec = json.loads(read_text_bom_safe(resolve_spec_path(args.spec)))
         except Exception as exc:  # noqa: BLE001
             print(f"Error reading board spec {args.spec!r}: {exc}", file=sys.stderr)
             return 2
@@ -148,11 +149,13 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         smd_bind_arg = smd_bind_raw
 
     t_board_0 = time.perf_counter()
+    board_backend_req = str(getattr(args, "backend", "auto") or "auto")
     try:
         res = run_board_case(
             case_name,
             freqs,
             layout_file=getattr(args, "layout_file", None),
+            backend=board_backend_req,
             compute_adjoint=bool(args.adjoint),
             compute_sensitivity_map=bool(sens_map_path is not None),
             emit_layout_patch=emit_patch_path,
@@ -171,7 +174,13 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             rfjit_cache_dir=getattr(args, "rfjit_cache_dir", None),
         )
     except Exception as exc:  # noqa: BLE001
-        print(f"Error running solve-board case {case_name!r}: {exc}", file=sys.stderr)
+        if eff_layout_arg:
+            print(
+                f"Error running solve-board layout {eff_layout_arg!r}: {exc}",
+                file=sys.stderr,
+            )
+        else:
+            print(f"Error running solve-board case {case_name!r}: {exc}", file=sys.stderr)
         return 2
     t_board_wall_s = time.perf_counter() - t_board_0
 
@@ -318,11 +327,12 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         }
         conv["adjoint"] = adj_summary
 
+    board_backend_name = res.get("backend_name") or "faer_sparse"
     rec = SolveReceipt(
         engine_identity=EngineIdentity(
             name="rfauto-helm",
             version=__version__,
-            engine="prism_2p5d_krylov",
+            engine=f"prism_2p5d_krylov+{board_backend_name}",
             backends=tuple(_probe_backends()),
         ),
         ir_hash="",
@@ -389,6 +399,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     else:
         port_modal_z_out = [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]]
 
+    t_signoff_0 = time.perf_counter()
     from rfauto_helm.signoff.loss_waterfall import (
         check_board_model_validity,
         compute_loss_waterfall,
@@ -457,11 +468,23 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             contract_mask=getattr(args, "contract_mask", None),
         )
 
+    t_signoff_s = float(time.perf_counter() - t_signoff_0)
+    t_total_board_e2e_s = max(
+        time.perf_counter() - t_cmd_0,
+        t_load_board_s + t_sweep_board_s + t_post_board_s + t_io_s + t_signoff_s,
+    )
+    t_unaccounted_board_s = max(
+        0.0,
+        t_total_board_e2e_s
+        - (t_load_board_s + t_sweep_board_s + t_post_board_s + t_io_s + t_signoff_s),
+    )
+
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": bool(poy.passed),
         "engine_version": __version__,
         "case": case_name,
+        "backend_name": str(board_backend_name),
         "n_free_dofs": int(model.n_free),
         "n_ports": n_out_ports,
         "n_freqs": int(sw.freqs_hz.size),
@@ -476,6 +499,8 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "t_sweep_only_s": float(t_sweep_board_s),
         "t_post_s": float(t_post_board_s),
         "t_io_s": float(t_io_s),
+        "t_signoff_s": float(t_signoff_s),
+        "t_unaccounted_s": float(t_unaccounted_board_s),
         "t_total_e2e_s": float(t_total_board_e2e_s),
         "peak_rss_mb": get_peak_rss_mb(),
         "gram_residual_max": float(sw.gram_residual_max),

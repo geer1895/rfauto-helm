@@ -458,6 +458,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--f-stop", type=float, default=20.0e9)
     p_sb.add_argument("--n-freqs", type=int, default=51)
     p_sb.add_argument("--max-anchors", type=int, default=8)
+    p_sb.add_argument(
+        "--backend",
+        choices=("auto", "mkl_pardiso", "faer_sparse"),
+        default="auto",
+        help="Sparse direct anchor backend for 2.5D prism solves (default: auto)",
+    )
     p_sb.add_argument("--use-voronoi-lfs", action="store_true")
     p_sb.add_argument("--out", type=str, default=None, help="Optional output Touchstone .s2p")
     p_sb.add_argument("--poynting-out", type=str, default=None, help="Optional poynting_audit.json")

@@ -13,16 +13,35 @@ import numpy as np
 from rfauto_helm.io.neutral_contract import resolve_touchstone_path, write_touchstone
 
 
+def resolve_spec_path(raw: str | Path) -> Path:
+    """Resolve `--spec` path, falling back to bundled `rfauto_helm/examples_specs/` JSONs."""
+    p = Path(raw)
+    if p.exists():
+        return p
+    norm = str(raw).replace("\\", "/").lstrip("./")
+    if norm.startswith("examples/specs/"):
+        bundled = Path(__file__).resolve().parents[1] / "examples_specs" / p.name
+        if bundled.is_file():
+            return bundled
+    return p
+
+
 def _write_touchstone_cli(
     requested_out: str | Path,
     s_params: Any,
 ) -> tuple[Path, dict[str, Any]]:
-    """Write Touchstone via `resolve_touchstone_path` and report suffix adjustments."""
+    """Write Touchstone via `resolve_touchstone_path` and report suffix & version metadata."""
     n_ports = int(s_params.s_matrix.shape[1]) if s_params.s_matrix.ndim == 3 else 0
     req_path = Path(requested_out)
     resolved = resolve_touchstone_path(req_path, n_ports)
     out_path = write_touchstone(req_path, s_params)
-    meta: dict[str, Any] = {}
+    pz_arr = np.asarray(s_params.port_z, dtype=np.complex128).ravel()
+    if n_ports > 1 and pz_arr.size >= n_ports:
+        pz_vals = [float(np.real(pz_arr[i])) for i in range(n_ports)]
+        is_v20 = not np.allclose(pz_vals, pz_vals[0], rtol=1.0e-9, atol=1.0e-9)
+    else:
+        is_v20 = False
+    meta: dict[str, Any] = {"touchstone_version": "2.0" if is_v20 else "1.1"}
     if resolved != req_path:
         print(
             f"Warning: adjusted Touchstone output suffix from {req_path} to {out_path} "
@@ -123,4 +142,5 @@ __all__ = [
     "_normalize_version_pep440",
     "_parse_renorm_ohm",
     "_write_touchstone_cli",
+    "resolve_spec_path",
 ]

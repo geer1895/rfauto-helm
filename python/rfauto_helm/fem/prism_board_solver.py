@@ -1691,8 +1691,22 @@ class PrismBoardModel:
         solver_hints: str | Path | Mapping[str, Any] | None = None,
         use_loewner_passivity_selection: bool = True,
         enable_symmetry_folding: bool = True,
+        backend: str = "auto",
     ) -> AffineRationalKrylovResult:
         """Run DC-anchored real-orthogonal affine rational Krylov sweep + Gram/Poynting audit."""
+        if backend not in ("auto", "mkl_pardiso", "faer_sparse"):
+            raise ValueError(
+                f"Unsupported board backend {backend!r}; expected 'auto', 'mkl_pardiso', "
+                "or 'faer_sparse'"
+            )
+        use_mkl_board = backend != "faer_sparse"
+        if backend == "mkl_pardiso":
+            _mkl_p = get_mkl_rt_path()
+            if not (_mkl_p and _helm_core.has_pardiso_64(_mkl_p)):
+                raise RuntimeError(
+                    "Requested backend 'mkl_pardiso' is not available in this environment."
+                )
+
         eff_seed_freqs: list[float] = (
             [float(f) for f in seed_anchor_freqs_hz] if seed_anchor_freqs_hz else []
         )
@@ -1941,7 +1955,14 @@ class PrismBoardModel:
             cp_f, ri_f, u_f = _build_frozen_upper_csc_bundle(aug_full, n_pool_f)
             full_bundle = (cp_f, ri_f, u_f)
             ruiz_pool = _build_sym_anchor_pool(
-                n_pool_f, cp_f, ri_f, eff_precision, 4, ir_tol, max_ir_steps
+                n_pool_f,
+                cp_f,
+                ri_f,
+                eff_precision,
+                4,
+                ir_tol,
+                max_ir_steps,
+                use_mkl_if_available=use_mkl_board,
             )
 
         def _woodbury_apply(
@@ -2018,6 +2039,7 @@ class PrismBoardModel:
                             4,
                             ir_tol,
                             max_ir_steps,
+                            use_mkl_if_available=use_mkl_board,
                         )
                     pool_s = sub["pool"]
                     vals_re = np.ascontiguousarray(cr @ u_s, dtype=np.float64)
@@ -6412,9 +6434,23 @@ def run_board_case(
     etch_corners_um: float | None = None,
     etch_out_dir: str | Path | None = None,
     rfjit_cache_dir: str | Path | None = None,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """High-level entry point executing a canonical or layout-imported 2.5D board prism sweep."""
     t_rbc_start = time.perf_counter()
+    if backend not in ("auto", "mkl_pardiso", "faer_sparse"):
+        raise ValueError(
+            f"Unsupported board backend {backend!r}; expected 'auto', 'mkl_pardiso', "
+            "or 'faer_sparse'"
+        )
+    _mkl_rt_avail = False
+    if backend != "faer_sparse":
+        _mkl_p_chk = get_mkl_rt_path()
+        _mkl_rt_avail = bool(_mkl_p_chk and _helm_core.has_pardiso_64(_mkl_p_chk))
+    if backend == "mkl_pardiso" and not _mkl_rt_avail:
+        raise RuntimeError(
+            "Requested backend 'mkl_pardiso' is not available in this environment."
+        )
     ov = dict(spec_overrides) if spec_overrides is not None else {}
     if use_voronoi_lfs:
         ov["use_voronoi_lfs"] = True
@@ -6700,6 +6736,7 @@ def run_board_case(
                     max_anchors=max_anchors,
                     prefix_v_real=eff_prefix_v_real,
                     solver_hints=solver_hints,
+                    backend=backend,
                 )
         else:
             sweep = model.sweep_affine_krylov(
@@ -6707,6 +6744,7 @@ def run_board_case(
                 max_anchors=max_anchors,
                 prefix_v_real=eff_prefix_v_real,
                 solver_hints=solver_hints,
+                backend=backend,
             )
         if (
             rfjit_cache is not None
@@ -6944,10 +6982,16 @@ def run_board_case(
     t_total_board_s = max(
         time.perf_counter() - t_rbc_start, t_mesh_assemble_s + t_sweep_s + t_post_s
     )
+    board_backend_name = (
+        "mkl_pardiso_mtype6"
+        if (backend != "faer_sparse" and _mkl_rt_avail and int(model.n_free) >= 64)
+        else "faer_sparse"
+    )
     return {
         "model": model,
         "sweep": sweep,
         "poynting_audit": sweep.poynting_audit,
+        "backend_name": board_backend_name,
         "adjoint": adjoint_out,
         "sensitivity_map": sens_map_out,
         "layout_patch": layout_patch_out,

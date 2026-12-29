@@ -206,17 +206,20 @@ Universal optimizations run by default for every device (mathematically lossless
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
 # pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl
-# Recommended on x86_64 CPUs: add Intel oneMKL for 4x-9.4x faster 3D p=2 sweeps and ~4x lower RAM vs pure-Rust faer
+# Strongly recommended on x86_64 CPUs: add Intel oneMKL for 2x-6x faster 3D p=2 sweeps (up to 9.4x
+# on 60k+ DOF) and 3x-6x lower RAM vs default pure-Rust faer_sparse (tiny <5k DOF runs see ~1.9 s MKL load):
+# pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl"
 # pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
-# Optional NVIDIA CUDA GPU (nvmath-python cuDSS direct LU; run `rfauto-helm info --json` to verify active backend):
+# Optional NVIDIA CUDA GPU (nvmath-python cuDSS direct LU; verify active backend via `rfauto-helm info --json`):
 # pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
 # 3D basis order & HFSS-aligned accuracy tip:
-#   --order 1      fast coarse preview (order-1 Whitney edges only)
+#   --order 1      fast coarse preview (order-1 Whitney edges only; large error on resonant patches)
 #   --order mixed  true on-demand conformal hybrid p=1/p=2 (alias: --hybrid-hp; p=2 on dielectric/ports, p=1 in far-field air)
 #   --order 2      full 2nd-order signoff (default); pair with --max-delta-s 0.02 --renorm-ohm 50 for HFSS parity
+#   Note: patch_antenna defaults to enclosure_kind='abc' (f0 ~2% above 'febi'); heavy --adjoint / AMR cost extra time & RAM.
 
 # 1. Check detected hardware/backends, plugins, CLI --spec JSON schemas, and built-in self-test
 rfauto-helm info --json
@@ -224,23 +227,28 @@ rfauto-helm plugins --json
 rfauto-helm schema --target all
 rfauto-helm self-test --json
 
-# 2. Board-level 2.5D prism sweep (edge-grading + PEC/PMC symmetry + KiCad SMD .s2p Schur cascade + differentiable patch + Poynting + SPICE)
+# 2. Board-level 2.5D prism sweep (bundled spec fallback works even from a wheel-only empty directory)
 rfauto-helm solve-board --case stripline_50ohm --f-start 0 --f-stop 20e9 --n-freqs 51 --out board.s2p --poynting-out poynting_audit.json --spice-out board.subckt --adjoint --deterministic --rfpack board.rfpack.zip --json
-rfauto-helm solve-board --layout-file board.kicad_pcb --smd-bind C1=cap.s2p --smd-bind L1=3.3nH --smd-tune --adjoint --sensitivity-map sens.json --emit-layout-patch patch.json --f-start 0 --f-stop 6e9 --n-freqs 11 --ports-out layout_ports.json --rfpack board.rfpack.zip --json
-# Or run from a JSON spec template (examples/specs/board_microstrip_min.json):
 rfauto-helm solve-board --spec examples/specs/board_microstrip_min.json --f-start 0 --f-stop 10e9 --n-freqs 11 --json
+# With your own KiCad PCB + SMD .s2p files:
+# rfauto-helm solve-board --layout-file board.kicad_pcb --smd-bind C1=cap.s2p --smd-bind L1=3.3nH --smd-tune --adjoint --sensitivity-map sens.json --emit-layout-patch patch.json --f-start 0 --f-stop 6e9 --n-freqs 11 --ports-out layout_ports.json --rfpack board.rfpack.zip --json
 
-# 3. Clean-room multi-port Piecewise HB (built-in diode/HEMT + OSDI v0.3/v0.4 --osdi-lib + electro-thermal Foster/Cauer --rth-k-per-w + --em-snp) + Smith Load-Pull + 1-solve adjoint
-rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --pin-sweep -16:18:4 --two-tone-df-mhz 10 --load-pull --report load_pull.html --adjoint --rfpack hb.rfpack.zip --json
-# Or run from a minimal custom Y_EM spec (examples/specs/hb_diode_min.json):
+# 3. Clean-room multi-port Piecewise HB (--pin-sweep and --load-pull are separate modes)
+# Power sweep + 2-tone + adjoint:
+rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --pin-sweep -16:18:4 --two-tone-df-mhz 10 --adjoint --rfpack hb.rfpack.zip --json
+# Smith-chart Load-Pull + HTML report (tangent adjoint sensitivities computed automatically):
+rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --two-tone-df-mhz 10 --load-pull --report load_pull.html --rfpack hb_lp.rfpack.zip --json
+# Or run from the bundled minimal custom Y_EM spec:
 rfauto-helm solve-hb --spec examples/specs/hb_diode_min.json --json
 
-# 4. Generate clean-room 3D RF mesh, import KiCad/IPC-2581/Gerber CAM/DXF, verify CAD-vs-CAM equivalence, or solve a 3D geometry / 10 GHz patch antenna
+# 4. Generate clean-room 3D RF mesh or solve a 3D geometry / 10 GHz patch antenna
 rfauto-helm mesh-gen --archetype coax_ogrid --out coax.msh --quality-out qa.json --json
-rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out board_qa.json --json
-rfauto-helm cam-equiv board.kicad_pcb cam_gerber_dir/ --tol-hausdorff-um 5.0 --out equiv.json --json
 rfauto-helm solve-geom --spec examples/specs/geom_waveguide_min.json --n-freqs 9 --json
-rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json
+rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --rfpack patch.rfpack.zip --json
+# Add --adjoint --gradients-out g.json when you need exact ALE sensitivities (adds extra solve time & RAM; fastest with [cpu-mkl]).
+# With your own layout/CAM files:
+# rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out board_qa.json --json
+# rfauto-helm cam-equiv board.kicad_pcb cam_gerber_dir/ --tol-hausdorff-um 5.0 --out equiv.json --json
 
 # 5. Run a 101-frequency high-Q sweep or extract complex eigenmodes & unloaded Q_u via sparse CORK/FEAST
 rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json

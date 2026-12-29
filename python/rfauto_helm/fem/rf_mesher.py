@@ -408,10 +408,15 @@ def mesh_rect_waveguide_iris(
         else BoundarySpec(kind="pec")
     )
     mats = {1: MaterialSpec(eps_r=float(spec.eps_r), tan_delta=float(spec.tan_delta))}
+    z_ref = float(spec.z_ref_ohm) if spec.z_ref_ohm is not None else None
     bcs: dict[int, BoundarySpec] = {
         10: wall_bc,
-        11: BoundarySpec(kind="waveport", port_index=0, port_axis_dir=(0.0, 1.0, 0.0)),
-        12: BoundarySpec(kind="waveport", port_index=1, port_axis_dir=(0.0, 1.0, 0.0)),
+        11: BoundarySpec(
+            kind="waveport", port_index=0, z_ref_ohm=z_ref, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
+        12: BoundarySpec(
+            kind="waveport", port_index=1, z_ref_ohm=z_ref, port_axis_dir=(0.0, 1.0, 0.0)
+        ),
     }
     if seen_iris:
         bcs[13] = wall_bc

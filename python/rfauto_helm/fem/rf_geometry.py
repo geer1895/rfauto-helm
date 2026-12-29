@@ -130,6 +130,7 @@ class RectWaveguideIrisSpec:
     ny: int = 2
     nz: int = 8
     sibc_sigma: float | None = None
+    z_ref_ohm: float | None = None
     name: str = "rect_waveguide_iris"
 
     def __post_init__(self) -> None:
@@ -145,6 +146,8 @@ class RectWaveguideIrisSpec:
             )
         if self.sibc_sigma is not None:
             _require_pos_finite(self.sibc_sigma, "sibc_sigma")
+        if self.z_ref_ohm is not None:
+            _require_pos_finite(self.z_ref_ohm, "z_ref_ohm")
         if int(self.nx) < 1 or int(self.ny) < 1 or int(self.nz) < 1:
             raise ValueError("Require nx >= 1, ny >= 1, nz >= 1")
 

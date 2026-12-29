@@ -19,6 +19,7 @@ from rfauto_helm.cli.common import (
     _extract_port_impedance_telemetry,
     _parse_renorm_ohm,
     _write_touchstone_cli,
+    resolve_spec_path,
 )
 from rfauto_helm.config import GateConfig, SolverConfig
 from rfauto_helm.fem.fdfd_2p5d import build_high_q_iris_cavity_2p5d, build_wr90_waveguide_2p5d
@@ -201,6 +202,20 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
     ):
         print("Error: require --n-freqs >= 2 and finite --f-stop > --f-start", file=sys.stderr)
         return 2
+    sm_backend = str(getattr(args, "backend", "auto") or "auto")
+    sm_ooc = bool(getattr(args, "ooc", False))
+    if sm_ooc and sm_backend == "auto":
+        sm_backend = "mkl_pardiso_64_ooc"
+    if sm_backend != "auto":
+        from rfauto_helm.backends import select_backend
+
+        try:
+            _probe_bk = select_backend(sm_backend)
+            if hasattr(_probe_bk, "close"):
+                _probe_bk.close()
+        except Exception as exc:  # noqa: BLE001
+            print(f"Error selecting backend {sm_backend!r}: {exc}", file=sys.stderr)
+            return 2
     try:
         mesh = read_tagged_gmsh_msh(args.mesh)
         ports_cfg = json.loads(read_text_bom_safe(args.ports))
@@ -428,7 +443,7 @@ def _load_geometry_target(
     if isinstance(spec_path, Mapping):
         raw_cfg = dict(spec_path)
     elif spec_path is not None:
-        raw_obj = json.loads(read_text_bom_safe(spec_path))
+        raw_obj = json.loads(read_text_bom_safe(resolve_spec_path(spec_path)))
         if not isinstance(raw_obj, dict):
             raise ValueError("--spec JSON root must be an object")
         raw_cfg = dict(raw_obj)
@@ -882,7 +897,7 @@ def _execute_solve_geom(
         elif spec:
             from rfauto_helm.io.text_io import read_text_bom_safe
 
-            raw_sp = json.loads(read_text_bom_safe(Path(spec)))
+            raw_sp = json.loads(read_text_bom_safe(resolve_spec_path(spec)))
         f_lo = (
             float(f_start_hz)
             if f_start_hz is not None
@@ -974,10 +989,19 @@ def _execute_solve_geom(
             "positions_json": pos_json_str,
             "t_total_e2e_s": t_tot,
         }
+    sg_backend = str(backend or "auto")
+    if ooc and sg_backend == "auto":
+        sg_backend = "mkl_pardiso_64_ooc"
+    if sg_backend != "auto":
+        from rfauto_helm.backends import select_backend
+
+        _probe_sg = select_backend(sg_backend)
+        if hasattr(_probe_sg, "close"):
+            _probe_sg.close()
     arch, target, def_range, max_er = _load_geometry_target(archetype, spec, layout_file)
     eff_renorm = _parse_renorm_ohm(renorm_ohm)
     if eff_renorm is not None:
-        if arch in ("multilayer_microstrip", "coax_ogrid"):
+        if arch in ("rect_waveguide_iris", "multilayer_microstrip", "coax_ogrid"):
             target.z_ref_ohm = None if eff_renorm == "modal" else float(eff_renorm)
         elif arch == "patch_antenna":
             if eff_renorm == "modal":
@@ -994,9 +1018,6 @@ def _execute_solve_geom(
     want_ff = bool(compute_farfield) or bool(out_farfield)
     mode_freq = 0.5 * (f_start + f_stop)
     freqs = np.linspace(f_start, f_stop, n_f, dtype=np.float64)
-    sg_backend = str(backend or "auto")
-    if ooc and sg_backend == "auto":
-        sg_backend = "mkl_pardiso_64_ooc"
     mask_g: dict[str, Any] | None = None
     tau_abs_per_freq_g: np.ndarray | None = None
     if contract_mask is not None:
@@ -1198,6 +1219,10 @@ def _execute_solve_geom(
     if cascadic_summary is not None:
         new_conv["cascadic_dwr"] = cascadic_summary
     if amr_summary is not None:
+        amr_summary["convergence_note"] = (
+            "final_delta_s measures inter-pass max|S_k - S_{k-1}|, "
+            "not absolute error against an asymptotic reference."
+        )
         new_conv["adaptive_amr"] = amr_summary
     hybrid_stats = mesh.get("hybrid_hp_stats")
     if hybrid_stats is not None:
@@ -1505,12 +1530,29 @@ def _execute_solve_geom(
             encoding="utf-8",
         )
 
+    extra_warnings: list[str] = list(rec_final.warnings)
+    if (cascadic_dwr or max_delta_s is not None) and eff_order_mode != "2":
+        msg_ord = (
+            f"--order {eff_order_mode} is overridden by full p=2 AMR/cascadic-dwr refinement."
+        )
+        extra_warnings.append(msg_ord)
+        print(f"Warning: {msg_ord}", file=sys.stderr)
+    if amr_summary is not None and not bool(amr_summary.get("converged", False)):
+        msg_amr = (
+            f"AMR did not reach max_delta_s={amr_summary.get('max_delta_s')} "
+            f"(stopped_reason={amr_summary.get('stopped_reason')}, "
+            f"final_delta_s={amr_summary.get('final_delta_s')})."
+        )
+        extra_warnings.append(msg_amr)
+        print(f"Warning: {msg_amr}", file=sys.stderr)
+
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": True,
         "engine_version": __version__,
         "archetype": arch,
         "basis_order_mode": eff_order_mode,
+        "backend_name": acc.backend_name,
         "n_tets": int(sys_em.n_tets),
         "n_free_dofs": int(sys_em.n_free_dofs),
         "n_ports": int(sys_em.n_ports),
@@ -1523,12 +1565,15 @@ def _execute_solve_geom(
         "mesh_quality_passed": bool(qa.get("passed", False)),
         "accounting": acc.to_dict(),
     }
+    if extra_warnings:
+        payload["warnings"] = extra_warnings
     if adj_summary is not None:
         payload["adjoint"] = adj_summary
     if cascadic_summary is not None:
         payload["cascadic_dwr"] = cascadic_summary
     if amr_summary is not None:
         payload["adaptive_amr"] = amr_summary
+        payload["amr_converged"] = bool(amr_summary.get("converged", False))
     if hybrid_stats is not None:
         payload["hybrid_hp"] = hybrid_stats
     if curved_stats_sg is not None:
@@ -1582,7 +1627,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
 
         pf_spec: dict[str, Any] = {}
         if args.spec:
-            raw_pf = json.loads(read_text_bom_safe(args.spec))
+            raw_pf = json.loads(read_text_bom_safe(resolve_spec_path(args.spec)))
             if isinstance(raw_pf, dict):
                 pf_spec.update(raw_pf)
         if args.archetype is not None:
@@ -1615,7 +1660,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
         pf_sp_sg: dict[str, Any] = {}
         if args.spec:
             with __import__("contextlib").suppress(Exception):
-                raw_s = json.loads(read_text_bom_safe(args.spec))
+                raw_s = json.loads(read_text_bom_safe(resolve_spec_path(args.spec)))
                 if isinstance(raw_s, dict):
                     pf_sp_sg.update(raw_s)
         if args.archetype is not None:

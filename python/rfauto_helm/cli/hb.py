@@ -13,6 +13,7 @@ from typing import Any
 import numpy as np
 
 from rfauto_helm import __version__
+from rfauto_helm.cli.common import resolve_spec_path
 from rfauto_helm.io.text_io import get_peak_rss_mb
 from rfauto_helm.plugin import _probe_backends
 
@@ -34,7 +35,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         if args.spec:
             from rfauto_helm.io.text_io import read_text_bom_safe
 
-            raw_pf = json.loads(read_text_bom_safe(Path(args.spec)))
+            raw_pf = json.loads(read_text_bom_safe(resolve_spec_path(args.spec)))
             if isinstance(raw_pf, dict):
                 pf_spec.update(raw_pf)
         if args.f0_ghz is not None:
@@ -71,7 +72,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         if args.spec:
             from rfauto_helm.io.text_io import read_text_bom_safe
 
-            spec_d = json.loads(read_text_bom_safe(Path(args.spec)))
+            spec_d = json.loads(read_text_bom_safe(resolve_spec_path(args.spec)))
         try:
             osc_out = solve_autonomous_oscillator_hb(
                 topology=str(spec_d.get("topology", "vdp_rlc")),
@@ -296,12 +297,13 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             )
         return 0 if lp["all_converged"] else 1
 
+    hb_spec_arg = str(resolve_spec_path(args.spec)) if args.spec else None
     t_hb_call_0 = time.perf_counter()
     try:
         with det_ctx:
             res = run_hb_case(
                 case=str(args.case),
-                spec=args.spec,
+                spec=hb_spec_arg,
                 f0_hz=f0_hz_arg,
                 n_harmonics=n_harm_arg,
                 pin_dbm=args.pin_dbm,

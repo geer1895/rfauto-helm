@@ -43,7 +43,18 @@ class HardwareProfile:
 
 
 def _detect_cpu_brand_and_vendor(os_name: str, arch: str) -> tuple[str, str]:
-    brand = platform.processor() or ""
+    brand = ""
+    if os_name == "Windows":
+        with contextlib.suppress(Exception):
+            import winreg
+
+            key_path = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path) as key:
+                val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+                if isinstance(val, str) and val.strip():
+                    brand = val.strip()
+    if not brand:
+        brand = platform.processor() or ""
     if os_name == "Windows" and not brand:
         with contextlib.suppress(Exception):
             out = subprocess.check_output(
@@ -102,6 +113,77 @@ def _detect_nvidia_gpu() -> str | None:
     return None
 
 
+def _detect_physical_cores(os_name: str, logical: int) -> int:
+    """Detect exact physical core count without assuming 2-way SMT/hyperthreading."""
+    if os_name == "Windows":
+        with contextlib.suppress(Exception):
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.GetLogicalProcessorInformationEx.argtypes = [
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                ctypes.POINTER(wintypes.DWORD),
+            ]
+            k32.GetLogicalProcessorInformationEx.restype = wintypes.BOOL
+            rel_core = 0  # RelationProcessorCore
+            needed = wintypes.DWORD(0)
+            k32.GetLogicalProcessorInformationEx(rel_core, None, ctypes.byref(needed))
+            if needed.value > 0:
+                buf = ctypes.create_string_buffer(needed.value)
+                ok = k32.GetLogicalProcessorInformationEx(
+                    rel_core, ctypes.byref(buf), ctypes.byref(needed)
+                )
+                if ok:
+                    raw = buf.raw[: needed.value]
+                    off = 0
+                    cores = 0
+                    while off + 8 <= len(raw):
+                        rel = int.from_bytes(raw[off : off + 4], "little")
+                        rec_size = int.from_bytes(raw[off + 4 : off + 8], "little")
+                        if rec_size <= 0 or off + rec_size > len(raw):
+                            break
+                        if rel == rel_core:
+                            cores += 1
+                        off += rec_size
+                    if cores >= 1:
+                        return min(cores, logical)
+    elif os_name == "Darwin":
+        with contextlib.suppress(Exception):
+            out = subprocess.check_output(
+                ["sysctl", "-n", "hw.physicalcpu"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            ).strip()
+            val = int(out)
+            if val >= 1:
+                return min(val, logical)
+    elif os_name == "Linux":
+        with contextlib.suppress(Exception):
+            pairs: set[tuple[str, str]] = set()
+            phys_id = "0"
+            core_id: str | None = None
+            with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    stripped = line.strip()
+                    if not stripped:
+                        if core_id is not None:
+                            pairs.add((phys_id, core_id))
+                        phys_id = "0"
+                        core_id = None
+                    elif stripped.lower().startswith("physical id"):
+                        phys_id = stripped.split(":", 1)[1].strip()
+                    elif stripped.lower().startswith("core id"):
+                        core_id = stripped.split(":", 1)[1].strip()
+            if core_id is not None:
+                pairs.add((phys_id, core_id))
+            if pairs:
+                return min(len(pairs), logical)
+    return logical
+
+
 @lru_cache(maxsize=1)
 def detect_hardware_profile() -> HardwareProfile:
     """Probe CPU vendor, ISA tier, GPU accelerators, and available sparse backends once."""
@@ -109,7 +191,7 @@ def detect_hardware_profile() -> HardwareProfile:
     arch = platform.machine()
     vendor, brand = _detect_cpu_brand_and_vendor(os_name, arch)
     logical = max(os.cpu_count() or 1, 1)
-    physical = max(logical // 2, 1) if vendor in ("AMD", "Intel") and logical >= 4 else logical
+    physical = _detect_physical_cores(os_name, logical)
 
     isa_tier = "scalar"
     avx512f = False
@@ -176,13 +258,15 @@ def detect_hardware_profile() -> HardwareProfile:
     guidance: list[str] = []
     if "mkl_pardiso" not in avail and arch.lower() in ("amd64", "x86_64"):
         guidance.append(
-            "Install optional Intel oneMKL for 4x-9.4x faster 3D p=2 sweeps and ~4x lower RAM "
-            "vs pure-Rust faer_sparse: pip install \"rfauto-helm[cpu-mkl]\""
+            "Install optional Intel oneMKL for 2x-6x faster 3D p=2 sweeps (up to 9.4x on "
+            "60k+ DOF) and 3x-6x lower RAM vs pure-Rust faer_sparse: "
+            'pip install "rfauto-helm[cpu-mkl] @ <wheel_or_git_url>"'
         )
     if nvidia_gpu and "cudss" not in avail:
         guidance.append(
             f"Detected NVIDIA GPU ({nvidia_gpu}) without cuDSS runtime; install "
-            "pip install \"rfauto-helm[gpu]\" (nvmath-python >= 1.1.0) to enable GPU direct LU."
+            'pip install "rfauto-helm[gpu] @ <wheel_or_git_url>" '
+            "(nvmath-python >= 1.1.0) to enable GPU direct LU."
         )
     if amd_gpu_name and "strumpack_rocm" not in avail:
         guidance.append(

@@ -206,7 +206,8 @@
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
 # pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl
-# x86_64 CPU 强烈建议安装 Intel oneMKL（3D p=2 提速 4x-9.4x、内存降 ~4x，对比纯 Rust faer）：
+# x86_64 CPU 强烈建议安装 Intel oneMKL（3D p=2 提速 2x-6x、60k+ DOF 可达 9.4x、内存降 3x-6x，对比默认纯 Rust faer_sparse；极小 <5k DOF 有约 1.9 s MKL 加载税）：
+# pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl"
 # pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
 # 可选 NVIDIA CUDA GPU（nvmath-python cuDSS 稀疏直解；用 `rfauto-helm info --json` 核验当前实际后端）：
 # pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
@@ -214,9 +215,10 @@
 maturin develop --release
 
 # 3D 基函数阶数与对齐 HFSS 建议：
-#   --order 1      快速粗预估（仅一阶 Whitney 棱边元）
+#   --order 1      快速粗预估（仅一阶 Whitney 棱边元；谐振贴片误差大）
 #   --order mixed  按需真混合 p=1/p=2 组装（别名 --hybrid-hp；介质/端口保留 p=2，远场空气仅 p=1）
 #   --order 2      全二阶签核（默认）；对齐 HFSS 建议搭配 --max-delta-s 0.02 --renorm-ohm 50
+#   注：patch_antenna 默认 enclosure_kind='abc'（f0 比 'febi' 约高 2%）；--adjoint / AMR 耗时与内存显著增加。
 
 # 1. 探测硬件/后端、查看插件、导出 --spec JSON Schema 并运行内置自检
 rfauto-helm info --json
@@ -224,23 +226,28 @@ rfauto-helm plugins --json
 rfauto-helm schema --target all
 rfauto-helm self-test --json
 
-# 2. 板级 2.5D 三棱柱扫频（边加密 + PEC/PMC 对称 + KiCad SMD .s2p Schur 调谐 + 可微补丁 + Poynting 自检 + 无源 SPICE）
+# 2. 板级 2.5D 三棱柱扫频（wheel 空目录下也可直接回退到包内内置示例模板）
 rfauto-helm solve-board --case stripline_50ohm --f-start 0 --f-stop 20e9 --n-freqs 51 --out board.s2p --poynting-out poynting_audit.json --spice-out board.subckt --adjoint --deterministic --rfpack board.rfpack.zip --json
-rfauto-helm solve-board --layout-file board.kicad_pcb --smd-bind C1=cap.s2p --smd-bind L1=3.3nH --smd-tune --adjoint --sensitivity-map sens.json --emit-layout-patch patch.json --f-start 0 --f-stop 6e9 --n-freqs 11 --ports-out layout_ports.json --rfpack board.rfpack.zip --json
-# 或直接加载 JSON 模板（examples/specs/board_microstrip_min.json）：
 rfauto-helm solve-board --spec examples/specs/board_microstrip_min.json --f-start 0 --f-stop 10e9 --n-freqs 11 --json
+# 如有自有 KiCad PCB 与器件 .s2p：
+# rfauto-helm solve-board --layout-file board.kicad_pcb --smd-bind C1=cap.s2p --smd-bind L1=3.3nH --smd-tune --adjoint --sensitivity-map sens.json --emit-layout-patch patch.json --f-start 0 --f-stop 6e9 --n-freqs 11 --ports-out layout_ports.json --rfpack board.rfpack.zip --json
 
-# 3. 净室多端口分块谐波平衡（内置二极管/HEMT + OSDI v0.3/v0.4 --osdi-lib + 电-热 Foster/Cauer --rth-k-per-w + --em-snp）+ 史密斯 Load-Pull + 单次求解伴随
-rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --pin-sweep -16:18:4 --two-tone-df-mhz 10 --load-pull --report load_pull.html --adjoint --rfpack hb.rfpack.zip --json
-# 或加载最小自定义 Y_EM 模板（examples/specs/hb_diode_min.json）：
+# 3. 净室多端口分块谐波平衡（--pin-sweep 与 --load-pull 为独立模式，不可同用）
+# 功率扫描 + 双音 + 伴随梯度：
+rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --pin-sweep -16:18:4 --two-tone-df-mhz 10 --adjoint --rfpack hb.rfpack.zip --json
+# 史密斯圆图 Load-Pull + HTML 报告（自动计算切线伴随灵敏度）：
+rfauto-helm solve-hb --case hemt_pa_match --f0-ghz 3.5 --n-harmonics 5 --pin-dbm 6.0 --rth-k-per-w 25 --t-amb-c 27 --cth 1e-7 --two-tone-df-mhz 10 --load-pull --report load_pull.html --rfpack hb_lp.rfpack.zip --json
+# 或加载内置最小自定义 Y_EM 模板：
 rfauto-helm solve-hb --spec examples/specs/hb_diode_min.json --json
 
-# 4. 生成净室 3D 射频网格、直接导入 KiCad/IPC-2581/Gerber CAM/DXF 版图、校验 CAD-vs-CAM 等价性，或端到端求解 3D 几何 / 10 GHz 贴片天线
+# 4. 生成净室 3D 射频网格或端到端求解 3D 几何 / 10 GHz 贴片天线
 rfauto-helm mesh-gen --archetype coax_ogrid --out coax.msh --quality-out qa.json --json
-rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out board_qa.json --json
-rfauto-helm cam-equiv board.kicad_pcb cam_gerber_dir/ --tol-hausdorff-um 5.0 --out equiv.json --json
 rfauto-helm solve-geom --spec examples/specs/geom_waveguide_min.json --n-freqs 9 --json
-rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --adjoint --gradients-out g.json --rfpack patch.rfpack.zip --json
+rfauto-helm solve-geom --archetype patch_antenna --n-freqs 21 --out patch.s1p --farfield ff.json --rfpack patch.rfpack.zip --json
+# 需要精确 ALE 灵敏度时再加 --adjoint --gradients-out g.json（建议搭配 [cpu-mkl]）。
+# 如有自有版图 / CAM 目录：
+# rfauto-helm mesh-gen --layout-file board.kicad_pcb --out board.msh --quality-out board_qa.json --json
+# rfauto-helm cam-equiv board.kicad_pcb cam_gerber_dir/ --tol-hausdorff-um 5.0 --out equiv.json --json
 
 # 5. 执行 101 频点高 Q 扫频，或用稀疏 CORK/FEAST 提取复特征频率与无载 Q_u
 rfauto-helm benchmark --case cavity_2p5d --n-freqs 101 --out out.s2p --report report.html --adjoint --gradients-out gradients.json --rfpack bundle.rfpack.zip --json

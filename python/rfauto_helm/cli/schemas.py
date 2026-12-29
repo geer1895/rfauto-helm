@@ -437,21 +437,91 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
         "$defs": {
             "rect_waveguide_iris": {
                 "type": "object",
+                "description": (
+                    "Rectangular waveguide or inductive-iris cavity filter. "
+                    "Defaults to an empty straight WR-90 waveguide (iris_positions_z_m=[])."
+                ),
                 "additionalProperties": False,
                 "properties": {
                     "archetype": {"const": "rect_waveguide_iris"},
                     "name": {"type": "string"},
-                    "a_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.02286},
-                    "b_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.01016},
-                    "length_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.04},
-                    "eps_r": {"type": "number", "exclusiveMinimum": 0.0, "default": 1.0},
-                    "tan_delta": {"type": "number", "minimum": 0.0, "default": 0.0},
-                    "iris_positions_z_m": {"type": "array", "items": {"type": "number"}},
-                    "iris_gap_m": {"type": "number", "exclusiveMinimum": 0.0, "default": 0.01},
-                    "nx": {"type": "integer", "minimum": 2, "default": 4},
-                    "ny": {"type": "integer", "minimum": 2, "default": 2},
-                    "nz": {"type": "integer", "minimum": 2, "default": 8},
-                    "sibc_sigma": {"type": ["number", "null"]},
+                    "a_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "default": 0.02286,
+                        "description": "Broad-wall waveguide width along X (m).",
+                    },
+                    "b_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "default": 0.01016,
+                        "description": "Narrow-wall waveguide height along Y (m).",
+                    },
+                    "length_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "default": 0.04,
+                        "description": "Waveguide propagation length along Z (m).",
+                    },
+                    "eps_r": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "default": 1.0,
+                        "description": "Relative permittivity of the waveguide fill.",
+                    },
+                    "tan_delta": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "default": 0.0,
+                        "description": "Dielectric loss tangent.",
+                    },
+                    "iris_positions_z_m": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "description": (
+                            "Z locations (m) of inductive iris baffles; empty list [] yields "
+                            "an empty straight waveguide."
+                        ),
+                    },
+                    "iris_gap_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "default": 0.01,
+                        "description": "Inductive iris aperture opening width (m).",
+                    },
+                    "nx": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "default": 4,
+                        "description": "Structured grid divisions along X.",
+                    },
+                    "ny": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "default": 2,
+                        "description": "Structured grid divisions along Y.",
+                    },
+                    "nz": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "default": 8,
+                        "description": "Structured grid divisions along Z.",
+                    },
+                    "sibc_sigma": {
+                        "type": ["number", "null"],
+                        "description": (
+                            "Optional finite wall conductivity (S/m) for Leontovich SIBC."
+                        ),
+                    },
+                    "z_ref_ohm": {
+                        "type": ["number", "null"],
+                        "exclusiveMinimum": 0.0,
+                        "default": None,
+                        "description": (
+                            "Target Kurokawa renormalization impedance (Ohm); null (default) "
+                            "keeps modal TE10 impedance (CLI: --renorm-ohm 50|modal)."
+                        ),
+                    },
                 },
             },
             "multilayer_microstrip": {
@@ -540,31 +610,124 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             },
             "patch_antenna": {
                 "type": "object",
+                "description": (
+                    "3D rectangular microstrip patch antenna. Defaults to enclosure_kind='abc' "
+                    "(fast preview; f0 can sit ~2% above enclosure_kind='febi' radiation boundary)."
+                ),
                 "additionalProperties": False,
                 "properties": {
                     "archetype": {"enum": ["patch_antenna", "rect_patch_antenna"]},
                     "name": {"type": "string"},
-                    "patch_length_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "patch_width_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "sub_h_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "eps_r": {"type": "number", "exclusiveMinimum": 0.0},
-                    "tan_delta": {"type": "number", "minimum": 0.0},
-                    "sub_margin_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "air_margin_xy_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "air_top_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "air_bot_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "feed_inset_from_edge_m": {"type": ["number", "null"]},
-                    "feed_width_m": {"type": "number", "exclusiveMinimum": 0.0},
-                    "z_ref_ohm": {"type": "number", "exclusiveMinimum": 0.0},
-                    "copper_thickness_m": {"type": "number", "minimum": 0.0},
-                    "sibc_sigma": {"type": ["number", "null"]},
-                    "enclosure_kind": {"type": "string", "enum": ["abc", "upml", "cavity", "febi"]},
-                    "n_patch_x": {"type": "integer", "minimum": 2},
-                    "n_patch_y": {"type": "integer", "minimum": 2},
-                    "n_sub_z": {"type": "integer", "minimum": 1},
-                    "n_air_xy": {"type": "integer", "minimum": 1},
-                    "n_air_top": {"type": "integer", "minimum": 1},
-                    "n_air_bot": {"type": "integer", "minimum": 1},
+                    "patch_length_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Resonant patch length along X (m).",
+                    },
+                    "patch_width_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Patch radiating width along Y (m).",
+                    },
+                    "sub_h_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Substrate thickness along Z (m).",
+                    },
+                    "eps_r": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Substrate relative permittivity.",
+                    },
+                    "tan_delta": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Substrate dielectric loss tangent.",
+                    },
+                    "sub_margin_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Lateral substrate margin beyond patch edges (m).",
+                    },
+                    "air_margin_xy_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Lateral air box padding around substrate (m).",
+                    },
+                    "air_top_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Air box height above patch plane (m).",
+                    },
+                    "air_bot_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Air box clearance below ground plane (m).",
+                    },
+                    "feed_inset_from_edge_m": {
+                        "type": ["number", "null"],
+                        "description": "Coax/lumped probe inset from patch radiating edge (m).",
+                    },
+                    "feed_width_m": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Lumped feed strip width (m).",
+                    },
+                    "z_ref_ohm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Lumped feed port reference impedance (Ohm).",
+                    },
+                    "copper_thickness_m": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "description": "Optional trace copper thickness (m); 0 uses thin sheet.",
+                    },
+                    "sibc_sigma": {
+                        "type": ["number", "null"],
+                        "description": "Optional conductor conductivity (S/m) for SIBC loss.",
+                    },
+                    "enclosure_kind": {
+                        "type": "string",
+                        "enum": ["abc", "upml", "cavity", "febi"],
+                        "default": "abc",
+                        "description": (
+                            "Radiation truncation: 'abc' (fast), 'upml', 'cavity', "
+                            "or 'febi' (exact RWG BI)."
+                        ),
+                    },
+                    "n_patch_x": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "description": (
+                            "Cells across resonant patch length X "
+                            "(default 4; use >=6 for <1% f0)."
+                        ),
+                    },
+                    "n_patch_y": {
+                        "type": "integer",
+                        "minimum": 2,
+                        "description": "Cells across patch width Y.",
+                    },
+                    "n_sub_z": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Cells through substrate thickness Z.",
+                    },
+                    "n_air_xy": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Air-padding cells in XY.",
+                    },
+                    "n_air_top": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Air-padding cells above patch.",
+                    },
+                    "n_air_bot": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Air-padding cells below ground.",
+                    },
                     "extra_meta": {"type": "object"},
                 },
             },

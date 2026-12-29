@@ -1535,7 +1535,15 @@ class General3DPortSystem:
                 if not self.port_renorm_enabled[p]:
                     continue
                 if p < len(self.port_dispersion):
-                    z0_p = self.port_dispersion[p].eval_z0_ohm(freq_hz)
+                    dspec_p = self.port_dispersion[p]
+                    z0_p = dspec_p.eval_z0_ohm(freq_hz)
+                    if z0_p is None and getattr(dspec_p, "kind", None) == "waveguide":
+                        beta_p = dspec_p.eval_beta(float(freq_hz))
+                        beta_re = float(np.real(beta_p))
+                        if beta_re > 1.0e-6:
+                            z0_p = float(
+                                2.0 * np.pi * float(freq_hz) * (4.0e-7 * np.pi) / beta_re
+                            )
                     if z0_p is not None and z0_p > 0.0:
                         z_from[p] = z0_p
                         do_renorm = True
@@ -2543,8 +2551,10 @@ def build_general_3d_fem_from_tagged_mesh(
                 s_modes_p = [modes]
                 disp_cache[fp_key] = (float(np.real(modes[0][0].eps_eff)), disp_specs)
             pidx = bspec.port_index if bspec.port_index is not None else len(port_entries)
-            # Only renormalize multi-conductor ports when z_ref_ohm was explicitly requested (P2)
-            has_modal_z0 = any(len(ds.z0_sample_ohm) > 0 for ds in disp_specs)
+            # Renormalize when z_ref_ohm was explicitly requested and modal/TE Z0 is defined
+            has_modal_z0 = any(
+                len(ds.z0_sample_ohm) > 0 or ds.kind == "waveguide" for ds in disp_specs
+            )
             renorm_p = bspec.z_ref_ohm is not None and has_modal_z0
             all_modal_samples = [
                 float(z)

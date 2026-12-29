@@ -123,3 +123,125 @@ def test_mkl_candidate_discovery_includes_so3_and_env(
     monkeypatch.setenv("MKLROOT", str(tmp_path))
     cands = _iter_mkl_candidates()
     assert str(so3) in cands
+
+
+def test_audit_9070xt_round2_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import sys
+
+    from rfauto_helm.cli import main as cli_main
+    from rfauto_helm.cli.common import _write_touchstone_cli, resolve_spec_path
+    from rfauto_helm.spi import SParamData
+
+    # (a) rect_waveguide_iris --renorm-ohm 50 applies real Kurokawa renorm (not just header label)
+    out_wg50 = tmp_path / "wg50.s2p"
+    rc = cli_main(
+        [
+            "solve-geom",
+            "--archetype",
+            "rect_waveguide_iris",
+            "--renorm-ohm",
+            "50",
+            "--f-start",
+            "10e9",
+            "--f-stop",
+            "10.5e9",
+            "--n-freqs",
+            "3",
+            "--out",
+            str(out_wg50),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    iris_out = json.loads(capsys.readouterr().out)
+    assert iris_out["port_z0_ohms"] == [50.0, 50.0]
+    assert iris_out["port_normalization"] == "kurokawa_renorm"
+    assert isinstance(iris_out.get("backend_name"), str)
+    # Physical check: matched empty WR-90 (~488 Ohm) renormed to 50 Ohm is non-zero passive load
+    from rfauto_helm.io.neutral_contract import read_touchstone
+
+    sp50 = read_touchstone(out_wg50)
+    assert float(np.max(np.abs(sp50.s_matrix[:, 0, 0]))) > 0.3
+    assert float(np.max(np.linalg.svd(sp50.s_matrix, compute_uv=False))) <= 1.0 + 1e-6
+
+    # (b) solve-board --backend faer_sparse reports exact backend_name
+    rc_b = cli_main(
+        [
+            "solve-board",
+            "--case",
+            "coupled_filter",
+            "--f-start",
+            "1e9",
+            "--f-stop",
+            "5e9",
+            "--n-freqs",
+            "3",
+            "--backend",
+            "faer_sparse",
+            "--json",
+        ]
+    )
+    assert rc_b == 0
+    bd_out = json.loads(capsys.readouterr().out)
+    assert bd_out["backend_name"] == "faer_sparse"
+    assert "t_signoff_s" in bd_out and "t_unaccounted_s" in bd_out
+
+    # (c) unavailable explicit backend fails fast before assembly
+    rc_bad = cli_main(
+        [
+            "solve-geom",
+            "--archetype",
+            "rect_waveguide_iris",
+            "--backend",
+            "cudss",
+            "--n-freqs",
+            "3",
+            "--json",
+        ]
+    )
+    if not CuDSSBackend.is_available():
+        assert rc_bad == 2
+        capsys.readouterr()
+
+    # (d) hardware profile reports friendly CPU brand & valid physical_cores
+    detect_hardware_profile.cache_clear()
+    prof = detect_hardware_profile()
+    assert 1 <= prof.physical_cores <= prof.logical_cores
+    if sys.platform == "win32":
+        assert "Family" not in prof.cpu_brand
+
+    # (e) resolve_spec_path finds bundled examples/specs JSON from an empty cwd
+    monkeypatch.chdir(tmp_path)
+    resolved = resolve_spec_path("examples/specs/board_microstrip_min.json")
+    assert resolved.is_file() and resolved.name == "board_microstrip_min.json"
+
+    # (f) _write_touchstone_cli reports touchstone_version ("1.1" vs "2.0")
+    f_arr = np.array([1.0e9, 2.0e9], dtype=np.float64)
+    s2 = np.zeros((2, 2, 2), dtype=np.complex128)
+    _, m11 = _write_touchstone_cli(
+        tmp_path / "u.s2p",
+        SParamData(freqs_hz=f_arr, s_matrix=s2, port_z=np.array([50.0, 50.0]), source="t"),
+    )
+    _, m20 = _write_touchstone_cli(
+        tmp_path / "n.s2p",
+        SParamData(freqs_hz=f_arr, s_matrix=s2, port_z=np.array([50.0, 75.0]), source="t"),
+    )
+    assert m11["touchstone_version"] == "1.1"
+    assert m20["touchstone_version"] == "2.0"
+
+    # (g) benchmark --json includes n_free_dofs and backend_name
+    rc_bm = cli_main(["benchmark", "--case", "cavity_2p5d", "--n-freqs", "5", "--json"])
+    assert rc_bm == 0
+    bm_out = json.loads(capsys.readouterr().out)
+    assert isinstance(bm_out.get("n_free_dofs"), int) and bm_out["n_free_dofs"] > 0
+    assert isinstance(bm_out.get("backend_name"), str)
+
+    # (h) README*.md never combines --pin-sweep and --load-pull on one command line
+    repo_root = Path(__file__).resolve().parents[1]
+    for name in ("README.md", "README_zh.md"):
+        for ln in (repo_root / name).read_text(encoding="utf-8").splitlines():
+            if ln.strip().startswith("rfauto-helm solve-hb"):
+                assert not ("--pin-sweep" in ln and "--load-pull" in ln), ln

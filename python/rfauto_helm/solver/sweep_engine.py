@@ -2656,6 +2656,12 @@ class _FEBISweepPlugin:
                     shared_bk.close()
 
         elapsed = time.perf_counter() - t0
+        bk_tag = (
+            str(getattr(shared_bk, "active_backend", getattr(shared_bk, "name", "")))
+            if shared_bk is not None
+            else ""
+        )
+        febi_backend_name = f"febi_aca_gmres+{bk_tag}" if bk_tag else "febi_aca_gmres"
         acc = SweepAccounting(
             t_template_setup_s=t_setup_s,
             t_anchor_factor_s=t_anchor_s,
@@ -2669,11 +2675,12 @@ class _FEBISweepPlugin:
             n_iter_converged=int(freqs.size) - n_rb_skips,
             max_rel_residual=max_res,
             max_var_correction=max_var_corr,
-            backend_name="febi_aca_gmres",
+            backend_name=febi_backend_name,
             is_complex_symmetric=True,
         )
         febi_meta: dict[str, Any] = {
             "n_freqs": int(freqs.size),
+            "sparse_direct_backend": bk_tag or None,
             "total_gmres_iters": total_iters,
             "mean_gmres_iters": total_iters / max(int(freqs.size) * max(n_ports, 1), 1),
             "max_rel_res": max_res,
