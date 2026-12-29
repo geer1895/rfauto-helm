@@ -61,6 +61,8 @@ def smooth_contract_loss_and_grad(
     loss = 0.0
     grad_s = np.zeros_like(s_arr, dtype=np.complex128)
     worst_margin_db: float | None = None
+    worst_margin: float | None = None
+    worst_margin_unit: str = "dB"
     worst_freq_hz: float = float(freqs[0]) if n_f > 0 else 0.0
     worst_band_id: str = ""
     worst_port_pair: tuple[int, int] = (0, 0)
@@ -70,26 +72,75 @@ def smooth_contract_loss_and_grad(
         po = int(band.get("port_out", 1)) - 1
         pi = int(band.get("port_in", 1)) - 1
         if po < 0 or po >= n_p or pi < 0 or pi >= n_p:
-            continue
+            raise ValueError(
+                f"Band {band.get('id', '')!r} port pair ({po + 1}, {pi + 1}) "
+                f"out of bounds for {n_p}-port S-matrix"
+            )
         f_lo = float(band["f_min_hz"])
         f_hi = float(band["f_max_hz"])
         idx = np.flatnonzero((freqs >= f_lo) & (freqs <= f_hi))
         if idx.size == 0:
             continue
-        limit_db = float(band["limit_db"])
+        metric = str(band.get("metric", "s_db"))
+        unit = str(band.get("unit", "linear" if metric == "s_mag" else "dB"))
         weight = float(band.get("weight", 1.0))
         op = str(band.get("op", "<="))
         sign = 1.0 if op in ("<=", "<") else -1.0
 
         s_val = s_arr[idx, po, pi]
         s_mag2 = np.maximum(np.real(s_val * np.conj(s_val)), 1.0e-30)
+        s_mag = np.sqrt(s_mag2)
         s_db = 10.0 * np.log10(s_mag2)
-        viol = sign * (s_db - limit_db)
-        margin = -viol
-        min_loc = int(np.argmin(margin))
-        m_val = float(margin[min_loc])
-        if worst_margin_db is None or m_val < worst_margin_db:
-            worst_margin_db = m_val
+
+        if metric == "s_mag" and unit == "linear":
+            limit_lin = float(band["limit"])
+            viol = sign * (s_mag - limit_lin)
+            margin_arr = -viol
+            limit_db_eq = 20.0 * math.log10(max(limit_lin, 1.0e-30))
+            margin_db_arr = -sign * (s_db - limit_db_eq)
+            grad_scale = sign / s_mag
+            band_unit = "linear"
+        elif metric == "s_db" and unit == "dB":
+            limit_db = float(
+                band["limit_db"] if band.get("limit_db") is not None else band["limit"]
+            )
+            viol = sign * (s_db - limit_db)
+            margin_arr = -viol
+            margin_db_arr = margin_arr
+            grad_scale = (sign * _LN10_20) / s_mag2
+            band_unit = "dB"
+        elif metric == "return_loss_db" and unit == "dB":
+            limit_db = float(
+                band["limit_db"] if band.get("limit_db") is not None else band["limit"]
+            )
+            rl_db = -s_db
+            viol = sign * (rl_db - limit_db)
+            margin_arr = -viol
+            margin_db_arr = margin_arr
+            grad_scale = (-sign * _LN10_20) / s_mag2
+            band_unit = "dB"
+        elif metric == "insertion_loss_db" and unit == "dB":
+            limit_db = float(
+                band["limit_db"] if band.get("limit_db") is not None else band["limit"]
+            )
+            il_db = -s_db
+            viol = sign * (il_db - limit_db)
+            margin_arr = -viol
+            margin_db_arr = margin_arr
+            grad_scale = (-sign * _LN10_20) / s_mag2
+            band_unit = "dB"
+        else:
+            raise ValueError(
+                f"Unsupported (metric={metric!r}, unit={unit!r}) in smooth_contract_loss_and_grad"
+            )
+
+        min_loc = int(np.argmin(margin_db_arr))
+        m_db_val = float(margin_db_arr[min_loc])
+        m_val = float(margin_arr[min_loc])
+        if worst_margin_db is None or m_db_val < worst_margin_db:
+            worst_margin_db = m_db_val
+            worst_margin = m_val
+            worst_margin_unit = band_unit
             worst_freq_hz = float(freqs[int(idx[min_loc])])
             worst_band_id = str(band.get("id", ""))
             worst_port_pair = (po, pi)
@@ -99,7 +150,7 @@ def smooth_contract_loss_and_grad(
             continue
         sp, d_sp = _softplus_and_deriv(viol, b_val)
         loss += float(weight * np.sum(sp * sp))
-        coeff = (2.0 * weight) * sp * d_sp * (sign * _LN10_20) / s_mag2
+        coeff = (2.0 * weight) * sp * d_sp * grad_scale
         grad_s[idx, po, pi] += coeff * s_val
 
     return (
@@ -107,6 +158,8 @@ def smooth_contract_loss_and_grad(
         grad_s,
         {
             "worst_margin_db": worst_margin_db,
+            "worst_margin": worst_margin,
+            "worst_margin_unit": worst_margin_unit,
             "worst_freq_hz": worst_freq_hz,
             "worst_band_id": worst_band_id,
             "worst_port_pair": list(worst_port_pair),
@@ -782,6 +835,7 @@ def hunt_worst_case_corner(
 
     # Solve #1: Single reciprocal adjoint at f_worst
     direct = model.solve_direct_ruiz(f_worst, precision="c64_direct", backend=backend)
+    n_solves_actual = 1
     ds_map = _eval_dS_dtheta_board_diel(model, f_worst, direct["x"], direct_info=direct)
     s_fw = np.asarray(direct["s"][po, pi], dtype=np.complex128)
     s_mag2 = max(float(np.real(s_fw * np.conj(s_fw))), 1.0e-30)
@@ -824,6 +878,10 @@ def hunt_worst_case_corner(
     # Solve #2: Build perturbed model directly & execute exactly 1 cold direct solve at f_worst
     eff_layout = layout_file if layout_file is not None else ov.get("layout_file")
     if eff_layout is not None:
+        from rfauto_helm.fem.prism_board_solver import build_prism_board_from_layout_ir
+        from rfauto_helm.io.layout_importers import load_any_layout_or_cam_to_ir
+        from rfauto_helm.io.layout_ir import StackupLayer
+
         adv_ov = dict(ov)
         if isinstance(adv_ov.get("layers"), list) and adv_ov["layers"]:
             new_layers = []
@@ -834,28 +892,57 @@ def hunt_worst_case_corner(
                     nd["tan_delta"] = float(adv_params["tan_delta"])
                 new_layers.append(nd)
             adv_ov["layers"] = new_layers
-        elif getattr(model, "layers", None):
+        else:
             adv_ov["eps_r"] = float(adv_params["eps_r"])
             adv_ov["tan_delta"] = float(adv_params["tan_delta"])
-        adv_run = run_board_case(
-            case_name,
-            np.array([f_worst, f_worst * 1.0001], dtype=np.float64),
-            layout_file=eff_layout,
-            spec_overrides=adv_ov,
-            max_anchors=2,
-            deterministic=True,
-            backend=backend,
+
+        lp = Path(eff_layout)
+        ly_objs = (
+            [StackupLayer(**d) for d in adv_ov["layers"]]
+            if isinstance(adv_ov.get("layers"), list) and adv_ov["layers"]
+            else None
         )
-        adv_direct = adv_run["model"].solve_direct_ruiz(
+        ly_map = adv_ov.get("layer_y_map") if isinstance(adv_ov.get("layer_y_map"), dict) else None
+        adv_ir = load_any_layout_or_cam_to_ir(
+            lp,
+            layer_y_map=ly_map,
+            layers=ly_objs,
+            stackup_spec=adv_ov,
+            name=lp.stem,
+            margin_x_m=float(
+                adv_ov.get(
+                    "margin_x_m",
+                    0.5e-3 if lp.suffix.lower() in (".xml", ".cvg", ".ipc2581") else 0.0,
+                )
+            ),
+            clean_boolean=bool(adv_ov.get("clean_boolean", True)),
+            simplify_tol_m=float(
+                adv_ov.get(
+                    "simplify_tol_m",
+                    2.0e-6 if lp.suffix.lower() in (".xml", ".cvg", ".ipc2581") else 0.0,
+                )
+            ),
+        )
+        adv_model, _ = build_prism_board_from_layout_ir(
+            adv_ir,
+            copper_thickness_m=float(adv_ov.get("copper_thickness_m", 18.0e-6)),
+            sigma_s_per_m=float(adv_ov.get("sigma_s_per_m", 5.8e7)),
+            max_2d_tris=int(adv_ov.get("max_2d_tris", 2400)),
+            use_voronoi_lfs=bool(adv_ov.get("use_voronoi_lfs", False)),
+            smd_bindings=adv_ov.get("smd_bindings"),
+        )
+        adv_direct = adv_model.solve_direct_ruiz(
             f_worst, precision="c64_direct", backend=backend
         )
-        adv_port_z = np.asarray(adv_run["model"].port_z0_ohms[:n_p], dtype=np.float64)
+        n_solves_actual += 1
+        adv_port_z = np.asarray(adv_model.port_z0_ohms[:n_p], dtype=np.float64)
     else:
         adv_model = _build_board_model_only(case_name, adv_params)
         if adv_model is not None:
             adv_direct = adv_model.solve_direct_ruiz(
                 f_worst, precision="c64_direct", backend=backend
             )
+            n_solves_actual += 1
             adv_port_z = np.asarray(adv_model.port_z0_ohms[:n_p], dtype=np.float64)
         else:
             adv_run = run_board_case(
@@ -866,9 +953,11 @@ def hunt_worst_case_corner(
                 deterministic=True,
                 backend=backend,
             )
+            n_solves_actual += int(getattr(adv_run.get("sweep"), "n_factorizations", 2))
             adv_direct = adv_run["model"].solve_direct_ruiz(
                 f_worst, precision="c64_direct", backend=backend
             )
+            n_solves_actual += 1
             adv_port_z = np.asarray(adv_run["model"].port_z0_ohms[:n_p], dtype=np.float64)
 
     s_adv_mat = np.asarray(adv_direct["s"], dtype=np.complex128)
@@ -920,7 +1009,7 @@ def hunt_worst_case_corner(
         "margin_grads": {k: round(v, 6) for k, v in margin_grads.items()},
         "adversarial_corner_params": {k: adv_params[k] for k in ("eps_r", "tan_delta")},
         "verified_worst_margin_db": round(verified_margin_db, 4),
-        "n_solves": 2,
+        "n_solves": int(n_solves_actual),
         "corner_manifest": manifest_path,
     }
 

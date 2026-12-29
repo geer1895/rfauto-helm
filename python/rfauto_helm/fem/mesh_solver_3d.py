@@ -1271,6 +1271,7 @@ class General3DPortSystem:
         n1 = int(coupler.b_p1_dofs.size)
         use_woodbury = bool(use_local_precond) and 0 < n1 <= 4000
 
+        gmres_infos: list[int] = []
         try:
             if use_woodbury:
                 need_anchor = ctx.lu_Ka is None
@@ -1397,7 +1398,7 @@ class General3DPortSystem:
                             scaled_rtol = (
                                 0.25 * float(tol) * (u0_norm / max(r_init_norm, 1.0e-30))
                             )
-                            y_p, _ = gmres(
+                            y_p, gm_info = gmres(
                                 KP_op,
                                 r_init,
                                 rtol=min(max(scaled_rtol, 1.0e-14), 1.0),
@@ -1407,6 +1408,7 @@ class General3DPortSystem:
                                 callback=_cb,
                                 callback_type="pr_norm",
                             )
+                            gmres_infos.append(int(gm_info))
                             u_p = u_init + _P_mv(y_p)
 
                     dy_p = coupler.apply_delta_y11(f, u_p)
@@ -1436,6 +1438,8 @@ class General3DPortSystem:
                             )
                             / max(float(np.linalg.norm(rhs)), 1e-30)
                         )
+                        if gmres_infos and res_p <= max(float(tol) * 10.0, 1e-9):
+                            gmres_infos[-1] = 0
 
                     X_sol[:, p] = sol_p
                     U_sol[:, p] = u_p
@@ -1471,7 +1475,7 @@ class General3DPortSystem:
                     def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
                         _c[0] += 1
 
-                    sol_p, _ = gmres(
+                    sol_p, gm_info = gmres(
                         A_op,
                         rhs,
                         x0=x0,
@@ -1483,6 +1487,7 @@ class General3DPortSystem:
                         callback=_cb,
                         callback_type="pr_norm",
                     )
+                    gmres_infos.append(int(gm_info))
                     X_sol[:, p] = sol_p
                     iters_per_port.append(it_cnt[0])
                     res_p = float(
@@ -1497,13 +1502,30 @@ class General3DPortSystem:
         # Strictly non-conjugate bilinear port reaction B^T @ X (Iron Rule 1!)
         s_raw = self.B.T @ X_sol
         s_phys = self.s_postprocess(f, s_raw)
+        first_nonzero_info = next((inf for inf in gmres_infos if inf != 0), 0)
+        gmres_converged = bool(first_nonzero_info == 0 and np.isfinite(rel_res_max))
+        info_warnings: list[str] = []
+        if not gmres_converged:
+            import warnings as _warnings
+
+            w_msg = (
+                f"FE-BI GMRES failed to converge at {f / 1.0e9:.6g} GHz "
+                f"(gmres_info={first_nonzero_info}, max_rel_res={rel_res_max:.3e})."
+            )
+            info_warnings.append(w_msg)
+            _warnings.warn(w_msg, RuntimeWarning, stacklevel=2)
         return (
             X_sol,
             s_phys,
             {
                 "febi": True,
                 "gmres_iters": iters_per_port,
+                "gmres_info": int(first_nonzero_info),
+                "gmres_infos": list(gmres_infos),
+                "converged": gmres_converged,
+                "numerically_converged": gmres_converged,
                 "max_rel_res": rel_res_max,
+                "warnings": info_warnings,
                 "aca_stats": dict(coupler.last_aca_stats),
                 "woodbury_anchor_schur": bool(use_woodbury),
                 "anchor_method": ctx.last_anchor_method if use_woodbury else "bare_abc_gmres",

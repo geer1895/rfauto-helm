@@ -383,6 +383,7 @@ def test_v217_cli_error_envelope_and_batch_eval_funnel(
         workers=2,
         threads_per_worker=1,
         top_k=1,
+        objective="passivity",
         coarse_n_freqs=3,
         stream_ndjson=ndjson_file,
         state_out=state_file,
@@ -463,6 +464,7 @@ def test_v217_cli_error_envelope_and_batch_eval_funnel(
         [{"id": "x1", "mode": "board", "case": "totally_nonexistent_case"}],
         workers=1,
         top_k=1,
+        objective="passivity",
     )
     assert bad_batch["ok"] is False
 

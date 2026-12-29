@@ -852,7 +852,15 @@ def load_em_network_from_touchstone(
         raise ValueError(f"EM Touchstone {snp_path} frequency axis must be strictly ascending")
     src_s = np.asarray(sp.s_matrix, dtype=np.complex128)
     n_ports = int(src_s.shape[1])
-    z0_ohm = float(np.real(sp.port_z[0])) if sp.port_z.size > 0 else 50.0
+    if sp.port_z.size == n_ports:
+        port_z_vec = np.asarray(np.real(sp.port_z), dtype=np.float64)
+    elif sp.port_z.size > 0:
+        port_z_vec = np.full(n_ports, float(np.real(sp.port_z[0])), dtype=np.float64)
+    else:
+        port_z_vec = np.full(n_ports, 50.0, dtype=np.float64)
+    if np.any(~np.isfinite(port_z_vec)) or np.any(port_z_vec <= 0.0):
+        raise ValueError(f"EM Touchstone {snp_path} has invalid port_z={port_z_vec.tolist()}")
+    z0_ohm = float(port_z_vec[0])
     target_f = np.asarray(freqs_hz, dtype=np.float64).ravel()
     k_freqs = int(target_f.size)
     del coerce_bool
@@ -881,7 +889,7 @@ def load_em_network_from_touchstone(
         # Enforce strictly real passive DC scattering matrix at k=0
         s_interp[0] = np.real(s_interp[0]).astype(np.complex128)
 
-    y_interp = sparam_to_yparam(s_interp, z0_ohm=z0_ohm)
+    y_interp = sparam_to_yparam(s_interp, z0_ohm=port_z_vec)
     return y_interp, s_interp, z0_ohm, dc_extrapolated
 
 

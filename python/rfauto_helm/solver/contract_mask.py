@@ -20,9 +20,59 @@ from rfauto_helm.config import GateConfig, SolverConfig, coerce_bool
 from rfauto_helm.io.text_io import read_text_bom_safe
 from rfauto_helm.plugins_registry import PLUGIN_REGISTRY
 
+_ALLOWED_METRICS: frozenset[str] = frozenset(
+    {
+        "s_db",
+        "s_mag",
+        "s_phase_deg",
+        "return_loss_db",
+        "insertion_loss_db",
+        "group_delay_ns",
+        "vswr",
+        # Existing Helm HB scalar contract metrics (backward-compat for solve-hb --contract-mask)
+        "conversion_gain_db",
+        "gain_db",
+        "p_out_dbm",
+        "p1db_dbm",
+        "imd3_dbc",
+    }
+)
+_ALLOWED_UNITS: frozenset[str] = frozenset({"dB", "linear", "deg", "Ohm", "ns"})
+_ALLOWED_OPS: frozenset[str] = frozenset({"<=", ">=", "<", ">"})
+_ALLOWED_AGGS: frozenset[str] = frozenset({"max", "min", "mean"})
+_DEFAULT_UNIT_BY_METRIC: dict[str, str] = {
+    "s_db": "dB",
+    "s_mag": "linear",
+    "s_phase_deg": "deg",
+    "return_loss_db": "dB",
+    "insertion_loss_db": "dB",
+    "group_delay_ns": "ns",
+    "vswr": "linear",
+    "conversion_gain_db": "dB",
+    "gain_db": "dB",
+    "p_out_dbm": "dB",
+    "p1db_dbm": "dB",
+    "imd3_dbc": "dB",
+}
+
+
+def _strict_float(val: Any, *, ctx: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{ctx} must be a finite number, not bool ({val!r})")
+    out = float(val)
+    if not math.isfinite(out):
+        raise ValueError(f"{ctx} must be finite, got {val!r}")
+    return out
+
+
+def _strict_int(val: Any, *, ctx: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise ValueError(f"{ctx} must be an integer, got {val!r}")
+    return int(val)
+
 
 def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str, Any]:
-    """Load and validate a §10 ``contract_mask.json`` specification."""
+    """Load and validate a §10 / §65.2 ``contract_mask.json`` specification (v1.0 & v1.1)."""
     if isinstance(path_or_obj, Mapping):
         raw = dict(path_or_obj)
     else:
@@ -32,8 +82,17 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
             raise ValueError(f"contract_mask at {p} must be a JSON object")
 
     schema = str(raw.get("schema_version", "1.0"))
-    if schema != "1.0":
-        raise ValueError(f"Unsupported contract_mask schema_version {schema!r}; expected '1.0'")
+    if schema not in ("1.0", "1.1"):
+        raise ValueError(
+            f"Unsupported contract_mask schema_version {schema!r}; expected '1.0' or '1.1'"
+        )
+
+    ref_z0 = _strict_float(
+        raw.get("reference_impedance_ohm", 50.0),
+        ctx="contract_mask.reference_impedance_ohm",
+    )
+    if ref_z0 <= 0.0:
+        raise ValueError("contract_mask.reference_impedance_ohm must be > 0")
 
     bands_raw = raw.get("bands")
     if bands_raw is None and "refine_windows_hz" in raw:
@@ -45,35 +104,93 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
     for idx, band in enumerate(bands_raw):
         if not isinstance(band, Mapping):
             raise ValueError(f"contract_mask.bands[{idx}] must be a mapping")
-        f_min = float(band["f_min_hz"])
-        f_max = float(band["f_max_hz"])
-        if not (math.isfinite(f_min) and math.isfinite(f_max)):
-            raise ValueError(f"contract_mask.bands[{idx}] f_min_hz/f_max_hz must be finite")
+        f_min = _strict_float(band["f_min_hz"], ctx=f"contract_mask.bands[{idx}].f_min_hz")
+        f_max = _strict_float(band["f_max_hz"], ctx=f"contract_mask.bands[{idx}].f_max_hz")
+        if f_min < 0.0:
+            raise ValueError(f"contract_mask.bands[{idx}] f_min_hz must be >= 0")
         if f_max < f_min:
             raise ValueError(f"contract_mask.bands[{idx}] has f_max_hz < f_min_hz")
-        port_out = int(band.get("port_out", 1))
-        port_in = int(band.get("port_in", 1))
+        port_out = _strict_int(
+            band.get("port_out", 1), ctx=f"contract_mask.bands[{idx}].port_out"
+        )
+        port_in = _strict_int(
+            band.get("port_in", 1), ctx=f"contract_mask.bands[{idx}].port_in"
+        )
         if port_out < 1 or port_in < 1:
             raise ValueError(f"contract_mask.bands[{idx}] ports must be 1-based positive integers")
+        metric = str(band.get("metric", "s_db"))
+        if metric not in _ALLOWED_METRICS:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] unsupported metric {metric!r}; "
+                f"expected one of {sorted(_ALLOWED_METRICS)}"
+            )
         op = str(band.get("op", "<="))
-        if op not in ("<=", ">=", "<", ">"):
-            raise ValueError(f"contract_mask.bands[{idx}] unsupported op {op!r}")
-        limit_db = float(band["limit_db"])
-        if not math.isfinite(limit_db):
-            raise ValueError(f"contract_mask.bands[{idx}] limit_db must be finite")
-        weight = float(band.get("weight", 1.0))
-        if not math.isfinite(weight) or weight < 0.0:
+        if op not in _ALLOWED_OPS:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] unsupported op {op!r}; "
+                f"expected one of {sorted(_ALLOWED_OPS)}"
+            )
+        default_unit = _DEFAULT_UNIT_BY_METRIC[metric]
+        unit_raw = band.get("unit")
+        unit = default_unit if unit_raw is None else str(unit_raw)
+        if unit not in _ALLOWED_UNITS:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] unsupported unit {unit!r}; "
+                f"expected one of {sorted(_ALLOWED_UNITS)}"
+            )
+        # §65.2 red line: non-dB rules MUST NOT stuff values into limit_db!
+        has_limit_db = "limit_db" in band and band["limit_db"] is not None
+        if unit != "dB" and has_limit_db:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] has unit={unit!r} with non-null "
+                f"limit_db={band['limit_db']!r}; §65.2 forbids stuffing non-dB limits into limit_db"
+            )
+        if "limit" in band and band["limit"] is not None:
+            limit_val = _strict_float(band["limit"], ctx=f"contract_mask.bands[{idx}].limit")
+        elif unit == "dB" and has_limit_db:
+            limit_val = _strict_float(band["limit_db"], ctx=f"contract_mask.bands[{idx}].limit_db")
+        else:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] missing required 'limit' "
+                "(or 'limit_db' when unit=='dB')"
+            )
+        if metric == "s_mag" and unit == "linear" and limit_val < 0.0:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] linear s_mag limit must be >= 0, got {limit_val}"
+            )
+        band_z0 = _strict_float(
+            band.get("reference_impedance_ohm", ref_z0),
+            ctx=f"contract_mask.bands[{idx}].reference_impedance_ohm",
+        )
+        if band_z0 <= 0.0:
+            raise ValueError(f"contract_mask.bands[{idx}] reference_impedance_ohm must be > 0")
+        agg_default = "max" if op in ("<=", "<") else "min"
+        aggregation = str(band.get("aggregation", agg_default))
+        if aggregation not in _ALLOWED_AGGS:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] unsupported aggregation {aggregation!r}"
+            )
+        weight = _strict_float(band.get("weight", 1.0), ctx=f"contract_mask.bands[{idx}].weight")
+        if weight < 0.0:
             raise ValueError(f"contract_mask.bands[{idx}] weight must be finite and non-negative")
         validated_bands.append(
             {
                 "id": str(band.get("id", f"band_{idx}")),
                 "f_min_hz": f_min,
                 "f_max_hz": f_max,
-                "metric": str(band.get("metric", "s_db")),
+                "metric": metric,
                 "port_out": port_out,
                 "port_in": port_in,
                 "op": op,
-                "limit_db": limit_db,
+                "limit": limit_val,
+                "unit": unit,
+                "limit_db": limit_val if unit == "dB" else None,
+                "reference_impedance_ohm": band_z0,
+                "aggregation": aggregation,
+                "required": coerce_bool(
+                    band.get("required", True), field=f"contract_mask.bands[{idx}].required"
+                ),
+                "evidence_kind": str(band.get("evidence_kind", "directly_solved")),
                 "weight": weight,
             }
         )
@@ -81,8 +198,8 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
     fsi_win_raw = raw.get("fsi_window_hz")
     fsi_win: float | None = None
     if fsi_win_raw is not None:
-        fsi_win = float(fsi_win_raw)
-        if not math.isfinite(fsi_win) or fsi_win < 0.0:
+        fsi_win = _strict_float(fsi_win_raw, ctx="contract_mask.fsi_window_hz")
+        if fsi_win < 0.0:
             raise ValueError("contract_mask.fsi_window_hz must be finite non-negative or null")
 
     refine_raw = raw.get("refine_windows_hz", [])
@@ -93,19 +210,19 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
     validated_refine_windows: list[list[float]] = []
     for idx, win in enumerate(refine_raw):
         if isinstance(win, Mapping):
-            f_lo = float(win["f_min_hz"])
-            f_hi = float(win["f_max_hz"])
-            w_val = float(win.get("weight", 1.0))
+            f_lo = _strict_float(win["f_min_hz"], ctx=f"refine_windows_hz[{idx}].f_min_hz")
+            f_hi = _strict_float(win["f_max_hz"], ctx=f"refine_windows_hz[{idx}].f_max_hz")
+            w_val = _strict_float(win.get("weight", 1.0), ctx=f"refine_windows_hz[{idx}].weight")
         elif isinstance(win, (list, tuple)) and len(win) in (2, 3):
-            f_lo = float(win[0])
-            f_hi = float(win[1])
-            w_val = float(win[2]) if len(win) == 3 else 1.0
+            f_lo = _strict_float(win[0], ctx=f"refine_windows_hz[{idx}][0]")
+            f_hi = _strict_float(win[1], ctx=f"refine_windows_hz[{idx}][1]")
+            w_val = _strict_float(
+                win[2] if len(win) == 3 else 1.0, ctx=f"refine_windows_hz[{idx}][2]"
+            )
         else:
             raise ValueError(
                 f"contract_mask.refine_windows_hz[{idx}] must be [f_lo, f_hi, weight]"
             )
-        if not (math.isfinite(f_lo) and math.isfinite(f_hi) and math.isfinite(w_val)):
-            raise ValueError(f"contract_mask.refine_windows_hz[{idx}] values must be finite")
         if f_hi < f_lo:
             raise ValueError(f"contract_mask.refine_windows_hz[{idx}] has f_hi < f_lo")
         if w_val < 0.0:
@@ -115,8 +232,9 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
         validated_refine_windows.append([f_lo, f_hi, w_val])
 
     return {
-        "schema_version": "1.0",
+        "schema_version": schema,
         "source": str(raw.get("source", "rfauto-contract")),
+        "reference_impedance_ohm": ref_z0,
         "bands": validated_bands,
         "refine_windows_hz": validated_refine_windows,
         "fsi_window_hz": fsi_win,
@@ -187,7 +305,8 @@ def evaluate_fsi_early_kill(
 
     for band in bands:
         metric = str(band.get("metric", "s_db"))
-        if metric != "s_db":
+        unit = str(band.get("unit", _DEFAULT_UNIT_BY_METRIC.get(metric, "dB")))
+        if metric not in ("s_db", "s_mag"):
             continue
         p_out = int(band.get("port_out", 1)) - 1
         p_in = int(band.get("port_in", 1)) - 1
@@ -209,10 +328,16 @@ def evaluate_fsi_early_kill(
         f_ext_raw = freqs[idx_ext]
         order_ext = np.argsort(f_ext_raw, kind="mergesort")
         f_ext = f_ext_raw[order_ext]
-        s_db = 20.0 * np.log10(
-            np.maximum(np.abs(s_arr[idx_ext[order_ext], p_out, p_in]), 1e-30)
-        )
-        limit_db = float(band["limit_db"])
+        s_mag_ext = np.abs(s_arr[idx_ext[order_ext], p_out, p_in])
+        if metric == "s_mag" and unit == "linear":
+            s_db = 20.0 * np.log10(np.maximum(s_mag_ext, 1e-30))
+            limit_lin = float(band["limit"])
+            limit_db = 20.0 * math.log10(max(limit_lin, 1e-30))
+        else:
+            s_db = 20.0 * np.log10(np.maximum(s_mag_ext, 1e-30))
+            limit_db = float(
+                band["limit_db"] if band.get("limit_db") is not None else band["limit"]
+            )
         op = str(band.get("op", "<="))
 
         # Slide window of original band width `bw` across the extended FSI window
@@ -326,11 +451,18 @@ def apply_solver_hints(
     hints_or_path: str | Path | Mapping[str, Any],
     freqs_hz: np.ndarray,
     config: SolverConfig,
+    *,
+    insert_missing: bool = True,
 ) -> tuple[list[int] | None, SolverConfig, dict[str, Any]]:
     """Translate advisory ``solver_hints.json`` into initial anchor indices and opt-in flags.
 
     All S-parameters remain strictly computed by deterministic Maxwell solves with FP64 residual
     verification; unknown plugin names are ignored and reported transparently.
+
+    When ``insert_missing=True`` and hint frequencies fall strictly between existing grid points,
+    ``meta["augmented_freqs_hz"]`` contains the sorted grid with those suggested frequencies
+    genuinely inserted (``meta["n_inserted_freqs"] > 0``) while preserving backward-compatible
+    ``seed_indices`` against the input ``freqs_hz`` array.
     """
     hints = load_solver_hints(hints_or_path)
     freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
@@ -340,13 +472,34 @@ def apply_solver_hints(
         raise ValueError("apply_solver_hints requires finite freqs_hz")
     f_lo = float(np.min(freqs))
     f_hi = float(np.max(freqs))
+    f_tol = max(1.0e-9 * max(f_hi - f_lo, 1.0), 1.0e-3)
 
     seed_indices: list[int] = []
+    inserted_freqs: list[float] = []
     for f_raw in hints["seed_anchors_hz"]:
         f_clamped = float(np.clip(f_raw, f_lo, f_hi))
         idx = int(np.argmin(np.abs(freqs - f_clamped)))
         if idx not in seed_indices:
             seed_indices.append(idx)
+        if insert_missing and f_lo < f_raw < f_hi:
+            dist = float(np.min(np.abs(freqs - f_raw)))
+            if dist > f_tol and all(abs(f_raw - existing) > f_tol for existing in inserted_freqs):
+                inserted_freqs.append(float(f_raw))
+
+    if inserted_freqs:
+        aug_freqs = np.sort(
+            np.concatenate([freqs, np.asarray(inserted_freqs, dtype=np.float64)])
+        )
+        aug_seed_indices: list[int] = []
+        for f_raw in hints["seed_anchors_hz"]:
+            f_c = float(np.clip(f_raw, f_lo, f_hi))
+            a_idx = int(np.argmin(np.abs(aug_freqs - f_c)))
+            if a_idx not in aug_seed_indices:
+                aug_seed_indices.append(a_idx)
+        aug_seed_indices.sort()
+    else:
+        aug_freqs = freqs.copy()
+        aug_seed_indices = list(seed_indices)
 
     valid_plugins: list[str] = []
     ignored_plugins: list[str] = []
@@ -382,6 +535,10 @@ def apply_solver_hints(
         "template": hints["template"],
         "seed_anchor_indices": seed_indices,
         "seed_anchors_hz": [float(freqs[i]) for i in seed_indices],
+        "n_inserted_freqs": len(inserted_freqs),
+        "inserted_freqs_hz": sorted(inserted_freqs),
+        "augmented_freqs_hz": [float(v) for v in aug_freqs],
+        "augmented_seed_anchor_indices": aug_seed_indices,
         "refinement_bands_hz": hints["refinement_bands_hz"],
         "suggested_tol_rel": suggested_tol_rel,
         "recognized_plugins": valid_plugins,

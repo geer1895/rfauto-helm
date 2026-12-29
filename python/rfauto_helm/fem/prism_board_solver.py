@@ -6655,7 +6655,11 @@ def run_board_case(
             lp,
             layer_y_map=ly_map,
             layers=ly_objs,
-            stackup_spec=ov if (ly_objs or ly_map or "stackup" in ov) else None,
+            stackup_spec=(
+                ov
+                if (ly_objs or ly_map or "stackup" in ov or "eps_r" in ov or "tan_delta" in ov)
+                else None
+            ),
             name=lp.stem,
             margin_x_m=float(
                 ov.get(

@@ -7,12 +7,13 @@ when frequency grids differ), emitting a compact `< 1 KB` `regression_diff` summ
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
+from rfauto_helm.fem.mesh_solver_3d import renormalize_s_matrix_kurokawa
 from rfauto_helm.io.neutral_contract import read_touchstone
 from rfauto_helm.limits import HelmStructuredError
 from rfauto_helm.solver.contract_mask import load_contract_mask
@@ -39,6 +40,41 @@ def _interp_s_to_grid(
     return out
 
 
+def _normalize_port_z(
+    port_z: np.ndarray | Sequence[float] | float | None,
+    n_ports: int,
+    *,
+    default: float = 50.0,
+) -> np.ndarray:
+    """Resolve port reference impedance vector of length ``n_ports``."""
+    if port_z is None:
+        return np.full(n_ports, float(default), dtype=np.float64)
+    arr = np.atleast_1d(np.asarray(port_z, dtype=np.float64)).ravel()
+    if arr.size == 1:
+        val = float(arr[0])
+        if not np.isfinite(val) or val <= 0.0:
+            raise ValueError(f"Invalid port_z={val!r}; expected finite positive Ohm value")
+        return np.full(n_ports, val, dtype=np.float64)
+    if arr.size != n_ports:
+        raise ValueError(f"Expected port_z of length {n_ports}, got {arr.size}")
+    if np.any(~np.isfinite(arr)) or np.any(arr <= 0.0):
+        raise ValueError(f"Invalid port_z={arr.tolist()}; expected finite positive Ohm values")
+    return arr.astype(np.float64, copy=False)
+
+
+def _renorm_s_batch(
+    s_batch: np.ndarray,
+    z_from: np.ndarray,
+    z_to: np.ndarray,
+) -> np.ndarray:
+    if np.allclose(z_from, z_to, rtol=1e-12, atol=1e-12):
+        return s_batch
+    out = np.empty_like(s_batch, dtype=np.complex128)
+    for fi in range(s_batch.shape[0]):
+        out[fi] = renormalize_s_matrix_kurokawa(s_batch[fi], z_from, z_to)
+    return out
+
+
 def _band_margin(
     freqs: np.ndarray,
     s_mat: np.ndarray,
@@ -54,9 +90,19 @@ def _band_margin(
     in_b = (freqs >= f_lo) & (freqs <= f_hi)
     if not np.any(in_b):
         return None, True
-    s_db = 20.0 * np.log10(np.maximum(np.abs(s_mat[in_b, po, pi]), 1.0e-30))
-    limit_db = float(band["limit_db"])
+    metric = str(band.get("metric", "s_db"))
     op = str(band.get("op", "<="))
+    if metric == "s_mag" and str(band.get("unit", "linear")) == "linear":
+        s_mag = np.abs(s_mat[in_b, po, pi])
+        limit = float(band["limit"])
+        margin = (
+            float(limit - np.max(s_mag))
+            if op in ("<=", "<")
+            else float(np.min(s_mag) - limit)
+        )
+        return margin, bool(margin >= 0.0)
+    s_db = 20.0 * np.log10(np.maximum(np.abs(s_mat[in_b, po, pi]), 1.0e-30))
+    limit_db = float(band["limit_db"] if band.get("limit_db") is not None else band["limit"])
     margin = (
         float(limit_db - np.max(s_db))
         if op in ("<=", "<")
@@ -70,6 +116,7 @@ def compute_regression_diff(
     cand_freqs_hz: np.ndarray,
     cand_s_matrix: np.ndarray,
     *,
+    cand_port_z: np.ndarray | Sequence[float] | float | None = None,
     contract_mask: str | Path | Mapping[str, Any] | None = None,
     spurious_threshold_db: float = 6.0,
     band_delta_tol_db: float = 0.05,
@@ -86,6 +133,12 @@ def compute_regression_diff(
             f"Port count mismatch between baseline {base_s.shape[1:]} "
             f"and candidate {cand_s.shape[1:]}"
         )
+
+    n_p = int(cand_s.shape[1])
+    base_z = _normalize_port_z(
+        sp_base.port_z if sp_base.port_z.size > 0 else None, n_p, default=50.0
+    )
+    cand_z = _normalize_port_z(cand_port_z, n_p, default=50.0)
 
     # Evaluate on overlapping frequency interval when grids differ; reject disjoint grids!
     base_min, base_max = float(np.min(base_f)), float(np.max(base_f))
@@ -108,12 +161,25 @@ def compute_regression_diff(
     eval_c = cand_s[ov_mask]
     eval_b = _interp_s_to_grid(base_f, base_s, eval_f)
 
+    # Renormalize both baseline and candidate to a common reference impedance before comparison
+    mask_obj = load_contract_mask(contract_mask) if contract_mask is not None else None
+    common_z_val = (
+        float(mask_obj.get("reference_impedance_ohm", 50.0))
+        if mask_obj is not None
+        else 50.0
+    )
+    if not np.allclose(base_z, cand_z, rtol=1e-12, atol=1e-12) or not np.allclose(
+        base_z, common_z_val, rtol=1e-12, atol=1e-12
+    ):
+        common_z = np.full(n_p, common_z_val, dtype=np.float64)
+        eval_b = _renorm_s_batch(eval_b, base_z, common_z)
+        eval_c = _renorm_s_batch(eval_c, cand_z, common_z)
+
     improved: list[dict[str, Any]] = []
     regressed: list[dict[str, Any]] = []
     in_band_mask = np.zeros(eval_f.size, dtype=bool)
 
-    if contract_mask is not None:
-        mask_obj = load_contract_mask(contract_mask)
+    if mask_obj is not None:
         for band in mask_obj.get("bands", []):
             f_lo_b = float(band["f_min_hz"])
             f_hi_b = float(band["f_max_hz"])

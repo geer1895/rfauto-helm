@@ -456,6 +456,7 @@ def _solve_single_space(
     cancel_token: Any | None = None,
     seed_anchor_indices: Sequence[int] | None = None,
     captured_fields_out: list[np.ndarray] | None = None,
+    verify_meta_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, bool]:
     """Run the synergistic 4-pillar sweep in one linear space (full or symmetry-folded)."""
     if _is_cancelled(cancel_token):
@@ -529,6 +530,11 @@ def _solve_single_space(
     owns_pool = persistent_pools is None
 
     solved_mask = np.zeros(n_freqs, dtype=bool)
+    rb_skipped_meta: dict[int, tuple[float, float]] = {}
+    direct_verified_freqs: list[float] = []
+    unverified_risk_freqs: list[float] = []
+    rb_dark_mode_detected = False
+    verify_warnings: list[str] = []
     S_out = np.zeros((n_freqs, n_ports, n_ports), dtype=np.complex128)
     anchor_indices: list[int] = []
     anchor_snaps_fwd: list[np.ndarray] = []
@@ -1052,6 +1058,11 @@ def _solve_single_space(
                     if X_cap is not None:
                         X_cap[acc_ids] = rb.reconstruct_fields_batch(all_coeffs[acc_ids], B_exc)
                     solved_mask[acc_ids] = True
+                    for _loc_a, _fi_a in enumerate(acc_ids):
+                        rb_skipped_meta[int(_fi_a)] = (
+                            float(rel_b[int(_fi_a)]),
+                            float(var_b[int(_fi_a)]),
+                        )
                     accounting.n_variational_skips += int(acc_ids.size)
                     accounting.max_rel_residual = max(
                         accounting.max_rel_residual, float(np.max(rel_b[acc_ids]))
@@ -1158,6 +1169,11 @@ def _solve_single_space(
                                 all_coeffs[acc_ids], B_exc
                             )
                         solved_mask[acc_ids] = True
+                        for _p_loc, _fi_a in zip(acc_pos, acc_ids, strict=True):
+                            rb_skipped_meta[int(_fi_a)] = (
+                                float(rel_b[int(_p_loc)]),
+                                float(var_b[int(_p_loc)]),
+                            )
                         accounting.n_variational_skips += int(acc_ids.size)
                         accounting.max_rel_residual = max(
                             accounting.max_rel_residual, float(np.max(rel_b[acc_pos]))
@@ -1444,6 +1460,44 @@ def _solve_single_space(
                     if X_cap is not None:
                         X_cap[best_fi] = X_f
                     solved_mask[best_fi] = True
+        # Post-RB dark-mode residual-risk safeguard (H1 / RF-001):
+        # Reduced-order Roussopoulos bounds only see ||A_r^{-1}|| on captured modes and can
+        # silently miss weakly coupled orthogonal high-Q modes when rel_b stalls at O(1e-3..1e-2)
+        # while var_b stays below tau_abs. Directly verify any flagged skipped points.
+        if rb_skipped_meta:
+            risk_thr = 1.0e-3 if n_freqs <= 16 else 5.0e-3
+            risk_candidates = [
+                (rel_v, fi_v, var_v)
+                for fi_v, (rel_v, var_v) in rb_skipped_meta.items()
+                if rel_v > risk_thr
+            ]
+            risk_candidates.sort(key=lambda item: (-item[0], item[1]))
+            for rel_v, fi_v, _var_v in risk_candidates:
+                allow_verify = (
+                    config.max_anchors is None
+                    or len(anchor_indices) < int(config.max_anchors)
+                )
+                f_chk = float(freqs_hz[fi_v])
+                if not allow_verify:
+                    unverified_risk_freqs.append(f_chk)
+                    verify_warnings.append(
+                        f"RB unverified high-residual point at {f_chk / 1.0e9:.6g} GHz "
+                        f"(rel_res={rel_v:.3e} > {risk_thr:.1e}); max_anchors reached."
+                    )
+                    continue
+                s_rb_prev = S_out[fi_v].copy()
+                A_chk = None if use_mkl_pool else get_A(fi_v)
+                build_anchor(fi_v, A_chk)
+                accounting.n_variational_skips = max(0, accounting.n_variational_skips - 1)
+                direct_verified_freqs.append(f_chk)
+                err_chk = float(np.max(np.abs(S_out[fi_v] - s_rb_prev)))
+                if err_chk > float(tau_arr[fi_v]):
+                    rb_dark_mode_detected = True
+                    verify_warnings.append(
+                        f"RB dark-mode mismatch detected at {f_chk / 1.0e9:.6g} GHz "
+                        f"(|dS|={err_chk:.3e} > tau_abs={float(tau_arr[fi_v]):.3e}, "
+                        f"rb_rel_res={rel_v:.3e}); directly verified."
+                    )
     finally:
         # P1-6: Close standalone non-pool anchor backends to avoid leaking native solver handles
         for _sb in standalone_backends:
@@ -1454,9 +1508,193 @@ def _solve_single_space(
             for pool in owned_pools:
                 pool.close()
 
+    if verify_meta_out is not None:
+        direct_verified_freqs.sort()
+        unverified_risk_freqs.sort()
+        if unverified_risk_freqs:
+            v_mode = "rb_unverified_risk"
+        elif direct_verified_freqs:
+            v_mode = "direct_risk_verified"
+        elif rb_skipped_meta:
+            v_mode = "rb_certified"
+        else:
+            v_mode = "direct_full"
+        verify_meta_out["verify_mode"] = v_mode
+        verify_meta_out["verification_mode"] = v_mode
+        verify_meta_out["direct_verified_freqs"] = [
+            float(v) for v in verify_meta_out.get("direct_verified_freqs", [])
+        ] + direct_verified_freqs
+        verify_meta_out["unverified_risk_freqs"] = [
+            float(v) for v in verify_meta_out.get("unverified_risk_freqs", [])
+        ] + unverified_risk_freqs
+        verify_meta_out["rb_dark_mode_detected"] = bool(
+            verify_meta_out.get("rb_dark_mode_detected", False) or rb_dark_mode_detected
+        )
+        w_existing = list(verify_meta_out.get("warnings", []))
+        w_existing.extend(verify_warnings)
+        verify_meta_out["warnings"] = w_existing
+
     if captured_fields_out is not None and X_cap is not None:
         captured_fields_out.append(X_cap)
     return S_out, is_sym
+
+
+def plan_reciprocal_excitations(
+    n_ports: int,
+    target_pairs: Sequence[tuple[int, int]],
+    *,
+    is_reciprocal: bool = True,
+    port_costs: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Plan minimum-cost port excitations covering ``target_pairs`` (Gold-7 / §65.5 / RF-013).
+
+    For reciprocal networks (``is_reciprocal=True``), computes a weighted minimum vertex cover
+    of off-diagonal target pairs while forcing ``x_i = 1`` for any reflection entry ``(i, i)``:
+    exact branch-and-bound for ``n_ports <= 20`` and a deterministic 2-approximation above.
+    For non-reciprocal networks, forces every targeted input column ``col`` to be excited.
+    """
+    n_p = int(n_ports)
+    if n_p < 1:
+        raise ValueError(f"n_ports must be >= 1, got {n_p}")
+    pairs_clean: list[tuple[int, int]] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    for pair in target_pairs:
+        r_i, c_j = int(pair[0]), int(pair[1])
+        if r_i < 0 or r_i >= n_p or c_j < 0 or c_j >= n_p:
+            raise ValueError(
+                f"target_pair ({r_i}, {c_j}) out of bounds for {n_p}-port network"
+            )
+        if (r_i, c_j) not in seen_pairs:
+            seen_pairs.add((r_i, c_j))
+            pairs_clean.append((r_i, c_j))
+
+    if port_costs is None:
+        costs = [1.0] * n_p
+    else:
+        if len(port_costs) != n_p:
+            raise ValueError(f"port_costs length {len(port_costs)} != n_ports {n_p}")
+        costs = [float(v) for v in port_costs]
+        if any(not np.isfinite(c) or c < 0.0 for c in costs):
+            raise ValueError("port_costs entries must be finite and non-negative")
+
+    naive_cols = sorted({c_j for _r_i, c_j in pairs_clean})
+    if not is_reciprocal:
+        excited_nr = naive_cols
+        exc_set_nr = set(excited_nr)
+        ev_nr = [
+            ["directly_solved" if c in exc_set_nr else "unmeasured" for c in range(n_p)]
+            for _r in range(n_p)
+        ]
+        return {
+            "excited_ports": excited_nr,
+            "directly_solved_pairs": list(pairs_clean),
+            "inferred_pairs": [],
+            "total_cost": float(sum(costs[p] for p in excited_nr)),
+            "n_ports": n_p,
+            "n_saved": 0,
+            "is_reciprocal": False,
+            "method": "non_reciprocal_all_columns",
+            "evidence_kind_matrix": ev_nr,
+        }
+
+    forced: set[int] = {r_i for r_i, c_j in pairs_clean if r_i == c_j}
+    edges_set: set[tuple[int, int]] = set()
+    for r_i, c_j in pairs_clean:
+        if r_i == c_j or r_i in forced or c_j in forced:
+            continue
+        u, v = (r_i, c_j) if r_i < c_j else (c_j, r_i)
+        edges_set.add((u, v))
+
+    active_nodes = sorted({p for e in edges_set for p in e})
+    if not edges_set:
+        cover_extra: set[int] = set()
+        method = "exact_forced_only"
+    elif len(active_nodes) <= 20:
+        method = "exact_branch_and_bound"
+        edge_list = sorted(edges_set)
+        best_cost = float("inf")
+        best_cover: set[int] = set(active_nodes)
+
+        def _bnb(rem_edges: list[tuple[int, int]], chosen: set[int], cur_cost: float) -> None:
+            nonlocal best_cost, best_cover
+            if cur_cost >= best_cost - 1.0e-12:
+                return
+            if not rem_edges:
+                best_cost = cur_cost
+                best_cover = set(chosen)
+                return
+            deg: dict[int, int] = {}
+            adj: dict[int, set[int]] = {}
+            for u, v in rem_edges:
+                deg[u] = deg.get(u, 0) + 1
+                deg[v] = deg.get(v, 0) + 1
+                adj.setdefault(u, set()).add(v)
+                adj.setdefault(v, set()).add(u)
+            # Pick highest degree vertex (ties broken deterministically by lowest index)
+            pivot = min(deg.keys(), key=lambda x: (-deg[x], x))
+            # Branch 1: include pivot
+            rem_with = [e for e in rem_edges if e[0] != pivot and e[1] != pivot]
+            chosen.add(pivot)
+            _bnb(rem_with, chosen, cur_cost + costs[pivot])
+            chosen.remove(pivot)
+            # Branch 2: exclude pivot -> must include all neighbors of pivot
+            nbrs = sorted(adj[pivot])
+            rem_without = [
+                e for e in rem_edges if e[0] not in nbrs and e[1] not in nbrs
+            ]
+            add_cost = sum(costs[nb] for nb in nbrs)
+            if cur_cost + add_cost < best_cost - 1.0e-12:
+                for nb in nbrs:
+                    chosen.add(nb)
+                _bnb(rem_without, chosen, cur_cost + add_cost)
+                for nb in nbrs:
+                    chosen.remove(nb)
+
+        _bnb(edge_list, set(), 0.0)
+        cover_extra = best_cover
+    else:
+        method = "deterministic_2approx"
+        # Deterministic primal-dual / local-ratio 2-approximation for weighted vertex cover
+        rem_w = {node: costs[node] for node in active_nodes}
+        cover_extra = set()
+        for u, v in sorted(edges_set):
+            if u in cover_extra or v in cover_extra:
+                continue
+            delta = min(rem_w[u], rem_w[v])
+            rem_w[u] -= delta
+            rem_w[v] -= delta
+            if rem_w[u] <= 1.0e-12:
+                cover_extra.add(u)
+            if rem_w[v] <= 1.0e-12:
+                cover_extra.add(v)
+
+    excited_ports = sorted(forced | cover_extra)
+    exc_set = set(excited_ports)
+    direct_pairs = [(r_i, c_j) for r_i, c_j in pairs_clean if c_j in exc_set]
+    inferred_pairs = [
+        (r_i, c_j) for r_i, c_j in pairs_clean if c_j not in exc_set and r_i in exc_set
+    ]
+    inferred_set = set(inferred_pairs)
+    ev_mat = [
+        [
+            "directly_solved"
+            if c in exc_set
+            else ("inferred_by_reciprocity" if (r, c) in inferred_set else "unmeasured")
+            for c in range(n_p)
+        ]
+        for r in range(n_p)
+    ]
+    return {
+        "excited_ports": excited_ports,
+        "directly_solved_pairs": direct_pairs,
+        "inferred_pairs": inferred_pairs,
+        "total_cost": float(sum(costs[p] for p in excited_ports)),
+        "n_ports": n_p,
+        "n_saved": max(0, len(naive_cols) - len(excited_ports)),
+        "is_reciprocal": True,
+        "method": method,
+        "evidence_kind_matrix": ev_mat,
+    }
 
 
 def run_frequency_sweep(
@@ -1467,6 +1705,8 @@ def run_frequency_sweep(
     obs: np.ndarray | None = None,
     port_z: np.ndarray | float = 50.0,
     excited_ports: Sequence[int] | None = None,
+    target_pairs: Sequence[tuple[int, int]] | None = None,
+    is_reciprocal: bool | None = None,
     config: SolverConfig | None = None,
     semi_affine_components: Sequence[sparse.spmatrix] | None = None,
     coeff_fn: Callable[[float], Sequence[complex]] | None = None,
@@ -1516,13 +1756,31 @@ def run_frequency_sweep(
     obs_all = obs_raw[:, np.newaxis] if obs_raw.ndim == 1 else obs_raw
     n_ports = int(B_all.shape[1])
 
-    if excited_ports is None:
+    reciprocity_plan: dict[str, Any] | None = None
+    if target_pairs is not None:
+        eff_recip = True if is_reciprocal is None else bool(is_reciprocal)
+        reciprocity_plan = plan_reciprocal_excitations(
+            n_ports, target_pairs, is_reciprocal=eff_recip
+        )
+        if excited_ports is None:
+            excited_cols = list(reciprocity_plan["excited_ports"])
+            measured_mask: np.ndarray | None = build_partial_measured_mask(excited_cols, n_ports)
+        else:
+            excited_cols = [int(p) for p in excited_ports]
+            measured_mask = build_partial_measured_mask(excited_cols, n_ports)
+    elif excited_ports is None:
         excited_cols = list(range(n_ports))
-        measured_mask: np.ndarray | None = None
+        measured_mask = None
     else:
         excited_cols = [int(p) for p in excited_ports]
         measured_mask = build_partial_measured_mask(excited_cols, n_ports)
 
+    verify_meta: dict[str, Any] = {
+        "direct_verified_freqs": [],
+        "unverified_risk_freqs": [],
+        "rb_dark_mode_detected": False,
+        "warnings": [],
+    }
     accounting = SweepAccounting(n_freqs=int(freqs.size))
 
     eff_tau_per_freq: np.ndarray | None = tau_abs_per_freq
@@ -1613,6 +1871,7 @@ def run_frequency_sweep(
                         cancel_token=cancel_token,
                         seed_anchor_indices=seed_anchor_indices,
                         captured_fields_out=loc_cap,
+                        verify_meta_out=verify_meta,
                     )
                     return (
                         s_idx,
@@ -1695,6 +1954,7 @@ def run_frequency_sweep(
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
                 captured_fields_out=full_cap_g,
+                verify_meta_out=verify_meta,
             )
             if (
                 capture_fields
@@ -1863,6 +2123,7 @@ def run_frequency_sweep(
                 progress_cb=_safe_progress if progress_cb is not None else None,
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
+                verify_meta_out=verify_meta,
             )
             return s_idx, S_sub, local_acc
 
@@ -1937,6 +2198,7 @@ def run_frequency_sweep(
                     cancel_token=cancel_token,
                     seed_anchor_indices=seed_anchor_indices,
                     captured_fields_out=full_cap_u,
+                    verify_meta_out=verify_meta,
                 )
         else:
             S_total, _ = _solve_single_space(
@@ -1954,6 +2216,7 @@ def run_frequency_sweep(
                 cancel_token=cancel_token,
                 seed_anchor_indices=seed_anchor_indices,
                 captured_fields_out=full_cap_u,
+                verify_meta_out=verify_meta,
             )
         if capture_fields and captured_fields_out is not None and full_cap_u:
             captured_fields_out["fields"] = full_cap_u[0]
@@ -1964,6 +2227,33 @@ def run_frequency_sweep(
         for fi, f_hz in enumerate(freqs):
             S_phys[fi] = s_postprocess_fn(float(f_hz), S_total[fi])
         S_total = S_phys
+
+    # Gold-7 (RF-013): Populate reciprocal-inferred target entries ONLY when reciprocal,
+    # keeping measured_mask strictly True for directly excited columns only.
+    exc_set_final = set(excited_cols)
+    evidence_kind_matrix: list[list[str]] | None = None
+    sweep_warnings: list[str] = list(verify_meta.get("warnings", []))
+    if target_pairs is not None:
+        can_infer = bool(
+            (True if is_reciprocal is None else is_reciprocal)
+            and accounting.is_complex_symmetric
+        )
+        evidence_kind_matrix = [
+            ["directly_solved" if c in exc_set_final else "unmeasured" for c in range(n_ports)]
+            for _r in range(n_ports)
+        ]
+        for pair in target_pairs:
+            r_i, c_j = int(pair[0]), int(pair[1])
+            if c_j in exc_set_final:
+                evidence_kind_matrix[r_i][c_j] = "directly_solved"
+            elif can_infer and r_i in exc_set_final:
+                S_total[:, r_i, c_j] = S_total[:, c_j, r_i]
+                evidence_kind_matrix[r_i][c_j] = "inferred_by_reciprocity"
+        if not can_infer and any(int(p[1]) not in exc_set_final for p in target_pairs):
+            sweep_warnings.append(
+                "Reciprocity inference disabled for non-reciprocal operator; "
+                "unexcited target columns remain unmeasured."
+            )
 
     from rfauto_helm.hardware import detect_hardware_profile
     from rfauto_helm.io.text_io import get_peak_rss_mb
@@ -2010,6 +2300,23 @@ def run_frequency_sweep(
     accounting.t_unaccounted_s = max(0.0, float(accounting.t_total_e2e_s) - sub_sum_e2e)
     conv_dict = accounting.to_dict()
     conv_dict["accuracy_certificate"] = cert.to_dict()
+    v_mode_final = str(verify_meta.get("verify_mode", "direct_full"))
+    unver_list = list(verify_meta.get("unverified_risk_freqs", []))
+    conv_dict["verify_mode"] = v_mode_final
+    conv_dict["verification_mode"] = v_mode_final
+    conv_dict["direct_verified_freqs"] = list(verify_meta.get("direct_verified_freqs", []))
+    conv_dict["unverified_risk_freqs"] = unver_list
+    conv_dict["rb_dark_mode_detected"] = bool(verify_meta.get("rb_dark_mode_detected", False))
+    conv_dict["numerically_converged"] = True
+    conv_dict["signoff_eligible"] = not bool(unver_list)
+    artifacts_dict: dict[str, Any] = {"sparams": "memory:SParamData"}
+    if evidence_kind_matrix is not None:
+        conv_dict["evidence_kind_matrix"] = evidence_kind_matrix
+        artifacts_dict["evidence_kind_matrix"] = evidence_kind_matrix
+    if reciprocity_plan is not None:
+        conv_dict["reciprocity_plan"] = {
+            k: v for k, v in reciprocity_plan.items() if k != "evidence_kind_matrix"
+        }
 
     _emit_progress(
         progress_cb,
@@ -2036,8 +2343,8 @@ def run_frequency_sweep(
         s_params=sparam,
         measured_mask=measured_mask,
         convergence=conv_dict,
-        artifacts={"sparams": "memory:SParamData"},
-        warnings=[],
+        artifacts=artifacts_dict,
+        warnings=sweep_warnings,
     )
     return receipt, accounting
 
@@ -2074,6 +2381,7 @@ def _finalize_unified_receipt(
     ir_hash: str = "",
     extra_artifacts: Mapping[str, Any] | None = None,
     extra_convergence: Mapping[str, Any] | None = None,
+    warnings: Sequence[str] | None = None,
     progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
 ) -> tuple[SolveReceipt, SweepAccounting]:
     """Build unified `AccuracyCertificate (3.0)` + `SolveReceipt` (zero passivity clamping!)."""
@@ -2148,7 +2456,7 @@ def _finalize_unified_receipt(
         measured_mask=measured_mask,
         convergence=conv_dict,
         artifacts=arts,
-        warnings=[],
+        warnings=list(warnings) if warnings is not None else [],
     )
     return receipt, accounting
 
@@ -2257,6 +2565,9 @@ class _FEBISweepPlugin:
         rb_min_seed_cols = min(rb_max_cols, max(2, 2 * max(n_ports, 1)))
         n_anchors_solved = 0
         n_rb_skips = 0
+        n_iter_failed = 0
+        unconverged_freqs: list[float] = []
+        febi_warnings: list[str] = []
         max_exact_res = 0.0
         max_var_s_err = 0.0
         # Real-axis Chebyshev acceleration state for smooth exterior Delta_Y11(f) @ UtV
@@ -2607,6 +2918,17 @@ class _FEBISweepPlugin:
                     total_iters += int(sum(info_f.get("gmres_iters", [])))
                     res_f = float(info_f.get("max_rel_res", 0.0))
                     max_res = max(max_res, res_f)
+                    if info_f.get("converged") is False:
+                        n_iter_failed += 1
+                        unconverged_freqs.append(fh)
+                        for w_i in info_f.get("warnings", ()):
+                            febi_warnings.append(str(w_i))
+                        if not info_f.get("warnings"):
+                            febi_warnings.append(
+                                f"FE-BI solve failed to converge at {fh / 1.0e9:.6g} GHz "
+                                f"(gmres_info={info_f.get('gmres_info')}, "
+                                f"max_rel_res={res_f:.3e})."
+                            )
                     # Conservative variational error bound consistent with Roussopoulos dual gate
                     if not info_f.get("rb_skipped"):
                         max_exact_res = max(max_exact_res, res_f)
@@ -2693,12 +3015,13 @@ class _FEBISweepPlugin:
             n_freqs=int(freqs.size),
             n_anchors=n_anchors_solved if is_native_febi else (1 if freqs.size > 0 else 0),
             n_variational_skips=n_rb_skips,
-            n_iter_converged=int(freqs.size) - n_rb_skips,
+            n_iter_converged=max(0, int(freqs.size) - n_rb_skips - n_iter_failed),
             max_rel_residual=max_res,
             max_var_correction=max_var_corr,
             backend_name=febi_backend_name,
             is_complex_symmetric=True,
         )
+        all_febi_converged = n_iter_failed == 0
         febi_meta: dict[str, Any] = {
             "n_freqs": int(freqs.size),
             "sparse_direct_backend": bk_tag or None,
@@ -2711,6 +3034,10 @@ class _FEBISweepPlugin:
             "rb_basis_size": len(rb_v_cols),
             "n_exact_solves": int(n_anchors_solved),
             "n_rb_skips": int(n_rb_skips),
+            "n_iter_failed": int(n_iter_failed),
+            "unconverged_freqs": list(unconverged_freqs),
+            "numerically_converged": bool(all_febi_converged),
+            "signoff_eligible": bool(all_febi_converged),
             "rb_tau_res": float(rb_tau_res),
             "rb_tau_abs": float(rb_tau_abs),
             "cheb_dy_active": bool(cheb_active),
@@ -2728,7 +3055,14 @@ class _FEBISweepPlugin:
             source=kwargs.get("source"),
             ir_hash=str(kwargs.get("ir_hash", "")),
             extra_artifacts={"febi_meta": febi_meta},
-            extra_convergence={"febi_meta": febi_meta},
+            extra_convergence={
+                "febi_meta": febi_meta,
+                "numerically_converged": bool(all_febi_converged),
+                "signoff_eligible": bool(all_febi_converged),
+                "n_iter_failed": int(n_iter_failed),
+                "unconverged_freqs": list(unconverged_freqs),
+            },
+            warnings=febi_warnings,
             progress_cb=progress_cb,
         )
 
@@ -2930,6 +3264,7 @@ __all__ = [
     "SweepCancelledError",
     "SweepMethodPlugin",
     "_SemiAffineSubspaceTemplate",
+    "plan_reciprocal_excitations",
     "run_frequency_sweep",
     "run_unified_frequency_sweep",
 ]

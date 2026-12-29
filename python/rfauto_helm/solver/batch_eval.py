@@ -294,6 +294,7 @@ def batch_evaluate(
     max_rss_mb: float | None = None,
     contract_mask: str | Path | Mapping[str, Any] | None = None,
     top_k: int | None = None,
+    objective: str | None = None,
     coarse_n_freqs: int = 7,
     stream_ndjson: str | Path | None = None,
     stream_stdout: bool = False,
@@ -358,6 +359,12 @@ def batch_evaluate(
             eff_workers = clamped
 
     loaded_mask = load_contract_mask(contract_mask) if contract_mask is not None else None
+    if top_k is not None and loaded_mask is None and not objective:
+        raise ValueError(
+            "top_k ranking requires either contract_mask or an explicit objective "
+            "(e.g. objective='passivity')."
+        )
+    orig_index_by_id = {str(c["id"]): idx for idx, c in enumerate(cand_list)}
     rfjit_str = str(rfjit_cache_dir) if rfjit_cache_dir is not None else None
     ndjson_path = Path(stream_ndjson) if stream_ndjson is not None else None
     state_path = Path(state_out) if state_out is not None else None
@@ -460,7 +467,12 @@ def batch_evaluate(
         survivors = [
             r for r in stage1_results if r.get("ok", False) and not r.get("pruned", False)
         ]
-        survivors.sort(key=lambda r: float(r.get("score", 0.0)), reverse=True)
+        survivors.sort(
+            key=lambda r: (
+                -float(r.get("score", 0.0)),
+                orig_index_by_id.get(str(r["id"]), 0),
+            )
+        )
         if top_k is not None:
             survivors = survivors[: max(0, int(top_k))]
         stage2_candidates = [

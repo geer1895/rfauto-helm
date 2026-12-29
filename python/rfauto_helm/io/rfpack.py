@@ -202,6 +202,15 @@ def export_rfpack(
     load_pull_receipt: dict[str, Any] | None = None,
     layout_ports_path: str | Path | None = None,
     layout_ports: dict[str, Any] | None = None,
+    measured_mask: np.ndarray | None = None,
+    design_id: str | None = None,
+    geometry_revision: str | None = None,
+    solve_request_id: str | None = None,
+    solve_receipt_id: str | None = None,
+    observation_id: str | None = None,
+    artifact_id: str | None = None,
+    derived_from: str | None = None,
+    reexport_of: str | None = None,
     extra_payloads: Mapping[str, Any] | None = None,
     created_by: str = "rfauto-helm",
 ) -> Path:
@@ -332,6 +341,29 @@ def export_rfpack(
         "files": files_map,
         "files_sha256": files_sha256,
     }
+    eff_mask = measured_mask if measured_mask is not None else receipt.measured_mask
+    if eff_mask is not None:
+        manifest["measured_mask"] = np.asarray(eff_mask, dtype=bool).tolist()
+    prov_fields: dict[str, Any] = {}
+    existing_prov = receipt.artifacts.get("provenance_chain")
+    if isinstance(existing_prov, Mapping):
+        prov_fields.update(existing_prov)
+    for k_p, v_p in (
+        ("design_id", design_id),
+        ("geometry_revision", geometry_revision),
+        ("solve_request_id", solve_request_id),
+        ("solve_receipt_id", solve_receipt_id),
+        ("observation_id", observation_id),
+        ("artifact_id", artifact_id),
+        ("derived_from", derived_from),
+        ("reexport_of", reexport_of),
+    ):
+        if v_p is not None:
+            prov_fields[k_p] = str(v_p)
+    if prov_fields:
+        prov_fields.setdefault("schema_version", "1.0")
+        prov_fields.setdefault("touchstone_sha256", ts_sha)
+        manifest["provenance_chain"] = prov_fields
     manifest_bytes = (json.dumps(manifest, allow_nan=False, indent=2) + "\n").encode("utf-8")
 
     with zipfile.ZipFile(target, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -399,6 +431,8 @@ def load_rfpack(zip_path: str | Path) -> dict[str, Any]:
         "touchstone_name": ts_name,
         "touchstone_bytes": ts_bytes,
         "files": parsed_files,
+        "measured_mask": manifest.get("measured_mask"),
+        "provenance_chain": manifest.get("provenance_chain"),
     }
 
 

@@ -180,6 +180,25 @@ def load_any_layout_or_cam_to_ir(
         )
     if suf == ".json":
         ir = LayoutDesignIR.from_json(read_text_bom_safe(lp))
+        if eff_layers_from_spec is not None:
+            ir.layers = list(eff_layers_from_spec)
+        elif ("eps_r" in sp_dict or "tan_delta" in sp_dict) and ir.layers:
+            updated_layers: list[StackupLayer] = []
+            for ly in ir.layers:
+                if float(ly.eps_r) > 1.01:
+                    updated_layers.append(
+                        StackupLayer(
+                            name=ly.name,
+                            y_bot_m=ly.y_bot_m,
+                            y_top_m=ly.y_top_m,
+                            eps_r=float(sp_dict.get("eps_r", ly.eps_r)),
+                            tan_delta=float(sp_dict.get("tan_delta", ly.tan_delta)),
+                            tag=ly.tag,
+                        )
+                    )
+                else:
+                    updated_layers.append(ly)
+            ir.layers = updated_layers
         if not ir.source_meta:
             ir.source_meta = {"format": "layout_ir_json", "x_offset_m": 0.0, "z_offset_m": 0.0}
         return ir
