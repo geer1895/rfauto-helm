@@ -64,7 +64,8 @@ def _extract_port_impedance_telemetry(
     modal_z0: list[float | None] = []
     for p_idx in range(len(pz_refs)):
         val: float | None = None
-        if p_idx < len(disp_list):
+        is_lp = p_idx < len(lumped_flags) and bool(lumped_flags[p_idx])
+        if not is_lp and p_idx < len(disp_list):
             dspec = disp_list[p_idx]
             samples = [
                 float(z)

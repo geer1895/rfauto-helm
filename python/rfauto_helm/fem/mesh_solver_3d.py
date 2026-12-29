@@ -973,14 +973,17 @@ class General3DPortSystem:
         class _FEBIWoodburyContext:
             """Reusable exact ``complex128`` ABC pool + cached Woodbury anchor ``K_a^{-1}``."""
 
-            def __init__(self) -> None:
+            def __init__(self, backend_obj: Any | None = None) -> None:
+                self._backend_obj: Any | None = backend_obj
                 self._pool: Any = None
                 self._slot: Any = None
                 self._ia: np.ndarray | None = None
                 self._ja: np.ndarray | None = None
                 self._is_mkl: bool = False
+                self._use_generic_backend: bool = False
                 self._n_sym: int = 0
                 self._n_num: int = 0
+                self.actual_direct_backend: str = ""
                 self.f_anchor_hz: float | None = None
                 self.lu_Ka: tuple[np.ndarray, np.ndarray] | None = None
                 self.anchor_is_c64: bool = False
@@ -989,6 +992,16 @@ class General3DPortSystem:
                 self.last_u_sol: np.ndarray | None = None
                 self.recycle_U: list[np.ndarray] = []
                 self.max_recycle: int = 8
+
+            def _want_mkl(self) -> bool:
+                if self._backend_obj is not None:
+                    return isinstance(self._backend_obj, MKLPardisoBackend)
+                return bool(MKLPardisoBackend.is_available())
+
+            def _want_faer(self) -> bool:
+                if self._backend_obj is not None:
+                    return isinstance(self._backend_obj, FaerSparseBackend)
+                return not bool(MKLPardisoBackend.is_available())
 
             def append_recycle(self, u_vec: np.ndarray) -> None:
                 """Append boundary solution vector via Hermitian MGS2 (no `.vdot(`!)."""
@@ -1009,11 +1022,12 @@ class General3DPortSystem:
                     self.recycle_U.pop(0)
 
             def factorize_abc(self, mat: sparse.spmatrix) -> None:
-                if MKLPardisoBackend.is_available():
+                if self._want_mkl():
                     a_u = _prepare_upper_csr_with_explicit_diag(mat)
                     if (
                         self._pool is None
                         or not self._is_mkl
+                        or self._use_generic_backend
                         or self._ia is None
                         or self._ja is None
                         or not np.array_equal(a_u.indptr, self._ia)
@@ -1031,19 +1045,22 @@ class General3DPortSystem:
                             max_live_slots=1,
                         )
                         self._is_mkl = True
+                        self._use_generic_backend = False
                         self._n_sym += 1
                     a_vals = _align_csr_values_to_pattern(
                         mat, self._ia, self._ja, upper_only=True
                     )
                     self._slot = self._pool.factorize_values(a_vals)
+                    self.actual_direct_backend = "mkl_pardiso"
                     self._n_num += 1
-                else:
+                elif self._want_faer():
                     a_csc = mat.tocsc()
                     a_csc.sum_duplicates()
                     a_csc.sort_indices()
                     if (
                         self._pool is None
                         or self._is_mkl
+                        or self._use_generic_backend
                         or self._ia is None
                         or self._ja is None
                         or not np.array_equal(a_csc.indptr, self._ia)
@@ -1061,15 +1078,36 @@ class General3DPortSystem:
                             max_live_slots=1,
                         )
                         self._is_mkl = False
+                        self._use_generic_backend = False
                         self._n_sym += 1
                     self._slot = self._pool.factorize_values(
                         np.ascontiguousarray(a_csc.data, dtype=np.complex128)
+                    )
+                    self.actual_direct_backend = "faer_sparse"
+                    self._n_num += 1
+                else:
+                    bk = self._backend_obj
+                    assert bk is not None
+                    try:
+                        bk.factorize(mat, is_complex_symmetric=True, precision="complex128")
+                    except TypeError:
+                        bk.factorize(mat)
+                    self._is_mkl = False
+                    self._use_generic_backend = True
+                    self._slot = bk
+                    self.actual_direct_backend = str(
+                        getattr(bk, "active_backend", getattr(bk, "name", "custom"))
                     )
                     self._n_num += 1
 
             def solve(self, rhs: np.ndarray) -> np.ndarray:
                 assert self._slot is not None
-                return np.asarray(self._slot.solve(rhs), dtype=np.complex128)
+                rhs_in = (
+                    np.asfortranarray(rhs, dtype=np.complex128)
+                    if self._use_generic_backend and rhs.ndim == 2
+                    else rhs
+                )
+                return np.asarray(self._slot.solve(rhs_in), dtype=np.complex128)
 
             def ensure_anchor(
                 self,
@@ -1094,7 +1132,7 @@ class General3DPortSystem:
 
                 if (
                     not reuse_current_slot
-                    and MKLPardisoBackend.is_available()
+                    and self._want_mkl()
                     and 0 < n1_loc <= 3200
                     and cplr._M11_lu is not None
                 ):
@@ -1128,6 +1166,7 @@ class General3DPortSystem:
                         g_a = np.ascontiguousarray(0.5 * (g_cand + g_cand.T), dtype=np.complex128)
                         slot_ready = False
                         anchor_method = "mkl_pardiso_bordered_schur"
+                        self.actual_direct_backend = "mkl_pardiso"
                     except Exception:
                         g_a = None
                         slot_ready = False
@@ -1176,6 +1215,7 @@ class General3DPortSystem:
                     self._pool.close()
                 self._pool = None
                 self._slot = None
+                self._use_generic_backend = False
                 self._ia = None
                 self._ja = None
 
@@ -1213,13 +1253,16 @@ class General3DPortSystem:
         owns_ctx = False
         if woodbury_ctx is not None:
             ctx = woodbury_ctx
+            if shared_backend is not None and ctx._backend_obj is None:
+                ctx._backend_obj = shared_backend
         elif shared_backend is not None and hasattr(shared_backend, "_febi_woodbury_ctx"):
             ctx = shared_backend._febi_woodbury_ctx
-        elif shared_backend is not None and isinstance(
-            shared_backend, (MKLPardisoBackend, FaerSparseBackend)
-        ):
-            ctx = _FEBIWoodburyContext()
-            shared_backend._febi_woodbury_ctx = ctx  # type: ignore[union-attr]
+        elif shared_backend is not None:
+            ctx = _FEBIWoodburyContext(backend_obj=shared_backend)
+            try:
+                shared_backend._febi_woodbury_ctx = ctx
+            except (AttributeError, TypeError):
+                owns_ctx = True
         else:
             ctx = _FEBIWoodburyContext()
             owns_ctx = True

@@ -11,7 +11,7 @@ Enforces:
 
 Note on live verification: verified against `nvmath.sparse.advanced.DirectSolver` API contract
 and unit-tested on Iron Rule 4 guards offline; full H200/A100/RTX runtime validation requires
-CUDA hardware with `pip install "rfauto-helm[gpu]"`.
+CUDA hardware with `pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git"`.
 """
 
 from __future__ import annotations
@@ -272,7 +272,9 @@ class CuDSSBackend:
             raise RuntimeError(
                 "NVIDIA cuDSS backend is unavailable on this host "
                 "(requires CUDA GPU + nvmath-python >= 1.1.0; install with "
-                "`pip install \"rfauto-helm[gpu]\"`). Use backend='auto' for CPU fallback."
+                '`pip install "rfauto-helm[gpu] @ '
+                'git+https://github.com/geer1895/rfauto-helm.git"`). '
+                "Use backend='auto' for CPU fallback."
             )
         self._dtype = np.dtype(np.complex64 if precision == "complex64" else np.complex128)
         self._is_complex_symmetric = bool(is_complex_symmetric)

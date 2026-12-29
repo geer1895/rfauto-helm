@@ -221,6 +221,7 @@ def helm_solve_board(
     verify_full_cold: bool = False,
     worst_case_corner: bool = False,
     baseline: str | None = None,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """Run 2.5D board-level prism FEM + DC-anchored Krylov sweep (or `dry_run=True` preflight).
 
@@ -239,9 +240,10 @@ def helm_solve_board(
     if isinstance(spec, Mapping):
         spec_overrides = dict(spec)
     elif isinstance(spec, str) and spec.strip():
+        from rfauto_helm.cli.common import resolve_spec_path
         from rfauto_helm.io.text_io import read_text_bom_safe
 
-        loaded_sp = json.loads(read_text_bom_safe(spec))
+        loaded_sp = json.loads(read_text_bom_safe(resolve_spec_path(spec)))
         if not isinstance(loaded_sp, dict):
             raise ValueError("spec JSON must be an object")
         spec_overrides = dict(loaded_sp)
@@ -306,6 +308,7 @@ def helm_solve_board(
             etch_corners_um=None if etch_corners_um is None else float(etch_corners_um),
             etch_out_dir=etch_out_dir,
             rfjit_cache_dir=rfjit_cache_dir,
+            backend=str(backend or "auto"),
         )
     model = res["model"]
     sw = res["sweep"]
@@ -451,10 +454,19 @@ def helm_solve_board(
         "ok": bool(poy.passed),
         "engine_version": __version__,
         "case": eff_case,
+        "backend_name": str(res.get("backend_name") or ""),
         "n_freqs": int(sw.freqs_hz.size),
         "n_ports": n_out_ports,
         "port_z0_ohms": [float(z) for z in port_z_arr],
-        "port_modal_z0_ohms": [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]],
+        "port_modal_z0_ohms": (
+            [
+                float(z) if z is not None else None
+                for z in res["reported_modal_z0_ohms"][:n_out_ports]
+            ]
+            if isinstance(res.get("reported_modal_z0_ohms"), list)
+            and len(res["reported_modal_z0_ohms"]) >= n_out_ports
+            else [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]]
+        ),
         "n_free_dofs": int(model.n_free),
         "n_factorizations": int(sw.n_factorizations),
         "has_dc_anchor": bool(sw.has_dc_anchor),
@@ -538,6 +550,7 @@ def helm_solve_board(
             spec_overrides=spec_overrides,
             layout_file=layout_file,
             smd_bindings=smd_bindings,
+            backend=str(backend or "auto"),
         )
     if worst_case_corner:
         from rfauto_helm.solver.contract_closure import hunt_worst_case_corner
@@ -549,6 +562,8 @@ def helm_solve_board(
             sweep=sw,
             mask=contract_mask,
             spec_overrides=spec_overrides,
+            layout_file=layout_file,
+            backend=str(backend or "auto"),
         )
     if baseline is not None:
         from rfauto_helm.signoff.regression_diff import compute_regression_diff
@@ -608,9 +623,10 @@ def helm_solve_hb(
 
         pf_spec: dict[str, Any] = {"case": str(case)}
         if spec_path is not None:
+            from rfauto_helm.cli.common import resolve_spec_path
             from rfauto_helm.io.text_io import read_text_bom_safe
 
-            raw_pf = json.loads(read_text_bom_safe(spec_path))
+            raw_pf = json.loads(read_text_bom_safe(resolve_spec_path(spec_path)))
             if isinstance(raw_pf, dict):
                 pf_spec.update(raw_pf)
         if f0_ghz is not None:
@@ -634,11 +650,14 @@ def helm_solve_hb(
         check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_mb))
 
     if autonomous:
+        from rfauto_helm.cli.common import resolve_spec_path
         from rfauto_helm.io.text_io import read_text_bom_safe
         from rfauto_helm.solver.piecewise_hb import solve_autonomous_oscillator_hb
 
         spec_d: dict[str, Any] = (
-            json.loads(read_text_bom_safe(spec_path)) if spec_path is not None else {}
+            json.loads(read_text_bom_safe(resolve_spec_path(spec_path)))
+            if spec_path is not None
+            else {}
         )
         osc_out = solve_autonomous_oscillator_hb(
             topology=str(spec_d.get("topology", "vdp_rlc")),
@@ -676,9 +695,11 @@ def helm_solve_hb(
         resource_guard(threads=threads, max_rss_mb=max_rss_mb, deterministic=bool(deterministic)),
         deterministic_execution(bool(deterministic)),
     ):
+        from rfauto_helm.cli.common import resolve_spec_path
+
         res = run_hb_case(
             case=str(case),
-            spec=spec_path,
+            spec=str(resolve_spec_path(spec_path)) if spec_path is not None else None,
             f0_hz=f0_hz_arg,
             n_harmonics=n_harm_arg,
             pin_dbm=pin_dbm,
@@ -869,10 +890,12 @@ def helm_load_pull(
     df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
     n_harm_arg = None if n_harmonics is None else int(n_harmonics)
+    from rfauto_helm.cli.common import resolve_spec_path
+
     with deterministic_execution(bool(deterministic)):
         lp = run_hb_load_pull(
             case=str(case),
-            spec=spec_path,
+            spec=str(resolve_spec_path(spec_path)) if spec_path is not None else None,
             f0_hz=f0_hz_arg,
             n_harmonics=n_harm_arg,
             pin_dbm=pin_dbm,
@@ -994,7 +1017,7 @@ def helm_extract_poles_q(
     if method not in ("auto", "cork", "feast"):
         raise ValueError(f"method must be 'auto', 'cork', or 'feast', got {method!r}")
 
-    label, comps, coeff_fn, def_lo, def_hi, n_dofs = _resolve_eigen_operator(
+    label, comps, coeff_fn, def_lo, def_hi, n_dofs, _resolved_target = _resolve_eigen_operator(
         case=case,
         archetype=archetype,
         spec_path=spec_path,
@@ -1032,6 +1055,7 @@ def helm_extract_poles_q(
                 "freq_real_hz": float(m.freq_real_hz),
                 "freq_imag_hz": float(m.freq_complex_hz.imag),
                 "q_unloaded": float(m.q_unloaded) if fin_q else None,
+                "q_kind": "loaded_from_poles",
                 "is_lossless_infinite_q": not fin_q,
                 "rel_residual": float(m.rel_residual),
             }
@@ -1107,6 +1131,8 @@ def helm_solve_geom(
     max_delta_s: float | None = None,
     max_amr_passes: int = 4,
     hybrid_hp: bool = False,
+    order_mode: str = "2",
+    backend: str = "auto",
     curved_p2: bool = False,
     cma_modes: int = 0,
     cma_out: str | None = None,
@@ -1141,7 +1167,18 @@ def helm_solve_geom(
     if dry_run:
         from rfauto_helm.solver.preflight import preflight_spec
 
-        pf_spec: dict[str, Any] = dict(spec) if isinstance(spec, Mapping) else {}
+        pf_spec: dict[str, Any] = {}
+        if isinstance(spec, Mapping):
+            pf_spec = dict(spec)
+        elif isinstance(spec, str) and spec.strip():
+            import json as _json
+
+            from rfauto_helm.cli.common import resolve_spec_path
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            raw_pf_g = _json.loads(read_text_bom_safe(resolve_spec_path(spec)))
+            if isinstance(raw_pf_g, dict):
+                pf_spec = dict(raw_pf_g)
         if archetype is not None:
             pf_spec["archetype"] = archetype
         if f_start_hz is not None:
@@ -1159,7 +1196,19 @@ def helm_solve_geom(
     if max_rss_mb is not None:
         from rfauto_helm.solver.preflight import _estimate_dofs
 
-        pf_sp: dict[str, Any] = dict(spec) if isinstance(spec, Mapping) else {}
+        pf_sp: dict[str, Any] = {}
+        if isinstance(spec, Mapping):
+            pf_sp = dict(spec)
+        elif isinstance(spec, str) and spec.strip():
+            import json as _json
+
+            from rfauto_helm.cli.common import resolve_spec_path
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            with __import__("contextlib").suppress(Exception):
+                raw_s_g = _json.loads(read_text_bom_safe(resolve_spec_path(spec)))
+                if isinstance(raw_s_g, dict):
+                    pf_sp = dict(raw_s_g)
         if archetype is not None:
             pf_sp["archetype"] = archetype
         est_d, est_nz = _estimate_dofs("geom", pf_sp, None)
@@ -1182,6 +1231,8 @@ def helm_solve_geom(
             max_delta_s=max_delta_s,
             max_amr_passes=int(max_amr_passes),
             hybrid_hp=bool(hybrid_hp),
+            order_mode=str(order_mode or "2"),
+            backend=str(backend or "auto"),
             curved_p2=bool(curved_p2),
             cma_modes=int(cma_modes),
             cma_out=cma_out,
@@ -1364,7 +1415,7 @@ def _compact_solve(mode: str, params: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"Unsupported mode {mode!r}; expected case|board|geom|hb|load_pull|eigen")
 
     if dry_run:
-        pf_mode = "hb" if m == "load_pull" else ("geom" if m == "eigen" else "board")
+        pf_mode = "hb" if m == "load_pull" else ("geom" if m in ("eigen", "case") else "board")
         return preflight_spec(p, mode=pf_mode, max_rss_mb=max_rss_mb)
 
     if max_rss_mb is not None:

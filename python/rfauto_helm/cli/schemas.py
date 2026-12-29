@@ -113,6 +113,16 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             "clean_boolean": {"type": "boolean", "default": True},
             "simplify_tol_m": {"type": "number", "minimum": 0.0, "default": 0.0},
             "use_edge_grading": {"type": "boolean", "default": True},
+            "edge_h_m": {"type": "number", "exclusiveMinimum": 0.0},
+            "ny_edge_graded": {"type": "integer", "minimum": 2},
+            "stackup": {"type": "object"},
+            "dispersive": {
+                "type": "object",
+                "description": (
+                    "Optional causal dispersive dielectric model (Debye or Djordjevic-Sarkar) "
+                    "for microstrip_50ohm, stripline_50ohm, or waveguide_prism."
+                ),
+            },
             "layer_y_map": {
                 "type": "object",
                 "description": (
@@ -154,6 +164,10 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 "use_snap_cdt",
                 "use_voronoi_lfs",
                 "lfs_scale",
+                "use_edge_grading",
+                "edge_h_m",
+                "ny_edge_graded",
+                "dispersive",
                 "z0_ohms",
                 "port_z0_ohm",
             ],
@@ -166,6 +180,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 "length_m",
                 "eps_r",
                 "tan_delta",
+                "dispersive",
                 "nx",
                 "ny",
                 "copper_thickness_m",
@@ -194,6 +209,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 "length_m",
                 "eps_r",
                 "tan_delta",
+                "dispersive",
                 "nx",
                 "ny",
                 "p_z",
@@ -271,26 +287,40 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 ],
                 "description": "Built-in PrismBoardModel case when y_em_re/s_em_re are omitted.",
             },
+            "devices": {
+                "type": "array",
+                "description": "Optional multi-device list for multi-device HB specifications.",
+            },
             "autonomous": {
                 "type": "boolean",
                 "default": False,
                 "description": (
-                    "Run autonomous oscillator HB + Kurokawa/Barkhausen stability audit."
+                    "CLI flag alias (--autonomous): autonomous oscillator HB + stability audit."
                 ),
             },
             "xparam_out": {
                 "type": "string",
-                "description": "Optional output JSON path for PHD / X-parameter export.",
+                "description": "CLI flag alias (--xparam-out): PHD / X-parameter export path.",
             },
             "ndf_out": {
                 "type": "string",
-                "description": "Optional output JSON path for Platzker NDF loop-stability export.",
+                "description": (
+                    "CLI flag alias (--ndf-out): Platzker NDF loop-stability export path."
+                ),
             },
             "hb_noise_out": {
                 "type": "string",
-                "description": (
-                    "Optional output JSON path for conversion-matrix HB phase-noise export."
-                ),
+                "description": "CLI flag alias (--hb-noise-out): conversion-matrix noise export.",
+            },
+            "r_s": {
+                "type": "number",
+                "minimum": 0.0,
+                "description": "Optional series resistance (Ohm).",
+            },
+            "r_dc_feed": {
+                "type": "number",
+                "minimum": 0.0,
+                "description": "Optional DC feed resistance (Ohm).",
             },
             "device_kind": {
                 "type": "string",
@@ -432,6 +462,7 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
             {"$ref": "#/$defs/multilayer_microstrip"},
             {"$ref": "#/$defs/coax_ogrid"},
             {"$ref": "#/$defs/patch_antenna"},
+            {"$ref": "#/$defs/floquet_unit_cell"},
             {"$ref": "#/$defs/layout_ir"},
         ],
         "$defs": {
@@ -618,6 +649,15 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                 "properties": {
                     "archetype": {"enum": ["patch_antenna", "rect_patch_antenna"]},
                     "name": {"type": "string"},
+                    "feed_x_m": {
+                        "type": "number",
+                        "description": "Alias for coaxial probe feed X offset (m).",
+                    },
+                    "z0_ohm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "description": "Alias for z_ref_ohm (Ohm).",
+                    },
                     "patch_length_m": {
                         "type": "number",
                         "exclusiveMinimum": 0.0,
@@ -900,8 +940,33 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     "lumped_elements": {
                         "type": "array",
                         "description": "Internal lumped R/L/C strip elements.",
-                        "items": {"type": "object"},
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "kind": {"type": "string", "enum": ["R", "L", "C"]},
+                                "value_si": {"type": "number", "exclusiveMinimum": 0.0},
+                                "pad1_xz_m": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                },
+                                "pad2_xz_m": {
+                                    "type": "array",
+                                    "items": {"type": "number"},
+                                    "minItems": 2,
+                                    "maxItems": 2,
+                                },
+                                "y_m": {"type": "number"},
+                                "width_m": {"type": "number", "exclusiveMinimum": 0.0},
+                            },
+                        },
                     },
+                    "keepouts": {"type": "array", "items": {"type": "object"}},
+                    "trace_segments": {"type": "array", "items": {"type": "object"}},
+                    "component_pads": {"type": "array", "items": {"type": "object"}},
+                    "source_meta": {"type": "object"},
                     "ports": {
                         "type": "array",
                         "description": (
@@ -965,15 +1030,8 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                     },
                     "enclosure_kind": {
                         "type": "string",
-                        "enum": ["pec", "abc", "febi", "upml", "cavity"],
+                        "enum": ["pec", "cavity", "abc", "febi"],
                         "default": "pec",
-                    },
-                    "floquet_unit_cell": {
-                        "type": "object",
-                        "description": (
-                            "Periodic Floquet unit-cell specification (kx/ky phase shift "
-                            "or incidence angle theta/phi)."
-                        ),
                     },
                     "adjoint_modes": {
                         "type": "array",
@@ -982,6 +1040,43 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                         ),
                         "items": {"type": "object"},
                     },
+                    "floquet_unit_cell": {
+                        "type": "object",
+                        "description": (
+                            "Periodic Floquet unit-cell specification (kx/ky phase shift "
+                            "or incidence angle theta/phi)."
+                        ),
+                    },
+                },
+            },
+            "floquet_unit_cell": {
+                "type": "object",
+                "description": (
+                    "Periodic Bloch-Floquet phased-array / metasurface unit cell "
+                    "(plane_wave or lumped_probe excitation)."
+                ),
+                "properties": {
+                    "archetype": {"const": "floquet_unit_cell"},
+                    "name": {"type": "string"},
+                    "dx_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "dz_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "length_y_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "nx": {"type": "integer", "minimum": 1},
+                    "ny": {"type": "integer", "minimum": 2},
+                    "nz": {"type": "integer", "minimum": 1},
+                    "theta_deg": {"type": "number"},
+                    "phi_deg": {"type": "number"},
+                    "feed_mode": {"type": "string", "enum": ["plane_wave", "lumped_probe"]},
+                    "conformal_patch_grid": {"type": "boolean"},
+                    "probe_xz_m": {
+                        "type": "array",
+                        "items": {"type": "number"},
+                        "minItems": 2,
+                        "maxItems": 2,
+                    },
+                    "probe_height_m": {"type": "number", "exclusiveMinimum": 0.0},
+                    "probe_z0_ohm": {"type": "number", "exclusiveMinimum": 0.0},
+                    "detect_scan_blindness": {"type": "boolean"},
                 },
             },
         },
@@ -1057,12 +1152,39 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                             },
                         },
                     },
-                    "pec_tags": {"type": "array", "items": {"type": "integer"}},
-                    "pmc_tags": {"type": "array", "items": {"type": "integer"}},
-                    "abc_tags": {"type": "array", "items": {"type": "integer"}},
-                    "sibc_tags": {"type": "array", "items": {"type": "integer"}},
+                    "pec_tags": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Physical surface tags assigned PEC boundary.",
+                    },
+                    "pmc_tags": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Physical surface tags assigned PMC boundary.",
+                    },
+                    "abc_tags": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Physical surface tags assigned first-order ABC.",
+                    },
+                    "sibc_tags": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Physical surface tags assigned SIBC conductor loss.",
+                    },
+                    "febi_tags": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "description": "Physical surface tags assigned FE-BI radiation boundary.",
+                    },
+                    "lumped_rlc_tags": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Optional lumped RLC surface tag specs.",
+                    },
                     "ports": {
                         "type": "array",
+                        "description": "1-based port surface definitions.",
                         "items": {
                             "type": "object",
                             "required": ["surface_tag"],
@@ -1074,6 +1196,9 @@ def _build_cli_spec_schemas() -> dict[str, dict[str, Any]]:
                                     "enum": ["tem_or_waveport", "waveport", "lumped_port"],
                                 },
                                 "z0_ohm": {"type": "number", "exclusiveMinimum": 0.0},
+                                "z0_mode": {"type": "string"},
+                                "integration_line": {"type": "array"},
+                                "polarity_hint": {"type": "array"},
                                 "port_axis_dir": {
                                     "type": "array",
                                     "items": {"type": "number"},

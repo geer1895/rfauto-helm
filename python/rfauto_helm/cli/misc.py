@@ -613,6 +613,8 @@ def _cmd_corners(args: argparse.Namespace) -> int:
         )
         return 2
 
+    if bool(getattr(args, "deterministic", False)):
+        base_spec["deterministic"] = True
     rec_nom = rfauto_helm_solver.solve(base_spec)
     nom_name = "nominal.s2p"
     write_touchstone(out_dir / nom_name, rec_nom.s_params)

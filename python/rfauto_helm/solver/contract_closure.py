@@ -485,6 +485,7 @@ def close_board_to_contract(
     layout_file: str | Path | None = None,
     smd_bindings: Any | None = None,
     beta: float = 2.0,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """Close board S-parameters toward `contract_mask` via analytical smooth adjoint gradients."""
     from rfauto_helm.fem.prism_board_solver import run_board_case
@@ -653,7 +654,9 @@ def close_board_to_contract(
             if f_worst <= 0.0:
                 pos = freqs[freqs > 0.0]
                 f_worst = float(pos[pos.size // 2]) if pos.size else 1.0e9
-            direct = model.solve_direct_ruiz(f_worst, precision="c64_direct")
+            direct = model.solve_direct_ruiz(
+                f_worst, precision="c64_direct", backend=backend
+            )
             ds_map = _eval_dS_dtheta_board_diel(model, f_worst, direct["x"], direct_info=direct)
             _, g_s, _ = smooth_contract_loss_and_grad(
                 np.array([f_worst]), np.asarray(direct["s"])[None, :, :], mask_obj, beta=beta
@@ -686,6 +689,7 @@ def close_board_to_contract(
             smd_bindings=cold_smd_ov,
             spec_overrides=cold_spec_ov,
             deterministic=True,
+            backend=backend,
         )
         s_cold = np.asarray(cold["sweep"].s_matrices, dtype=np.complex128)
         abs_err = float(np.max(np.abs(s_final - s_cold)))
@@ -713,6 +717,8 @@ def hunt_worst_case_corner(
     sigma_frac: float = 0.02,
     corner_tol: Mapping[str, float] | None = None,
     out_dir: str | Path | None = None,
+    layout_file: str | Path | None = None,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """2-solve adjoint CEGIS adversarial worst-case corner hunter.
 
@@ -725,7 +731,14 @@ def hunt_worst_case_corner(
     freqs = np.asarray(freqs_hz, dtype=np.float64).ravel()
     ov = dict(spec_overrides or {})
     if model is None or sweep is None:
-        nom = run_board_case(case_name, freqs, spec_overrides=ov, deterministic=True)
+        nom = run_board_case(
+            case_name,
+            freqs,
+            layout_file=layout_file,
+            spec_overrides=ov,
+            deterministic=True,
+            backend=backend,
+        )
         model = nom["model"]
         sweep = nom["sweep"]
 
@@ -768,7 +781,7 @@ def hunt_worst_case_corner(
         f_worst = float(pos[0]) if pos.size else 1.0e9
 
     # Solve #1: Single reciprocal adjoint at f_worst
-    direct = model.solve_direct_ruiz(f_worst, precision="c64_direct")
+    direct = model.solve_direct_ruiz(f_worst, precision="c64_direct", backend=backend)
     ds_map = _eval_dS_dtheta_board_diel(model, f_worst, direct["x"], direct_info=direct)
     s_fw = np.asarray(direct["s"][po, pi], dtype=np.complex128)
     s_mag2 = max(float(np.real(s_fw * np.conj(s_fw))), 1.0e-30)
@@ -809,20 +822,54 @@ def hunt_worst_case_corner(
         adv_params[pname] = float(new_val)
 
     # Solve #2: Build perturbed model directly & execute exactly 1 cold direct solve at f_worst
-    adv_model = _build_board_model_only(case_name, adv_params)
-    if adv_model is not None:
-        adv_direct = adv_model.solve_direct_ruiz(f_worst, precision="c64_direct")
-        adv_port_z = np.asarray(adv_model.port_z0_ohms[:n_p], dtype=np.float64)
-    else:
+    eff_layout = layout_file if layout_file is not None else ov.get("layout_file")
+    if eff_layout is not None:
+        adv_ov = dict(ov)
+        if isinstance(adv_ov.get("layers"), list) and adv_ov["layers"]:
+            new_layers = []
+            for ly_d in adv_ov["layers"]:
+                nd = dict(ly_d)
+                if float(nd.get("eps_r", 1.0)) > 1.01:
+                    nd["eps_r"] = float(adv_params["eps_r"])
+                    nd["tan_delta"] = float(adv_params["tan_delta"])
+                new_layers.append(nd)
+            adv_ov["layers"] = new_layers
+        elif getattr(model, "layers", None):
+            adv_ov["eps_r"] = float(adv_params["eps_r"])
+            adv_ov["tan_delta"] = float(adv_params["tan_delta"])
         adv_run = run_board_case(
             case_name,
             np.array([f_worst, f_worst * 1.0001], dtype=np.float64),
-            spec_overrides=adv_params,
+            layout_file=eff_layout,
+            spec_overrides=adv_ov,
             max_anchors=2,
             deterministic=True,
+            backend=backend,
         )
-        adv_direct = adv_run["model"].solve_direct_ruiz(f_worst, precision="c64_direct")
+        adv_direct = adv_run["model"].solve_direct_ruiz(
+            f_worst, precision="c64_direct", backend=backend
+        )
         adv_port_z = np.asarray(adv_run["model"].port_z0_ohms[:n_p], dtype=np.float64)
+    else:
+        adv_model = _build_board_model_only(case_name, adv_params)
+        if adv_model is not None:
+            adv_direct = adv_model.solve_direct_ruiz(
+                f_worst, precision="c64_direct", backend=backend
+            )
+            adv_port_z = np.asarray(adv_model.port_z0_ohms[:n_p], dtype=np.float64)
+        else:
+            adv_run = run_board_case(
+                case_name,
+                np.array([f_worst, f_worst * 1.0001], dtype=np.float64),
+                spec_overrides=adv_params,
+                max_anchors=2,
+                deterministic=True,
+                backend=backend,
+            )
+            adv_direct = adv_run["model"].solve_direct_ruiz(
+                f_worst, precision="c64_direct", backend=backend
+            )
+            adv_port_z = np.asarray(adv_run["model"].port_z0_ohms[:n_p], dtype=np.float64)
 
     s_adv_mat = np.asarray(adv_direct["s"], dtype=np.complex128)
     s_adv = complex(s_adv_mat[po, pi])

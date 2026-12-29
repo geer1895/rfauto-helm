@@ -114,7 +114,7 @@ $$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 4. **贴边集总端口紧邻 ABC 外墙漏电（已修复）**：在微带边沿集总端口正上方和紧邻两侧直接贴上 `377 Ω` ABC 吸收壁，导致无损微带线 **57.5% 的功率直接漏进边界墙**（`S21 = -3.83 dB`）。**解决：** 在贴边端口周围 `3–6 mm` 内改用局部 PMC 套环后立即恢复 `S21 = -0.04 dB`（`|S11|^2 + |S21|^2 = 0.9928`）。
 5. **整墙 PMC 引发板边谐振（已替换）**：若把整条侧边都设成 PMC，会困住寄生腔模并偏移功分器/耦合器频点。**解决：** 局部 PMC 端口套环 + 其余侧墙 ABC + Rust `i_overlay` 联合 `0.85 * h_sub` 多走线加密环。
 6. **`spade` CDT 中的重复 `trace_polys` 与重叠加密环（已修复）**：同一矩形同时写进 `TraceRect`/`TracePoly` 且外扩环互相穿插，导致 `wilkinson`/`branchline` 网格暴涨到 `102k–134k` 四面体（建网 `17–21 s`）。**解决：** 量化去重 + `i_overlay` 联合加密环压回 `12.9k–14.1k` 四面体（总建网 `~2.0 s`，CDT `0.005 s`）。
-7. **`solve-geom --deterministic` 漏包线程锁与未固定 ARPACK 初值（已修复）**：`waveport_2d.py` 调用 `spla.eigs` 未指定 `v0`，且 `_cmd_solve_geom` 建网/端口阶段在 `deterministic_execution()` 之外执行，造成约 `1e-14` 的微小漂移。**解决：** 固定 `v0 = ones` 并用线程锁包裹整个命令行求解流程。
+7. **`solve-geom --deterministic` 漏包线程锁与未固定 ARPACK 初值（已修复）**：`waveport_2d_fem.py` 调用 `spla.eigs` 未指定 `v0`，且 `_cmd_solve_geom` 建网/端口阶段在 `deterministic_execution()` 之外执行，造成约 `1e-14` 的微小漂移。**解决：** 固定 `v0 = ones` 并用线程锁包裹整个命令行求解流程。
 
 ### 4.2 永久写入 CI 红牌禁区的被证伪方案
 
@@ -130,6 +130,6 @@ $$(I + G(f)\,\Delta Y_{11}(f))\,u = u_0$$
 ## 5. 适用范围与诚实边界
 
 - **原始物理不篡改**：默认导出原始 `.s<N>p`，绝不静默做无源强制；无源 SPICE `.subckt` 仅按需显式导出。
-- **零假 GPU 实现**：缺目标库时 `cudss` 诚实返回 `available: false, interface_only: true`，GPU 后端仅保留精简真实硬件探测。
+- **零假 GPU 实现**：`cudss_backend.py` 真实封装 `nvmath.sparse.advanced.DirectSolver`（缺库或无 CUDA GPU 时诚实返回 `available: false`）；`strumpack_backend.py` 通过 Rust FFI 动态加载 `libstrumpack`；`rocm_backend.py` 为诚实硬件探测探针（零假 GPU 模拟或 Mock）。
 - **协议与 CAD 边界**：零 GPL/AGPL 代码或链接、零运行期大模型调用；任意复杂 3D STEP/IGES 机械 CAD 经外部 Gmsh v4.1 `.msh`（`solve-mesh`）接入。
 - **延伸阅读**：[`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md)。

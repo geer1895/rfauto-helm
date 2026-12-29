@@ -130,6 +130,18 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
+        for _lp_unsup, _lp_flag in (
+            (getattr(args, "ndf_out", None), "--ndf-out"),
+            (getattr(args, "xparam_out", None), "--xparam-out"),
+            (getattr(args, "noise_out", None), "--noise-out"),
+            (getattr(args, "contract_mask", None), "--contract-mask"),
+        ):
+            if _lp_unsup:
+                print(
+                    f"Error: {_lp_flag} is not supported with --load-pull",
+                    file=sys.stderr,
+                )
+                return 2
     elif args.report:
         print("Error: --report on solve-hb requires --load-pull", file=sys.stderr)
         return 2
@@ -162,11 +174,12 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
 
     if getattr(args, "load_pull", False):
         t_lp_call_0 = time.perf_counter()
+        lp_spec_arg = str(resolve_spec_path(args.spec)) if args.spec else None
         try:
             with det_ctx:
                 lp = run_hb_load_pull(
                     case=str(args.case),
-                    spec=args.spec,
+                    spec=lp_spec_arg,
                     f0_hz=f0_hz_arg,
                     n_harmonics=n_harm_arg,
                     pin_dbm=args.pin_dbm,
@@ -395,6 +408,15 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         t_io_s += time.perf_counter() - t_io
 
     ndf_out_str: str | None = None
+    if getattr(args, "ndf_out", None) and (
+        res.get("x_vec") is None or res.get("y_em") is None
+    ):
+        print(
+            f"Error: --ndf-out is not yet supported for HB case {res.get('case')!r} "
+            "(single-device state vector x_vec unavailable).",
+            file=sys.stderr,
+        )
+        return 2
     if (
         getattr(args, "ndf_out", None)
         and res.get("x_vec") is not None

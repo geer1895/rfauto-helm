@@ -883,21 +883,24 @@ def _execute_solve_geom(
         )
     if out_gradients and not compute_adjoint:
         raise ValueError("--gradients-out requires --adjoint")
+    spec_dict_parsed: dict[str, Any] | None = None
+    if isinstance(spec, Mapping):
+        spec_dict_parsed = dict(spec)
+    elif spec:
+        from rfauto_helm.io.text_io import read_text_bom_safe
+
+        raw_loaded = json.loads(read_text_bom_safe(resolve_spec_path(spec)))
+        if isinstance(raw_loaded, dict):
+            spec_dict_parsed = raw_loaded
     if archetype == "floquet_unit_cell" or (
-        isinstance(spec, Mapping) and spec.get("archetype") == "floquet_unit_cell"
+        spec_dict_parsed is not None and spec_dict_parsed.get("archetype") == "floquet_unit_cell"
     ):
         from rfauto_helm.fem.operators.floquet import (
             BlochFloquetUnitCellSpec,
             solve_bloch_floquet_unit_cell,
         )
 
-        raw_sp: dict[str, Any] = {}
-        if isinstance(spec, Mapping):
-            raw_sp = dict(spec)
-        elif spec:
-            from rfauto_helm.io.text_io import read_text_bom_safe
-
-            raw_sp = json.loads(read_text_bom_safe(resolve_spec_path(spec)))
+        raw_sp: dict[str, Any] = dict(spec_dict_parsed) if spec_dict_parsed is not None else {}
         f_lo = (
             float(f_start_hz)
             if f_start_hz is not None
@@ -909,6 +912,12 @@ def _execute_solve_geom(
             else float(raw_sp.get("f_stop_hz", 12.0e9))
         )
         freqs_fl = np.linspace(f_lo, f_hi, max(2, int(n_freqs)), dtype=np.float64)
+        probe_xz_raw = raw_sp.get("probe_xz_m")
+        probe_xz = (
+            (float(probe_xz_raw[0]), float(probe_xz_raw[1]))
+            if isinstance(probe_xz_raw, (list, tuple)) and len(probe_xz_raw) == 2
+            else None
+        )
         fl_spec = BlochFloquetUnitCellSpec(
             dx_m=float(raw_sp.get("dx_m", 0.015)),
             dz_m=float(raw_sp.get("dz_m", 0.015)),
@@ -926,8 +935,17 @@ def _execute_solve_geom(
                 (float(r[0]), float(r[1]), float(r[2]), float(r[3]))
                 for r in raw_sp.get("patch_rects_xz", ())
             ),
+            conformal_patch_grid=bool(raw_sp.get("conformal_patch_grid", True)),
             n_harmonics_x=int(raw_sp.get("n_harmonics_x", 1)),
             n_harmonics_z=int(raw_sp.get("n_harmonics_z", 1)),
+            feed_mode=str(raw_sp.get("feed_mode", "plane_wave")),
+            probe_xz_m=probe_xz,
+            probe_height_m=(
+                float(raw_sp["probe_height_m"])
+                if raw_sp.get("probe_height_m") is not None
+                else None
+            ),
+            probe_z0_ohm=float(raw_sp.get("probe_z0_ohm", 50.0)),
             name=str(raw_sp.get("name", "floquet_unit_cell")),
         )
         fl_res = solve_bloch_floquet_unit_cell(
@@ -970,6 +988,7 @@ def _execute_solve_geom(
         t_tot = float(time.perf_counter() - t_cmd_0)
         return {
             "schema_version": "1.0",
+            "ok": True,
             "archetype": "floquet_unit_cell",
             "n_free_dofs": int(fl_res["n_dofs_reduced"]),
             "n_dofs_full": int(fl_res["n_dofs_full"]),
@@ -1015,7 +1034,19 @@ def _execute_solve_geom(
     if n_f < 2 or not math.isfinite(f_start) or not math.isfinite(f_stop) or f_stop <= f_start:
         raise ValueError("Require n_freqs >= 2 and finite f_stop_hz > f_start_hz")
 
+    if baseline is not None:
+        bp = Path(baseline)
+        if not bp.is_file():
+            raise FileNotFoundError(f"--baseline file not found: {baseline!r}")
+    if max_delta_s is not None and (
+        not math.isfinite(float(max_delta_s)) or float(max_delta_s) <= 0.0
+    ):
+        raise ValueError(f"--max-delta-s must be finite and > 0, got {max_delta_s!r}")
     want_ff = bool(compute_farfield) or bool(out_farfield)
+    if want_ff and arch in ("rect_waveguide_iris", "coax_ogrid"):
+        raise ValueError(
+            f"--farfield requires an open Huygens box surface (not present on {arch!r})"
+        )
     mode_freq = 0.5 * (f_start + f_stop)
     freqs = np.linspace(f_start, f_stop, n_f, dtype=np.float64)
     mask_g: dict[str, Any] | None = None
@@ -1041,6 +1072,11 @@ def _execute_solve_geom(
     captured_fields: dict[str, np.ndarray] = {}
     t_load_0 = time.perf_counter()
 
+    if cascadic_dwr and max_delta_s is not None:
+        raise ValueError(
+            "Conflicting options: --cascadic-dwr cannot be combined with --max-delta-s; "
+            "choose one adaptive refinement mode."
+        )
     if cascadic_dwr or max_delta_s is not None:
         from rfauto_helm.fem.error_estimator import (
             run_adaptive_max_delta_s_3d,
@@ -1073,6 +1109,22 @@ def _execute_solve_geom(
             mesh_c, mats_c, bcs_c = mesh_rect_patch_antenna(target)
         else:
             assert isinstance(target, LayoutDesignIR)
+            enc_ir = str(getattr(target, "enclosure_kind", "pec") or "pec").strip().lower()
+            if enc_ir == "febi":
+                raise ValueError(
+                    "cascadic_dwr/AMR is not supported for layout_ir with enclosure_kind='febi'; "
+                    "run without --cascadic-dwr/--max-delta-s or use enclosure_kind='abc'|'pec'."
+                )
+            if target.lumped_elements:
+                raise ValueError(
+                    "cascadic_dwr/AMR is not supported for layout_ir with lumped_elements; "
+                    "run without --cascadic-dwr/--max-delta-s."
+                )
+            if any(ly.dispersion_kind is not None for ly in target.layers):
+                raise ValueError(
+                    "cascadic_dwr/AMR is not supported for layout_ir with dispersive layers; "
+                    "run without --cascadic-dwr/--max-delta-s."
+                )
             if len(target.ports) != 2 or _resolve_3d_port_axis(target) is None:
                 raise ValueError(
                     f"--cascadic-dwr requires a 2-port waveport layout_ir "
@@ -1088,6 +1140,18 @@ def _execute_solve_geom(
                 int(ly.tag): MaterialSpec(eps_r=float(ly.eps_r), tan_delta=float(ly.tan_delta))
                 for ly in target.layers
             }
+            tet_tags_c = np.asarray(mesh_c["tet_tags"], dtype=np.int64)
+            if bool(np.any(tet_tags_c == 99)):
+                mats_c[99] = MaterialSpec(eps_r=1.0, tan_delta=0.0)
+            for k_dc, dc in enumerate(target.dielectric_cutouts):
+                is_air_dc = (
+                    abs(float(dc.eps_r) - 1.0) <= 1e-12 and abs(float(dc.tan_delta)) <= 1e-15
+                )
+                dc_tag = 99 if is_air_dc else (900 + k_dc)
+                if dc_tag != 99 and bool(np.any(tet_tags_c == dc_tag)):
+                    mats_c[dc_tag] = MaterialSpec(
+                        eps_r=float(dc.eps_r), tan_delta=float(dc.tan_delta)
+                    )
             z_p0: float | None = None
             z_p1: float | None = None
             if eff_renorm == "modal":
@@ -1099,6 +1163,7 @@ def _execute_solve_geom(
                 z0_b = float(target.ports[1].z0_ohm)
                 z_p0 = z0_a if math.isfinite(z0_a) and z0_a > 0.0 else None
                 z_p1 = z0_b if math.isfinite(z0_b) and z0_b > 0.0 else None
+            tri_tags_c = np.asarray(mesh_c["tri_tags"], dtype=np.int64)
             bcs_c = {
                 10: BoundarySpec(kind="pec"),
                 11: BoundarySpec(
@@ -1109,8 +1174,12 @@ def _execute_solve_geom(
                 ),
                 13: BoundarySpec(kind="pec"),
             }
-            if bool(np.any(np.asarray(mesh_c["tri_tags"], dtype=np.int64) == 15)):
+            if bool(np.any(tri_tags_c == 14)):
+                bcs_c[14] = BoundarySpec(kind="abc")
+            if bool(np.any(tri_tags_c == 15)):
                 bcs_c[15] = BoundarySpec(kind="pec")
+            if bool(np.any(tri_tags_c == 16)):
+                bcs_c[16] = BoundarySpec(kind="pmc")
         if max_delta_s is not None:
             amr_res = run_adaptive_max_delta_s_3d(
                 mesh_c,
@@ -1181,6 +1250,8 @@ def _execute_solve_geom(
                 sys_em,
                 config=cfg,
                 source=f"rfauto-helm:{__version__}:solve-geom:{arch}",
+                capture_fields=want_ff,
+                captured_fields_out=captured_fields if want_ff else None,
             )
         else:
             sym_invs = sys_em.detect_symmetry_involutions()
@@ -1262,12 +1333,12 @@ def _execute_solve_geom(
         spec_adj_modes: Any = None
         spec_obj_grad: str = "s11_l2"
         spec_max_eval_f: int = 5
-        if isinstance(spec, Mapping):
-            spec_adj_modes = spec.get("adjoint_modes")
-            if spec.get("objective_grad_s"):
-                spec_obj_grad = str(spec["objective_grad_s"])
-            if spec.get("adjoint_max_eval_freqs"):
-                spec_max_eval_f = max(1, int(spec["adjoint_max_eval_freqs"]))
+        if spec_dict_parsed is not None:
+            spec_adj_modes = spec_dict_parsed.get("adjoint_modes")
+            if spec_dict_parsed.get("objective_grad_s"):
+                spec_obj_grad = str(spec_dict_parsed["objective_grad_s"])
+            if spec_dict_parsed.get("adjoint_max_eval_freqs"):
+                spec_max_eval_f = max(1, int(spec_dict_parsed["adjoint_max_eval_freqs"]))
         if arch == "patch_antenna" and not spec_adj_modes:
             rigid_mask = HarmonicALEMorpher.build_rigid_mask_from_mesh(mesh, [10, 11, 14])
             L_p = float(target.patch_length_m)
@@ -1369,7 +1440,12 @@ def _execute_solve_geom(
         if "fields" in captured_fields:
             x_free = np.asarray(captured_fields["fields"][idx_res, :, 0], dtype=np.complex128)
         elif getattr(sys_em, "has_febi", False):
-            x_sol_fb, _, _ = sys_em.solve_febi_at_freq(f_res)
+            bk_fb = select_backend(sg_backend)
+            try:
+                x_sol_fb, _, _ = sys_em.solve_febi_at_freq(f_res, shared_backend=bk_fb)
+            finally:
+                if hasattr(bk_fb, "close"):
+                    bk_fb.close()
             x_free = np.asarray(x_sol_fb[:, 0], dtype=np.complex128)
         else:
             bk = select_backend(sg_backend)
@@ -1618,6 +1694,9 @@ def _execute_solve_geom(
             rec_final.s_params.s_matrix,
             contract_mask=contract_mask,
         )
+    acc.peak_rss_mb = max(acc.peak_rss_mb, get_peak_rss_mb())
+    acc.finalize_e2e_wall_time(t_cmd_0)
+    payload["accounting"] = acc.to_dict()
     return payload
 
 
@@ -1647,7 +1726,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
             print(json.dumps(pf, allow_nan=False, indent=2))
         else:
             print(
-                f"Dry-run solve-geom: ok={pf['ok']}, est_dofs={pf['est_n_dofs']}, "
+                f"Dry-run solve-geom: ok={pf['ok']}, est_dofs={pf['est_dofs']}, "
                 f"tier={pf['wall_clock_tier']}, elapsed={pf['elapsed_ms']:.2f} ms"
             )
         return 0 if pf["ok"] else 2
@@ -1747,8 +1826,8 @@ def _resolve_eigen_operator(
     f_start_hz: float | None = None,
     f_stop_hz: float | None = None,
     copper_thickness_um: float = 17.0,
-) -> tuple[str, tuple[Any, ...], Any, float, float, int]:
-    """Resolve `(label, components, coeff_fn, def_f_lo, def_f_hi, n_dofs)` for `eigen` / MCP."""
+) -> tuple[str, tuple[Any, ...], Any, float, float, int, Any]:
+    """Resolve `(label, components, coeff_fn, def_f_lo, def_f_hi, n_dofs, target)` for `eigen`."""
     if case is not None and (archetype is not None or layout_file is not None):
         raise ValueError(
             "Pass either --case or (--archetype / --layout-file), not both simultaneously"
@@ -1789,6 +1868,7 @@ def _resolve_eigen_operator(
             f_lo,
             f_hi,
             int(sys_3d.n_free_dofs),
+            target,
         )
 
     eff_case = str(case or "cavity_2p5d")
@@ -1832,7 +1912,7 @@ def _resolve_eigen_operator(
         def_lo, def_hi = 1.0e9, 10.0e9
     else:
         raise ValueError(f"Unknown eigen --case {eff_case!r}")
-    return eff_case, comps, sys_em.coeff_fn, def_lo, def_hi, int(comps[0].shape[0])
+    return eff_case, comps, sys_em.coeff_fn, def_lo, def_hi, int(comps[0].shape[0]), None
 
 
 def _cmd_eigen(args: argparse.Namespace) -> int:
@@ -1849,7 +1929,7 @@ def _cmd_eigen(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        label, comps, coeff_fn, def_lo, def_hi, n_dofs = _resolve_eigen_operator(
+        label, comps, coeff_fn, def_lo, def_hi, n_dofs, resolved_target = _resolve_eigen_operator(
             case=args.case,
             archetype=args.archetype,
             spec_path=args.spec,
@@ -1896,9 +1976,12 @@ def _cmd_eigen(args: argparse.Namespace) -> int:
         try:
             from rfauto_helm.io.layout_ir import LayoutDesignIR
 
-            arch_q, target_q, _, _ = _load_geometry_target(
-                args.archetype, args.spec, getattr(args, "layout_file", None)
-            )
+            target_q = resolved_target
+            arch_q = label
+            if target_q is None:
+                arch_q, target_q, _, _ = _load_geometry_target(
+                    args.archetype, args.spec, getattr(args, "layout_file", None)
+                )
             if arch_q == "layout_ir" and isinstance(target_q, LayoutDesignIR):
                 enc_q = str(getattr(target_q, "enclosure_kind", "pec") or "pec").lower()
                 is_loaded_q = bool(target_q.ports) or enc_q in ("abc", "febi", "pml", "upml")

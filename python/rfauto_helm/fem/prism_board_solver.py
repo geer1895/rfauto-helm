@@ -1392,11 +1392,60 @@ class PrismBoardModel:
         num_ruiz_iters: int = 8,
         tol_backward: float = 1.0e-10,
         max_gmres_iters: int = 10,
+        backend: str = "auto",
     ) -> dict[str, Any]:
-        """Solve single frequency via Rust upper-CSC Ruiz equilibration + `faer` GMRES-IR."""
+        """Solve single frequency via upper-CSC Ruiz equilibration (`mkl_pardiso` or `faer`)."""
+        if backend not in ("auto", "mkl_pardiso", "faer_sparse"):
+            raise ValueError(
+                f"Unsupported board backend {backend!r}; expected 'auto', 'mkl_pardiso', "
+                "or 'faer_sparse'"
+            )
         a_mat, da_mat = self.assemble_at(freq_hz)
         b_mat = self.port_rhs_at(freq_hz)
         cp, ri, vals = _full_sym_csr_to_upper_csc(a_mat)
+        if backend == "mkl_pardiso":
+            mkl_p = get_mkl_rt_path()
+            if not (mkl_p and _helm_core.has_pardiso_64(mkl_p)):
+                raise RuntimeError(
+                    "Requested backend 'mkl_pardiso' is not available in this environment."
+                )
+            pool = _MklSymPoolAdapter(
+                mkl_p,
+                int(self.n_free),
+                cp,
+                ri,
+                precision="c64_direct" if precision == "c64_direct" else "c32_gmres_ir",
+                num_ruiz_iters=int(num_ruiz_iters),
+                maxfct=4,
+            )
+            try:
+                pool.factorize_anchor(
+                    np.ascontiguousarray(vals.real, dtype=np.float64),
+                    np.ascontiguousarray(vals.imag, dtype=np.float64),
+                )
+                res = pool.solve_rhs(
+                    np.ascontiguousarray(b_mat.real, dtype=np.float64),
+                    np.ascontiguousarray(b_mat.imag, dtype=np.float64),
+                )
+            finally:
+                pool.clear()
+            x = np.asarray(res["x_re"], dtype=np.float64) + 1j * np.asarray(
+                res["x_im"], dtype=np.float64
+            )
+            s = self.postprocess_s(freq_hz, x)
+            return {
+                "x": x,
+                "s": s,
+                "a_mat": a_mat,
+                "da_mat": da_mat,
+                "b_mat": b_mat,
+                "ruiz_max_row_norm": float(res.get("max_row_norm_after", 1.0)),
+                "ruiz_min_row_norm": float(res.get("min_row_norm_after", 1.0)),
+                "gmres_ir_steps": int(res.get("gmres_ir_steps", 0)),
+                "rel_backward_error_inf": float(res.get("rel_backward_error_inf", 0.0)),
+                "backend": "mkl_pardiso_mtype6",
+                "precision": str(res.get("precision", precision)),
+            }
         res = _helm_core.ruiz_equilibrate_and_solve_sym_csc_rs(
             self.n_free,
             cp,
@@ -1922,6 +1971,7 @@ class PrismBoardModel:
         ruiz_pool: Any = None
         full_fell_back: bool = False
         full_bundle: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        used_pool_backends: set[str] = set()
         ir_tol = eff_ir_tol
         if sym_subspaces:
             for sub in sym_subspaces:
@@ -1963,6 +2013,11 @@ class PrismBoardModel:
                 ir_tol,
                 max_ir_steps,
                 use_mkl_if_available=use_mkl_board,
+            )
+            used_pool_backends.add(
+                "mkl_pardiso_mtype6"
+                if isinstance(ruiz_pool, _MklSymPoolAdapter)
+                else "faer_sparse"
             )
 
         def _woodbury_apply(
@@ -2041,6 +2096,11 @@ class PrismBoardModel:
                             max_ir_steps,
                             use_mkl_if_available=use_mkl_board,
                         )
+                        used_pool_backends.add(
+                            "mkl_pardiso_mtype6"
+                            if isinstance(sub["pool"], _MklSymPoolAdapter)
+                            else "faer_sparse"
+                        )
                     pool_s = sub["pool"]
                     vals_re = np.ascontiguousarray(cr @ u_s, dtype=np.float64)
                     vals_im = np.ascontiguousarray(ci @ u_s, dtype=np.float64)
@@ -2066,7 +2126,7 @@ class PrismBoardModel:
                             and float(res_loc.get("rel_backward_error_inf", 0.0)) > 1.0e-10
                         ):
                             _st["pool"].clear()
-                            fb_s = _helm_core.RuizFaerSymbolicPool(
+                            fb_s = _build_sym_anchor_pool(
                                 int(_sub["n_pool"]),
                                 _sub["cp"],
                                 _sub["ri"],
@@ -2074,12 +2134,18 @@ class PrismBoardModel:
                                 4,
                                 1.0e-12,
                                 12,
+                                use_mkl_if_available=use_mkl_board,
                             )
                             fb_s.factorize_anchor(_vr, _vi)
                             _st["pool"] = fb_s
                             _st["fell_back"] = True
                             _sub["pool"] = fb_s
                             _sub["fell_back"] = True
+                            used_pool_backends.add(
+                                "mkl_pardiso_mtype6"
+                                if isinstance(fb_s, _MklSymPoolAdapter)
+                                else "faer_sparse"
+                            )
                             return dict(fb_s.solve_rhs(br_in, bi_in))
                         return dict(res_loc)
 
@@ -2190,12 +2256,24 @@ class PrismBoardModel:
                     # Automatic lossless fallback to c64_direct when c32 GMRES-IR cannot meet 1e-10
                     cp_f_loc, ri_f_loc, _ = full_bundle
                     full_state["pool"].clear()
-                    fb_pool = _helm_core.RuizFaerSymbolicPool(
-                        int(br_in.shape[0]), cp_f_loc, ri_f_loc, "c64_direct", 4, 1.0e-12, 12
+                    fb_pool = _build_sym_anchor_pool(
+                        int(br_in.shape[0]),
+                        cp_f_loc,
+                        ri_f_loc,
+                        "c64_direct",
+                        4,
+                        1.0e-12,
+                        12,
+                        use_mkl_if_available=use_mkl_board,
                     )
                     fb_pool.factorize_anchor(vals_re, vals_im)
                     full_state["pool"] = fb_pool
                     full_state["fell_back"] = True
+                    used_pool_backends.add(
+                        "mkl_pardiso_mtype6"
+                        if isinstance(fb_pool, _MklSymPoolAdapter)
+                        else "faer_sparse"
+                    )
                     return dict(fb_pool.solve_rhs(br_in, bi_in))
                 return dict(res_loc)
 
@@ -2326,6 +2404,16 @@ class PrismBoardModel:
                 dc_topology_mesh=dc_topo_mesh,
             )
         finally:
+            if used_pool_backends:
+                if (
+                    "mkl_pardiso_mtype6" in used_pool_backends
+                    and "faer_sparse" in used_pool_backends
+                ):
+                    self.snap_meta["actual_backend_name"] = "mkl_pardiso_mtype6+faer_sparse"
+                else:
+                    self.snap_meta["actual_backend_name"] = sorted(used_pool_backends)[0]
+            else:
+                self.snap_meta["actual_backend_name"] = "faer_sparse"
             if ruiz_pool is not None:
                 ruiz_pool.clear()
             for sub in sym_subspaces:
@@ -2768,6 +2856,8 @@ class PrismBoardModel:
         coupling_gap_rate: float | None = None,
         min_det_ratio: float = 0.25,
         max_anchors: int = 6,
+        backend: str = "auto",
+        deterministic: bool = False,
     ) -> dict[str, Any]:
         """High-Q complex-frequency artificial damping homotopy optimizer (`ABS-008` + `ABS-006`).
 
@@ -2827,7 +2917,17 @@ class PrismBoardModel:
             return s_arr
 
         # Initial baseline sweep on real axis (alpha = 0)
-        sw0 = cur_model.sweep_affine_krylov(freqs, max_anchors=max_anchors)
+        if deterministic:
+            from rfauto_helm.backends.determinism import deterministic_execution
+
+            with deterministic_execution(True):
+                sw0 = cur_model.sweep_affine_krylov(
+                    freqs, max_anchors=max_anchors, backend=backend
+                )
+        else:
+            sw0 = cur_model.sweep_affine_krylov(
+                freqs, max_anchors=max_anchors, backend=backend
+            )
         prev_v_real = sw0.v_real
         init_obj = float(np.mean(np.abs(sw0.s_matrices[freqs > 0.0, 0, 0]) ** 2))
         mid_rf_idx = int(rf_freqs.size // 2)
@@ -2859,7 +2959,9 @@ class PrismBoardModel:
                 x_mid = prev_v_real @ np.linalg.solve(a_hat, b_hat)
                 s_mid = cur_model.postprocess_s(f_grad, x_mid)
             else:
-                direct_mid = cur_model.solve_direct_ruiz(f_grad, precision="c64_direct")
+                direct_mid = cur_model.solve_direct_ruiz(
+                    f_grad, precision="c64_direct", backend=backend
+                )
                 x_mid = direct_mid["x"]
                 s_mid = direct_mid["s"]
 
@@ -3349,6 +3451,9 @@ def evaluate_and_optimize_etch_corners(
     min_space_m: float = 1.0e-4,
     spec_overrides: Mapping[str, Any] | None = None,
     max_anchors: int = 6,
+    backend: str = "auto",
+    deterministic: bool = False,
+    layout_file: str | Path | None = None,
 ) -> dict[str, Any]:
     """3-Corner (`-Delta, 0, +Delta`) Etch Minimax & independent 3-mesh check (`ABS-009`).
 
@@ -3370,9 +3475,28 @@ def evaluate_and_optimize_etch_corners(
         raise ValueError("Require at least 2 positive RF frequencies for etch corner evaluation")
     delta_m = abs(float(delta_um)) * 1.0e-6
     ov = dict(spec_overrides) if spec_overrides is not None else {}
-
+    if layout_file is not None or ov.get("layout_file") is not None:
+        raise ValueError(
+            "--etch-corners-um is not supported with --layout-file; use a parametric board case "
+            "('microstrip_50ohm' or 'coupled_filter')."
+        )
+    if case not in (
+        "microstrip_50ohm",
+        "prism_microstrip_50ohm",
+        "stripline_50ohm",
+        "prism_stripline_50ohm",
+        "coupled_filter",
+        "prism_coupled_filter",
+    ):
+        raise ValueError(
+            "--etch-corners-um is only supported for 'microstrip_50ohm', 'stripline_50ohm', "
+            f"and 'coupled_filter', got {case!r}."
+        )
     is_coupled = case in ("coupled_filter", "prism_coupled_filter")
-    base_tw = float(ov.get("trace_width_m", 0.0010 if is_coupled else 0.0011))
+    is_stripline = case in ("stripline_50ohm", "prism_stripline_50ohm")
+    base_tw = float(
+        ov.get("trace_width_m", 0.0010 if is_coupled else (0.0005 if is_stripline else 0.0011))
+    )
     base_gap = float(ov.get("coupling_gap_m", 0.0005))
 
     def _build_fresh_board(tw_m: float, gap_m: float) -> tuple[PrismBoardModel, np.ndarray | None]:
@@ -3389,8 +3513,34 @@ def evaluate_and_optimize_etch_corners(
                 "length_m",
                 "eps_r",
                 "tan_delta",
+                "z0_ohms",
+                "port_z0_ohm",
             }
             return build_prism_coupled_filter(**{k: v for k, v in cur_ov.items() if k in allowed})
+        if is_stripline:
+            allowed_sl = {
+                "width_m",
+                "height_m",
+                "b_ground_spacing_m",
+                "board_width_m",
+                "trace_width_m",
+                "length_m",
+                "eps_r",
+                "tan_delta",
+                "nx",
+                "ny",
+                "copper_thickness_m",
+                "sigma_s_per_m",
+                "use_gstc_copper",
+                "rough_top_area_ratio",
+                "rough_bot_area_ratio",
+                "z0_ohms",
+                "port_z0_ohm",
+            }
+            return (
+                build_prism_stripline_50ohm(**{k: v for k, v in cur_ov.items() if k in allowed_sl}),
+                None,
+            )
         allowed_ms = {
             "board_width_m",
             "trace_width_m",
@@ -3445,7 +3595,17 @@ def evaluate_and_optimize_etch_corners(
         results: dict[str, Any] = {}
         for cid, tw_c, gap_c in corners_spec:
             mod_c, vel_c = _build_fresh_board(tw_c, gap_c)
-            sw_c = mod_c.sweep_affine_krylov(freqs, max_anchors=max_anchors)
+            if deterministic:
+                from rfauto_helm.backends.determinism import deterministic_execution
+
+                with deterministic_execution(True):
+                    sw_c = mod_c.sweep_affine_krylov(
+                        freqs, max_anchors=max_anchors, backend=backend
+                    )
+            else:
+                sw_c = mod_c.sweep_affine_krylov(
+                    freqs, max_anchors=max_anchors, backend=backend
+                )
             results[cid] = {
                 "model": mod_c,
                 "vel": vel_c,
@@ -3484,7 +3644,9 @@ def evaluate_and_optimize_etch_corners(
         vel_nom: np.ndarray | None = nom_c["vel"]
         step_dir = 0.0
         if vel_nom is not None:
-            direct_nom = mod_nom.solve_direct_ruiz(f_mid, precision="c64_direct")
+            direct_nom = mod_nom.solve_direct_ruiz(
+                f_mid, precision="c64_direct", backend=backend
+            )
             g_nom = mod_nom.compute_buffer_ring_gradient(f_mid, direct_nom["x"], vel_nom)
             ds11 = complex(g_nom["dS_dp"][0, 0])
             grad_s11 = float(np.real(np.conj(direct_nom["s"][0, 0]) * ds11))
@@ -6527,6 +6689,11 @@ def run_board_case(
                 model.port_z0_ohms, model.port_z0_ohms[0]
             ):
                 model.z0_ohms = float(model.port_z0_ohms[0])
+        if ov.get("dispersive") is not None:
+            raise ValueError(
+                f"Dispersive material model is not supported for board case {case!r} with "
+                "layout_file; apply dispersion per-layer in the Layout IR stackup."
+            )
     elif case in ("microstrip_50ohm", "prism_microstrip_50ohm"):
         allowed = {
             "board_width_m",
@@ -6536,6 +6703,7 @@ def run_board_case(
             "length_m",
             "eps_r",
             "tan_delta",
+            "dispersive",
             "copper_thickness_m",
             "sigma_s_per_m",
             "rough_top_area_ratio",
@@ -6563,6 +6731,7 @@ def run_board_case(
             "length_m",
             "eps_r",
             "tan_delta",
+            "dispersive",
             "nx",
             "ny",
             "copper_thickness_m",
@@ -6575,6 +6744,11 @@ def run_board_case(
         }
         model = build_prism_stripline_50ohm(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("coupled_filter", "prism_coupled_filter"):
+        if ov.get("dispersive") is not None:
+            raise ValueError(
+                f"Dispersive material model is not supported for board case {case!r}; "
+                "use microstrip_50ohm, stripline_50ohm, or waveguide_prism."
+            )
         allowed = {
             "board_width_m",
             "trace_width_m",
@@ -6589,6 +6763,11 @@ def run_board_case(
         }
         model, vel = build_prism_coupled_filter(**{k: v for k, v in ov.items() if k in allowed})
     elif case in ("cpwg_50ohm", "prism_cpwg_50ohm"):
+        if ov.get("dispersive") is not None:
+            raise ValueError(
+                f"Dispersive material model is not supported for board case {case!r}; "
+                "use microstrip_50ohm, stripline_50ohm, or waveguide_prism."
+            )
         cpwg_ov = dict(ov)
         if "gap_m" not in cpwg_ov and "signal_ground_gap_m" in cpwg_ov:
             cpwg_ov["gap_m"] = cpwg_ov["signal_ground_gap_m"]
@@ -6610,6 +6789,11 @@ def run_board_case(
         }
         model = build_prism_cpwg_50ohm(**{k: v for k, v in cpwg_ov.items() if k in allowed})
     elif case in ("diff_microstrip_100ohm", "prism_diff_microstrip_100ohm"):
+        if ov.get("dispersive") is not None:
+            raise ValueError(
+                f"Dispersive material model is not supported for board case {case!r}; "
+                "use microstrip_50ohm, stripline_50ohm, or waveguide_prism."
+            )
         diff_ov = dict(ov)
         if "gap_m" not in diff_ov and "coupling_gap_m" in diff_ov:
             diff_ov["gap_m"] = diff_ov["coupling_gap_m"]
@@ -6639,6 +6823,7 @@ def run_board_case(
             "length_m",
             "eps_r",
             "tan_delta",
+            "dispersive",
             "nx",
             "ny",
             "p_z",
@@ -6723,6 +6908,8 @@ def run_board_case(
             trace_width_m=float(ov["trace_width_m"]) if "trace_width_m" in ov else None,
             coupling_gap_m=float(ov["coupling_gap_m"]) if "coupling_gap_m" in ov else None,
             max_anchors=max_anchors,
+            backend=backend,
+            deterministic=deterministic,
         )
         model = homotopy_out["final_model"]
         sweep = homotopy_out["final_sweep"]
@@ -6903,6 +7090,9 @@ def run_board_case(
             out_dir=etch_out_dir,
             spec_overrides=etch_ov,
             max_anchors=min(max_anchors, 6),
+            backend=backend,
+            deterministic=deterministic,
+            layout_file=eff_layout,
         )
 
     # Honest analytical modal Z0 telemetry (reported in JSON without altering S-param renorm)
@@ -6982,10 +7172,13 @@ def run_board_case(
     t_total_board_s = max(
         time.perf_counter() - t_rbc_start, t_mesh_assemble_s + t_sweep_s + t_post_s
     )
-    board_backend_name = (
-        "mkl_pardiso_mtype6"
-        if (backend != "faer_sparse" and _mkl_rt_avail and int(model.n_free) >= 64)
-        else "faer_sparse"
+    board_backend_name = str(
+        model.snap_meta.get("actual_backend_name")
+        or (
+            "mkl_pardiso_mtype6"
+            if (backend != "faer_sparse" and _mkl_rt_avail and int(model.n_free) >= 64)
+            else "faer_sparse"
+        )
     )
     return {
         "model": model,

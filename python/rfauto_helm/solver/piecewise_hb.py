@@ -2341,6 +2341,24 @@ def run_hb_case(
 
     eff_case = str(spec_dict.get("case", case)) if spec_dict else str(case)
     if eff_case in ("doherty_pa_match", "balanced_pa_match"):
+        if two_tone_df_hz is not None or z_bb_ohm is not None:
+            raise ValueError(
+                f"Two-tone IMD3 / baseband impedance is not supported for {eff_case!r}."
+            )
+        if eff_osdi_lib is not None:
+            raise ValueError(
+                f"OSDI compact model (--osdi-lib) is not supported for "
+                f"built-in dual-PA {eff_case!r}."
+            )
+        if eff_em_snp is not None:
+            raise ValueError(
+                f"External EM Touchstone (--em-snp) is not supported for "
+                f"built-in dual-PA {eff_case!r}."
+            )
+        if thermal_active:
+            raise ValueError(
+                f"Electro-thermal self-heating is not supported for built-in dual-PA {eff_case!r}."
+            )
         eff_f0 = _resolve_eff_f0_hz(f0_hz, spec_dict, default_hz=3.5e9)
         eff_h = int(
             n_harmonics
@@ -3385,6 +3403,21 @@ def run_hb_load_pull(
     if eff_case in ("doherty_pa_match", "balanced_pa_match") or (
         spec_dict is not None and spec_dict.get("devices")
     ):
+        if str(pull_mode).strip().lower() != "load":
+            raise ValueError(
+                f"pull_mode={pull_mode!r} is not supported for multi-device / {eff_case!r} "
+                "load-pull; only pull_mode='load' is implemented."
+            )
+        if two_tone_df_hz is not None or z_bb_ohm is not None:
+            raise ValueError(
+                f"Two-tone IMD3 / baseband impedance is not supported for "
+                f"multi-device / {eff_case!r} load-pull."
+            )
+        if eff_osdi_lib is not None or eff_em_snp is not None or thermal_active:
+            raise ValueError(
+                f"--osdi-lib, --em-snp, and electro-thermal self-heating are not supported for "
+                f"multi-device / {eff_case!r} load-pull."
+            )
         return _run_dual_pa_or_multi_load_pull(
             eff_case,
             eff_f0,

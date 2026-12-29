@@ -375,6 +375,11 @@ impl StrumpackRocmFactorHandle {
                 argv.as_ptr(),
                 0,
             );
+            if s.solver.is_null() {
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                    "STRUMPACK_init_mt returned null solver handle",
+                ));
+            }
             set_comp(
                 StrumpackSparseSolver {
                     solver: s.solver,
@@ -486,79 +491,102 @@ impl StrumpackRocmFactorHandle {
                 "rhs_re/rhs_im shape must be (dim, n_rhs)",
             ));
         }
-        let mut x_all = vec![vec![Complex64::new(0.0, 0.0); dim]; n_rhs];
-        let mut worst_err = 0.0_f64;
-        let mut max_steps = 0usize;
-        let mut r_c32 = vec![Complex32::new(0.0, 0.0); dim];
-        let mut dx_c32 = vec![Complex32::new(0.0, 0.0); dim];
-        let mut ax = vec![Complex64::new(0.0, 0.0); dim];
+        let b_re_buf: Vec<f64> = (0..n_rhs)
+            .flat_map(|c| (0..dim).map(move |r| (r, c)))
+            .map(|(r, c)| b_re_a[[r, c]])
+            .collect();
+        let b_im_buf: Vec<f64> = (0..n_rhs)
+            .flat_map(|c| (0..dim).map(move |r| (r, c)))
+            .map(|(r, c)| b_im_a[[r, c]])
+            .collect();
 
-        for rhs_idx in 0..n_rhs {
-            let mut b = vec![Complex64::new(0.0, 0.0); dim];
-            let mut b_norm = 0.0_f64;
-            for r in 0..dim {
-                let z = Complex64::new(b_re_a[[r, rhs_idx]], b_im_a[[r, rhs_idx]]);
-                b[r] = z;
-                b_norm = b_norm.max(z.norm());
-            }
-            b_norm = b_norm.max(1e-30);
-            let mut x = vec![Complex64::new(0.0, 0.0); dim];
-            let mut err_col = 1.0_f64;
-            for step in 0..self.max_ir_iters.max(1) {
-                self.orig_mat.sym_matvec(&x, &mut ax);
-                let mut r_max = 0.0_f64;
-                for i in 0..dim {
-                    let ri = b[i] - ax[i];
-                    r_max = r_max.max(ri.norm());
-                    let scaled = ri * self.scaling[i];
-                    r_c32[i] = Complex32::new(scaled.re as f32, scaled.im as f32);
+        let solver_ptr_addr = self.solver.solver as usize;
+        let solver_prec = self.solver.precision;
+        let solver_iface = self.solver.interface;
+        let solve_fn = self.solve_fn;
+        let orig_mat = &self.orig_mat;
+        let scaling = &self.scaling;
+        let tol_backward = self.tol_backward;
+        let max_ir_iters = self.max_ir_iters.max(1);
+
+        let (x_re_flat, x_im_flat, worst_err, max_steps) = py.allow_threads(|| -> PyResult<_> {
+            let mut x_all = vec![vec![Complex64::new(0.0, 0.0); dim]; n_rhs];
+            let mut worst_err = 0.0_f64;
+            let mut max_steps = 0usize;
+            let mut r_c32 = vec![Complex32::new(0.0, 0.0); dim];
+            let mut dx_c32 = vec![Complex32::new(0.0, 0.0); dim];
+            let mut ax = vec![Complex64::new(0.0, 0.0); dim];
+
+            for (rhs_idx, x_slot) in x_all.iter_mut().enumerate().take(n_rhs) {
+                let col_off = rhs_idx * dim;
+                let mut b = vec![Complex64::new(0.0, 0.0); dim];
+                let mut b_norm = 0.0_f64;
+                for r in 0..dim {
+                    let z = Complex64::new(b_re_buf[col_off + r], b_im_buf[col_off + r]);
+                    b[r] = z;
+                    b_norm = b_norm.max(z.norm());
                 }
-                err_col = r_max / b_norm;
-                max_steps = max_steps.max(step);
-                if err_col <= self.tol_backward {
-                    break;
-                }
-                let src = unsafe {
-                    (self.solve_fn)(
-                        StrumpackSparseSolver {
-                            solver: self.solver.solver,
-                            precision: self.solver.precision,
-                            interface: self.solver.interface,
-                        },
-                        r_c32.as_ptr() as *const c_void,
-                        dx_c32.as_mut_ptr() as *mut c_void,
-                        0,
-                    )
-                };
-                if src != 0 {
-                    let all_finite = dx_c32.iter().all(|v| v.re.is_finite() && v.im.is_finite());
-                    if !(src == STRUMPACK_NO_CONVERGENCE && all_finite) {
-                        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "STRUMPACK_solve returned error code {src}"
-                        )));
+                b_norm = b_norm.max(1e-30);
+                let mut x = vec![Complex64::new(0.0, 0.0); dim];
+                let mut err_col = 1.0_f64;
+                for step in 0..max_ir_iters {
+                    orig_mat.sym_matvec(&x, &mut ax);
+                    let mut r_max = 0.0_f64;
+                    for i in 0..dim {
+                        let ri = b[i] - ax[i];
+                        r_max = r_max.max(ri.norm());
+                        let scaled = ri * scaling[i];
+                        r_c32[i] = Complex32::new(scaled.re as f32, scaled.im as f32);
+                    }
+                    err_col = r_max / b_norm;
+                    max_steps = max_steps.max(step);
+                    if err_col <= tol_backward {
+                        break;
+                    }
+                    let src = unsafe {
+                        (solve_fn)(
+                            StrumpackSparseSolver {
+                                solver: solver_ptr_addr as *mut c_void,
+                                precision: solver_prec,
+                                interface: solver_iface,
+                            },
+                            r_c32.as_ptr() as *const c_void,
+                            dx_c32.as_mut_ptr() as *mut c_void,
+                            0,
+                        )
+                    };
+                    if src != 0 {
+                        let all_finite = dx_c32.iter().all(|v| v.re.is_finite() && v.im.is_finite());
+                        if !(src == STRUMPACK_NO_CONVERGENCE && all_finite) {
+                            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                                "STRUMPACK_solve returned error code {src}"
+                            )));
+                        }
+                    }
+                    for i in 0..dim {
+                        x[i] += Complex64::new(dx_c32[i].re as f64, dx_c32[i].im as f64)
+                            * scaling[i];
                     }
                 }
-                for i in 0..dim {
-                    x[i] += Complex64::new(dx_c32[i].re as f64, dx_c32[i].im as f64)
-                        * self.scaling[i];
+                worst_err = worst_err.max(err_col);
+                *x_slot = x;
+            }
+
+            let mut x_re_flat = Vec::with_capacity(dim * n_rhs);
+            let mut x_im_flat = Vec::with_capacity(dim * n_rhs);
+            for r in 0..dim {
+                for col in x_all.iter().take(n_rhs) {
+                    x_re_flat.push(col[r].re);
+                    x_im_flat.push(col[r].im);
                 }
             }
-            worst_err = worst_err.max(err_col);
-            x_all[rhs_idx] = x;
-        }
-
-        let mut x_re_flat = Vec::with_capacity(dim * n_rhs);
-        let mut x_im_flat = Vec::with_capacity(dim * n_rhs);
-        for r in 0..dim {
-            for col in x_all.iter().take(n_rhs) {
-                x_re_flat.push(col[r].re);
-                x_im_flat.push(col[r].im);
-            }
-        }
+            Ok((x_re_flat, x_im_flat, worst_err, max_steps))
+        })?;
         let out = PyDict::new(py);
         out.set_item("x_re", PyArray1::from_vec(py, x_re_flat).reshape([dim, n_rhs])?)?;
         out.set_item("x_im", PyArray1::from_vec(py, x_im_flat).reshape([dim, n_rhs])?)?;
         out.set_item("rel_backward_error_inf", worst_err)?;
+        out.set_item("converged", worst_err <= tol_backward)?;
         out.set_item("ir_iters", max_steps)?;
         out.set_item("ir_steps", max_steps)?;
         out.set_item("backend", "strumpack_rocm")?;

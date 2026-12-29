@@ -24,6 +24,10 @@ pub fn build_gather_by_dof_map_rs(
         let base = e * dofs_per_elem;
         for l in 0..dofs_per_elem {
             let d = elem_dofs[base + l];
+            assert!(
+                d < n_dofs,
+                "build_gather_by_dof_map_rs: elem_dofs[{e}, {l}]={d} >= n_dofs ({n_dofs})"
+            );
             counts[d] += 1;
         }
     }

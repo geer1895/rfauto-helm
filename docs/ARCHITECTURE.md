@@ -1,4 +1,4 @@
-# `rfauto-helm` Architecture (v2.14.0)
+# `rfauto-helm` Architecture (v2.17.0 local)
 
 `rfauto-helm` is the **Compute & Physics Plane** of the RFAuto open-source ecosystem. It is 100% standalone (Apache-2.0, zero `import rfauto`, zero LLM runtime, zero GPL/AGPL dependencies, zero dead islands).
 
@@ -6,7 +6,7 @@
 
 ```text
 Geometry / Layout (GDSII/OASIS/KiCad/IPC-2581/Gerber+Excellon/DXF/Gmsh) / Semi-Affine Components (A_q)
-  -> Rust helm_core (68 active PyO3 exports: 63 fn + 5 class, portable, zero OpenMP, zero target-cpu=native):
+  -> Rust helm_core (77 active PyO3 exports: 70 fn + 7 class, portable, zero OpenMP, zero target-cpu=native):
      Hilbert ordering, Gather-by-DOF map (zero FP64 atomics),
      Kirby-Logg L1 reference-tensor p=2 assembly (6-scalar symmetric & 9-scalar non-reciprocal/bianisotropic),
      positive-weight 24-pt order-6 curved tet10 assembly & 12-pt Dunavant degree-6 curved surface mass,
@@ -34,7 +34,7 @@ Geometry / Layout (GDSII/OASIS/KiCad/IPC-2581/Gerber+Excellon/DXF/Gmsh) / Semi-A
 ```
 
 ## Wired Capabilities & Plugin Registry (`plugins_registry.py`)
-- **Exactly `16` genuinely wired plugins (`5` universal default-ON + `11` specialized opt-in)**:
+- **Exactly `19` genuinely wired plugins (`5` universal default-ON + `14` specialized opt-in)**:
   - Universal (`5`): `fast_sparse_waveport`, `multimode_bordered_waveport`, `p2_mirror_symmetry_folding`, `rust_p2_topology_axpby`, `guarded_fp32_anchor_auto`.
   - Specialized (`11`): `goal_oriented_dwr_amr`, `huray_conductor_loss`, `radiation_ntff_3d`, `layout_neutral_bridge`, `adaptive_hp_local`, `curved_isoparametric_tet`, `febi_radiation_truncation`, `nonlinear_dispersive_eigen`, `prism_2p5d_board_solver`, `affine_rational_krylov_rom`, `piecewise_harmonic_balance`.
 - **Unified Sweep Dispatch (`solver/sweep_engine.py`)**: `febi` and `prism_krylov` dispatch via `SWEEP_DISPATCH_REGISTRY` with shared accounting & certificate generation; built-in/3D sweeps use `run_frequency_sweep`.
@@ -50,7 +50,7 @@ Geometry / Layout (GDSII/OASIS/KiCad/IPC-2581/Gerber+Excellon/DXF/Gmsh) / Semi-A
 ## Progressive Portable Hardware Stack
 - **Default CPU Core**: Python 3.11+ + Rust (`PyO3` + `rayon` + `faer`), runtime ISA dispatch (`AVX-512` / `AVX2+FMA` / `NEON` / scalar), zero external MKL or OpenMP required.
 - **CPU Pro (`[cpu-mkl]`)**: Runtime `ctypes`/`libloading` probe for Intel oneMKL `pardiso_64` (`i64`, `mtype=6` complex-symmetric upper CSR, `release_slot()` reuse, zero-copy FP64 IR, Out-of-Core `iparm[59]=2`) with automatic pure-Rust `faer` fallback.
-- **GPU Optional (`[gpu]`)**: Slim `<70L` honest capability probes (`backends/cudss_backend.py`, `backends/rocm_backend.py`) reporting `available: false` on CPU-only hosts (zero fake GPU pools or mocks).
+- **GPU Optional (`[gpu]`)**: Real `nvmath.sparse.advanced.DirectSolver` wrapper (`backends/cudss_backend.py`), dynamic `libstrumpack` FFI (`backends/strumpack_backend.py`), and honest AMD ROCm probe (`backends/rocm_backend.py`) reporting `available: false` on CPU-only hosts (zero fake GPU pools or mocks).
 
 ## Family Integration (Zero Hard Coupling)
 - Exports pre-instantiated singleton `rfauto_helm.plugin:rfauto_helm_solver` under entry-point group `rfauto.solvers`.

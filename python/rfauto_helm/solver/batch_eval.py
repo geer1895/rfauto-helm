@@ -115,6 +115,7 @@ def _run_one_candidate(
                     "candidate_id",
                     "mode",
                     "case",
+                    "spec",
                     "f_start_hz",
                     "f_stop_hz",
                     "f_start",
@@ -124,6 +125,21 @@ def _run_one_candidate(
                     "max_anchors",
                 )
             }
+            if cand.get("spec") is not None:
+                import json as _json
+
+                from rfauto_helm.cli.common import resolve_spec_path
+                from rfauto_helm.io.text_io import read_text_bom_safe
+
+                sp_val = cand["spec"]
+                if isinstance(sp_val, dict):
+                    merged = dict(sp_val)
+                else:
+                    merged = dict(_json.loads(read_text_bom_safe(resolve_spec_path(sp_val))))
+                if "case" in merged and isinstance(merged["case"], str) and "case" not in cand:
+                    case_name = merged["case"]
+                merged.update(overrides)
+                overrides = merged
             res_b = run_board_case(
                 case_name,
                 freqs,
@@ -164,6 +180,7 @@ def _run_one_candidate(
                 deterministic=deterministic,
                 compute_adjoint=bool(cand.get("compute_adjoint", False)),
                 compute_farfield=bool(cand.get("compute_farfield", False)),
+                contract_mask=contract_mask,
             )
             raw_out = {
                 "ok": bool(res_g.get("ok", True)),
@@ -176,16 +193,24 @@ def _run_one_candidate(
                     res_g.get("accounting", {}).get("t_total_e2e_s", time.perf_counter() - t0)
                 ),
             }
+            if isinstance(res_g.get("fsi_early_kill"), dict):
+                raw_out["fsi_early_kill"] = res_g["fsi_early_kill"]
             s_mat = np.empty((0, 0, 0), dtype=np.complex128)
         elif mode == "hb":
+            from rfauto_helm.cli.common import resolve_spec_path
             from rfauto_helm.solver.piecewise_hb import run_hb_case
 
             f0_hz_hb = cand.get("f0_hz")
             if f0_hz_hb is None and cand.get("f0_ghz") is not None:
                 f0_hz_hb = float(cand["f0_ghz"]) * 1.0e9
+            hb_spec_arg = (
+                str(resolve_spec_path(cand["spec"]))
+                if isinstance(cand.get("spec"), (str, Path))
+                else cand.get("spec")
+            )
             res_hb = run_hb_case(
                 case=str(cand.get("case", "hemt_pa_match")),
-                spec=cand.get("spec"),
+                spec=hb_spec_arg,
                 f0_hz=float(f0_hz_hb) if f0_hz_hb is not None else None,
                 n_harmonics=(
                     int(cand["n_harmonics"]) if cand.get("n_harmonics") is not None else None
@@ -228,7 +253,9 @@ def _run_one_candidate(
             }
 
         fsi_info: dict[str, Any] | None = None
-        if contract_mask is not None and s_mat.ndim == 3 and s_mat.shape[0] > 0:
+        if isinstance(raw_out.get("fsi_early_kill"), dict):
+            fsi_info = dict(raw_out["fsi_early_kill"])
+        elif contract_mask is not None and s_mat.ndim == 3 and s_mat.shape[0] > 0:
             fsi_info = evaluate_fsi_early_kill(freqs, s_mat, contract_mask)
 
         entry = compact_payload(raw_out, detail=detail)

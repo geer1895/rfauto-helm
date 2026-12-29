@@ -1534,6 +1534,11 @@ def _mesh_layout_ir_unified(
 
     port_axis, tag_lo, tag_hi = _resolve_3d_port_axis(ir)
     enc_kind = str(getattr(ir, "enclosure_kind", "pec") or "pec").strip().lower()
+    if enc_kind not in ("pec", "cavity", "abc", "febi"):
+        raise ValueError(
+            f"Unsupported LayoutDesignIR enclosure_kind {enc_kind!r}; expected "
+            "'pec', 'cavity', 'abc', or 'febi' ('upml' is not yet supported for layout_ir)."
+        )
     outer_wall_tag = 14 if enc_kind in ("abc", "febi") else 10
     # Outer vertical side walls carrying flush edge lumped ports use a LOCAL PMC collar
     # (tag 16) around each port sheet under open boundaries, while keeping ABC (tag 14) on
@@ -1809,6 +1814,11 @@ def build_layout_3d_system(
     # Non-destructively ensure sufficient top air cushion under open boundaries (abc/febi)
     ir_eff = ir
     enc_kind = str(getattr(ir, "enclosure_kind", "pec") or "pec").strip().lower()
+    if enc_kind not in ("pec", "cavity", "abc", "febi"):
+        raise ValueError(
+            f"Unsupported LayoutDesignIR enclosure_kind {enc_kind!r}; expected "
+            "'pec', 'cavity', 'abc', or 'febi' ('upml' is not yet supported for layout_ir)."
+        )
     if auto_air_cushion and enc_kind in ("abc", "febi") and ir.layers:
         sorted_lys = sorted(ir.layers, key=lambda ly: float(ly.y_bot_m))
         y_lo_ir = float(sorted_lys[0].y_bot_m)

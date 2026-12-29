@@ -114,7 +114,7 @@ Honest engineering means documenting what failed and why, instead of hiding dead
 4. **Flush ABC on outer edge lumped ports (FIXED)**: Placing free-space ABC (`377 Ω`) directly adjacent to and above a microstrip edge lumped port absorbed **57.5% of launched power** (`S21 = -3.83 dB` on a lossless line). **Fix:** Local PMC collar (`3–6 mm`) around flush edge ports restored `S21 = -0.04 dB` (`|S11|^2 + |S21|^2 = 0.9928`).
 5. **Full-wall PMC on multi-port boards (REPLACED)**: Extending PMC across the entire board edge trapped spurious board-cavity modes and shifted `branchline`/`wilkinson` resonances. **Fix:** Local PMC port collars + ABC on the remainder of the side wall + Rust `i_overlay` unioned `0.85 * h_sub` multi-trace halo.
 6. **Duplicate `trace_polys` + colliding halos inside `spade` CDT (FIXED)**: Inserting identical `TraceRect` and `TracePoly` loops plus overlapping outward halos exploded `wilkinson`/`branchline` meshes to `102k–134k` tets (`17–21 s` meshing). **Fix:** Quantized deduplication + `i_overlay` unioned halos cut meshing to `~12.9k–14.1k` tets (`~2.0 s` total, `0.005 s` CDT).
-7. **Unseeded ARPACK `v0` & unscoped `--deterministic` in `solve-geom` (FIXED)**: `waveport_2d.py` called `spla.eigs` with a random starting vector and `_cmd_solve_geom` ran mesh/port setup outside `deterministic_execution()`, causing `~1e-14` drift. **Fix:** Explicit `v0 = ones` + full-command thread locking.
+7. **Unseeded ARPACK `v0` & unscoped `--deterministic` in `solve-geom` (FIXED)**: `waveport_2d_fem.py` called `spla.eigs` with a random starting vector and `_cmd_solve_geom` ran mesh/port setup outside `deterministic_execution()`, causing `~1e-14` drift. **Fix:** Explicit `v0 = ones` + full-command thread locking.
 
 ### 4.2 Permanently Banned Numerical Shortcuts (Enforced by CI)
 
@@ -130,6 +130,6 @@ Honest engineering means documenting what failed and why, instead of hiding dead
 ## 5. Honest Scope & Boundaries
 
 - **Raw physics only**: `.s<N>p` outputs are never silently clamped or symmetrized. Opt-in passive SPICE `.subckt` ROMs never modify Touchstone outputs.
-- **No fake GPU paths**: `cudss` reports `available: false, interface_only: true` honestly when GPU libraries are absent; GPU backends are strictly thin hardware capability probes (`<45L`).
+- **No fake GPU paths**: `cudss_backend.py` wraps `nvmath.sparse.advanced.DirectSolver` honestly (reports `available: false` when `nvmath-python` or a CUDA GPU is absent); `strumpack_backend.py` loads `libstrumpack` dynamically via Rust FFI; `rocm_backend.py` is a hardware capability probe (zero fake GPU pools or mocks).
 - **License & CAD boundaries**: Zero GPL/AGPL linkage or source copying; zero runtime LLM calls. Complex arbitrary 3D STEP/IGES mechanical CAD enters via external Gmsh v4.1 `.msh` (`solve-mesh`).
 - **Deep references**: [`MATHEMATICAL_SPEC.md`](MATHEMATICAL_SPEC.md) · [`FIDELITY.md`](FIDELITY.md) · [`ARCHITECTURE.md`](ARCHITECTURE.md).

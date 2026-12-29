@@ -671,6 +671,59 @@ pub fn compute_elem_p2_km_kirby(
     Ok((k_loc, m_loc))
 }
 
+fn validate_tet_mesh_inputs(
+    v_arr: &numpy::ndarray::ArrayView2<'_, f64>,
+    t_arr: &numpy::ndarray::ArrayView2<'_, i64>,
+    d_arr: &numpy::ndarray::ArrayView2<'_, i64>,
+    s_arr: &numpy::ndarray::ArrayView2<'_, f64>,
+    min_signs_cols: usize,
+    check_dofs_lt: Option<usize>,
+) -> PyResult<()> {
+    let n_verts = v_arr.nrows();
+    let n_elems = t_arr.nrows();
+    if v_arr.ncols() != 3 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "vertices must have shape (n_verts, 3)",
+        ));
+    }
+    if t_arr.ncols() != 4 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "tets must have shape (n_tets, 4)",
+        ));
+    }
+    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "elem_dofs must have shape (n_tets, 20)",
+        ));
+    }
+    if s_arr.nrows() != n_elems || s_arr.ncols() < min_signs_cols {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "elem_signs must have shape (n_tets, >={min_signs_cols})"
+        )));
+    }
+    for e in 0..n_elems {
+        for k in 0..4 {
+            let vid = t_arr[[e, k]];
+            if vid < 0 || (vid as usize) >= n_verts {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "tets[{e}, {k}]={vid} out of bounds for vertices (n_verts={n_verts})"
+                )));
+            }
+        }
+        if let Some(n_dofs) = check_dofs_lt {
+            for loc in 0..20 {
+                let dof = d_arr[[e, loc]];
+                if dof < 0 || (dof as usize) >= n_dofs {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "elem_dofs[{e}, {loc}]={dof} out of bounds for n_dofs={n_dofs}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 #[pyfunction]
 pub fn assemble_nedelec_p2_tet_csr<'py>(
@@ -695,14 +748,10 @@ pub fn assemble_nedelec_p2_tet_csr<'py>(
     let mi = inv_mu_im.as_slice()?;
 
     let n_elems = t_arr.nrows();
-    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 {
+    validate_tet_mesh_inputs(&v_arr, &t_arr, &d_arr, &s_arr, 20, Some(n_dofs))?;
+    if er.len() != n_elems || ei.len() != n_elems || mr.len() != n_elems || mi.len() != n_elems {
         return Err(pyo3::exceptions::PyValueError::new_err(
-            "elem_dofs must have shape (n_tets, 20)",
-        ));
-    }
-    if s_arr.nrows() != n_elems || s_arr.ncols() != 20 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "elem_signs must have shape (n_tets, 20)",
+            "eps_re, eps_im, inv_mu_re, inv_mu_im must have length n_tets",
         ));
     }
 
@@ -1462,12 +1511,7 @@ pub fn assemble_nedelec_p2_tet_full_tensor_csr<'py>(
     let mi = inv_mu9_im.as_array();
 
     let n_elems = t_arr.nrows();
-    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 || s_arr.nrows() != n_elems || s_arr.ncols() < 6
-    {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "elem_dofs must be (n_tets, 20) and elem_signs (n_tets, >=6)",
-        ));
-    }
+    validate_tet_mesh_inputs(&v_arr, &t_arr, &d_arr, &s_arr, 6, Some(n_dofs))?;
     if er.nrows() != n_elems
         || er.ncols() != 9
         || ei.nrows() != n_elems
@@ -1724,11 +1768,7 @@ pub fn assemble_nedelec_p2_tet_aniso_csr<'py>(
     let mi = inv_mu_im.as_array();
 
     let n_elems = t_arr.nrows();
-    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "elem_dofs must have shape (n_tets, 20)",
-        ));
-    }
+    validate_tet_mesh_inputs(&v_arr, &t_arr, &d_arr, &s_arr, 6, Some(n_dofs))?;
     if er.nrows() != n_elems
         || er.ncols() != 3
         || ei.nrows() != n_elems
@@ -1911,17 +1951,12 @@ fn assemble_hybrid_p1_p2_core(
 
     // Build per-element local dense matrices (size = k*k, where k=active count <= 6 or <= 20)
     // and compact offset table for Gather-by-DOF reduction without allocating full 20x20 on p=1 tets!
-    let mut elem_mat_off = Vec::with_capacity(n_elems + 1);
-    elem_mat_off.push(0usize);
-    let mut total_mat_entries = 0usize;
     let mut elem_act_off = Vec::with_capacity(n_elems + 1);
     elem_act_off.push(0usize);
     let mut total_act_dofs = 0usize;
     for &cnt_u8 in &elem_active_counts {
         let k = cnt_u8 as usize;
-        total_mat_entries += k * k;
         total_act_dofs += k;
-        elem_mat_off.push(total_mat_entries);
         elem_act_off.push(total_act_dofs);
     }
 
@@ -2217,11 +2252,7 @@ pub fn assemble_nedelec_hybrid_p1_p2_tet_aniso_csr<'py>(
     let adm_slice = active_dof_map.as_slice()?;
 
     let n_elems = t_arr.nrows();
-    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "elem_dofs must have shape (n_tets, 20)",
-        ));
-    }
+    validate_tet_mesh_inputs(&v_arr, &t_arr, &d_arr, &s_arr, 6, None)?;
     if er.nrows() != n_elems
         || er.ncols() != 3
         || ei.nrows() != n_elems
@@ -2345,11 +2376,7 @@ pub fn assemble_nedelec_p2_shape_deriv_csr<'py>(
             "vertices and dvertices must have matching shape (n_verts, 3)",
         ));
     }
-    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "elem_dofs must have shape (n_tets, 20)",
-        ));
-    }
+    validate_tet_mesh_inputs(&v_arr, &t_arr, &d_arr, &s_arr, 6, Some(n_dofs))?;
     if er.nrows() != n_elems
         || er.ncols() != 3
         || ei.nrows() != n_elems

@@ -189,6 +189,8 @@ pub struct OsdiDescriptorV03Prefix {
     pub load_jacobian_tran: *const c_void,
 }
 
+static OSDI_LOG_BIND_LOCK: Mutex<()> = Mutex::new(());
+
 /// Safe silent log sink bound to `osdi_log` / `OSDI_LOG` so model diagnostics never crash or pollute stdout.
 unsafe extern "C" fn osdi_log_sink(_handle: *mut c_void, _msg: *const c_char, _lvl: u32) {}
 
@@ -243,12 +245,15 @@ impl OsdiLibrary {
             .map_err(|e| format!("Failed to load OSDI library {}: {e}", path.display()))?;
 
         // Bind safe log callback if exported (`osdi_log` lowercase in standard OSDI, fallback `OSDI_LOG`)
-        unsafe {
-            for sym_name in [b"osdi_log\0".as_slice(), b"OSDI_LOG\0".as_slice()] {
-                if let Ok(sym) = lib.get::<*mut Option<OsdiLogFn>>(sym_name) {
-                    let slot: *mut Option<OsdiLogFn> = *sym;
-                    if !slot.is_null() {
-                        *slot = Some(osdi_log_sink);
+        {
+            let _log_guard = OSDI_LOG_BIND_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                for sym_name in [b"osdi_log\0".as_slice(), b"OSDI_LOG\0".as_slice()] {
+                    if let Ok(sym) = lib.get::<*mut Option<OsdiLogFn>>(sym_name) {
+                        let slot: *mut Option<OsdiLogFn> = *sym;
+                        if !slot.is_null() {
+                            *slot = Some(osdi_log_sink);
+                        }
                     }
                 }
             }
@@ -696,12 +701,21 @@ impl OsdiDeviceEvaluator {
                                     aflag,
                                 )
                             };
+                            if ty == OSDI_PARA_TY_STR {
+                                return Err(format!(
+                                    "OSDI string parameter {k:?} is not supported via numeric params dict"
+                                ));
+                            }
                             if !ptr.is_null() {
                                 unsafe {
                                     if ty == OSDI_PARA_TY_REAL {
                                         *(ptr as *mut f64) = v;
                                     } else if ty == OSDI_PARA_TY_INT {
                                         *(ptr as *mut i32) = v.round() as i32;
+                                    } else {
+                                        return Err(format!(
+                                            "Unsupported OSDI parameter type {ty} for {k:?}"
+                                        ));
                                     }
                                 }
                                 matched_keys.insert(k.clone(), true);

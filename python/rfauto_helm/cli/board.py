@@ -81,7 +81,7 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         else:
             print(
                 f"Dry-run solve-board {case_name}: ok={pf['ok']}, "
-                f"est_dofs={pf['est_n_dofs']}, tier={pf['wall_clock_tier']}, "
+                f"est_dofs={pf['est_dofs']}, tier={pf['wall_clock_tier']}, "
                 f"elapsed={pf['elapsed_ms']:.2f} ms"
             )
         return 0 if pf["ok"] else 2
@@ -432,8 +432,9 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             verify_full_cold=bool(getattr(args, "verify_full_cold", False)),
             case_name=case_name,
             spec_overrides=spec_overrides,
-            layout_file=getattr(args, "layout_file", None),
+            layout_file=eff_layout_arg,
             smd_bindings=smd_bind_arg,
+            backend=str(getattr(args, "backend", "auto") or "auto"),
         )
 
     worst_corner_out: dict[str, Any] | None = None
@@ -455,6 +456,8 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             sigma_frac=float(getattr(args, "corner_sigma_frac", 0.02)),
             corner_tol=tol_map,
             out_dir=getattr(args, "etch_out_dir", None),
+            layout_file=eff_layout_arg,
+            backend=str(getattr(args, "backend", "auto") or "auto"),
         )
 
     reg_diff_out: dict[str, Any] | None = None

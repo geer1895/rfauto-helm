@@ -111,6 +111,12 @@ class StrumpackROCmBackend:
             np.ascontiguousarray(b_2d.real, dtype=np.float64),
             np.ascontiguousarray(b_2d.imag, dtype=np.float64),
         )
+        rel_err = float(res.get("rel_backward_error_inf", 0.0))
+        if not bool(res.get("converged", rel_err <= self._tol_backward)):
+            raise RuntimeError(
+                f"STRUMPACK outer FP64 IR did not converge: rel_backward_error_inf="
+                f"{rel_err:.3e} > tol_backward={self._tol_backward:.3e}"
+            )
         x = np.asarray(res["x_re"], dtype=np.float64) + 1j * np.asarray(
             res["x_im"], dtype=np.float64
         )

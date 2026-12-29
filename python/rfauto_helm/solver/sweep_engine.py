@@ -2187,6 +2187,9 @@ class _FEBISweepPlugin:
         shared_bk: Any | None = None
         if is_native_febi:
             shared_bk = select_backend(cfg.backend)
+        capture_fields = bool(kwargs.get("capture_fields", False))
+        captured_fields_out = kwargs.get("captured_fields_out")
+        captured_arr: np.ndarray | None = None
         x_prev: np.ndarray | None = None
 
         from rfauto_helm.backends.determinism import deterministic_execution
@@ -2593,6 +2596,13 @@ class _FEBISweepPlugin:
                         t_anchor_s += dt_step
                     else:
                         t_iter_only_s += dt_step
+                    if capture_fields and captured_fields_out is not None:
+                        if captured_arr is None:
+                            captured_arr = np.empty(
+                                (freqs.size, X_sol.shape[0], X_sol.shape[1]),
+                                dtype=np.complex128,
+                            )
+                        captured_arr[fi] = X_sol
                     s_all[fi] = s_f
                     total_iters += int(sum(info_f.get("gmres_iters", [])))
                     res_f = float(info_f.get("max_rel_res", 0.0))
@@ -2646,17 +2656,28 @@ class _FEBISweepPlugin:
                     )
                     max_res = max(max_res, worst_skip_exact_audit_res)
         finally:
+            if capture_fields and captured_fields_out is not None and captured_arr is not None:
+                captured_fields_out["fields"] = captured_arr
             rb_seed_ops.clear()
             solved_x_map.clear()
+            wb_ctx_final = (
+                getattr(shared_bk, "_febi_woodbury_ctx", None)
+                if shared_bk is not None
+                else None
+            )
+            actual_direct_bk = (
+                str(getattr(wb_ctx_final, "actual_direct_backend", "") or "")
+                if wb_ctx_final is not None
+                else ""
+            )
             if shared_bk is not None:
-                wb_ctx = getattr(shared_bk, "_febi_woodbury_ctx", None)
-                if wb_ctx is not None and hasattr(wb_ctx, "close"):
-                    wb_ctx.close()
+                if wb_ctx_final is not None and hasattr(wb_ctx_final, "close"):
+                    wb_ctx_final.close()
                 if hasattr(shared_bk, "close"):
                     shared_bk.close()
 
         elapsed = time.perf_counter() - t0
-        bk_tag = (
+        bk_tag = actual_direct_bk or (
             str(getattr(shared_bk, "active_backend", getattr(shared_bk, "name", "")))
             if shared_bk is not None
             else ""
@@ -2747,11 +2768,13 @@ class _PrismKrylovSweepPlugin:
 
         t0 = time.perf_counter()
         fsi_out: dict[str, Any] | None = None
+        actual_board_bk = ""
         precomputed_elapsed_s = kwargs.get("precomputed_elapsed_s")
         if isinstance(target, Mapping) and "model" in target and "sweep" in target:
             # Reuse an already-executed `run_board_case(...)` result to avoid a redundant sweep.
             model = target["model"]
             sw = target["sweep"]
+            actual_board_bk = str(target.get("backend_name") or "")
             fsi_out = target.get("fsi_early_kill")
             if fsi_out is None and contract_mask is not None:
                 from rfauto_helm.solver.contract_mask import (
@@ -2771,7 +2794,9 @@ class _PrismKrylovSweepPlugin:
                 precision=precision,
                 prefix_v_real=prefix_v_real,
                 solver_hints=solver_hints,
+                backend=cfg.backend,
             )
+            actual_board_bk = str(model.snap_meta.get("actual_backend_name") or "")
             if contract_mask is not None:
                 from rfauto_helm.solver.contract_mask import (
                     evaluate_fsi_early_kill,
@@ -2790,9 +2815,11 @@ class _PrismKrylovSweepPlugin:
                 prefix_v_real=prefix_v_real,
                 solver_hints=solver_hints,
                 contract_mask=contract_mask,
+                backend=cfg.backend,
             )
             model = res["model"]
             sw = res["sweep"]
+            actual_board_bk = str(res.get("backend_name") or "")
             fsi_out = res.get("fsi_early_kill")
         else:
             raise TypeError(
@@ -2825,7 +2852,7 @@ class _PrismKrylovSweepPlugin:
             max_rel_residual=float(
                 max(sw.gram_residual_max, sw.poynting_audit.max_power_balance_residual)
             ),
-            backend_name="rust_faer_ruiz_prism_krylov",
+            backend_name=actual_board_bk or "faer_sparse",
             is_complex_symmetric=True,
         )
         rec, acc_out = _finalize_unified_receipt(

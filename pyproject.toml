@@ -93,6 +93,7 @@ manifest-path = "crates/helm_core/Cargo.toml"
 python-source = "python"
 module-name = "rfauto_helm._helm_core"
 features = ["pyo3/extension-module"]
+exclude = ["**/__pycache__/**", "*.pyc", "*.pyo"]
 include = [
     { path = "README.md", format = "sdist" },
     { path = "README_zh.md", format = "sdist" },

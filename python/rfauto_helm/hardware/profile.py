@@ -53,20 +53,25 @@ def _detect_cpu_brand_and_vendor(os_name: str, arch: str) -> tuple[str, str]:
                 val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
                 if isinstance(val, str) and val.strip():
                     brand = val.strip()
-    if not brand:
-        brand = platform.processor() or ""
-    if os_name == "Windows" and not brand:
+    if not brand and os_name == "Windows":
         with contextlib.suppress(Exception):
             out = subprocess.check_output(
-                ["wmic", "cpu", "get", "name"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    "(Get-CimInstance Win32_Processor | "
+                    "Select-Object -First 1 -ExpandProperty Name)",
+                ],
                 stderr=subprocess.DEVNULL,
                 text=True,
-                timeout=3,
-            )
-            lines = [ln.strip() for ln in out.splitlines() if ln.strip() and "Name" not in ln]
-            if lines:
-                brand = lines[0]
-    elif os_name == "Darwin":
+                timeout=2,
+            ).strip()
+            if out:
+                brand = out
+    if not brand:
+        brand = platform.processor() or ""
+    if os_name == "Darwin" and not brand:
         with contextlib.suppress(Exception):
             brand = subprocess.check_output(
                 ["sysctl", "-n", "machdep.cpu.brand_string"],
@@ -74,7 +79,7 @@ def _detect_cpu_brand_and_vendor(os_name: str, arch: str) -> tuple[str, str]:
                 text=True,
                 timeout=3,
             ).strip()
-    elif os_name == "Linux":
+    elif os_name == "Linux" and not brand:
         try:
             with open("/proc/cpuinfo", encoding="utf-8", errors="ignore") as fh:
                 for line in fh:

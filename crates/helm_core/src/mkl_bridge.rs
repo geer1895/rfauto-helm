@@ -14,7 +14,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-static OOC_ENV_LOCK: Mutex<()> = Mutex::new(());
+struct OocGlobalEnv {
+    active_pools: usize,
+    orig_cfg_path: Option<String>,
+    orig_cfg_file_name: Option<String>,
+}
+
+static OOC_ENV_STATE: Mutex<OocGlobalEnv> = Mutex::new(OocGlobalEnv {
+    active_pools: 0,
+    orig_cfg_path: None,
+    orig_cfg_file_name: None,
+});
 static OOC_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 type PardisoInitFn = unsafe extern "C" fn(*mut *mut c_void, *const i32, *mut i32);
@@ -50,7 +60,7 @@ pub fn has_pardiso_64(lib_path: &str) -> bool {
     ok_64 && ok_init
 }
 
-type OocEnvState = (Option<PathBuf>, Option<String>, Option<String>);
+type OocEnvState = Option<PathBuf>;
 
 /// Convert a Windows path to its 8.3 ASCII short form via Win32 `GetShortPathNameW`, if available.
 #[cfg(windows)]
@@ -96,9 +106,9 @@ fn configure_ooc_env(
     ooc_max_core_mb: i64,
 ) -> Result<OocEnvState, String> {
     if ooc_mode == 0 {
-        return Ok((None, None, None));
+        return Ok(None);
     }
-    let _guard = OOC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = OOC_ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let base_dir = match ooc_dir {
         Some(s) if !s.trim().is_empty() => PathBuf::from(s.trim()),
         _ => std::env::temp_dir().join("rfauto_helm_pardiso_ooc"),
@@ -155,12 +165,13 @@ fn configure_ooc_env(
         }
     };
 
-    let cfg_path = dir_path.join("pardiso_ooc.cfg");
+    let cfg_file_name = "pardiso_ooc.cfg";
+    let cfg_path = dir_path.join(cfg_file_name);
     let data_prefix = dir_path
         .join("ooc_factor")
         .to_string_lossy()
         .replace('\\', "/");
-    let cfg_full_str = cfg_path.to_string_lossy().replace('\\', "/");
+    let cfg_dir_str = dir_path.to_string_lossy().replace('\\', "/");
     let cfg_content = format!(
         "MKL_PARDISO_OOC_PATH = {data_prefix}\nMKL_PARDISO_OOC_MAX_CORE_SIZE = {}\nMKL_PARDISO_OOC_KEEP_FILE = 0\n",
         ooc_max_core_mb.max(16),
@@ -168,33 +179,37 @@ fn configure_ooc_env(
     std::fs::write(&cfg_path, cfg_content)
         .map_err(|e| format!("Failed to write OOC cfg {cfg_path:?}: {e}"))?;
 
-    let prev_cfg_path = std::env::var("MKL_PARDISO_OOC_CFG_PATH").ok();
-    let prev_cfg_file = std::env::var("MKL_PARDISO_OOC_CFG_FILE").ok();
-    // Intel oneMKL expects MKL_PARDISO_OOC_CFG_PATH to point to the full cfg file path on Windows/Linux
-    std::env::set_var("MKL_PARDISO_OOC_CFG_PATH", &cfg_full_str);
-    std::env::remove_var("MKL_PARDISO_OOC_CFG_FILE");
-    Ok((Some(cfg_path), prev_cfg_path, prev_cfg_file))
+    if state.active_pools == 0 {
+        state.orig_cfg_path = std::env::var("MKL_PARDISO_OOC_CFG_PATH").ok();
+        state.orig_cfg_file_name = std::env::var("MKL_PARDISO_OOC_CFG_FILE_NAME").ok();
+    }
+    state.active_pools += 1;
+    // Intel oneMKL reads <MKL_PARDISO_OOC_CFG_PATH>/<MKL_PARDISO_OOC_CFG_FILE_NAME>.
+    std::env::set_var("MKL_PARDISO_OOC_CFG_PATH", &cfg_dir_str);
+    std::env::set_var("MKL_PARDISO_OOC_CFG_FILE_NAME", cfg_file_name);
+    Ok(Some(cfg_path))
 }
 
-/// Restore environment variables modified for MKL PARDISO OOC and clean up per-pool scratch dir.
-fn restore_ooc_env(
-    cfg_path: &mut Option<PathBuf>,
-    prev_cfg_path: &mut Option<String>,
-    prev_cfg_file: &mut Option<String>,
-) {
+/// Restore environment variables modified for MKL PARDISO OOC (refcounted) and remove scratch dir.
+fn restore_ooc_env(cfg_path: &mut Option<PathBuf>) {
     if let Some(p) = cfg_path.take() {
-        let _guard = OOC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = OOC_ENV_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let _ = std::fs::remove_file(&p);
         if let Some(parent) = p.parent() {
             let _ = std::fs::remove_dir_all(parent);
         }
-        match prev_cfg_path.take() {
-            Some(v) => std::env::set_var("MKL_PARDISO_OOC_CFG_PATH", v),
-            None => std::env::remove_var("MKL_PARDISO_OOC_CFG_PATH"),
-        }
-        match prev_cfg_file.take() {
-            Some(v) => std::env::set_var("MKL_PARDISO_OOC_CFG_FILE", v),
-            None => std::env::remove_var("MKL_PARDISO_OOC_CFG_FILE"),
+        if state.active_pools > 0 {
+            state.active_pools -= 1;
+            if state.active_pools == 0 {
+                match state.orig_cfg_path.take() {
+                    Some(v) => std::env::set_var("MKL_PARDISO_OOC_CFG_PATH", v),
+                    None => std::env::remove_var("MKL_PARDISO_OOC_CFG_PATH"),
+                }
+                match state.orig_cfg_file_name.take() {
+                    Some(v) => std::env::set_var("MKL_PARDISO_OOC_CFG_FILE_NAME", v),
+                    None => std::env::remove_var("MKL_PARDISO_OOC_CFG_FILE_NAME"),
+                }
+            }
         }
     }
 }
@@ -224,8 +239,6 @@ pub struct RustMklSymbolicPool64 {
     slot_vals_c64: Vec<Vec<[f64; 2]>>,
     slot_vals_c32: Vec<Vec<[f32; 2]>>,
     ooc_cfg_path: Option<PathBuf>,
-    prev_ooc_cfg_path: Option<String>,
-    prev_ooc_cfg_file: Option<String>,
     closed: bool,
 }
 
@@ -268,11 +281,7 @@ impl RustMklSymbolicPool64 {
         self.slot_vals_c64.clear();
         self.slot_vals_c32.clear();
         self.free_slots.clear();
-        restore_ooc_env(
-            &mut self.ooc_cfg_path,
-            &mut self.prev_ooc_cfg_path,
-            &mut self.prev_ooc_cfg_file,
-        );
+        restore_ooc_env(&mut self.ooc_cfg_path);
         self.closed = true;
     }
 
@@ -293,6 +302,18 @@ impl RustMklSymbolicPool64 {
                 self.next_slot
             ));
         }
+        let idx = (mnum - 1) as usize;
+        if self.free_slots.contains(&mnum) {
+            return Err(format!("Slot mnum={mnum} has been released"));
+        }
+        let is_empty_slot = if self.is_c32 {
+            idx >= self.slot_vals_c32.len() || self.slot_vals_c32[idx].is_empty()
+        } else {
+            idx >= self.slot_vals_c64.len() || self.slot_vals_c64[idx].is_empty()
+        };
+        if is_empty_slot {
+            return Err(format!("Slot mnum={mnum} has been released or is empty"));
+        }
         let n = self.n as usize;
         if b_re.len() != n * nrhs || b_im.len() != n * nrhs {
             return Err("RHS length mismatch in solve_slot_colmajor".to_string());
@@ -311,7 +332,6 @@ impl RustMklSymbolicPool64 {
         };
         self.iparm[7] = 0;
 
-        let idx = (mnum - 1) as usize;
         if self.is_c32 {
             if idx >= self.slot_vals_c32.len() {
                 return Err(format!("Slot index {idx} out of bounds for c32 pool"));
@@ -475,7 +495,7 @@ impl RustMklSymbolicPool64 {
             }
         };
 
-        let (mut ooc_cfg_path, mut prev_ooc_cfg_path, mut prev_ooc_cfg_file) =
+        let mut ooc_cfg_path =
             configure_ooc_env(ooc_mode, ooc_dir, ooc_max_core_mb)
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
@@ -561,11 +581,29 @@ impl RustMklSymbolicPool64 {
             }
         }
         if err != 0 {
-            restore_ooc_env(
-                &mut ooc_cfg_path,
-                &mut prev_ooc_cfg_path,
-                &mut prev_ooc_cfg_file,
-            );
+            let phase_rel = -1i64;
+            let mut err_rel = 0i64;
+            unsafe {
+                (pardiso_64)(
+                    pt.as_mut_ptr() as *mut *mut c_void,
+                    &maxfct,
+                    &mnum,
+                    &mtype,
+                    &phase_rel,
+                    &n_i,
+                    std::ptr::null(),
+                    ia.as_ptr(),
+                    ja.as_ptr(),
+                    perm.as_mut_ptr(),
+                    &nrhs,
+                    iparm.as_mut_ptr(),
+                    &msglvl,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    &mut err_rel,
+                );
+            }
+            restore_ooc_env(&mut ooc_cfg_path);
             return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                 "RustMkl64 phase=11 failed err={err}"
             )));
@@ -590,8 +628,6 @@ impl RustMklSymbolicPool64 {
             slot_vals_c64: Vec::new(),
             slot_vals_c32: Vec::new(),
             ooc_cfg_path,
-            prev_ooc_cfg_path,
-            prev_ooc_cfg_file,
             closed: false,
         })
     }

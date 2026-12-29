@@ -114,8 +114,15 @@ pub fn parse_gmsh_v41_tagged_mesh(content: &str) -> Result<TaggedTetMesh, String
                 }
                 let num_blocks: usize = hp[0].parse().map_err(|e| format!("bad numBlocks: {e}"))?;
                 let total_nodes: usize = hp[1].parse().map_err(|e| format!("bad numNodes: {e}"))?;
-                node_tags.reserve(total_nodes);
-                coords_raw.reserve(total_nodes);
+                if total_nodes > 50_000_000 {
+                    return Err(format!("$Nodes numNodes={total_nodes} exceeds safety cap (50M)"));
+                }
+                node_tags
+                    .try_reserve(total_nodes)
+                    .map_err(|e| format!("Failed to allocate node_tags ({total_nodes}): {e}"))?;
+                coords_raw
+                    .try_reserve(total_nodes)
+                    .map_err(|e| format!("Failed to allocate coords_raw ({total_nodes}): {e}"))?;
 
                 for _ in 0..num_blocks {
                     let bh = lines.next().ok_or("Truncated $Nodes block header")?;
