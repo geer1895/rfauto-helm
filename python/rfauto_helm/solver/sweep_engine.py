@@ -828,9 +828,33 @@ def _solve_single_space(
             else:
                 backend_inst = select_backend(eff_backend)
             t_fac = time.perf_counter()
-            backend_inst.factorize(
-                A_eq, is_complex_symmetric=is_sym, precision=eff_prec
-            )
+            try:
+                backend_inst.factorize(
+                    A_eq, is_complex_symmetric=is_sym, precision=eff_prec
+                )
+            except Exception as gpu_exc:
+                if eff_backend == "auto" and backend_inst.name in ("cudss", "strumpack_rocm"):
+                    import warnings as _warnings
+
+                    _warnings.warn(
+                        f"GPU backend {backend_inst.name!r} failed during factorize() "
+                        f"({type(gpu_exc).__name__}: {gpu_exc}); falling back to CPU backend.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    if hasattr(backend_inst, "close"):
+                        backend_inst.close()
+                    for _fb_name in ("mkl_pardiso", "faer_sparse", "scipy"):
+                        try:
+                            backend_inst = select_backend(_fb_name)
+                            backend_inst.factorize(
+                                A_eq, is_complex_symmetric=is_sym, precision=eff_prec
+                            )
+                            break
+                        except Exception:  # noqa: BLE001
+                            continue
+                else:
+                    raise
             if not accounting.backend_name:
                 accounting.backend_name = str(
                     getattr(backend_inst, "active_backend", backend_inst.name)
@@ -2162,12 +2186,7 @@ class _FEBISweepPlugin:
         is_native_febi = hasattr(target, "solve_febi_at_freq")
         shared_bk: Any | None = None
         if is_native_febi:
-            from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
-            from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
-
-            shared_bk = (
-                MKLPardisoBackend() if MKLPardisoBackend.is_available() else FaerSparseBackend()
-            )
+            shared_bk = select_backend(cfg.backend)
         x_prev: np.ndarray | None = None
 
         from rfauto_helm.backends.determinism import deterministic_execution

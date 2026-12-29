@@ -151,6 +151,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_sm.add_argument("--max-amr-passes", type=int, default=4)
     p_sm.add_argument("--max-dofs", type=int, default=None)
     p_sm.add_argument(
+        "--order",
+        choices=("1", "mixed", "2"),
+        default="2",
+        help="Basis order: 1 (coarse), mixed (hybrid p=1/p=2), or 2 (default signoff)",
+    )
+    p_sm.add_argument(
         "--backend",
         choices=(
             "auto",
@@ -320,7 +326,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sg.add_argument(
         "--hybrid-hp",
         action="store_true",
-        help="Enable conformal hybrid p=1/p=2 H(curl) subspace for 3D layout_ir solves",
+        help="Alias for --order mixed (on-demand conformal hybrid p=1/p=2 H(curl) assembly)",
+    )
+    p_sg.add_argument(
+        "--order",
+        choices=("1", "mixed", "2"),
+        default="2",
+        help="Basis order: 1 (coarse), mixed (hybrid p=1/p=2), or 2 (default signoff)",
     )
     p_sg.add_argument(
         "--curved-p2",

@@ -188,6 +188,10 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_csr, m)?)?;
     m.add_function(wrap_pyfunction!(assembly_p2::assemble_nedelec_p2_tet_aniso_csr, m)?)?;
     m.add_function(wrap_pyfunction!(
+        assembly_p2::assemble_nedelec_hybrid_p1_p2_tet_aniso_csr,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
         assembly_p2::assemble_nedelec_p2_tet_full_tensor_csr,
         m
     )?)?;
@@ -277,7 +281,7 @@ fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(layout_boolean::extract_dc_net_connectivity_rs, m)?)?;
     m.add_function(wrap_pyfunction!(delaunay_3d::tetrahedralize_3d_delaunay_rs, m)?)?;
     m.add_function(wrap_pyfunction!(strumpack_bridge::probe_strumpack_rocm_rs, m)?)?;
-    m.add_function(wrap_pyfunction!(strumpack_bridge::solve_strumpack_rocm_csc_rs, m)?)?;
+    m.add_class::<strumpack_bridge::StrumpackRocmFactorHandle>()?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_multi_device_hb_rs, m)?)?;
     m.add_function(wrap_pyfunction!(hb_kernel::solve_hb_conversion_matrix_rs, m)?)?;
     Ok(())

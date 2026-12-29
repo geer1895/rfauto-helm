@@ -1234,7 +1234,7 @@ class RfAutoHelmSolverPlugin:
                     )
                     f_adj = freqs_hz[idx_adj]
                     obj_grad_s = spec.get("objective_grad_s", "s11_l2")
-                    with ParametricMorphSession(sys_em, morpher, backend="faer_sparse") as sess:
+                    with ParametricMorphSession(sys_em, morpher, backend=cfg.backend) as sess:
                         ev = sess.evaluate(
                             f_adj,
                             {mn: 0.0 for mn in reg_names},
@@ -1291,7 +1291,7 @@ class RfAutoHelmSolverPlugin:
             else:
                 import math as _math
 
-                from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+                from rfauto_helm.backends import select_backend
                 from rfauto_helm.radiation.huygens_ntff_3d import MU0 as _FF_MU0
                 from rfauto_helm.radiation.huygens_ntff_3d import (
                     compute_antenna_farfield_metrics,
@@ -1311,7 +1311,7 @@ class RfAutoHelmSolverPlugin:
                     x_sol_fb, _, _ = sys_em.solve_febi_at_freq(f_res)
                     x_free = np.asarray(x_sol_fb[:, 0], dtype=np.complex128)
                 else:
-                    bk_ff = FaerSparseBackend()
+                    bk_ff = select_backend(cfg.backend)
                     bk_ff.factorize(
                         sys_em.assemble(f_res),
                         is_complex_symmetric=True,

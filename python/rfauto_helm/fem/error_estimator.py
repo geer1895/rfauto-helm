@@ -77,7 +77,7 @@ def run_cascadic_p1_to_p2_dwr(
     """
     import time
 
-    from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+    from rfauto_helm.backends import select_backend
     from rfauto_helm.config import GateConfig, SolverConfig
     from rfauto_helm.fem.amr_nvb_ref import refine_tet_mesh_nvb
     from rfauto_helm.fem.hybrid_p_fem import build_hybrid_p1_p2_subsystem
@@ -111,7 +111,8 @@ def run_cascadic_p1_to_p2_dwr(
     a_p1 = sys_p1.assemble(f_screen)
     is_sym, _ = check_complex_symmetry(a_p1, tol=1.0e-12)
 
-    bk = FaerSparseBackend()
+    bk_choice = str(getattr(config, "backend", "auto")) if config is not None else "auto"
+    bk = select_backend(bk_choice)
     bk.factorize(a_p1, is_complex_symmetric=is_sym, precision="complex128")
     b_p1 = np.asfortranarray(sys_p1.B, dtype=np.complex128)
     x_p1 = np.asarray(bk.solve(b_p1, transpose=False), dtype=np.complex128)

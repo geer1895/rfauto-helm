@@ -1785,6 +1785,7 @@ def build_layout_3d_system(
     auto_air_cushion: bool = True,
     hybrid_hp: bool = False,
     curved_p2: bool = False,
+    order_mode: str = "2",
 ) -> tuple[Any, dict[str, Any]]:
     """Build `(General3DPortSystem, tagged_mesh)` directly from `LayoutDesignIR`.
 
@@ -2036,6 +2037,16 @@ def build_layout_3d_system(
             curve_p2_mesh_analytic_cylinders(mesh, via_cyls, min_det_ratio=0.25)
             use_curved = True
 
+    eff_order = "mixed" if (hybrid_hp and order_mode == "2") else str(order_mode)
+    if hybrid_hp and order_mode == "1":
+        raise ValueError(
+            "Conflicting options: hybrid_hp=True cannot be combined with order_mode='1'"
+        )
+    upg_tets: np.ndarray | None = None
+    if eff_order == "mixed":
+        from rfauto_helm.fem.hybrid_p_fem import select_layout_p2_upgrade_tets
+
+        upg_tets = select_layout_p2_upgrade_tets(mesh, ir_eff.layers)
     sys_em = build_general_3d_fem_from_tagged_mesh(
         mesh,
         mats,
@@ -2044,32 +2055,9 @@ def build_layout_3d_system(
         mode_freq_hz=float(mode_freq_hz),
         port_freq_range_hz=port_freq_range_hz,
         curved_geometry=use_curved,
+        order_mode=eff_order,  # type: ignore[arg-type]
+        p2_upgrade_tets=upg_tets,
     )
-    if hybrid_hp:
-        if getattr(sys_em, "has_febi", False):
-            raise ValueError(
-                "hybrid_hp=True is not yet compatible with enclosure_kind='febi'; "
-                "use enclosure_kind='abc' or 'pec'."
-            )
-        from rfauto_helm.fem.hybrid_p_fem import (
-            build_hybrid_p1_p2_subsystem,
-            select_layout_p2_upgrade_tets,
-        )
-
-        upg_tets = select_layout_p2_upgrade_tets(mesh, ir_eff.layers)
-        hyb = build_hybrid_p1_p2_subsystem(sys_em, upg_tets, keep_port_p2=True)
-        n_full = int(hyb.n_full_dofs)
-        n_hyb = int(hyb.system.n_free_dofs)
-        red_pct = (100.0 * float(n_full - n_hyb) / float(n_full)) if n_full > 0 else 0.0
-        mesh["hybrid_hp_stats"] = {
-            "enabled": True,
-            "n_full_dofs": n_full,
-            "n_hybrid_dofs": n_hyb,
-            "dof_reduction_pct": red_pct,
-            "n_order1_kept": int(hyb.n_order1_kept),
-            "n_order2_kept": int(hyb.n_order2_kept),
-        }
-        sys_em = hyb.system
     return sys_em, mesh
 
 

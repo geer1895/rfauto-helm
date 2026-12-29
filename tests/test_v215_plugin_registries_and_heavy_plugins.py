@@ -414,16 +414,14 @@ def test_v2151_rust_bounds_safety_no_panic() -> None:
             np.array([0.0]),
         )
 
-    # 3. solve_strumpack_rocm_csc_rs remains honest when absent (no panic/fake)
+    # 3. StrumpackRocmFactorHandle remains honest when absent (no panic/fake)
     with pytest.raises(RuntimeError, match="unavailable"):
-        _helm_core.solve_strumpack_rocm_csc_rs(
+        _helm_core.StrumpackRocmFactorHandle(
             2,
             np.array([0, 1, 2], dtype=np.int64),
             np.array([0, 1], dtype=np.int64),
             np.array([2.0, 2.0]),
             np.array([0.0, 0.0]),
-            np.array([[1.0], [1.0]]),
-            np.array([[0.0], [0.0]]),
             lib_path="__definitely_missing_libstrumpack_xyz__.so",
         )
 

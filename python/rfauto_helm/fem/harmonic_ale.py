@@ -442,7 +442,7 @@ class ParametricMorphSession:
         sys_obj: General3DPortSystem,
         morpher: HarmonicALEMorpher,
         *,
-        backend: Literal["auto", "faer_sparse", "mkl_pardiso"] = "auto",
+        backend: str = "auto",
         precision: Literal["complex128", "complex64"] = "complex128",
         max_slots: int = 32,
         symmetry_tol: float = 1e-12,
@@ -491,10 +491,18 @@ class ParametricMorphSession:
         pat_csr.sum_duplicates()
         pat_csr.sort_indices()
 
+        norm_backend = {"faer": "faer_sparse", "mkl": "mkl_pardiso"}.get(backend, backend)
         use_mkl = (
-            backend == "mkl_pardiso"
-            or (backend == "auto" and MKLPardisoBackend.is_available() and self._n >= 15_000)
+            norm_backend == "mkl_pardiso"
+            or (norm_backend == "auto" and MKLPardisoBackend.is_available())
         )
+        if norm_backend not in ("auto", "faer_sparse", "mkl_pardiso"):
+            # Resolve custom/GPU backend names cleanly via registry without crashing auto
+            from rfauto_helm.backends import select_backend
+
+            sel_bk = select_backend(norm_backend)
+            use_mkl = sel_bk.name == "mkl_pardiso"
+            sel_bk.close()
         self._use_mkl = bool(use_mkl and MKLPardisoBackend.is_available())
         self._accounting = MorphAccounting(
             backend_name="mkl_pardiso" if self._use_mkl else "faer_sparse",

@@ -427,6 +427,7 @@ def solve_bloch_floquet_unit_cell(
     phi_deg: float = 0.0,
     detect_scan_blindness: bool = False,
     scan_thetas_deg: np.ndarray | None = None,
+    backend: str = "auto",
 ) -> dict[str, Any]:
     """Solve 3D `p=2` quasi-periodic Bloch-Floquet unit cell with exact Floquet TE/TM ports.
 
@@ -442,7 +443,7 @@ def solve_bloch_floquet_unit_cell(
     import math
 
     from rfauto_helm import _helm_core
-    from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+    from rfauto_helm.backends import select_backend
     from rfauto_helm.fem.nedelec_p2_ref import extract_tet_p2_dofs
     from rfauto_helm.solver.bilin import check_complex_symmetry
 
@@ -761,7 +762,7 @@ def solve_bloch_floquet_unit_cell(
         )
 
         # Solve (A_red + Q diag(alpha) Q^H) X = rhs_b via exact Woodbury on sparse A_red!
-        bk = FaerSparseBackend()
+        bk = select_backend(backend)
         bk.factorize(A_red, is_complex_symmetric=is_sym, precision="complex128")
         if feed_mode == "lumped_probe" and w_probe_free is not None:
             w_red = (P_h @ w_probe_free).reshape(-1, 1)

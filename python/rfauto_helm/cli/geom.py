@@ -269,6 +269,7 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
                 name=Path(args.mesh).stem,
                 mode_freq_hz=mode_freq,
                 port_freq_range_hz=(f_start, f_stop),
+                order_mode=str(getattr(args, "order", "2") or "2"),  # type: ignore[arg-type]
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Error building 3D FEM system from mesh: {exc}", file=sys.stderr)
@@ -377,6 +378,8 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         "schema_version": "3.0",
         "ok": True,
         "mesh": str(args.mesh),
+        "basis_order_mode": str(getattr(args, "order", "2") or "2"),
+        "hybrid_hp": mesh.get("hybrid_hp_stats"),
         "n_tets": int(sys_em.n_tets),
         "n_free_dofs": int(sys_em.n_free_dofs),
         "n_ports": int(s_params_out.s_matrix.shape[1]),
@@ -804,6 +807,7 @@ def _execute_solve_geom(
     max_delta_s: float | None = None,
     max_amr_passes: int = 4,
     hybrid_hp: bool = False,
+    order_mode: str = "2",
     curved_p2: bool = False,
     cma_modes: int = 0,
     cma_out: str | None = None,
@@ -827,7 +831,7 @@ def _execute_solve_geom(
 ) -> dict[str, Any]:
     """Run autonomous 3D RF geometry -> mesh -> p=2 sweep -> S-params (shared by CLI & MCP)."""
     t_cmd_0 = time.perf_counter()
-    from rfauto_helm.backends.faer_sparse_backend import FaerSparseBackend
+    from rfauto_helm.backends import select_backend
     from rfauto_helm.fem.harmonic_ale import (
         HarmonicALEMorpher,
         ParametricMorphSession,
@@ -852,6 +856,15 @@ def _execute_solve_geom(
     if not math.isfinite(cu_um) or cu_um < 0.0:
         raise ValueError(
             f"copper_thickness_um must be finite and >= 0, got {copper_thickness_um!r}"
+        )
+    if hybrid_hp and str(order_mode) == "1":
+        raise ValueError(
+            "Conflicting options: --hybrid-hp cannot be combined with --order 1."
+        )
+    eff_order_mode = "mixed" if (hybrid_hp and str(order_mode) == "2") else str(order_mode)
+    if eff_order_mode not in ("1", "mixed", "2"):
+        raise ValueError(
+            f"Unsupported order_mode {order_mode!r}; expected '1', 'mixed', or '2'."
         )
     if out_gradients and not compute_adjoint:
         raise ValueError("--gradients-out requires --adjoint")
@@ -908,6 +921,7 @@ def _execute_solve_geom(
             theta_deg=float(raw_sp.get("theta_deg", 0.0)),
             phi_deg=float(raw_sp.get("phi_deg", 0.0)),
             detect_scan_blindness=bool(raw_sp.get("detect_scan_blindness", False)),
+            backend=str(backend or "auto"),
         )
         out_fl_str: str | None = None
         pos_json_str: str | None = None
@@ -1124,7 +1138,8 @@ def _execute_solve_geom(
                 port_freq_range_hz=(f_start, f_stop),
                 z_ref_ohm=eff_renorm,
                 use_voronoi_lfs=bool(use_voronoi_lfs),
-                hybrid_hp=bool(hybrid_hp),
+                hybrid_hp=bool(eff_order_mode == "mixed"),
+                order_mode=eff_order_mode,
                 curved_p2=bool(curved_p2),
             )
         else:
@@ -1133,6 +1148,7 @@ def _execute_solve_geom(
                 mode_freq_hz=mode_freq,
                 port_freq_range_hz=(f_start, f_stop),
                 curved_p2=bool(curved_p2),
+                order_mode=eff_order_mode,
             )
         t_load_s = time.perf_counter() - t_load_0
         if getattr(sys_em, "has_febi", False):
@@ -1272,7 +1288,7 @@ def _execute_solve_geom(
                 else np.linspace(0, n_f - 1, spec_max_eval_f, dtype=np.int64)
             )
             f_adj = freqs[idx_adj]
-            with ParametricMorphSession(sys_em, morpher, backend="faer_sparse") as sess:
+            with ParametricMorphSession(sys_em, morpher, backend=sg_backend) as sess:
                 ev = sess.evaluate(
                     f_adj,
                     {mn: 0.0 for mn in reg_adj_names},
@@ -1331,7 +1347,7 @@ def _execute_solve_geom(
             x_sol_fb, _, _ = sys_em.solve_febi_at_freq(f_res)
             x_free = np.asarray(x_sol_fb[:, 0], dtype=np.complex128)
         else:
-            bk = FaerSparseBackend()
+            bk = select_backend(sg_backend)
             bk.factorize(sys_em.assemble(f_res), is_complex_symmetric=True, precision="complex128")
             x_free = np.asarray(bk.solve(sys_em.B[:, 0]), dtype=np.complex128)
             bk.close()
@@ -1494,6 +1510,7 @@ def _execute_solve_geom(
         "ok": True,
         "engine_version": __version__,
         "archetype": arch,
+        "basis_order_mode": eff_order_mode,
         "n_tets": int(sys_em.n_tets),
         "n_free_dofs": int(sys_em.n_free_dofs),
         "n_ports": int(sys_em.n_ports),
@@ -1628,6 +1645,7 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 ),
                 max_amr_passes=int(getattr(args, "max_amr_passes", 4)),
                 hybrid_hp=bool(getattr(args, "hybrid_hp", False)),
+                order_mode=str(getattr(args, "order", "2") or "2"),
                 curved_p2=bool(getattr(args, "curved_p2", False)),
                 cma_modes=int(getattr(args, "cma", 0) or 0),
                 cma_out=getattr(args, "cma_out", None),

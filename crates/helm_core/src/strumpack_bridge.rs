@@ -49,6 +49,7 @@ type SetCsrMatrixFn = unsafe extern "C" fn(
     c_int,         // symmetric_pattern
 );
 type FactorFn = unsafe extern "C" fn(StrumpackSparseSolver) -> c_int;
+type ReorderFn = unsafe extern "C" fn(StrumpackSparseSolver) -> c_int;
 type SolveFn = unsafe extern "C" fn(
     StrumpackSparseSolver,
     *const c_void, // b
@@ -155,345 +156,405 @@ pub fn probe_strumpack_rocm_rs<'py>(
     Ok(d)
 }
 
-/// Solve an upper-triangular complex-symmetric CSC system using dynamically loaded STRUMPACK
-/// (`STRUMPACK_FLOATCOMPLEX` + `STRUMPACK_BLR` + ROCm-HIP GPU when enabled) wrapped in outer
-/// `complex128` Ruiz-equilibrated iterative refinement (`tol_backward < 1e-10`).
+/// Persistent factorized handle for dynamically loaded BSD-3 STRUMPACK (ROCm-HIP / CPU).
 ///
-/// Strictly returns `RuntimeError` when `libstrumpack` is absent (ZERO CPU-as-GPU fallback!).
-#[allow(clippy::too_many_arguments)]
-#[pyfunction]
-#[pyo3(signature = (
-    dim,
-    col_ptr,
-    row_idx,
-    val_re,
-    val_im,
-    rhs_re,
-    rhs_im,
-    lib_path = None,
-    blr_rel_tol = 1.0e-4,
-    enable_gpu = true,
-    ruiz_sweeps = 8,
-    tol_backward = 1.0e-10,
-    max_ir_iters = 12,
-))]
-pub fn solve_strumpack_rocm_csc_rs<'py>(
-    py: Python<'py>,
+/// Reuses the single `STRUMPACK_reorder` + `STRUMPACK_factor` factorization across any number
+/// of `solve()` calls (multi-RHS / iterative refinement / adjoint sweeps) with zero re-factoring.
+#[pyclass(unsendable)]
+pub struct StrumpackRocmFactorHandle {
+    _lib: Library,
+    solver: StrumpackSparseSolver,
+    destroy_fn: DestroyFn,
+    solve_fn: SolveFn,
     dim: usize,
-    col_ptr: PyReadonlyArray1<'py, i64>,
-    row_idx: PyReadonlyArray1<'py, i64>,
-    val_re: PyReadonlyArray1<'py, f64>,
-    val_im: PyReadonlyArray1<'py, f64>,
-    rhs_re: PyReadonlyArray2<'py, f64>,
-    rhs_im: PyReadonlyArray2<'py, f64>,
-    lib_path: Option<&str>,
-    blr_rel_tol: f64,
-    enable_gpu: bool,
-    ruiz_sweeps: usize,
+    orig_mat: CscSymComplex,
+    scaling: Vec<f64>,
     tol_backward: f64,
     max_ir_iters: usize,
-) -> PyResult<Bound<'py, PyDict>> {
-    let info = probe_strumpack_rocm_core(lib_path);
-    if !info.available {
-        return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
-            "STRUMPACK ROCm backend unavailable ({}); refusing CPU-as-GPU fake.",
-            info.reason
-        )));
-    }
-    let resolved_path = info.library_path.unwrap();
-    if dim == 0 || dim > i32::MAX as usize {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "dim must satisfy 1 <= dim <= {}, got {dim}",
-            i32::MAX
-        )));
-    }
-    let cp_slice = col_ptr.as_slice()?;
-    let ri_slice = row_idx.as_slice()?;
-    if cp_slice.len() != dim + 1 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "col_ptr length ({}) must equal dim + 1 ({})",
-            cp_slice.len(),
-            dim + 1
-        )));
-    }
-    if cp_slice[0] != 0 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "col_ptr[0] must be 0, got {}",
-            cp_slice[0]
-        )));
-    }
-    for w in cp_slice.windows(2) {
-        if w[0] < 0 || w[1] < w[0] {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "col_ptr must be non-negative and monotonically non-decreasing",
-            ));
-        }
-    }
-    if cp_slice[dim] != ri_slice.len() as i64 {
-        return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "col_ptr[dim] ({}) must equal row_idx length ({})",
-            cp_slice[dim],
-            ri_slice.len()
-        )));
-    }
-    for &r in ri_slice {
-        if r < 0 || (r as usize) >= dim {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "row_idx entry {r} out of range 0..{dim}"
+    closed: bool,
+}
+
+#[pymethods]
+impl StrumpackRocmFactorHandle {
+    #[allow(clippy::too_many_arguments)]
+    #[new]
+    #[pyo3(signature = (
+        dim,
+        col_ptr,
+        row_idx,
+        val_re,
+        val_im,
+        lib_path = None,
+        blr_rel_tol = 1.0e-4,
+        enable_gpu = true,
+        ruiz_sweeps = 8,
+        tol_backward = 1.0e-10,
+        max_ir_iters = 12,
+    ))]
+    pub fn new<'py>(
+        dim: usize,
+        col_ptr: PyReadonlyArray1<'py, i64>,
+        row_idx: PyReadonlyArray1<'py, i64>,
+        val_re: PyReadonlyArray1<'py, f64>,
+        val_im: PyReadonlyArray1<'py, f64>,
+        lib_path: Option<&str>,
+        blr_rel_tol: f64,
+        enable_gpu: bool,
+        ruiz_sweeps: usize,
+        tol_backward: f64,
+        max_ir_iters: usize,
+    ) -> PyResult<Self> {
+        let info = probe_strumpack_rocm_core(lib_path);
+        if !info.available {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "STRUMPACK ROCm backend unavailable ({}); refusing CPU-as-GPU fake.",
+                info.reason
             )));
         }
-    }
-    let cp_v: Vec<usize> = cp_slice.iter().map(|&v| v as usize).collect();
-    let ri_v: Vec<usize> = ri_slice.iter().map(|&v| v as usize).collect();
-    let vr = val_re.as_slice()?;
-    let vi = val_im.as_slice()?;
-    if vr.len() != vi.len() || vr.len() != ri_v.len() {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "val_re, val_im, and row_idx lengths must match",
-        ));
-    }
-    let vals: Vec<Complex64> = vr
-        .iter()
-        .zip(vi.iter())
-        .map(|(&r, &i)| Complex64::new(r, i))
-        .collect();
-    let b_re_a = rhs_re.as_array();
-    let b_im_a = rhs_im.as_array();
-    let n_rhs = b_re_a.ncols();
-    if b_re_a.nrows() != dim || b_im_a.nrows() != dim || b_im_a.ncols() != n_rhs {
-        return Err(pyo3::exceptions::PyValueError::new_err(
-            "rhs_re/rhs_im shape must be (dim, n_rhs)",
-        ));
-    }
-    let mut b_cols: Vec<Vec<Complex64>> = vec![vec![Complex64::new(0.0, 0.0); dim]; n_rhs];
-    for c in 0..n_rhs {
-        for r in 0..dim {
-            b_cols[c][r] = Complex64::new(b_re_a[[r, c]], b_im_a[[r, c]]);
+        let resolved_path = info.library_path.ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("STRUMPACK library path missing")
+        })?;
+        if dim == 0 || dim > i32::MAX as usize {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "dim must satisfy 1 <= dim <= {}, got {dim}",
+                i32::MAX
+            )));
         }
-    }
+        let cp_slice = col_ptr.as_slice()?;
+        let ri_slice = row_idx.as_slice()?;
+        if cp_slice.len() != dim + 1 || cp_slice[0] != 0 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "col_ptr must have length dim + 1 with col_ptr[0] == 0",
+            ));
+        }
+        for w in cp_slice.windows(2) {
+            if w[0] < 0 || w[1] < w[0] {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "col_ptr must be non-negative and monotonically non-decreasing",
+                ));
+            }
+        }
+        if cp_slice[dim] != ri_slice.len() as i64 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "col_ptr[dim] must equal row_idx length",
+            ));
+        }
+        for &r in ri_slice {
+            if r < 0 || (r as usize) >= dim {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "row_idx entry {r} out of range 0..{dim}"
+                )));
+            }
+        }
+        let vr = val_re.as_slice()?;
+        let vi = val_im.as_slice()?;
+        if vr.len() != vi.len() || vr.len() != ri_slice.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "val_re, val_im, and row_idx lengths must match",
+            ));
+        }
+        let cp_v: Vec<usize> = cp_slice.iter().map(|&v| v as usize).collect();
+        let ri_v: Vec<usize> = ri_slice.iter().map(|&v| v as usize).collect();
+        let vals: Vec<Complex64> = vr
+            .iter()
+            .zip(vi.iter())
+            .map(|(&r, &i)| Complex64::new(r, i))
+            .collect();
 
-    let (x_cols, rel_err, ir_steps) = py
-        .allow_threads(|| -> Result<(Vec<Vec<Complex64>>, f64, usize), String> {
-            let mut mat = CscSymComplex::new(dim, cp_v, ri_v, vals)?;
-            let orig_vals = mat.values.clone();
-            let orig_cp = mat.col_ptr.clone();
-            let orig_ri = mat.row_idx.clone();
-            let scaling = mat.apply_ruiz_equilibration_in_place(ruiz_sweeps);
+        let orig_mat = CscSymComplex::new(dim, cp_v.clone(), ri_v.clone(), vals.clone())
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let mut eq_mat = CscSymComplex::new(dim, cp_v, ri_v, vals)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let scaling_res = eq_mat.apply_ruiz_equilibration_in_place(ruiz_sweeps);
 
-            // Expand complex-symmetric upper CSC to full CSR (i32 indices, Complex32 values)
-            let mut row_counts = vec![0usize; dim];
-            for j in 0..dim {
-                for &i in &mat.row_idx[mat.col_ptr[j]..mat.col_ptr[j + 1]] {
-                    row_counts[i] += 1;
-                    if i != j {
-                        row_counts[j] += 1;
-                    }
+        let mut row_counts = vec![0usize; dim];
+        for j in 0..dim {
+            for &i in &eq_mat.row_idx[eq_mat.col_ptr[j]..eq_mat.col_ptr[j + 1]] {
+                row_counts[i] += 1;
+                if i != j {
+                    row_counts[j] += 1;
                 }
             }
-            let mut csr_ptr = vec![0i32; dim + 1];
-            let mut nnz_checked: usize = 0;
-            for i in 0..dim {
-                nnz_checked = nnz_checked
-                    .checked_add(row_counts[i])
-                    .ok_or_else(|| "CSR nnz overflow".to_string())?;
-                if nnz_checked > i32::MAX as usize {
-                    return Err(format!(
-                        "Expanded CSR nnz ({nnz_checked}) exceeds i32::MAX ({})",
-                        i32::MAX
-                    ));
-                }
-                csr_ptr[i + 1] = nnz_checked as i32;
+        }
+        let mut csr_ptr = vec![0i32; dim + 1];
+        let mut nnz_checked: usize = 0;
+        for i in 0..dim {
+            nnz_checked = nnz_checked.checked_add(row_counts[i]).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("Expanded CSR nnz overflow")
+            })?;
+            if nnz_checked > i32::MAX as usize {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "Expanded CSR nnz ({nnz_checked}) exceeds i32::MAX ({})",
+                    i32::MAX
+                )));
             }
-            let nnz_full = nnz_checked;
-            let mut csr_col = vec![0i32; nnz_full];
-            let mut csr_val = vec![Complex32::new(0.0, 0.0); nnz_full];
-            let mut cursor: Vec<usize> = csr_ptr[..dim].iter().map(|&v| v as usize).collect();
-            for j in 0..dim {
-                for idx in mat.col_ptr[j]..mat.col_ptr[j + 1] {
-                    let i = mat.row_idx[idx];
-                    let v = mat.values[idx];
-                    let vc = Complex32::new(v.re as f32, v.im as f32);
-                    let pi = cursor[i];
-                    csr_col[pi] = j as i32;
-                    csr_val[pi] = vc;
-                    cursor[i] += 1;
-                    if i != j {
-                        let pj = cursor[j];
-                        csr_col[pj] = i as i32;
-                        csr_val[pj] = vc;
-                        cursor[j] += 1;
-                    }
+            csr_ptr[i + 1] = nnz_checked as i32;
+        }
+        let mut csr_col = vec![0i32; nnz_checked];
+        let mut csr_val = vec![Complex32::new(0.0, 0.0); nnz_checked];
+        let mut cursor: Vec<usize> = csr_ptr[..dim].iter().map(|&v| v as usize).collect();
+        for j in 0..dim {
+            for idx in eq_mat.col_ptr[j]..eq_mat.col_ptr[j + 1] {
+                let i = eq_mat.row_idx[idx];
+                let v = eq_mat.values[idx];
+                let vc = Complex32::new(v.re as f32, v.im as f32);
+                let pi = cursor[i];
+                csr_col[pi] = j as i32;
+                csr_val[pi] = vc;
+                cursor[i] += 1;
+                if i != j {
+                    let pj = cursor[j];
+                    csr_col[pj] = i as i32;
+                    csr_val[pj] = vc;
+                    cursor[j] += 1;
                 }
             }
+        }
 
-            let lib = unsafe { Library::new(&resolved_path) }
-                .map_err(|e| format!("Failed to load STRUMPACK library: {e}"))?;
-            let init_mt: libloading::Symbol<'_, InitMtFn> =
-                unsafe { lib.get(b"STRUMPACK_init_mt\0") }
-                    .map_err(|e| format!("Missing STRUMPACK_init_mt: {e}"))?;
-            let destroy: libloading::Symbol<'_, DestroyFn> =
-                unsafe { lib.get(b"STRUMPACK_destroy\0") }
-                    .map_err(|e| format!("Missing STRUMPACK_destroy: {e}"))?;
-            let set_comp: libloading::Symbol<'_, SetCompressionFn> =
-                unsafe { lib.get(b"STRUMPACK_set_compression\0") }
-                    .map_err(|e| format!("Missing STRUMPACK_set_compression: {e}"))?;
-            let set_rel_tol: Option<libloading::Symbol<'_, SetCompressionRelTolFn>> =
-                unsafe { lib.get(b"STRUMPACK_set_compression_rel_tol\0").ok() };
-            let set_csr: libloading::Symbol<'_, SetCsrMatrixFn> =
-                unsafe { lib.get(b"STRUMPACK_set_csr_matrix\0") }
-                    .map_err(|e| format!("Missing STRUMPACK_set_csr_matrix: {e}"))?;
-            let factor_fn: libloading::Symbol<'_, FactorFn> =
-                unsafe { lib.get(b"STRUMPACK_factor\0") }
-                    .map_err(|e| format!("Missing STRUMPACK_factor: {e}"))?;
-            let solve_fn: libloading::Symbol<'_, SolveFn> =
-                unsafe { lib.get(b"STRUMPACK_solve\0") }
-                    .map_err(|e| format!("Missing STRUMPACK_solve: {e}"))?;
-            let enable_gpu_fn: Option<libloading::Symbol<'_, EnableGpuFn>> =
-                unsafe { lib.get(b"STRUMPACK_enable_gpu\0").ok() };
+        let lib = unsafe { Library::new(&resolved_path) }.map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!(
+                "Failed to load STRUMPACK library: {e}"
+            ))
+        })?;
+        let init_mt: InitMtFn = *unsafe { lib.get::<InitMtFn>(b"STRUMPACK_init_mt\0") }
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_init_mt: {e}")))?;
+        let destroy_fn: DestroyFn = *unsafe { lib.get::<DestroyFn>(b"STRUMPACK_destroy\0") }
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_destroy: {e}")))?;
+        let set_comp: SetCompressionFn =
+            *unsafe { lib.get::<SetCompressionFn>(b"STRUMPACK_set_compression\0") }
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_set_compression: {e}")))?;
+        let set_rel_tol: Option<SetCompressionRelTolFn> = unsafe {
+            lib.get::<SetCompressionRelTolFn>(b"STRUMPACK_set_compression_rel_tol\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let set_csr: SetCsrMatrixFn =
+            *unsafe { lib.get::<SetCsrMatrixFn>(b"STRUMPACK_set_csr_matrix\0") }
+                .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_set_csr_matrix: {e}")))?;
+        let reorder_fn: Option<ReorderFn> = unsafe {
+            lib.get::<ReorderFn>(b"STRUMPACK_reorder\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let factor_fn: FactorFn = *unsafe { lib.get::<FactorFn>(b"STRUMPACK_factor\0") }
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_factor: {e}")))?;
+        let solve_fn: SolveFn = *unsafe { lib.get::<SolveFn>(b"STRUMPACK_solve\0") }
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("Missing STRUMPACK_solve: {e}")))?;
+        let enable_gpu_fn: Option<EnableGpuFn> = unsafe {
+            lib.get::<EnableGpuFn>(b"STRUMPACK_enable_gpu\0")
+                .ok()
+                .map(|s| *s)
+        };
 
-            let mut s = StrumpackSparseSolver {
-                solver: std::ptr::null_mut(),
-                precision: STRUMPACK_FLOATCOMPLEX,
-                interface: STRUMPACK_MT,
-            };
-            let prog = CString::new("rfauto-helm").unwrap();
-            let argv = [prog.as_ptr()];
-            let n_i32 = dim as i32;
+        let mut s = StrumpackSparseSolver {
+            solver: std::ptr::null_mut(),
+            precision: STRUMPACK_FLOATCOMPLEX,
+            interface: STRUMPACK_MT,
+        };
+        let prog = CString::new("rfauto-helm").map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("Invalid CString: {e}"))
+        })?;
+        let argv = [prog.as_ptr()];
+        let n_i32 = dim as i32;
 
-            unsafe {
-                init_mt(
-                    &mut s,
-                    STRUMPACK_FLOATCOMPLEX,
-                    STRUMPACK_MT,
-                    1,
-                    argv.as_ptr(),
-                    0,
-                );
-                let s_val = StrumpackSparseSolver {
+        unsafe {
+            init_mt(
+                &mut s,
+                STRUMPACK_FLOATCOMPLEX,
+                STRUMPACK_MT,
+                1,
+                argv.as_ptr(),
+                0,
+            );
+            set_comp(
+                StrumpackSparseSolver {
                     solver: s.solver,
                     precision: s.precision,
                     interface: s.interface,
-                };
-                set_comp(s_val, STRUMPACK_BLR);
-                if let Some(ref f_tol) = set_rel_tol {
-                    f_tol(
-                        StrumpackSparseSolver {
-                            solver: s.solver,
-                            precision: s.precision,
-                            interface: s.interface,
-                        },
-                        blr_rel_tol,
-                    );
-                }
-                if enable_gpu {
-                    if let Some(ref f_gpu) = enable_gpu_fn {
-                        f_gpu(StrumpackSparseSolver {
-                            solver: s.solver,
-                            precision: s.precision,
-                            interface: s.interface,
-                        });
-                    }
-                }
-                set_csr(
+                },
+                STRUMPACK_BLR,
+            );
+            if let Some(f_tol) = set_rel_tol {
+                f_tol(
                     StrumpackSparseSolver {
                         solver: s.solver,
                         precision: s.precision,
                         interface: s.interface,
                     },
-                    &n_i32 as *const i32 as *const c_void,
-                    csr_ptr.as_ptr() as *const c_void,
-                    csr_col.as_ptr() as *const c_void,
-                    csr_val.as_ptr() as *const c_void,
-                    1, // symmetric pattern
+                    blr_rel_tol,
                 );
-                let frc = factor_fn(StrumpackSparseSolver {
+            }
+            if enable_gpu {
+                if let Some(f_gpu) = enable_gpu_fn {
+                    f_gpu(StrumpackSparseSolver {
+                        solver: s.solver,
+                        precision: s.precision,
+                        interface: s.interface,
+                    });
+                }
+            }
+            set_csr(
+                StrumpackSparseSolver {
+                    solver: s.solver,
+                    precision: s.precision,
+                    interface: s.interface,
+                },
+                &n_i32 as *const i32 as *const c_void,
+                csr_ptr.as_ptr() as *const c_void,
+                csr_col.as_ptr() as *const c_void,
+                csr_val.as_ptr() as *const c_void,
+                1,
+            );
+            if let Some(f_reo) = reorder_fn {
+                let rrc = f_reo(StrumpackSparseSolver {
                     solver: s.solver,
                     precision: s.precision,
                     interface: s.interface,
                 });
-                if frc != 0 {
-                    destroy(&mut s);
-                    return Err(format!("STRUMPACK_factor returned error code {frc}"));
+                if rrc != 0 {
+                    destroy_fn(&mut s);
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "STRUMPACK_reorder returned error code {rrc}"
+                    )));
                 }
             }
-
-            // Outer FP64 iterative refinement using Ruiz-equilibrated complex64 BLR solves
-            let orig_mat = CscSymComplex::new(dim, orig_cp, orig_ri, orig_vals)?;
-            let mut x_all = vec![vec![Complex64::new(0.0, 0.0); dim]; n_rhs];
-            let mut worst_err = 0.0_f64;
-            let mut max_steps = 0usize;
-            let mut r_c32 = vec![Complex32::new(0.0, 0.0); dim];
-            let mut dx_c32 = vec![Complex32::new(0.0, 0.0); dim];
-
-            let mut ax = vec![Complex64::new(0.0, 0.0); dim];
-            for rhs_idx in 0..n_rhs {
-                let b = &b_cols[rhs_idx];
-                let b_norm = b
-                    .iter()
-                    .map(|z| z.norm())
-                    .fold(0.0_f64, f64::max)
-                    .max(1e-30);
-                let mut x = vec![Complex64::new(0.0, 0.0); dim];
-                let mut err_col = 1.0_f64;
-                for step in 0..max_ir_iters.max(1) {
-                    orig_mat.sym_matvec(&x, &mut ax);
-                    let mut r_max = 0.0_f64;
-                    for i in 0..dim {
-                        let ri = b[i] - ax[i];
-                        r_max = r_max.max(ri.norm());
-                        let scaled = ri * scaling.diag[i];
-                        r_c32[i] = Complex32::new(scaled.re as f32, scaled.im as f32);
-                    }
-                    err_col = r_max / b_norm;
-                    max_steps = max_steps.max(step);
-                    if err_col <= tol_backward {
-                        break;
-                    }
-                    let src = unsafe {
-                        solve_fn(
-                            StrumpackSparseSolver {
-                                solver: s.solver,
-                                precision: s.precision,
-                                interface: s.interface,
-                            },
-                            r_c32.as_ptr() as *const c_void,
-                            dx_c32.as_mut_ptr() as *mut c_void,
-                            0,
-                        )
-                    };
-                    if src != 0 {
-                        unsafe { destroy(&mut s) };
-                        return Err(format!("STRUMPACK_solve returned error code {src}"));
-                    }
-                    for i in 0..dim {
-                        let dxi =
-                            Complex64::new(dx_c32[i].re as f64, dx_c32[i].im as f64) * scaling.diag[i];
-                        x[i] += dxi;
-                    }
-                }
-                worst_err = worst_err.max(err_col);
-                x_all[rhs_idx] = x;
+            let frc = factor_fn(StrumpackSparseSolver {
+                solver: s.solver,
+                precision: s.precision,
+                interface: s.interface,
+            });
+            if frc != 0 {
+                destroy_fn(&mut s);
+                return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                    "STRUMPACK_factor returned error code {frc}"
+                )));
             }
-            unsafe { destroy(&mut s) };
-            Ok((x_all, worst_err, max_steps))
-        })
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
-
-    let mut x_re_flat = Vec::with_capacity(dim * n_rhs);
-    let mut x_im_flat = Vec::with_capacity(dim * n_rhs);
-    for r in 0..dim {
-        for col in x_cols.iter().take(n_rhs) {
-            x_re_flat.push(col[r].re);
-            x_im_flat.push(col[r].im);
         }
+
+        Ok(Self {
+            _lib: lib,
+            solver: s,
+            destroy_fn,
+            solve_fn,
+            dim,
+            orig_mat,
+            scaling: scaling_res.diag,
+            tol_backward,
+            max_ir_iters,
+            closed: false,
+        })
     }
-    let out = PyDict::new(py);
-    out.set_item("x_re", PyArray1::from_vec(py, x_re_flat).reshape([dim, n_rhs])?)?;
-    out.set_item("x_im", PyArray1::from_vec(py, x_im_flat).reshape([dim, n_rhs])?)?;
-    out.set_item("rel_backward_error_inf", rel_err)?;
-    out.set_item("ir_steps", ir_steps)?;
-    out.set_item("backend", "strumpack_rocm")?;
-    Ok(out)
+
+    /// Solve one or more RHS columns using the persistent factorized handle and outer FP64 IR.
+    pub fn solve<'py>(
+        &self,
+        py: Python<'py>,
+        rhs_re: PyReadonlyArray2<'py, f64>,
+        rhs_im: PyReadonlyArray2<'py, f64>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        if self.closed || self.solver.solver.is_null() {
+            return Err(pyo3::exceptions::PyRuntimeError::new_err(
+                "StrumpackRocmFactorHandle is closed",
+            ));
+        }
+        let dim = self.dim;
+        let b_re_a = rhs_re.as_array();
+        let b_im_a = rhs_im.as_array();
+        let n_rhs = b_re_a.ncols();
+        if b_re_a.nrows() != dim || b_im_a.nrows() != dim || b_im_a.ncols() != n_rhs {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "rhs_re/rhs_im shape must be (dim, n_rhs)",
+            ));
+        }
+        let mut x_all = vec![vec![Complex64::new(0.0, 0.0); dim]; n_rhs];
+        let mut worst_err = 0.0_f64;
+        let mut max_steps = 0usize;
+        let mut r_c32 = vec![Complex32::new(0.0, 0.0); dim];
+        let mut dx_c32 = vec![Complex32::new(0.0, 0.0); dim];
+        let mut ax = vec![Complex64::new(0.0, 0.0); dim];
+
+        for rhs_idx in 0..n_rhs {
+            let mut b = vec![Complex64::new(0.0, 0.0); dim];
+            let mut b_norm = 0.0_f64;
+            for r in 0..dim {
+                let z = Complex64::new(b_re_a[[r, rhs_idx]], b_im_a[[r, rhs_idx]]);
+                b[r] = z;
+                b_norm = b_norm.max(z.norm());
+            }
+            b_norm = b_norm.max(1e-30);
+            let mut x = vec![Complex64::new(0.0, 0.0); dim];
+            let mut err_col = 1.0_f64;
+            for step in 0..self.max_ir_iters.max(1) {
+                self.orig_mat.sym_matvec(&x, &mut ax);
+                let mut r_max = 0.0_f64;
+                for i in 0..dim {
+                    let ri = b[i] - ax[i];
+                    r_max = r_max.max(ri.norm());
+                    let scaled = ri * self.scaling[i];
+                    r_c32[i] = Complex32::new(scaled.re as f32, scaled.im as f32);
+                }
+                err_col = r_max / b_norm;
+                max_steps = max_steps.max(step);
+                if err_col <= self.tol_backward {
+                    break;
+                }
+                let src = unsafe {
+                    (self.solve_fn)(
+                        StrumpackSparseSolver {
+                            solver: self.solver.solver,
+                            precision: self.solver.precision,
+                            interface: self.solver.interface,
+                        },
+                        r_c32.as_ptr() as *const c_void,
+                        dx_c32.as_mut_ptr() as *mut c_void,
+                        0,
+                    )
+                };
+                if src != 0 {
+                    return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
+                        "STRUMPACK_solve returned error code {src}"
+                    )));
+                }
+                for i in 0..dim {
+                    x[i] += Complex64::new(dx_c32[i].re as f64, dx_c32[i].im as f64)
+                        * self.scaling[i];
+                }
+            }
+            worst_err = worst_err.max(err_col);
+            x_all[rhs_idx] = x;
+        }
+
+        let mut x_re_flat = Vec::with_capacity(dim * n_rhs);
+        let mut x_im_flat = Vec::with_capacity(dim * n_rhs);
+        for r in 0..dim {
+            for col in x_all.iter().take(n_rhs) {
+                x_re_flat.push(col[r].re);
+                x_im_flat.push(col[r].im);
+            }
+        }
+        let out = PyDict::new(py);
+        out.set_item("x_re", PyArray1::from_vec(py, x_re_flat).reshape([dim, n_rhs])?)?;
+        out.set_item("x_im", PyArray1::from_vec(py, x_im_flat).reshape([dim, n_rhs])?)?;
+        out.set_item("rel_backward_error_inf", worst_err)?;
+        out.set_item("ir_iters", max_steps)?;
+        out.set_item("ir_steps", max_steps)?;
+        out.set_item("backend", "strumpack_rocm")?;
+        Ok(out)
+    }
+
+    pub fn close(&mut self) {
+        if !self.closed && !self.solver.solver.is_null() {
+            unsafe { (self.destroy_fn)(&mut self.solver) };
+            self.solver.solver = std::ptr::null_mut();
+        }
+        self.closed = true;
+    }
+}
+
+impl Drop for StrumpackRocmFactorHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 #[cfg(test)]

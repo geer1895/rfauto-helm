@@ -1189,18 +1189,14 @@ class General3DPortSystem:
         f = float(freq_hz)
         A_vol = self.assemble_volume_only(f)
         if self.febi_coupler is None:
-            bk_plain = (
-                shared_backend
-                if shared_backend is not None
-                else (
-                    MKLPardisoBackend()
-                    if MKLPardisoBackend.is_available()
-                    else FaerSparseBackend()
-                )
+            from rfauto_helm.backends import select_backend
+
+            bk_plain: Any = (
+                shared_backend if shared_backend is not None else select_backend("auto")
             )
-            if isinstance(bk_plain, (MKLPardisoBackend, FaerSparseBackend)):
+            try:
                 bk_plain.factorize(A_vol, is_complex_symmetric=True, precision="complex128")
-            else:
+            except TypeError:
                 bk_plain.factorize(A_vol)
             X_sol = np.asfortranarray(
                 bk_plain.solve(np.asfortranarray(self.B)), dtype=np.complex128
@@ -1892,13 +1888,19 @@ def build_general_3d_fem_from_tagged_mesh(
     use_fast_sparse_port: bool = True,
     enable_affine_pod_ports: bool = False,
     curved_geometry: bool = False,
+    order_mode: Literal["2", "mixed", "1"] = "2",
+    p2_upgrade_tets: np.ndarray | None = None,
 ) -> General3DPortSystem:
-    """Build a general 3D `p=2` Nedelec system from a tagged mesh dict + physics specs.
+    """Build a general 3D `p=2` / hybrid `p=1/p=2` / `p=1` Nedelec system from a tagged mesh.
 
-    Set `curved_geometry=True` (with optional `verts10`/`tets10` in `mesh`) to assemble
-    10-node isoparametric curved quadratic (`P2`) tetrahedra & curved boundary Jacobians
-    via Rust `_helm_core.assemble_curved_nedelec_p2_csr` / `assemble_curved_surface_mass_p2_rs`.
+    When `order_mode in ("1", "mixed")` (and not curved/full-tensor), assembles the volume
+    matrices directly via Rust `_helm_core.assemble_nedelec_hybrid_p1_p2_tet_aniso_csr`
+    WITHOUT assembling dropped far-field `p=2` DOFs!
     """
+    if order_mode not in ("1", "mixed", "2"):
+        raise ValueError(
+            f"Unsupported order_mode {order_mode!r}; expected '1', 'mixed', or '2'."
+        )
     from rfauto_helm import _helm_core
 
     verts = np.ascontiguousarray(mesh["vertices"], dtype=np.float64)
@@ -2012,10 +2014,95 @@ def build_general_3d_fem_from_tagged_mesh(
                 imu_full[e] = np.diag(imu_diag[e])
 
     edges, faces, elem_dofs, elem_signs, n_dofs = extract_tet_p2_dofs(tets)
+    n_edges_vol = int(edges.shape[0])
+
+    # True on-demand conforming hybrid p=1/p=2 DOF map (skips assembling dropped far-field p=2!)
+    use_on_demand_hybrid = (
+        order_mode in ("1", "mixed")
+        and not curved_geometry
+        and eps_full is None
+        and hasattr(_helm_core, "assemble_nedelec_hybrid_p1_p2_tet_aniso_csr")
+    )
+    use_fallback_post_hybrid = (
+        order_mode in ("1", "mixed") and not use_on_demand_hybrid
+    )
+    active_dof_map: np.ndarray | None = None
+    kept_vol_gids: np.ndarray | None = None
+    n_act_vol = n_dofs
+    hybrid_asm_stats: dict[str, int] = {"n_p1_only_tets": 0, "n_p2_or_transition_tets": n_tets}
+
+    if use_on_demand_hybrid:
+        keep_vol = np.zeros(n_dofs, dtype=bool)
+        keep_vol[:n_edges_vol] = True
+        if order_mode == "mixed":
+            if p2_upgrade_tets is not None:
+                upg_arr = np.asarray(p2_upgrade_tets, dtype=np.int64).ravel()
+            else:
+                from rfauto_helm.fem.hybrid_p_fem import select_mesh_p2_upgrade_tets
+
+                upg_arr = select_mesh_p2_upgrade_tets(mesh, materials_by_tag, boundaries_by_tag)
+            upg_arr = upg_arr[(upg_arr >= 0) & (upg_arr < n_tets)]
+            if upg_arr.size > 0:
+                hi_upg = elem_dofs[upg_arr, 6:].ravel()
+                hi_upg = hi_upg[(hi_upg >= 0) & (hi_upg < n_dofs)]
+                keep_vol[hi_upg] = True
+            # Keep order-2 DOFs touching waveport/lumped-port triangles for accurate port matching
+            port_tri_tags = [
+                int(tg)
+                for tg, bs in boundaries_by_tag.items()
+                if bs.kind in ("waveport", "lumped_port")
+            ]
+            if port_tri_tags and tris.shape[0] > 0:
+                el_lk = {(int(edges[i, 0]), int(edges[i, 1])): i for i in range(n_edges_vol)}
+                fl_lk = {
+                    (int(faces[i, 0]), int(faces[i, 1]), int(faces[i, 2])): i
+                    for i in range(faces.shape[0])
+                }
+                p_tris = tris[np.isin(tri_tags, np.asarray(port_tri_tags, dtype=np.int64))]
+                for row in p_tris:
+                    v0, v1, v2 = int(row[0]), int(row[1]), int(row[2])
+                    for a, b in ((v0, v1), (v1, v2), (v2, v0)):
+                        eid = el_lk.get((a, b) if a < b else (b, a))
+                        if eid is not None:
+                            keep_vol[n_edges_vol + eid] = True
+                    fk = tuple(sorted((v0, v1, v2)))
+                    fid = fl_lk.get((fk[0], fk[1], fk[2]))
+                    if fid is not None:
+                        keep_vol[2 * n_edges_vol + 2 * fid] = True
+                        keep_vol[2 * n_edges_vol + 2 * fid + 1] = True
+        kept_vol_gids = np.flatnonzero(keep_vol).astype(np.int64)
+        n_act_vol = int(kept_vol_gids.size)
+        active_dof_map = np.full(n_dofs, -1, dtype=np.int64)
+        active_dof_map[kept_vol_gids] = np.arange(n_act_vol, dtype=np.int64)
 
     def _assemble_vol_km(
         ed_c: np.ndarray, im_c: np.ndarray
     ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
+        if use_on_demand_hybrid and active_dof_map is not None:
+            o_h = _helm_core.assemble_nedelec_hybrid_p1_p2_tet_aniso_csr(
+                verts,
+                tets,
+                np.ascontiguousarray(elem_dofs, dtype=np.int64),
+                np.ascontiguousarray(elem_signs, dtype=np.float64),
+                np.ascontiguousarray(ed_c.real, dtype=np.float64),
+                np.ascontiguousarray(ed_c.imag, dtype=np.float64),
+                np.ascontiguousarray(im_c.real, dtype=np.float64),
+                np.ascontiguousarray(im_c.imag, dtype=np.float64),
+                active_dof_map,
+                n_act_vol,
+            )
+            hybrid_asm_stats["n_p1_only_tets"] = int(o_h["n_p1_only_tets"])
+            hybrid_asm_stats["n_p2_or_transition_tets"] = int(o_h["n_p2_or_transition_tets"])
+            return (
+                sparse.csr_matrix(
+                    (o_h["k_re"] + 1j * o_h["k_im"], o_h["indices"], o_h["indptr"]),
+                    shape=(n_act_vol, n_act_vol),
+                ),
+                sparse.csr_matrix(
+                    (o_h["m_re"] + 1j * o_h["m_im"], o_h["indices"], o_h["indptr"]),
+                    shape=(n_act_vol, n_act_vol),
+                ),
+            )
         if eps_full is not None and imu_full is not None:
             from rfauto_helm.fem.curved_tet_p2 import (
                 assemble_curved_p2_nedelec_full_tensor_csr,
@@ -2871,10 +2958,17 @@ def build_general_3d_fem_from_tagged_mesh(
         e[10] for e in port_entries if e[10] is not None
     ]
     n_ports = len(port_entries)
-    free_dofs = np.flatnonzero(~on_pec)
+    if use_on_demand_hybrid and kept_vol_gids is not None and active_dof_map is not None:
+        free_dofs = kept_vol_gids[~on_pec[kept_vol_gids]]
+        vol_slice_dofs = active_dof_map[free_dofs]
+        n_full_free_est = int(np.sum(~on_pec))
+    else:
+        free_dofs = np.flatnonzero(~on_pec)
+        vol_slice_dofs = free_dofs
+        n_full_free_est = int(free_dofs.size)
     n_field_free = int(free_dofs.size)
-    K_f = _slice_csr_fast(K, free_dofs)
-    M_f = _slice_csr_fast(M, free_dofs)
+    K_f = _slice_csr_fast(K, vol_slice_dofs)
+    M_f = _slice_csr_fast(M, vol_slice_dofs)
     Mp_f = _slice_csr_fast(M_ports, free_dofs)
     Ma_f = _slice_csr_fast(M_abc, free_dofs) if M_abc.nnz > 0 else None
     Mfb_f = _slice_csr_fast(M_febi_surf, free_dofs) if M_febi_surf.nnz > 0 else None
@@ -2900,12 +2994,12 @@ def build_general_3d_fem_from_tagged_mesh(
         if mat_y.nnz > 0
     ]
     disp_groups_f = [
-        (dmodel, _slice_csr_fast(mat_d, free_dofs))
+        (dmodel, _slice_csr_fast(mat_d, vol_slice_dofs))
         for dmodel, mat_d in disp_mats_full
         if mat_d.nnz > 0
     ]
     pml_eim_f = [
-        (fn_q, _slice_csr_fast(mat_p, free_dofs))
+        (fn_q, _slice_csr_fast(mat_p, vol_slice_dofs))
         for fn_q, mat_p in pml_eim_full
         if mat_p.nnz > 0
     ]
@@ -3110,9 +3204,9 @@ def build_general_3d_fem_from_tagged_mesh(
                 enable_h2=True,
             )
 
-    return General3DPortSystem(
+    sys_out = General3DPortSystem(
         name=name,
-        order=2,
+        order=1 if order_mode == "1" else 2,
         n_total_dofs=n_dofs,
         n_free_dofs=n_aug,
         n_tets=n_tets,
@@ -3158,6 +3252,60 @@ def build_general_3d_fem_from_tagged_mesh(
         verts10=verts10 if curved_geometry else None,
         tets10=tets10 if curved_geometry else None,
     )
+    if use_on_demand_hybrid:
+        n_o1 = int(np.sum(free_dofs < n_edges_vol))
+        n_o2 = int(free_dofs.size - n_o1)
+        red_pct = (
+            100.0 * float(n_full_free_est - n_field_free) / float(n_full_free_est)
+            if n_full_free_est > 0
+            else 0.0
+        )
+        mesh["hybrid_hp_stats"] = {
+            "enabled": True,
+            "order_mode": order_mode,
+            "true_on_demand_assembly": True,
+            "n_full_dofs": n_full_free_est + n_aux,
+            "n_hybrid_dofs": n_aug,
+            "dof_reduction_pct": red_pct,
+            "n_order1_kept": n_o1,
+            "n_order2_kept": n_o2,
+            "n_p1_only_tets": hybrid_asm_stats["n_p1_only_tets"],
+            "n_p2_or_transition_tets": hybrid_asm_stats["n_p2_or_transition_tets"],
+        }
+    elif use_fallback_post_hybrid:
+        from rfauto_helm.fem.hybrid_p_fem import (
+            build_hybrid_p1_p2_subsystem,
+            select_mesh_p2_upgrade_tets,
+        )
+
+        upg_fb = (
+            np.empty(0, dtype=np.int64)
+            if order_mode == "1"
+            else (
+                np.asarray(p2_upgrade_tets, dtype=np.int64).ravel()
+                if p2_upgrade_tets is not None
+                else select_mesh_p2_upgrade_tets(mesh, materials_by_tag, boundaries_by_tag)
+            )
+        )
+        hyb_fb = build_hybrid_p1_p2_subsystem(
+            sys_out, upg_fb, keep_port_p2=(order_mode == "mixed")
+        )
+        n_full_fb = int(hyb_fb.n_full_dofs)
+        n_hyb_fb = int(hyb_fb.system.n_free_dofs)
+        mesh["hybrid_hp_stats"] = {
+            "enabled": True,
+            "order_mode": order_mode,
+            "true_on_demand_assembly": False,
+            "n_full_dofs": n_full_fb,
+            "n_hybrid_dofs": n_hyb_fb,
+            "dof_reduction_pct": (
+                100.0 * float(n_full_fb - n_hyb_fb) / float(n_full_fb) if n_full_fb > 0 else 0.0
+            ),
+            "n_order1_kept": int(hyb_fb.n_order1_kept),
+            "n_order2_kept": int(hyb_fb.n_order2_kept),
+        }
+        sys_out = hyb_fb.system
+    return sys_out
 
 
 def build_sisl_line_3d_fem(

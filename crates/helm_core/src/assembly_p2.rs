@@ -885,6 +885,7 @@ pub fn assemble_nedelec_p2_tet_csr<'py>(
     Ok(out)
 }
 
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn assemble_aniso_or_deriv_core(
     verts_vec: &[[f64; 3]],
@@ -1809,6 +1810,505 @@ pub fn assemble_nedelec_p2_tet_aniso_csr<'py>(
     Ok(out)
 }
 
+/// On-demand conforming hybrid `p=1 / p=2` 3D Nedelec CSR assembly reusing L1 Kirby-Logg tensors.
+///
+/// For pure `p=1` tetrahedra (all order-2 DOFs `6..20` mapped to `< 0` in `active_dof_map`),
+/// contracts ONLY the 21 symmetric upper-left `6x6` entries (10x fewer contractions & zero
+/// order-2 allocations). Transition and full `p=2` elements contract the full 20x20 block and
+/// scatter only active DOFs (`active_dof_map >= 0`), guaranteeing exact algebraic equivalence
+/// (`<= 1e-13`) with slicing the full `p=2` matrix while skipping dropped far-field DOFs!
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn assemble_hybrid_p1_p2_core(
+    verts_vec: &[[f64; 3]],
+    tets_vec: &[[i64; 4]],
+    signs6_vec: &[[f64; 6]],
+    elem_dofs_full: &[[i64; 20]],
+    active_dof_map: &[i64],
+    n_active_dofs: usize,
+    er_v: &[[f64; 3]],
+    ei_v: &[[f64; 3]],
+    mr_v: &[[f64; 3]],
+    mi_v: &[[f64; 3]],
+) -> Result<
+    (
+        Vec<i64>,
+        Vec<i64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        Vec<f64>,
+        usize,
+        usize,
+    ),
+    String,
+> {
+    let n_elems = tets_vec.len();
+    let rt = ref_tensors_p2();
+    let map_len = active_dof_map.len();
+
+    // Map global 20x20 upper-triangle indices (i <= j) for the 6x6 order-1 subblock.
+    // In `t_mass` (210 entries), row `i` starts at `i*20 - i*(i-1)/2` and has offset `j-i`.
+    // In `t_curl` (105 entries), `CURL_DOFS[0..6] == [0..6]`, so row `i` starts at `i*14 - i*(i-1)/2`.
+    const P1_MASS_IDX: [usize; 21] = [
+        0, 1, 2, 3, 4, 5, // row 0 (start 0)
+        20, 21, 22, 23, 24, // row 1 (start 20)
+        39, 40, 41, 42, // row 2 (start 39)
+        57, 58, 59, // row 3 (start 57)
+        74, 75, // row 4 (start 74)
+        90, // row 5 (start 90)
+    ];
+    const P1_CURL_IDX: [usize; 21] = [
+        0, 1, 2, 3, 4, 5, // row 0 (start 0)
+        14, 15, 16, 17, 18, // row 1 (start 14)
+        27, 28, 29, 30, // row 2 (start 27)
+        39, 40, 41, // row 3 (start 39)
+        50, 51, // row 4 (start 50)
+        60, // row 5 (start 60)
+    ];
+
+    // Classify every element and store compact element payloads (6x6 vs <=20x20).
+    let mut elem_active_counts = vec![0u8; n_elems];
+    let mut elem_is_p2 = vec![false; n_elems];
+    let mut elem_local_to_compact = vec![[-1i64; 20]; n_elems];
+    let mut n_p1_only = 0usize;
+    let mut n_p2_or_trans = 0usize;
+
+    for e in 0..n_elems {
+        let mut cnt = 0u8;
+        let mut any_hi = false;
+        let row_full = elem_dofs_full[e];
+        let mut row_c = [-1i64; 20];
+        for loc in 0..20 {
+            let gid = row_full[loc];
+            if gid < 0 || (gid as usize) >= map_len {
+                return Err(format!(
+                    "elem_dofs[{e}, {loc}]={gid} out of bounds for active_dof_map (len={map_len})"
+                ));
+            }
+            let cid = active_dof_map[gid as usize];
+            if cid >= 0 {
+                if (cid as usize) >= n_active_dofs {
+                    return Err(format!(
+                        "active_dof_map[{gid}]={cid} >= n_active_dofs ({n_active_dofs})"
+                    ));
+                }
+                row_c[loc] = cid;
+                cnt += 1;
+                if loc >= 6 {
+                    any_hi = true;
+                }
+            }
+        }
+        elem_local_to_compact[e] = row_c;
+        elem_active_counts[e] = cnt;
+        elem_is_p2[e] = any_hi;
+        if any_hi {
+            n_p2_or_trans += 1;
+        } else {
+            n_p1_only += 1;
+        }
+    }
+
+    // Build per-element local dense matrices (size = k*k, where k=active count <= 6 or <= 20)
+    // and compact offset table for Gather-by-DOF reduction without allocating full 20x20 on p=1 tets!
+    let mut elem_mat_off = Vec::with_capacity(n_elems + 1);
+    elem_mat_off.push(0usize);
+    let mut total_mat_entries = 0usize;
+    let mut elem_act_off = Vec::with_capacity(n_elems + 1);
+    elem_act_off.push(0usize);
+    let mut total_act_dofs = 0usize;
+    for &cnt_u8 in &elem_active_counts {
+        let k = cnt_u8 as usize;
+        total_mat_entries += k * k;
+        total_act_dofs += k;
+        elem_mat_off.push(total_mat_entries);
+        elem_act_off.push(total_act_dofs);
+    }
+
+    // Compact active DOF lists per element for Gather-by-DOF CSR construction
+    let mut act_dofs = vec![0i64; total_act_dofs];
+    let mut dof_counts = vec![0usize; n_active_dofs];
+    for e in 0..n_elems {
+        let base = elem_act_off[e];
+        let mut pos = 0usize;
+        for &cid in &elem_local_to_compact[e] {
+            if cid >= 0 {
+                act_dofs[base + pos] = cid;
+                dof_counts[cid as usize] += 1;
+                pos += 1;
+            }
+        }
+    }
+    let mut dof_ptr = Vec::with_capacity(n_active_dofs + 1);
+    dof_ptr.push(0usize);
+    for &c in &dof_counts {
+        dof_ptr.push(*dof_ptr.last().unwrap_or(&0) + c);
+    }
+    let mut cursor = dof_ptr[..n_active_dofs].to_vec();
+    let mut g_elem_ids = vec![0usize; total_act_dofs];
+    let mut g_local_pos = vec![0u8; total_act_dofs];
+    for e in 0..n_elems {
+        let base = elem_act_off[e];
+        let k = elem_active_counts[e] as usize;
+        for pos in 0..k {
+            let cid = act_dofs[base + pos] as usize;
+            let dst = cursor[cid];
+            g_elem_ids[dst] = e;
+            g_local_pos[dst] = pos as u8;
+            cursor[cid] = dst + 1;
+        }
+    }
+
+    // Parallel element assembly: fast 21-entry p=1 contraction for air/far-field tets,
+    // full Kirby-Logg 20x20 + ElemOrient ONLY for transition / p=2 tets.
+    let elem_results: Result<Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)>, String> = (0..n_elems)
+        .into_par_iter()
+        .map(|e| {
+            let k = elem_active_counts[e] as usize;
+            if k == 0 {
+                return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
+            }
+            let nd = tets_vec[e];
+            let vs = [
+                verts_vec[nd[0] as usize],
+                verts_vec[nd[1] as usize],
+                verts_vec[nd[2] as usize],
+                verts_vec[nd[3] as usize],
+            ];
+            let (e_cols, g_rows, abs_det) = tet_jacobian_frames(vs)?;
+            let inv_abs = 1.0 / abs_det;
+            let gmr = sym6_metric_from_diag(g_rows, er_v[e], abs_det);
+            let gmi = sym6_metric_from_diag(g_rows, ei_v[e], abs_det);
+            let gcr = sym6_metric_from_diag(e_cols, mr_v[e], inv_abs);
+            let gci = sym6_metric_from_diag(e_cols, mi_v[e], inv_abs);
+            let row_c = elem_local_to_compact[e];
+            let s6 = signs6_vec[e];
+
+            let mut ke_r = vec![0.0f64; k * k];
+            let mut ke_i = vec![0.0f64; k * k];
+            let mut me_r = vec![0.0f64; k * k];
+            let mut me_i = vec![0.0f64; k * k];
+
+            if !elem_is_p2[e] {
+                // Fast pure p=1 path: contract ONLY 21 upper-triangle entries (no face_perm, no 20x20!)
+                let mut m6r = [0.0f64; 36];
+                let mut m6i = [0.0f64; 36];
+                let mut k6r = [0.0f64; 36];
+                let mut k6i = [0.0f64; 36];
+                let mut p_idx = 0usize;
+                for i in 0..6 {
+                    let si = s6[i];
+                    for j in i..6 {
+                        let sij = si * s6[j];
+                        let mp = P1_MASS_IDX[p_idx];
+                        let cp = P1_CURL_IDX[p_idx];
+                        let vmr = (gmr[0] * rt.t_mass[0][mp]
+                            + gmr[1] * rt.t_mass[1][mp]
+                            + gmr[2] * rt.t_mass[2][mp]
+                            + gmr[3] * rt.t_mass[3][mp]
+                            + gmr[4] * rt.t_mass[4][mp]
+                            + gmr[5] * rt.t_mass[5][mp])
+                            * sij;
+                        let vmi = (gmi[0] * rt.t_mass[0][mp]
+                            + gmi[1] * rt.t_mass[1][mp]
+                            + gmi[2] * rt.t_mass[2][mp]
+                            + gmi[3] * rt.t_mass[3][mp]
+                            + gmi[4] * rt.t_mass[4][mp]
+                            + gmi[5] * rt.t_mass[5][mp])
+                            * sij;
+                        let vkr = (gcr[0] * rt.t_curl[0][cp]
+                            + gcr[1] * rt.t_curl[1][cp]
+                            + gcr[2] * rt.t_curl[2][cp]
+                            + gcr[3] * rt.t_curl[3][cp]
+                            + gcr[4] * rt.t_curl[4][cp]
+                            + gcr[5] * rt.t_curl[5][cp])
+                            * sij;
+                        let vki = (gci[0] * rt.t_curl[0][cp]
+                            + gci[1] * rt.t_curl[1][cp]
+                            + gci[2] * rt.t_curl[2][cp]
+                            + gci[3] * rt.t_curl[3][cp]
+                            + gci[4] * rt.t_curl[4][cp]
+                            + gci[5] * rt.t_curl[5][cp])
+                            * sij;
+                        m6r[i * 6 + j] = vmr;
+                        m6r[j * 6 + i] = vmr;
+                        m6i[i * 6 + j] = vmi;
+                        m6i[j * 6 + i] = vmi;
+                        k6r[i * 6 + j] = vkr;
+                        k6r[j * 6 + i] = vkr;
+                        k6i[i * 6 + j] = vki;
+                        k6i[j * 6 + i] = vki;
+                        p_idx += 1;
+                    }
+                }
+                let mut act_locs = [0usize; 6];
+                let mut na = 0usize;
+                for (loc, &cid) in row_c.iter().enumerate().take(6) {
+                    if cid >= 0 {
+                        act_locs[na] = loc;
+                        na += 1;
+                    }
+                }
+                for (ai, &li) in act_locs.iter().enumerate().take(na) {
+                    for (aj, &lj) in act_locs.iter().enumerate().take(na) {
+                        let dst = ai * na + aj;
+                        let src = li * 6 + lj;
+                        ke_r[dst] = k6r[src];
+                        ke_i[dst] = k6i[src];
+                        me_r[dst] = m6r[src];
+                        me_i[dst] = m6i[src];
+                    }
+                }
+            } else {
+                // Transition or full p=2 tet: exact Kirby-Logg 20x20 + ElemOrient, extract active kxk only
+                let orient = ElemOrient::from_elem(nd, s6);
+                let mut umr = [0.0f64; 210];
+                let mut umi = [0.0f64; 210];
+                let mut ucr = [0.0f64; 105];
+                let mut uci = [0.0f64; 105];
+                let has_mi = gmi.iter().any(|&v| v != 0.0);
+                let has_ci = gci.iter().any(|&v| v != 0.0);
+                contract_scalar(&rt.t_mass, &gmr, &mut umr);
+                if has_mi {
+                    contract_scalar(&rt.t_mass, &gmi, &mut umi);
+                }
+                contract_scalar(&rt.t_curl, &gcr, &mut ucr);
+                if has_ci {
+                    contract_scalar(&rt.t_curl, &gci, &mut uci);
+                }
+                let mut k20r = [0.0f64; 400];
+                let mut k20i = [0.0f64; 400];
+                let mut m20r = [0.0f64; 400];
+                let mut m20i = [0.0f64; 400];
+                unpack_curl_and_orient(&ucr, &orient, &mut k20r);
+                if has_ci {
+                    unpack_curl_and_orient(&uci, &orient, &mut k20i);
+                }
+                unpack_mass_and_orient(&umr, &orient, &mut m20r);
+                if has_mi {
+                    unpack_mass_and_orient(&umi, &orient, &mut m20i);
+                }
+                let mut act_locs = [0usize; 20];
+                let mut na = 0usize;
+                for (loc, &cid) in row_c.iter().enumerate() {
+                    if cid >= 0 {
+                        act_locs[na] = loc;
+                        na += 1;
+                    }
+                }
+                for (ai, &li) in act_locs.iter().enumerate().take(na) {
+                    for (aj, &lj) in act_locs.iter().enumerate().take(na) {
+                        let dst = ai * na + aj;
+                        let src = li * 20 + lj;
+                        ke_r[dst] = k20r[src];
+                        ke_i[dst] = k20i[src];
+                        me_r[dst] = m20r[src];
+                        me_i[dst] = m20i[src];
+                    }
+                }
+            }
+            Ok((ke_r, ke_i, me_r, me_i))
+        })
+        .collect();
+    let elem_mats = elem_results?;
+
+    type RowTuple = (Vec<i64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+    let rows_data: Vec<RowTuple> = (0..n_active_dofs)
+        .into_par_iter()
+        .map(|row| {
+            let start = dof_ptr[row];
+            let end = dof_ptr[row + 1];
+            let mut entries: Vec<(i64, f64, f64, f64, f64)> =
+                Vec::with_capacity((end - start) * 12);
+            for p in start..end {
+                let e = g_elem_ids[p];
+                let li = g_local_pos[p] as usize;
+                let k = elem_active_counts[e] as usize;
+                let (ref ker, ref kei, ref mer, ref mei) = elem_mats[e];
+                let row_off = li * k;
+                let act_base = elem_act_off[e];
+                for lj in 0..k {
+                    let col = act_dofs[act_base + lj];
+                    let idx = row_off + lj;
+                    entries.push((col, ker[idx], kei[idx], mer[idx], mei[idx]));
+                }
+            }
+            entries.sort_unstable_by_key(|t| t.0);
+            let mut cols = Vec::with_capacity(entries.len());
+            let mut kre = Vec::with_capacity(entries.len());
+            let mut kim = Vec::with_capacity(entries.len());
+            let mut mre = Vec::with_capacity(entries.len());
+            let mut mim = Vec::with_capacity(entries.len());
+            for (c, kr, ki, mrv, miv) in entries {
+                if let Some(&last_c) = cols.last() {
+                    if last_c == c {
+                        let idx = cols.len() - 1;
+                        kre[idx] += kr;
+                        kim[idx] += ki;
+                        mre[idx] += mrv;
+                        mim[idx] += miv;
+                        continue;
+                    }
+                }
+                cols.push(c);
+                kre.push(kr);
+                kim.push(ki);
+                mre.push(mrv);
+                mim.push(miv);
+            }
+            (cols, kre, kim, mre, mim)
+        })
+        .collect();
+
+    let mut indptr = Vec::with_capacity(n_active_dofs + 1);
+    indptr.push(0i64);
+    let mut total_nnz = 0usize;
+    for r in &rows_data {
+        total_nnz += r.0.len();
+        indptr.push(total_nnz as i64);
+    }
+    let mut indices = Vec::with_capacity(total_nnz);
+    let mut k_re_all = Vec::with_capacity(total_nnz);
+    let mut k_im_all = Vec::with_capacity(total_nnz);
+    let mut m_re_all = Vec::with_capacity(total_nnz);
+    let mut m_im_all = Vec::with_capacity(total_nnz);
+    for (c, kr, ki, mrv, miv) in rows_data {
+        indices.extend(c);
+        k_re_all.extend(kr);
+        k_im_all.extend(ki);
+        m_re_all.extend(mrv);
+        m_im_all.extend(miv);
+    }
+    Ok((
+        indptr,
+        indices,
+        k_re_all,
+        k_im_all,
+        m_re_all,
+        m_im_all,
+        n_p1_only,
+        n_p2_or_trans,
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[pyfunction]
+pub fn assemble_nedelec_hybrid_p1_p2_tet_aniso_csr<'py>(
+    py: Python<'py>,
+    vertices: PyReadonlyArray2<'py, f64>,
+    tets: PyReadonlyArray2<'py, i64>,
+    elem_dofs: PyReadonlyArray2<'py, i64>,
+    elem_signs: PyReadonlyArray2<'py, f64>,
+    eps_re: PyReadonlyArray2<'py, f64>,
+    eps_im: PyReadonlyArray2<'py, f64>,
+    inv_mu_re: PyReadonlyArray2<'py, f64>,
+    inv_mu_im: PyReadonlyArray2<'py, f64>,
+    active_dof_map: PyReadonlyArray1<'py, i64>,
+    n_active_dofs: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let v_arr = vertices.as_array();
+    let t_arr = tets.as_array();
+    let d_arr = elem_dofs.as_array();
+    let s_arr = elem_signs.as_array();
+    let er = eps_re.as_array();
+    let ei = eps_im.as_array();
+    let mr = inv_mu_re.as_array();
+    let mi = inv_mu_im.as_array();
+    let adm_slice = active_dof_map.as_slice()?;
+
+    let n_elems = t_arr.nrows();
+    if d_arr.nrows() != n_elems || d_arr.ncols() != 20 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "elem_dofs must have shape (n_tets, 20)",
+        ));
+    }
+    if er.nrows() != n_elems
+        || er.ncols() != 3
+        || ei.nrows() != n_elems
+        || ei.ncols() != 3
+        || mr.nrows() != n_elems
+        || mr.ncols() != 3
+        || mi.nrows() != n_elems
+        || mi.ncols() != 3
+    {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "Anisotropic tensors must have shape (n_tets, 3)",
+        ));
+    }
+
+    let verts_vec: Vec<[f64; 3]> = (0..v_arr.nrows())
+        .map(|i| [v_arr[[i, 0]], v_arr[[i, 1]], v_arr[[i, 2]]])
+        .collect();
+    let tets_vec: Vec<[i64; 4]> = (0..n_elems)
+        .map(|e| [t_arr[[e, 0]], t_arr[[e, 1]], t_arr[[e, 2]], t_arr[[e, 3]]])
+        .collect();
+    let signs6_vec: Vec<[f64; 6]> = (0..n_elems)
+        .map(|e| {
+            [
+                s_arr[[e, 0]],
+                s_arr[[e, 1]],
+                s_arr[[e, 2]],
+                s_arr[[e, 3]],
+                s_arr[[e, 4]],
+                s_arr[[e, 5]],
+            ]
+        })
+        .collect();
+    let elem_dofs_full: Vec<[i64; 20]> = (0..n_elems)
+        .map(|e| {
+            let mut row = [0i64; 20];
+            for loc in 0..20 {
+                row[loc] = d_arr[[e, loc]];
+            }
+            row
+        })
+        .collect();
+    let er_v: Vec<[f64; 3]> = (0..n_elems)
+        .map(|e| [er[[e, 0]], er[[e, 1]], er[[e, 2]]])
+        .collect();
+    let ei_v: Vec<[f64; 3]> = (0..n_elems)
+        .map(|e| [ei[[e, 0]], ei[[e, 1]], ei[[e, 2]]])
+        .collect();
+    let mr_v: Vec<[f64; 3]> = (0..n_elems)
+        .map(|e| [mr[[e, 0]], mr[[e, 1]], mr[[e, 2]]])
+        .collect();
+    let mi_v: Vec<[f64; 3]> = (0..n_elems)
+        .map(|e| [mi[[e, 0]], mi[[e, 1]], mi[[e, 2]]])
+        .collect();
+    let adm_vec = adm_slice.to_vec();
+
+    let (indptr, indices, k_re_all, k_im_all, m_re_all, m_im_all, n_p1_only, n_p2_or_trans) = py
+        .allow_threads(|| {
+            crate::with_thread_budget(|| {
+                assemble_hybrid_p1_p2_core(
+                    &verts_vec,
+                    &tets_vec,
+                    &signs6_vec,
+                    &elem_dofs_full,
+                    &adm_vec,
+                    n_active_dofs,
+                    &er_v,
+                    &ei_v,
+                    &mr_v,
+                    &mi_v,
+                )
+            })
+        })
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+
+    let out = PyDict::new(py);
+    out.set_item("indptr", PyArray1::from_vec(py, indptr))?;
+    out.set_item("indices", PyArray1::from_vec(py, indices))?;
+    out.set_item("k_re", PyArray1::from_vec(py, k_re_all))?;
+    out.set_item("k_im", PyArray1::from_vec(py, k_im_all))?;
+    out.set_item("m_re", PyArray1::from_vec(py, m_re_all))?;
+    out.set_item("m_im", PyArray1::from_vec(py, m_im_all))?;
+    out.set_item("n_dofs", n_active_dofs)?;
+    out.set_item("n_p1_only_tets", n_p1_only)?;
+    out.set_item("n_p2_or_transition_tets", n_p2_or_trans)?;
+    Ok(out)
+}
+
 /// Assemble exact analytic shape derivatives `(dK/dtheta, dM/dtheta)` in CSR format for a
 /// fixed-topology vertex velocity field `dvertices = dv/dtheta` (shape `(n_verts, 3)`).
 ///
@@ -2296,5 +2796,120 @@ mod tests {
             (c_skew_sq / c_t_norm_sq).sqrt() < 1e-14,
             "Tellegen C must be skew-symmetric"
         );
+    }
+
+    #[test]
+    fn test_hybrid_p1_p2_matches_full_p2_slice_exact() {
+        // Two tetrahedra sharing face (1, 2, 3): tet 0 keeps full p=2, tet 1 keeps p=1 only
+        // (plus shared face DOFs become active on tet 1 -> true transition element!).
+        // Tet 2 shares only an edge with tet 1 -> pure p=1 element!
+        let verts = vec![
+            [0.0, 0.0, 0.0],
+            [0.01, 0.0, 0.0],
+            [0.0, 0.01, 0.0],
+            [0.0, 0.0, 0.01],
+            [0.01, 0.01, 0.01],
+            [0.02, 0.01, 0.01],
+        ];
+        let tets = vec![
+            [0i64, 1, 2, 3],
+            [1i64, 2, 3, 4],
+            [1i64, 4, 5, 2],
+        ];
+        let mut ed0 = [0i64; 20];
+        let mut ed1 = [0i64; 20];
+        let mut ed2 = [0i64; 20];
+        // Simple disjoint + shared edge/face numbering:
+        // Edges 0..12, order-2 grad edges 12..24, face modes 24..40 (3 tets -> keep simple valid map)
+        for i in 0..6 {
+            ed0[i] = i as i64;
+            ed0[6 + i] = 12 + i as i64;
+        }
+        for i in 0..8 {
+            ed0[12 + i] = 24 + i as i64;
+        }
+        // Tet 1 shares edges (1,2),(1,3),(2,3) -> local 3,4,5 of tet 0
+        ed1[0] = 3; ed1[1] = 4; ed1[2] = 6; ed1[3] = 5; ed1[4] = 7; ed1[5] = 8;
+        ed1[6] = 15; ed1[7] = 16; ed1[8] = 18; ed1[9] = 17; ed1[10] = 19; ed1[11] = 20;
+        // Tet 1 face (1,2,3) is local 0 (matches tet 0 local 3)
+        ed1[12] = 30; ed1[13] = 31;
+        for i in 2..8 { ed1[12 + i] = 32 + (i - 2) as i64; }
+        // Tet 2 is pure p=1 except shared edge (1,4) which is order-2 dropped
+        ed2[0] = 6; ed2[1] = 9; ed2[2] = 3; ed2[3] = 10; ed2[4] = 7; ed2[5] = 11;
+        ed2[6] = 40; ed2[7] = 41; ed2[8] = 42; ed2[9] = 43; ed2[10] = 44; ed2[11] = 45;
+        for i in 0..8 { ed2[12 + i] = 46 + i as i64; }
+        let n_full = 54usize;
+        let elem_dofs_full = vec![ed0, ed1, ed2];
+        let mut signs6 = Vec::new();
+        for nd in &tets {
+            let mut s = [1.0f64; 6];
+            for (loc, &(a, b)) in LOCAL_EDGES.iter().enumerate() {
+                s[loc] = if nd[a] < nd[b] { 1.0 } else { -1.0 };
+            }
+            signs6.push(s);
+        }
+        let er = vec![[3.6, 3.6, 2.9], [1.0, 1.0, 1.0], [1.0, 1.0, 1.0]];
+        let ei = vec![[-0.01, -0.01, -0.008], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]];
+        let mr = vec![[1.0, 1.0, 1.0]; 3];
+        let mi = vec![[0.0, 0.0, 0.0]; 3];
+        let flat_full: Vec<usize> = elem_dofs_full.iter().flat_map(|r| r.iter().map(|&v| v as usize)).collect();
+
+        let (ip_f, ix_f, kr_f, ki_f, mr_f, mi_f) = assemble_aniso_or_deriv_core(
+            &verts, None, &tets, &signs6, &flat_full, n_full, &er, &ei, &mr, &mi,
+        ).unwrap();
+
+        // Keep all order-1 edges (0..12) + tet 0's order-2 DOFs (ed0[6..20]) only!
+        // -> tet 0 is full p=2, tet 1 is transition, tet 2 is PURE p=1!
+        let mut keep = vec![false; n_full];
+        for slot in keep.iter_mut().take(12) { *slot = true; }
+        for &g in &ed0[6..20] { keep[g as usize] = true; }
+        let mut adm = vec![-1i64; n_full];
+        let mut n_act = 0usize;
+        for g in 0..n_full {
+            if keep[g] {
+                adm[g] = n_act as i64;
+                n_act += 1;
+            }
+        }
+        let (ip_h, ix_h, kr_h, ki_h, mr_h, mi_h, n_p1, n_p2) = assemble_hybrid_p1_p2_core(
+            &verts, &tets, &signs6, &elem_dofs_full, &adm, n_act, &er, &ei, &mr, &mi,
+        ).unwrap();
+        assert_eq!(n_p1, 1);
+        assert_eq!(n_p2, 2);
+
+        // Compare full sliced dense vs hybrid dense entry-by-entry
+        let mut dk_err = 0.0f64;
+        let mut dm_err = 0.0f64;
+        let mut kn = 0.0f64;
+        let mut mn = 0.0f64;
+        let to_dense = |ip: &[i64], ix: &[i64], re: &[f64], im: &[f64], n: usize| {
+            let mut d = vec![(0.0f64, 0.0f64); n * n];
+            for r in 0..n {
+                for p in (ip[r] as usize)..(ip[r + 1] as usize) {
+                    let c = ix[p] as usize;
+                    d[r * n + c] = (re[p], im[p]);
+                }
+            }
+            d
+        };
+        let kf_d = to_dense(&ip_f, &ix_f, &kr_f, &ki_f, n_full);
+        let mf_d = to_dense(&ip_f, &ix_f, &mr_f, &mi_f, n_full);
+        let kh_d = to_dense(&ip_h, &ix_h, &kr_h, &ki_h, n_act);
+        let mh_d = to_dense(&ip_h, &ix_h, &mr_h, &mi_h, n_act);
+        let kept_gids: Vec<usize> = (0..n_full).filter(|&g| keep[g]).collect();
+        for (ai, &gi) in kept_gids.iter().enumerate() {
+            for (aj, &gj) in kept_gids.iter().enumerate() {
+                let f_k = kf_d[gi * n_full + gj];
+                let h_k = kh_d[ai * n_act + aj];
+                dk_err += (f_k.0 - h_k.0).powi(2) + (f_k.1 - h_k.1).powi(2);
+                kn += f_k.0.powi(2) + f_k.1.powi(2);
+                let f_m = mf_d[gi * n_full + gj];
+                let h_m = mh_d[ai * n_act + aj];
+                dm_err += (f_m.0 - h_m.0).powi(2) + (f_m.1 - h_m.1).powi(2);
+                mn += f_m.0.powi(2) + f_m.1.powi(2);
+            }
+        }
+        assert!((dk_err / kn).sqrt() <= 1e-13, "hybrid K rel err too high");
+        assert!((dm_err / mn).sqrt() <= 1e-13, "hybrid M rel err too high");
     }
 }

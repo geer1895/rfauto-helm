@@ -25,6 +25,7 @@ from __future__ import annotations
 import contextlib
 import ctypes
 import ctypes.util
+import os
 import sys
 import threading
 from collections import OrderedDict
@@ -43,6 +44,56 @@ _PROBE_DONE: bool = False
 _PROBE_LOCK = threading.Lock()
 
 
+def _iter_mkl_candidates() -> list[str]:
+    """Collect deduplicated candidate paths for Intel oneMKL `mkl_rt` shared library."""
+    fnames = (
+        "mkl_rt.3.dll",
+        "mkl_rt.2.dll",
+        "mkl_rt.dll",
+        "libmkl_rt.so.3",
+        "libmkl_rt.so.2",
+        "libmkl_rt.so",
+        "libmkl_rt.3.dylib",
+        "libmkl_rt.2.dylib",
+        "libmkl_rt.dylib",
+    )
+    search_dirs: list[Path] = []
+    prefix = Path(sys.prefix)
+    search_dirs.extend((prefix / "Library" / "bin", prefix / "lib", prefix / "bin"))
+    here = Path(__file__).resolve()
+    for anc in here.parents[:6]:
+        if anc.name in ("site-packages", "dist-packages"):
+            search_dirs.extend((anc.parent.parent / "lib", anc.parent.parent / "Library" / "bin"))
+    for env_key in ("CONDA_PREFIX", "MKLROOT"):
+        env_val = os.environ.get(env_key)
+        if env_val:
+            ep = Path(env_val)
+            search_dirs.extend((ep / "lib", ep / "lib" / "intel64", ep / "Library" / "bin"))
+    search_dirs.extend(
+        (
+            Path.home() / ".local" / "lib",
+            Path("/opt/intel/oneapi/mkl/latest/lib"),
+            Path("/usr/lib/x86_64-linux-gnu"),
+        )
+    )
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for fname in fnames:
+            p = d / fname
+            if p.is_file():
+                ps = str(p)
+                if ps not in seen:
+                    seen.add(ps)
+                    candidates.append(ps)
+    found = ctypes.util.find_library("mkl_rt")
+    if found and found not in seen:
+        candidates.append(found)
+    return candidates
+
+
 def _load_mkl_rt() -> Any:
     """Dynamically locate and load `mkl_rt` shared library without failing when absent."""
     global _CACHED_LIB, _CACHED_LIB_PATH, _PROBE_DONE
@@ -52,26 +103,7 @@ def _load_mkl_rt() -> Any:
         if _PROBE_DONE:
             return _CACHED_LIB
         try:
-            candidates: list[str] = []
-            prefix = Path(sys.prefix)
-            for sub in (prefix / "Library" / "bin", prefix / "lib", prefix / "bin"):
-                for fname in (
-                    "mkl_rt.3.dll",
-                    "mkl_rt.2.dll",
-                    "mkl_rt.dll",
-                    "libmkl_rt.so.2",
-                    "libmkl_rt.so",
-                    "libmkl_rt.dylib",
-                ):
-                    p = sub / fname
-                    if p.is_file():
-                        candidates.append(str(p))
-
-            found = ctypes.util.find_library("mkl_rt")
-            if found:
-                candidates.append(found)
-
-            for path in candidates:
+            for path in _iter_mkl_candidates():
                 try:
                     lib = ctypes.CDLL(path)
                     if hasattr(lib, "pardiso") and hasattr(lib, "pardisoinit"):

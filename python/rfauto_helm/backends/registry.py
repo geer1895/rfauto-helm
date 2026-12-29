@@ -146,9 +146,10 @@ class BackendRegistry:
                 ),
                 priority=25,
                 description=(
-                    "Honest dynamic libloading bridge for BSD-3 STRUMPACK (ROCm-HIP/BLR)."
+                    "Dynamic libloading bridge for BSD-3 STRUMPACK "
+                    "(ROCm-HIP/BLR, persistent handle)."
                 ),
-                honest_probe_only=True,
+                honest_probe_only=False,
             ),
             BackendSpec(
                 name="mkl_pardiso",
@@ -314,8 +315,8 @@ class BackendRegistry:
         """Select a backend by name or best available automatic priority order."""
         self.discover_entry_points()
         if name == "auto":
-            # Auto-select preserves legacy priority: cudss -> mkl_pardiso -> faer_sparse -> scipy
-            for cand in ("cudss", "mkl_pardiso", "faer_sparse", "scipy"):
+            # Auto-select priority: cudss -> strumpack_rocm -> mkl_pardiso -> faer_sparse -> scipy
+            for cand in ("cudss", "strumpack_rocm", "mkl_pardiso", "faer_sparse", "scipy"):
                 spec = self._specs.get(cand)
                 if spec is not None and not spec.honest_probe_only and spec.is_available():
                     return spec.factory()

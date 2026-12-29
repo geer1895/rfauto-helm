@@ -1,4 +1,4 @@
-"""Clean-room dynamic `libloading` probe & wrapper for BSD-3 STRUMPACK (ROCm-HIP / CPU).
+"""Clean-room dynamic `libloading` probe & persistent-handle wrapper for BSD-3 STRUMPACK.
 
 Strictly honest: reports `available=False, interface_only=True` when `libstrumpack` is absent.
 ZERO CPU-as-GPU spoofing.
@@ -20,8 +20,7 @@ def probe_strumpack_rocm(lib_path: str | None = None) -> dict[str, Any]:
         from rfauto_helm import _helm_core
 
         if hasattr(_helm_core, "probe_strumpack_rocm_rs"):
-            info = dict(_helm_core.probe_strumpack_rocm_rs(lib_path=lib_path))
-            return info
+            return dict(_helm_core.probe_strumpack_rocm_rs(lib_path=lib_path))
     except ImportError:
         pass
     return {
@@ -36,7 +35,7 @@ def probe_strumpack_rocm(lib_path: str | None = None) -> dict[str, Any]:
 
 
 class StrumpackROCmBackend:
-    """Honest dynamic-FFI LinearBackend wrapper for optional BSD-3 STRUMPACK ROCm/HIP."""
+    """Dynamic-FFI LinearBackend reusing a persistent STRUMPACK ROCm/HIP factorization handle."""
 
     name: str = "strumpack_rocm"
 
@@ -56,7 +55,8 @@ class StrumpackROCmBackend:
         self._ruiz_sweeps = int(ruiz_sweeps)
         self._tol_backward = float(tol_backward)
         self._max_ir_iters = int(max_ir_iters)
-        self._upper_csc: sparse.csc_matrix | None = None
+        self._handle: Any = None
+        self._dim: int = 0
 
     @staticmethod
     def is_available(lib_path: str | None = None) -> bool:
@@ -80,34 +80,17 @@ class StrumpackROCmBackend:
             raise ValueError(
                 "StrumpackROCmBackend requires a complex-symmetric matrix (A^T == A)."
             )
+        self.close()
         mat = sparse.triu(A.tocsc(), format="csc").astype(np.complex128)
         mat.sort_indices()
-        self._upper_csc = mat
-
-    def solve(self, B: np.ndarray, *, transpose: bool = False) -> np.ndarray:
-        _ = transpose
-        b_arr = np.asarray(B, dtype=np.complex128)
-        is_1d = b_arr.ndim == 1
-        b_2d = b_arr[:, np.newaxis] if is_1d else assert_fortran_rhs(b_arr)
-        info = probe_strumpack_rocm(lib_path=self._lib_path)
-        if not info["available"]:
-            raise RuntimeError(
-                f"STRUMPACK ROCm backend is unavailable ({info['reason']}); "
-                "refusing CPU-as-GPU fake."
-            )
-        if self._upper_csc is None:
-            raise RuntimeError("StrumpackROCmBackend.factorize() must be called before solve().")
         from rfauto_helm import _helm_core
 
-        a = self._upper_csc
-        res = _helm_core.solve_strumpack_rocm_csc_rs(
-            int(a.shape[0]),
-            np.ascontiguousarray(a.indptr, dtype=np.int64),
-            np.ascontiguousarray(a.indices, dtype=np.int64),
-            np.ascontiguousarray(a.data.real, dtype=np.float64),
-            np.ascontiguousarray(a.data.imag, dtype=np.float64),
-            np.ascontiguousarray(b_2d.real, dtype=np.float64),
-            np.ascontiguousarray(b_2d.imag, dtype=np.float64),
+        self._handle = _helm_core.StrumpackRocmFactorHandle(
+            int(mat.shape[0]),
+            np.ascontiguousarray(mat.indptr, dtype=np.int64),
+            np.ascontiguousarray(mat.indices, dtype=np.int64),
+            np.ascontiguousarray(mat.data.real, dtype=np.float64),
+            np.ascontiguousarray(mat.data.imag, dtype=np.float64),
             lib_path=self._lib_path,
             blr_rel_tol=self._blr_rel_tol,
             enable_gpu=self._enable_gpu,
@@ -115,13 +98,37 @@ class StrumpackROCmBackend:
             tol_backward=self._tol_backward,
             max_ir_iters=self._max_ir_iters,
         )
+        self._dim = int(mat.shape[0])
+
+    def solve(self, B: np.ndarray, *, transpose: bool = False) -> np.ndarray:
+        _ = transpose
+        if self._handle is None:
+            raise RuntimeError("StrumpackROCmBackend.factorize() must be called before solve().")
+        b_arr = np.asarray(B, dtype=np.complex128)
+        is_1d = b_arr.ndim == 1
+        b_2d = b_arr[:, np.newaxis] if is_1d else assert_fortran_rhs(b_arr)
+        res = self._handle.solve(
+            np.ascontiguousarray(b_2d.real, dtype=np.float64),
+            np.ascontiguousarray(b_2d.imag, dtype=np.float64),
+        )
         x = np.asarray(res["x_re"], dtype=np.float64) + 1j * np.asarray(
             res["x_im"], dtype=np.float64
         )
         return x[:, 0] if is_1d else np.asfortranarray(x)
 
     def close(self) -> None:
-        self._upper_csc = None
+        if self._handle is not None:
+            try:
+                self._handle.close()
+            finally:
+                self._handle = None
+                self._dim = 0
+
+    def __enter__(self) -> StrumpackROCmBackend:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
 
 __all__ = ["StrumpackROCmBackend", "probe_strumpack_rocm"]

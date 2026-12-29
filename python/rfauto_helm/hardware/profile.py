@@ -32,10 +32,13 @@ class HardwareProfile:
     recommended_backend: str
     recommended_precision: str
     recommended_subspace_workers: int
+    amd_gpu_name: str | None = None
+    backend_guidance: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["available_backends"] = list(self.available_backends)
+        d["backend_guidance"] = list(self.backend_guidance)
         return d
 
 
@@ -133,14 +136,20 @@ def detect_hardware_profile() -> HardwareProfile:
 
     from rfauto_helm.backends.cudss_backend import CuDSSBackend
     from rfauto_helm.backends.mkl_pardiso_backend import MKLPardisoBackend
-    from rfauto_helm.backends.rocm_backend import ROCmBackend
+    from rfauto_helm.backends.rocm_backend import probe_rocm_libraries
+    from rfauto_helm.backends.strumpack_backend import StrumpackROCmBackend
+
+    rocm_info = probe_rocm_libraries()
+    rocm_ok = bool(rocm_info["available"])
+    amd_gpu_name: str | None = rocm_info.get("amd_gpu_name")
 
     avail: list[str] = []
     if CuDSSBackend.is_available():
         avail.append("cudss")
-    rocm_ok = ROCmBackend.is_available()
     if rocm_ok:
         avail.append("rocm")
+    if StrumpackROCmBackend.is_available():
+        avail.append("strumpack_rocm")
     if MKLPardisoBackend.is_available():
         avail.append("mkl_pardiso")
     if has_rust_faer:
@@ -151,6 +160,9 @@ def detect_hardware_profile() -> HardwareProfile:
     if "cudss" in avail:
         rec_backend = "cudss"
         rec_prec = "complex64"
+    elif "strumpack_rocm" in avail:
+        rec_backend = "strumpack_rocm"
+        rec_prec = "complex64"
     elif "mkl_pardiso" in avail:
         rec_backend = "mkl_pardiso"
         rec_prec = "complex128"
@@ -160,6 +172,24 @@ def detect_hardware_profile() -> HardwareProfile:
     else:
         rec_backend = "scipy"
         rec_prec = "complex128"
+
+    guidance: list[str] = []
+    if "mkl_pardiso" not in avail and arch.lower() in ("amd64", "x86_64"):
+        guidance.append(
+            "Install optional Intel oneMKL for 4x-9.4x faster 3D p=2 sweeps and ~4x lower RAM "
+            "vs pure-Rust faer_sparse: pip install \"rfauto-helm[cpu-mkl]\""
+        )
+    if nvidia_gpu and "cudss" not in avail:
+        guidance.append(
+            f"Detected NVIDIA GPU ({nvidia_gpu}) without cuDSS runtime; install "
+            "pip install \"rfauto-helm[gpu]\" (nvmath-python >= 1.1.0) to enable GPU direct LU."
+        )
+    if amd_gpu_name and "strumpack_rocm" not in avail:
+        guidance.append(
+            f"Detected AMD GPU ({amd_gpu_name}); rocm backend is probe-only (rocSOLVER lacks "
+            "complex-symmetric sparse direct LU). Build BSD-3 STRUMPACK with HIP/ROCm and set "
+            "RFAUTO_HELM_STRUMPACK_LIB to enable GPU-accelerated BLR sparse direct solves."
+        )
 
     rec_workers = min(max(physical // 2, 1), 4) if physical >= 4 else 1
 
@@ -181,6 +211,8 @@ def detect_hardware_profile() -> HardwareProfile:
         recommended_backend=rec_backend,
         recommended_precision=rec_prec,
         recommended_subspace_workers=rec_workers,
+        amd_gpu_name=amd_gpu_name,
+        backend_guidance=tuple(guidance),
     )
 
 

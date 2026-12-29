@@ -1145,6 +1145,7 @@ def build_rf_system_from_spec(
     port_freq_range_hz: tuple[float, float] | None = None,
     hilbert_order: bool = True,
     curved_p2: bool = False,
+    order_mode: str = "2",
 ) -> tuple[General3DPortSystem, dict[str, Any]]:
     """Generate mesh + build `General3DPortSystem` directly from any of the 4 RF archetype specs."""
     if isinstance(spec, RectWaveguideIrisSpec):
@@ -1206,6 +1207,7 @@ def build_rf_system_from_spec(
         mode_freq_hz=float(mode_freq_hz),
         port_freq_range_hz=port_freq_range_hz,
         curved_geometry=use_curved,
+        order_mode=order_mode,  # type: ignore[arg-type]
     )
     return sys_em, mesh
 
