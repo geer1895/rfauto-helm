@@ -391,10 +391,88 @@ def apply_solver_hints(
     return (seed_indices if seed_indices else None), new_cfg, meta
 
 
+def evaluate_hb_contract_mask(
+    f0_hz: float,
+    metrics: Mapping[str, Any],
+    mask_or_path: str | Path | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Evaluate a `contract_mask.json` honestly against single-tone HB scalar metrics.
+
+    - Checks `f0_hz` lies within each band's `[f_min_hz, f_max_hz]`.
+    - Records unmatched bands (e.g. linear `s_db` bands or out-of-band frequencies).
+    - NEVER reports `all_passed: True` when zero bands matched (`status: "out_of_scope"`,
+      `all_passed: None`).
+    """
+    mask_obj = load_contract_mask(mask_or_path)
+    f0 = float(f0_hz)
+    checks: list[dict[str, Any]] = []
+    unmatched: list[dict[str, Any]] = []
+    for b in mask_obj.get("bands", []):
+        bid = str(b.get("id", ""))
+        metric_k = str(b.get("metric", "s_db"))
+        f_lo = float(b["f_min_hz"])
+        f_hi = float(b["f_max_hz"])
+        if not (f_lo <= f0 <= f_hi):
+            unmatched.append(
+                {
+                    "id": bid,
+                    "metric": metric_k,
+                    "reason": "f0_out_of_band",
+                }
+            )
+            continue
+        actual_v = metrics.get(metric_k)
+        if actual_v is None or not isinstance(actual_v, (int, float)):
+            unmatched.append(
+                {
+                    "id": bid,
+                    "metric": metric_k,
+                    "reason": "metric_not_available_on_hb",
+                }
+            )
+            continue
+        lim_v = float(b["limit_db"])
+        op_v = str(b.get("op", ">="))
+        margin_v = (
+            (lim_v - float(actual_v)) if op_v in ("<=", "<") else (float(actual_v) - lim_v)
+        )
+        checks.append(
+            {
+                "id": bid,
+                "metric": metric_k,
+                "value": float(actual_v),
+                "limit_db": lim_v,
+                "op": op_v,
+                "margin_db": round(margin_v, 4),
+                "passed": bool(margin_v >= 0.0),
+            }
+        )
+
+    if not checks:
+        return {
+            "schema_version": "1.0",
+            "applied": True,
+            "status": "out_of_scope",
+            "all_passed": None,
+            "checks": [],
+            "unmatched_bands": unmatched,
+        }
+    all_ok = all(bool(c["passed"]) for c in checks)
+    return {
+        "schema_version": "1.0",
+        "applied": True,
+        "status": "pass" if all_ok else "fail",
+        "all_passed": all_ok,
+        "checks": checks,
+        "unmatched_bands": unmatched,
+    }
+
+
 __all__ = [
     "apply_solver_hints",
     "compute_band_tau_abs",
     "evaluate_fsi_early_kill",
+    "evaluate_hb_contract_mask",
     "load_contract_mask",
     "load_solver_hints",
 ]

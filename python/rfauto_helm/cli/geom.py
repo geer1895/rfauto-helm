@@ -822,6 +822,8 @@ def _execute_solve_geom(
     out_report_html: str | None = None,
     out_manifest: str | None = None,
     out_rfpack: str | None = None,
+    contract_mask: str | Path | Mapping[str, Any] | None = None,
+    baseline: str | Path | None = None,
 ) -> dict[str, Any]:
     """Run autonomous 3D RF geometry -> mesh -> p=2 sweep -> S-params (shared by CLI & MCP)."""
     t_cmd_0 = time.perf_counter()
@@ -981,12 +983,22 @@ def _execute_solve_geom(
     sg_backend = str(backend or "auto")
     if ooc and sg_backend == "auto":
         sg_backend = "mkl_pardiso_64_ooc"
+    mask_g: dict[str, Any] | None = None
+    tau_abs_per_freq_g: np.ndarray | None = None
+    if contract_mask is not None:
+        from rfauto_helm.solver.contract_mask import compute_band_tau_abs, load_contract_mask
+
+        mask_g = load_contract_mask(contract_mask)
+        tau_abs_per_freq_g = compute_band_tau_abs(freqs, mask_g, default_tau_abs=1e-3)
+        eff_tau_min = float(np.min(tau_abs_per_freq_g)) if tau_abs_per_freq_g.size else 1e-3
+    else:
+        eff_tau_min = 1e-3
     cfg = SolverConfig(
         backend=sg_backend,  # type: ignore[arg-type]
         anchor_precision=str(anchor_precision or "auto"),  # type: ignore[arg-type]
         ooc_mode=2 if ooc else 0,
         ooc_max_core_mb=int(ooc_max_core_mb or 2000),
-        gate=GateConfig(tau_abs=1e-3, tau_res=2e-2),
+        gate=GateConfig(tau_abs=eff_tau_min, tau_res=2e-2),
         deterministic=bool(deterministic),
     )
     cascadic_summary: dict[str, Any] | None = None
@@ -1157,6 +1169,7 @@ def _execute_solve_geom(
                 captured_fields_out=captured_fields if want_ff else None,
                 involutions_preverified=True,
                 on_parity_subspaces_ready=_release_unfolded if can_release_unfolded else None,
+                tau_abs_per_freq=tau_abs_per_freq_g,
             )
         acc.t_load_s = float(t_load_s)
 
@@ -1519,6 +1532,30 @@ def _execute_solve_geom(
             "e_plane_peak_deg": ff_payload["e_plane_peak_deg"],
             "h_plane_peak_deg": ff_payload["h_plane_peak_deg"],
         }
+    from rfauto_helm.signoff.loss_waterfall import compute_loss_waterfall
+
+    payload["loss_waterfall"] = compute_loss_waterfall(
+        rec_final.s_params.freqs_hz, rec_final.s_params.s_matrix
+    )
+    if mask_g is not None:
+        from rfauto_helm.solver.contract_mask import evaluate_fsi_early_kill
+
+        payload["contract_mask_applied"] = True
+        payload["contract_tau_abs_min"] = (
+            float(np.min(tau_abs_per_freq_g)) if tau_abs_per_freq_g is not None else None
+        )
+        payload["fsi_early_kill"] = evaluate_fsi_early_kill(
+            rec_final.s_params.freqs_hz, rec_final.s_params.s_matrix, mask_g
+        )
+    if baseline is not None:
+        from rfauto_helm.signoff.regression_diff import compute_regression_diff
+
+        payload["regression_diff"] = compute_regression_diff(
+            baseline,
+            rec_final.s_params.freqs_hz,
+            rec_final.s_params.s_matrix,
+            contract_mask=contract_mask,
+        )
     return payload
 
 
@@ -1613,6 +1650,8 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
                 out_report_html=args.report,
                 out_manifest=args.manifest,
                 out_rfpack=args.rfpack,
+                contract_mask=getattr(args, "contract_mask", None),
+                baseline=getattr(args, "baseline", None),
             )
     except Exception as exc:  # noqa: BLE001
         print(f"Error building/solving 3D FEM system: {exc}", file=sys.stderr)

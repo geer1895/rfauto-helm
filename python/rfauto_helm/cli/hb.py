@@ -453,6 +453,14 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             "xparam_out": xparam_out_str,
         }
 
+    hb_contract_eval: dict[str, Any] | None = None
+    if getattr(args, "contract_mask", None):
+        from rfauto_helm.solver.contract_mask import evaluate_hb_contract_mask
+
+        hb_contract_eval = evaluate_hb_contract_mask(
+            float(res["f0_hz"]), hb_receipt["metrics"], args.contract_mask
+        )
+
     hb_kernel_ms = float(res["wall_time_ms"])
     t_hb_e2e_s = max(time.perf_counter() - t_cmd_0, t_hb_call_s + t_io_s)
     payload: dict[str, Any] = {
@@ -480,6 +488,7 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         "deterministic": det_flag,
         "continuation_strategy": str(res["continuation_strategy"]),
         "metrics": hb_receipt["metrics"],
+        "contract_mask_eval": hb_contract_eval,
         "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
         "pin_sweep": res.get("pin_sweep"),
         "two_tone": res.get("two_tone"),

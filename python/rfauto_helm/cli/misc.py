@@ -490,6 +490,15 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         payload["fsi_early_kill"] = new_conv["fsi_early_kill"]
     if "solver_hints_applied" in new_conv:
         payload["solver_hints_applied"] = new_conv["solver_hints_applied"]
+    if getattr(args, "baseline", None):
+        from rfauto_helm.signoff.regression_diff import compute_regression_diff
+
+        payload["regression_diff"] = compute_regression_diff(
+            args.baseline,
+            freqs,
+            rec.s_params.s_matrix,
+            contract_mask=getattr(args, "contract_mask", None),
+        )
     if getattr(args, "manifest", None):
         mp = Path(args.manifest)
         mp.parent.mkdir(parents=True, exist_ok=True)

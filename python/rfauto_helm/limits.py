@@ -587,6 +587,7 @@ def compact_payload(
         if artifact_dir is not None
         else Path(tempfile.gettempdir()) / "rfauto_helm_artifacts"
     )
+    inline_keep_keys = frozenset(("loss_waterfall", "model_validity", "regression_diff"))
     out_diag: dict[str, Any] = {"detail": "diagnostic"}
     offloaded: dict[str, dict[str, Any]] = {}
     large_keys: list[tuple[int, str, Any]] = []
@@ -608,16 +609,18 @@ def compact_payload(
         except (TypeError, ValueError):
             out_diag[k] = str(v)[:120]
             continue
-        if blob_sz > 220:
+        limit_sz = 400 if k in inline_keep_keys else 220
+        if blob_sz > limit_sz:
             offloaded[k] = _offload_json_artifact(art_dir, k, v_safe)
         else:
             out_diag[k] = v_safe
-            large_keys.append((blob_sz, k, v_safe))
+            if k not in inline_keep_keys:
+                large_keys.append((blob_sz, k, v_safe))
 
     if offloaded:
         out_diag["artifacts_on_disk"] = offloaded
 
-    # If still >= 2048 bytes, offload largest remaining nested fields / trim strings
+    # If still >= 2048 bytes, offload largest remaining nested fields first (keeping signoff inline)
     large_keys.sort(reverse=True)
     for _sz, k, v in large_keys:
         if _compact_size(out_diag) < 2048:
@@ -625,6 +628,16 @@ def compact_payload(
         out_diag.pop(k, None)
         offloaded[k] = _offload_json_artifact(art_dir, k, v)
         out_diag["artifacts_on_disk"] = offloaded
+
+    # Only offload inline signoff keys if still >= 2048 bytes after non-signoff keys
+    if _compact_size(out_diag) >= 2048:
+        for k in ("regression_diff", "model_validity", "loss_waterfall"):
+            if _compact_size(out_diag) < 2048:
+                break
+            if k in out_diag:
+                v_s = out_diag.pop(k)
+                offloaded[k] = _offload_json_artifact(art_dir, k, v_s)
+                out_diag["artifacts_on_disk"] = offloaded
 
     if _compact_size(out_diag) >= 2048:
         # Final safeguard: keep essential scalars + artifact index path

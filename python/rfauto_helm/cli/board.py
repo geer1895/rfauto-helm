@@ -114,6 +114,19 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     if getattr(args, "ports_out", None) and not eff_layout_arg:
         print("Error: --ports-out requires --layout-file", file=sys.stderr)
         return 2
+    if bool(getattr(args, "close_to_contract", False)) and not getattr(
+        args, "contract_mask", None
+    ):
+        from rfauto_helm.limits import HelmStructuredError
+
+        raise HelmStructuredError(
+            "--close-to-contract requires --contract-mask <mask.json>",
+            error_code="MISSING_CONTRACT_MASK",
+            field="contract_mask",
+            received=None,
+            expected="path to contract_mask.json",
+            remediation="Pass --contract-mask <mask.json> alongside --close-to-contract.",
+        )
 
     freqs = np.linspace(f_start, f_stop, n_freqs, dtype=np.float64)
     opt_alpha: float | None = None
@@ -376,6 +389,74 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     else:
         port_modal_z_out = [float(z) for z in model.port_modal_z0_ohms[:n_out_ports]]
 
+    from rfauto_helm.signoff.loss_waterfall import (
+        check_board_model_validity,
+        compute_loss_waterfall,
+    )
+
+    loss_wf = compute_loss_waterfall(
+        sw.freqs_hz,
+        sw.s_matrices,
+        model=model,
+        x_hat_batch=sw.x_hat_batch,
+        v_real=sw.v_real,
+    )
+    mod_val = check_board_model_validity(
+        case_name,
+        sw.freqs_hz,
+        spec_overrides=spec_overrides,
+        model=model,
+    )
+
+    contract_closure_out: dict[str, Any] | None = None
+    if bool(getattr(args, "close_to_contract", False)) and getattr(args, "contract_mask", None):
+        from rfauto_helm.solver.contract_closure import close_board_to_contract
+
+        contract_closure_out = close_board_to_contract(
+            model,
+            sw,
+            sw.freqs_hz,
+            args.contract_mask,
+            smd_tuner=res.get("smd_tuner"),
+            verify_full_cold=bool(getattr(args, "verify_full_cold", False)),
+            case_name=case_name,
+            spec_overrides=spec_overrides,
+            layout_file=getattr(args, "layout_file", None),
+            smd_bindings=smd_bind_arg,
+        )
+
+    worst_corner_out: dict[str, Any] | None = None
+    if bool(getattr(args, "worst_case_corner", False)):
+        from rfauto_helm.solver.contract_closure import hunt_worst_case_corner
+
+        tol_map: dict[str, float] | None = None
+        if getattr(args, "corner_tol_json", None):
+            raw_tol = json.loads(read_text_bom_safe(args.corner_tol_json))
+            if isinstance(raw_tol, dict):
+                tol_map = {str(k): float(v) for k, v in raw_tol.items()}
+        worst_corner_out = hunt_worst_case_corner(
+            case_name,
+            sw.freqs_hz,
+            model=model,
+            sweep=sw,
+            mask=getattr(args, "contract_mask", None),
+            spec_overrides=spec_overrides,
+            sigma_frac=float(getattr(args, "corner_sigma_frac", 0.02)),
+            corner_tol=tol_map,
+            out_dir=getattr(args, "etch_out_dir", None),
+        )
+
+    reg_diff_out: dict[str, Any] | None = None
+    if getattr(args, "baseline", None):
+        from rfauto_helm.signoff.regression_diff import compute_regression_diff
+
+        reg_diff_out = compute_regression_diff(
+            args.baseline,
+            sw.freqs_hz,
+            sw.s_matrices,
+            contract_mask=getattr(args, "contract_mask", None),
+        )
+
     payload: dict[str, Any] = {
         "schema_version": "3.0",
         "ok": bool(poy.passed),
@@ -417,6 +498,11 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         ),
         "rfpack": rfpack_str,
         "poynting_audit": poy_dict,
+        "loss_waterfall": loss_wf,
+        "model_validity": mod_val,
+        "contract_closure": contract_closure_out,
+        "worst_case_corner": worst_corner_out,
+        "regression_diff": reg_diff_out,
         "layout_ports": layout_ports_dict,
         "dc_topology": sw.dc_topology,
         "voronoi_lfs": model.snap_meta.get("voronoi_lfs"),

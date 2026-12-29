@@ -217,6 +217,10 @@ def helm_solve_board(
     threads: int | None = None,
     max_rss_mb: float | None = None,
     detail: str = "full",
+    close_to_contract: bool = False,
+    verify_full_cold: bool = False,
+    worst_case_corner: bool = False,
+    baseline: str | None = None,
 ) -> dict[str, Any]:
     """Run 2.5D board-level prism FEM + DC-anchored Krylov sweep (or `dry_run=True` preflight).
 
@@ -494,6 +498,64 @@ def helm_solve_board(
             "max_det_ratio": float(res["adjoint"]["max_det_ratio"]),
             "max_abs_dS_dp": float(np.max(np.abs(res["adjoint"]["dS_dp"]))),
         }
+    from rfauto_helm.signoff.loss_waterfall import (
+        check_board_model_validity,
+        compute_loss_waterfall,
+    )
+
+    out["loss_waterfall"] = compute_loss_waterfall(
+        sw.freqs_hz,
+        sw.s_matrices,
+        model=model,
+        x_hat_batch=sw.x_hat_batch,
+        v_real=sw.v_real,
+    )
+    out["model_validity"] = check_board_model_validity(
+        eff_case, sw.freqs_hz, spec_overrides=spec_overrides, model=model
+    )
+    if close_to_contract and contract_mask is None:
+        from rfauto_helm.limits import HelmStructuredError
+
+        raise HelmStructuredError(
+            "close_to_contract=True requires contract_mask",
+            error_code="MISSING_CONTRACT_MASK",
+            field="contract_mask",
+            received=None,
+            expected="path to contract_mask.json or mapping",
+            remediation="Pass contract_mask alongside close_to_contract=True.",
+        )
+    if close_to_contract and contract_mask is not None:
+        from rfauto_helm.solver.contract_closure import close_board_to_contract
+
+        out["contract_closure"] = close_board_to_contract(
+            model,
+            sw,
+            sw.freqs_hz,
+            contract_mask,
+            smd_tuner=res.get("smd_tuner"),
+            verify_full_cold=bool(verify_full_cold),
+            case_name=eff_case,
+            spec_overrides=spec_overrides,
+            layout_file=layout_file,
+            smd_bindings=smd_bindings,
+        )
+    if worst_case_corner:
+        from rfauto_helm.solver.contract_closure import hunt_worst_case_corner
+
+        out["worst_case_corner"] = hunt_worst_case_corner(
+            eff_case,
+            sw.freqs_hz,
+            model=model,
+            sweep=sw,
+            mask=contract_mask,
+            spec_overrides=spec_overrides,
+        )
+    if baseline is not None:
+        from rfauto_helm.signoff.regression_diff import compute_regression_diff
+
+        out["regression_diff"] = compute_regression_diff(
+            baseline, sw.freqs_hz, sw.s_matrices, contract_mask=contract_mask
+        )
     return compact_payload(out, detail=detail)
 
 
@@ -526,6 +588,7 @@ def helm_solve_hb(
     threads: int | None = None,
     max_rss_mb: float | None = None,
     detail: str = "full",
+    contract_mask: str | None = None,
 ) -> dict[str, Any]:
     """Run nonlinear Piecewise Harmonic Balance (or `dry_run=True` preflight).
 
@@ -729,6 +792,13 @@ def helm_solve_hb(
         )
         xparam_written = str(xp_path)
 
+    hb_contract_eval: dict[str, Any] | None = None
+    if contract_mask is not None:
+        from rfauto_helm.solver.contract_mask import evaluate_hb_contract_mask
+
+        hb_contract_eval = evaluate_hb_contract_mask(
+            float(res["f0_hz"]), hb_receipt["metrics"], contract_mask
+        )
     return compact_payload(
         {
             "ok": bool(res["converged"]),
@@ -747,6 +817,7 @@ def helm_solve_hb(
             "wall_time_ms": float(res["wall_time_ms"]),
             "continuation_strategy": str(res["continuation_strategy"]),
             "metrics": hb_receipt["metrics"],
+            "contract_mask_eval": hb_contract_eval,
             "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
             "pin_sweep": res.get("pin_sweep"),
             "two_tone": res.get("two_tone"),
@@ -1054,6 +1125,8 @@ def helm_solve_geom(
     threads: int | None = None,
     max_rss_mb: float | None = None,
     detail: str = "full",
+    contract_mask: str | None = None,
+    baseline: str | None = None,
 ) -> dict[str, Any]:
     """Run 3D RF geometry/layout p=2 sweep, far-field & adjoint (or `dry_run=True` preflight).
 
@@ -1123,6 +1196,8 @@ def helm_solve_geom(
             out_report_html=out_report_html,
             out_manifest=out_manifest,
             out_rfpack=out_rfpack,
+            contract_mask=contract_mask,
+            baseline=baseline,
         )
     return compact_payload(res_g, detail=detail)
 

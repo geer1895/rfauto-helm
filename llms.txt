@@ -9,7 +9,7 @@
 
 ## Technical Documentation
 - [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md): Paper-style illustrated monograph with blind benchmarks and falsification recaps (Chinese: [docs/TECHNICAL_OVERVIEW_zh.md](docs/TECHNICAL_OVERVIEW_zh.md)).
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module layout, 19 wired plugins (`5+14`), 4 `entry_points` registries, `66` PyO3 exports (`60` fn + `6` class), `13` MCP tools, and hardware dispatch stack.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): Module layout, 19 wired plugins (`5+14`), 4 `entry_points` registries, `68` PyO3 exports (`62` fn + `6` class), `13` MCP tools (`--profile compact`: 5 tools), and hardware dispatch stack.
 - [docs/MATHEMATICAL_SPEC.md](docs/MATHEMATICAL_SPEC.md): Variational, Krylov, FE-BI, curved `tet10`, and 21 red-flag derivations.
 - [docs/FIDELITY.md](docs/FIDELITY.md): Blind verification results, DC-GHz (2.5D) vs `>=10 MHz` (3D) boundaries, and honest limits.
 - [docs/BENCHMARKS_HARNESS_SPEC.md](docs/BENCHMARKS_HARNESS_SPEC.md): Out-of-process benchmark harness specification.
@@ -33,8 +33,9 @@
 - `rfauto-helm solve-pixel [--spec spec.json] [--mask 101] [--compute-gradient] --json`
 - `rfauto-helm solve-thermal [--spec spec.json] [--nx 4 --length-m 0.01 --k-thermal 400 --q-vol 1e8] --json`
 - `rfauto-helm solve-ddm [--spec spec.json] [--mode {dense,implicit_krylov,oras_robin}] --json`
-- `rfauto-helm mcp` (optional stdio MCP server, 13 tools, requires `.[mcp]`)
+- `rfauto-helm batch-eval --input cands.jsonl [--workers 0 --threads-per-worker 1 --max-rss-mb N --contract-mask m.json --top-k K --stream-ndjson out.ndjson --state-out batch_state.json --detail verdict] --json`
+- `rfauto-helm mcp [--profile {full,compact}]` (optional stdio MCP server, 13 full / 5 compact tools, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — `v2.16.1`)
-- Published Release wheels (`v2.16.1`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.16.1
+## Installation (GitHub-Only, No PyPI — `v2.17.0`)
+- Published Release wheels (`v2.17.0`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.17.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

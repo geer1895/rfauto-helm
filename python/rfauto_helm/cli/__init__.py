@@ -121,6 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bm.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
     p_bm.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
+    p_bm.add_argument(
+        "--baseline", type=str, default=None, help="Baseline .sNp for regression_diff (§64)"
+    )
     p_bm.add_argument("--json", action="store_true")
 
     p_am = sub.add_parser(
@@ -387,6 +390,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sg.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
     p_sg.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
+    p_sg.add_argument("--contract-mask", type=str, default=None)
+    p_sg.add_argument(
+        "--baseline", type=str, default=None, help="Baseline .sNp for regression_diff (§64)"
+    )
     p_sg.add_argument(
         "--dry-run", action="store_true", help="Run <20 ms preflight checks without solving"
     )
@@ -527,6 +534,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sb.add_argument("--solver-hints", type=str, default=None)
     p_sb.add_argument("--contract-mask", type=str, default=None)
+    p_sb.add_argument("--close-to-contract", action="store_true")
+    p_sb.add_argument("--verify-full-cold", action="store_true")
+    p_sb.add_argument("--worst-case-corner", action="store_true")
+    p_sb.add_argument("--corner-tol-json", type=str, default=None)
+    p_sb.add_argument("--corner-sigma-frac", type=float, default=0.02)
+    p_sb.add_argument(
+        "--baseline", type=str, default=None, help="Baseline .sNp for regression_diff (§64)"
+    )
     p_sb.add_argument("--rfpack", type=str, default=None)
     p_sb.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
     p_sb.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
@@ -717,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_hb.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
     p_hb.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
+    p_hb.add_argument("--contract-mask", type=str, default=None)
     p_hb.add_argument(
         "--dry-run", action="store_true", help="Run <20 ms preflight checks without solving"
     )

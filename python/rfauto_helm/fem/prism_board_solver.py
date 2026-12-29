@@ -6123,6 +6123,19 @@ def build_prism_board_from_layout_ir(
         return out_da
 
     snap_meta["n_vias_bound"] = n_vias_bound
+    vias_ir = getattr(ir, "vias", ()) or ()
+    snap_meta["max_via_length_m"] = (
+        float(max(abs(float(v.y_top_m) - float(v.y_bot_m)) for v in vias_ir))
+        if vias_ir
+        else None
+    )
+    snap_meta["x_span_m"] = float(x_span)
+    snap_meta["z_span_m"] = float(z_span)
+    snap_meta["sub_height_m"] = float(sorted_layers[0].y_top_m - sorted_layers[0].y_bot_m)
+    snap_meta["encl_height_m"] = float(
+        max(float(ly.y_top_m) for ly in sorted_layers)
+        - min(float(ly.y_bot_m) for ly in sorted_layers)
+    )
     snap_meta["n_lumped_elements"] = len(lumped_board_elems)
     snap_meta["n_auto_ports"] = n_ext_ports
     snap_meta["n_ext_ports"] = n_ext_ports
