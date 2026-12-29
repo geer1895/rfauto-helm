@@ -520,7 +520,11 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         from rfauto_helm.limits import compact_payload
 
         detail = str(getattr(args, "detail", "full") or "full")
-        print(json.dumps(compact_payload(payload, detail=detail), allow_nan=False, indent=2))
+        comp = compact_payload(payload, detail=detail)
+        if detail in ("verdict", "diagnostic"):
+            print(json.dumps(comp, allow_nan=False, separators=(",", ":")))
+        else:
+            print(json.dumps(comp, allow_nan=False, indent=2))
     else:
         print(
             f"Solved board {case_name}: {model.n_free} DOFs, {sw.n_factorizations} anchors, "

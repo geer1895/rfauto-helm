@@ -527,3 +527,85 @@ def test_w2_board_diel_adjoint_fd_parity_and_real_closure_step() -> None:
     assert cl["optimized_params"]["eps_r"] != pytest.approx(3.48, abs=1e-4)
     assert cl["verified_full_cold"] is True
     assert cl["e_max_db_cold"] < -20.0
+
+
+def test_w2_diagnostic_baseline_inline_under_long_temp_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ensure `--baseline --contract-mask --detail diagnostic` stays < 2048 B with inline diff."""
+    deep = tmp_path / "long_sandbox_segment_abc123_def456"
+    deep.mkdir(parents=True, exist_ok=True)
+    assert len(str(deep)) >= 120
+    assert len(str(deep)) <= 190
+    monkeypatch.setenv("TEMP", str(deep))
+    monkeypatch.setenv("TMP", str(deep))
+    import tempfile
+
+    monkeypatch.setattr(tempfile, "tempdir", str(deep))
+
+    # Build a synthetic baseline with 5 huge spurious-delta spikes + failing passband (worst-case)
+    freqs = np.linspace(1.0e9, 10.0e9, 19, dtype=np.float64)
+    base_s = np.zeros((freqs.size, 2, 2), dtype=np.complex128)
+    base_s[:, 1, 0] = 0.999  # ~ -0.009 dB passband (PASSES >= -0.05 dB)
+    base_s[:, 0, 1] = 0.999
+    oob = freqs > 6.0e9
+    base_s[oob, 1, 0] = 0.05  # -26 dB OOB so real microstrip (~0 dB) triggers 5 huge spikes
+    base_s[oob, 0, 1] = 0.05
+    base_snp = deep / "baseline_spurious.s2p"
+    write_touchstone(
+        base_snp,
+        SParamData(
+            freqs_hz=freqs,
+            s_matrix=base_s,
+            port_z=np.array([50.0, 50.0]),
+            source="test_w2_diag",
+        ),
+    )
+    mask_obj = {
+        "schema_version": "1.0",
+        "bands": [
+            {
+                "id": "passband",
+                "f_min_hz": 1.0e9,
+                "f_max_hz": 5.5e9,
+                "port_out": 2,
+                "port_in": 1,
+                "op": ">=",
+                "limit_db": -0.05,
+                "weight": 1.0,
+            }
+        ],
+    }
+    mask_file = deep / "mask.json"
+    mask_file.write_text(json.dumps(mask_obj), encoding="utf-8")
+
+    rc = cli_main(
+        [
+            "solve-board",
+            "--case",
+            "microstrip_50ohm",
+            "--f-start",
+            "1e9",
+            "--f-stop",
+            "10e9",
+            "--n-freqs",
+            "19",
+            "--baseline",
+            str(base_snp),
+            "--contract-mask",
+            str(mask_file),
+            "--detail",
+            "diagnostic",
+            "--json",
+        ]
+    )
+    out_raw = capsys.readouterr().out
+    assert rc == 0
+    stdout_bytes = out_raw.strip().encode("utf-8")
+    assert len(stdout_bytes) < 2048, f"diagnostic stdout {len(stdout_bytes)} B >= 2048 B"
+    payload = json.loads(out_raw)
+    assert "regression_diff" in payload
+    assert payload["regression_diff"]["pareto_status"] == "strictly_worse"
+    assert len(payload["regression_diff"]["new_spurious_peaks"]) >= 1
+    assert "_index" not in payload.get("artifacts_on_disk", {})
+    assert "regression_diff" not in payload.get("artifacts_on_disk", {})

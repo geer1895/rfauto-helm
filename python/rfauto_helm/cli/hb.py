@@ -280,7 +280,11 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             from rfauto_helm.limits import compact_payload
 
             detail = str(getattr(args, "detail", "full") or "full")
-            print(json.dumps(compact_payload(lp_payload, detail=detail), allow_nan=False, indent=2))
+            comp_lp = compact_payload(lp_payload, detail=detail)
+            if detail in ("verdict", "diagnostic"):
+                print(json.dumps(comp_lp, allow_nan=False, separators=(",", ":")))
+            else:
+                print(json.dumps(comp_lp, allow_nan=False, indent=2))
         else:
             op = lp["opt_pae"]
             ou = lp["opt_pout"]
@@ -512,7 +516,11 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         from rfauto_helm.limits import compact_payload
 
         detail = str(getattr(args, "detail", "full") or "full")
-        print(json.dumps(compact_payload(payload, detail=detail), allow_nan=False, indent=2))
+        comp = compact_payload(payload, detail=detail)
+        if detail in ("verdict", "diagnostic"):
+            print(json.dumps(comp, allow_nan=False, separators=(",", ":")))
+        else:
+            print(json.dumps(comp, allow_nan=False, indent=2))
     else:
         mm = hb_receipt["metrics"]
         print(
