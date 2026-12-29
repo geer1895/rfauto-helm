@@ -2487,7 +2487,80 @@ fn build_evaluator_or_multi<'py>(
 /// PTV HB noise metrics (`nf_ssb_db`, `nf_dsb_db`, `conversion_gain_db`, `phase_noise_dbc_hz`,
 /// `am_noise_dbc_hz`) reusing the same `faer` partial-pivoting LU factorization via `Conj::Yes`.
 #[allow(clippy::too_many_arguments)]
+fn complex_from_log_polar(log_abs: f64, arg: f64, sign: f64) -> num_complex::Complex64 {
+    if log_abs < -745.0 {
+        return num_complex::Complex64::new(0.0, 0.0);
+    }
+    let c = arg.cos();
+    let s = arg.sin();
+    let mag = if log_abs > 709.0 {
+        f64::INFINITY
+    } else {
+        log_abs.exp()
+    };
+    let re = if mag.is_infinite() && c.abs() <= 1.0e-15 {
+        0.0
+    } else {
+        sign * mag * c
+    };
+    let im = if mag.is_infinite() && s.abs() <= 1.0e-15 {
+        0.0
+    } else {
+        sign * mag * s
+    };
+    num_complex::Complex64::new(re, im)
+}
+
+fn logdet_from_lu(
+    lu: &faer::linalg::solvers::PartialPivLu<faer::c64>,
+    dim: usize,
+) -> (f64, f64, f64, bool) {
+    let u = lu.U();
+    let mut log_abs = 0.0_f64;
+    let mut log_comp = 0.0_f64;
+    let mut arg_sum = 0.0_f64;
+    let mut arg_comp = 0.0_f64;
+    let mut is_zero = false;
+    for i in 0..dim {
+        let ui = u[(i, i)];
+        let mag = ui.re.hypot(ui.im);
+        if mag == 0.0 || !mag.is_finite() {
+            is_zero = true;
+            break;
+        }
+        let y_l = mag.ln() - log_comp;
+        let t_l = log_abs + y_l;
+        log_comp = (t_l - log_abs) - y_l;
+        log_abs = t_l;
+
+        let y_a = ui.im.atan2(ui.re) - arg_comp;
+        let t_a = arg_sum + y_a;
+        arg_comp = (t_a - arg_sum) - y_a;
+        arg_sum = t_a;
+    }
+    let fwd = lu.P().arrays().0;
+    let mut visited = vec![false; dim];
+    let mut sign = 1.0_f64;
+    for i in 0..dim {
+        if visited[i] {
+            continue;
+        }
+        let mut cur = i;
+        let mut cycle = 0usize;
+        while !visited[cur] {
+            visited[cur] = true;
+            cur = fwd[cur];
+            cycle += 1;
+        }
+        if cycle > 1 && (cycle - 1) % 2 == 1 {
+            sign = -sign;
+        }
+    }
+    (log_abs, arg_sum, sign, is_zero)
+}
+
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (
     f0_hz,
     n_harmonics,
@@ -2639,53 +2712,8 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
         }
     }
 
-    // Complex log-determinant from an already-factored faer PartialPivLu (prevents f64 underflow
-    // at high harmonic counts where |det| < 1e-300; Kahan summation preserves ~1e-14 accuracy).
-    let logdet_from_lu =
-        |lu: &faer::linalg::solvers::PartialPivLu<faer::c64>, dim: usize| -> (f64, f64, f64, bool) {
-            let u = lu.U();
-            let mut log_abs = 0.0_f64;
-            let mut log_comp = 0.0_f64;
-            let mut arg_sum = 0.0_f64;
-            let mut arg_comp = 0.0_f64;
-            let mut is_zero = false;
-            for i in 0..dim {
-                let ui = u[(i, i)];
-                let mag = ui.re.hypot(ui.im);
-                if mag == 0.0 || !mag.is_finite() {
-                    is_zero = true;
-                    break;
-                }
-                let y_l = mag.ln() - log_comp;
-                let t_l = log_abs + y_l;
-                log_comp = (t_l - log_abs) - y_l;
-                log_abs = t_l;
-
-                let y_a = ui.im.atan2(ui.re) - arg_comp;
-                let t_a = arg_sum + y_a;
-                arg_comp = (t_a - arg_sum) - y_a;
-                arg_sum = t_a;
-            }
-            let fwd = lu.P().arrays().0;
-            let mut visited = vec![false; dim];
-            let mut sign = 1.0_f64;
-            for i in 0..dim {
-                if visited[i] {
-                    continue;
-                }
-                let mut cur = i;
-                let mut cycle = 0usize;
-                while !visited[cur] {
-                    visited[cur] = true;
-                    cur = fwd[cur];
-                    cycle += 1;
-                }
-                if cycle > 1 && (cycle - 1) % 2 == 1 {
-                    sign = -sign;
-                }
-            }
-            (log_abs, arg_sum, sign, is_zero)
-        };
+    // Complex log-determinant uses module-level `logdet_from_lu` + `complex_from_log_polar`
+    // (prevents f64 underflow at high harmonic counts and inf * 0.0 = NaN on overflow).
 
     let dim = n_nodes * n_sb;
 
@@ -2789,13 +2817,10 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
         });
         let lu = a_act.partial_piv_lu();
         let (log_act, arg_act, sign_act, zero_act) = logdet_from_lu(&lu, dim);
-        let d_act = if zero_act || log_act < -745.0 {
+        let d_act = if zero_act {
             Complex64::new(0.0, 0.0)
-        } else if log_act > 709.0 {
-            Complex64::new(f64::INFINITY * sign_act * arg_act.cos(), f64::INFINITY * sign_act * arg_act.sin())
         } else {
-            let m_act = log_act.exp();
-            Complex64::new(sign_act * m_act * arg_act.cos(), sign_act * m_act * arg_act.sin())
+            complex_from_log_polar(log_act, arg_act, sign_act)
         };
 
         let a_ref = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
@@ -2810,11 +2835,7 @@ pub fn solve_hb_conversion_matrix_rs<'py>(
         } else if zero_act {
             Complex64::new(0.0, 0.0)
         } else {
-            let dlog = log_act - log_ref;
-            let darg = arg_act - arg_ref;
-            let sgn = sign_act * sign_ref;
-            let mag = if dlog < -745.0 { 0.0 } else { dlog.exp() };
-            Complex64::new(sgn * mag * darg.cos(), sgn * mag * darg.sin())
+            complex_from_log_polar(log_act - log_ref, arg_act - arg_ref, sign_act * sign_ref)
         };
 
         let mut rhs = Mat::<faer::c64>::zeros(dim, n_ext_ports);
@@ -4114,39 +4135,48 @@ mod tests {
         });
         let lu_ref = a_ref.partial_piv_lu();
         let lu_act = a_act.partial_piv_lu();
-
-        let logdet = |lu: &faer::linalg::solvers::PartialPivLu<faer::c64>| -> (f64, f64, f64, bool) {
-            let u = lu.U();
-            let mut log_abs = 0.0_f64;
-            let mut log_comp = 0.0_f64;
-            let mut arg_sum = 0.0_f64;
-            let mut arg_comp = 0.0_f64;
-            for i in 0..dim {
-                let ui = u[(i, i)];
-                let mag = ui.re.hypot(ui.im);
-                if mag == 0.0 || !mag.is_finite() {
-                    return (0.0, 0.0, 1.0, true);
-                }
-                let yl = mag.ln() - log_comp;
-                let tl = log_abs + yl;
-                log_comp = (tl - log_abs) - yl;
-                log_abs = tl;
-                let ya = ui.im.atan2(ui.re) - arg_comp;
-                let ta = arg_sum + ya;
-                arg_comp = (ta - arg_sum) - ya;
-                arg_sum = ta;
-            }
-            (log_abs, arg_sum, 1.0, false)
-        };
-        let (la, aa, sa, za) = logdet(&lu_act);
-        let (lr, ar, sr, zr) = logdet(&lu_ref);
+        let (la, aa, sa, za) = logdet_from_lu(&lu_act, dim);
+        let (lr, ar, sr, zr) = logdet_from_lu(&lu_ref, dim);
         assert!(!za && !zr);
-        let ratio = (sa * sr)
-            * (la - lr).exp()
-            * num_complex::Complex64::new((aa - ar).cos(), (aa - ar).sin());
+        let ratio = complex_from_log_polar(la - lr, aa - ar, sa * sr);
         assert!(
             (ratio - num_complex::Complex64::new(0.5, 0.0)).norm() < 1.0e-12,
             "178-dim NDF log-det ratio mismatch: {ratio:?}"
         );
+
+        // Negative permutation parity (swap matrix [[0, 1], [1, 0]] has det = -1)
+        let a_swap = Mat::<faer::c64>::from_fn(2, 2, |i, j| {
+            if i != j {
+                faer::c64::new(1.0, 0.0)
+            } else {
+                faer::c64::new(0.0, 0.0)
+            }
+        });
+        let lu_swap = a_swap.partial_piv_lu();
+        let (ls, a_s, ss, zs) = logdet_from_lu(&lu_swap, 2);
+        assert!(!zs);
+        let d_swap = complex_from_log_polar(ls, a_s, ss);
+        assert!((d_swap - num_complex::Complex64::new(-1.0, 0.0)).norm() < 1.0e-14);
+
+        // Overflow (log_abs > 709) on purely real diagonal must yield (+inf, 0.0), NEVER NaN!
+        let a_huge = Mat::<faer::c64>::from_fn(dim, dim, |i, j| {
+            if i == j {
+                faer::c64::new(1.0e5, 0.0)
+            } else {
+                faer::c64::new(0.0, 0.0)
+            }
+        });
+        let lu_huge = a_huge.partial_piv_lu();
+        let (lh, ah, sh, zh) = logdet_from_lu(&lu_huge, dim);
+        assert!(!zh && lh > 709.0);
+        let d_huge = complex_from_log_polar(lh, ah, sh);
+        assert!(d_huge.re.is_infinite() && d_huge.re > 0.0);
+        assert!(d_huge.im == 0.0 && !d_huge.im.is_nan());
+
+        // Exact zero diagonal must flag zero=true
+        let a_zero = Mat::<faer::c64>::from_fn(2, 2, |_, _| faer::c64::new(0.0, 0.0));
+        let lu_zero = a_zero.partial_piv_lu();
+        let (_, _, _, zz) = logdet_from_lu(&lu_zero, 2);
+        assert!(zz);
     }
 }

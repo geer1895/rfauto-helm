@@ -138,6 +138,11 @@ def load_contract_mask(path_or_obj: str | Path | Mapping[str, Any]) -> dict[str,
                 f"contract_mask.bands[{idx}] unsupported unit {unit!r}; "
                 f"expected one of {sorted(_ALLOWED_UNITS)}"
             )
+        if unit != default_unit:
+            raise ValueError(
+                f"contract_mask.bands[{idx}] mismatched (metric={metric!r}, unit={unit!r}); "
+                f"expected unit={default_unit!r}"
+            )
         # §65.2 red line: non-dB rules MUST NOT stuff values into limit_db!
         has_limit_db = "limit_db" in band and band["limit_db"] is not None
         if unit != "dB" and has_limit_db:

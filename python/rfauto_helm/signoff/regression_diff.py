@@ -91,8 +91,9 @@ def _band_margin(
     if not np.any(in_b):
         return None, True
     metric = str(band.get("metric", "s_db"))
+    unit = str(band.get("unit", "linear" if metric == "s_mag" else "dB"))
     op = str(band.get("op", "<="))
-    if metric == "s_mag" and str(band.get("unit", "linear")) == "linear":
+    if metric == "s_mag" and unit == "linear":
         s_mag = np.abs(s_mat[in_b, po, pi])
         limit = float(band["limit"])
         margin = (
@@ -102,11 +103,19 @@ def _band_margin(
         )
         return margin, bool(margin >= 0.0)
     s_db = 20.0 * np.log10(np.maximum(np.abs(s_mat[in_b, po, pi]), 1.0e-30))
+    if metric == "s_db" and unit == "dB":
+        vals = s_db
+    elif metric in ("return_loss_db", "insertion_loss_db") and unit == "dB":
+        vals = -s_db
+    else:
+        raise ValueError(
+            f"Unsupported (metric={metric!r}, unit={unit!r}) in regression_diff"
+        )
     limit_db = float(band["limit_db"] if band.get("limit_db") is not None else band["limit"])
     margin = (
-        float(limit_db - np.max(s_db))
+        float(limit_db - np.max(vals))
         if op in ("<=", "<")
-        else float(np.min(s_db) - limit_db)
+        else float(np.min(vals) - limit_db)
     )
     return margin, bool(margin >= 0.0)
 

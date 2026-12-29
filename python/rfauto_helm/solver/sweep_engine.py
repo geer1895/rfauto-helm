@@ -1463,16 +1463,22 @@ def _solve_single_space(
         # Post-RB dark-mode residual-risk safeguard (H1 / RF-001):
         # Reduced-order Roussopoulos bounds only see ||A_r^{-1}|| on captured modes and can
         # silently miss weakly coupled orthogonal high-Q modes when rel_b stalls at O(1e-3..1e-2)
-        # while var_b stays below tau_abs. Directly verify any flagged skipped points.
+        # while var_b stays below tau_abs. Use a universal threshold (no >16-pt loophole!) and
+        # re-project remaining skipped points whenever a dark mode is uncovered.
         if rb_skipped_meta:
-            risk_thr = 1.0e-3 if n_freqs <= 16 else 5.0e-3
-            risk_candidates = [
-                (rel_v, fi_v, var_v)
-                for fi_v, (rel_v, var_v) in rb_skipped_meta.items()
-                if rel_v > risk_thr
-            ]
-            risk_candidates.sort(key=lambda item: (-item[0], item[1]))
-            for rel_v, fi_v, _var_v in risk_candidates:
+            risk_thr = 2.5e-3
+            checked_fis: set[int] = set()
+            while True:
+                risk_candidates = [
+                    (rel_v, fi_v, var_v)
+                    for fi_v, (rel_v, var_v) in rb_skipped_meta.items()
+                    if fi_v not in checked_fis and rel_v > risk_thr
+                ]
+                if not risk_candidates:
+                    break
+                risk_candidates.sort(key=lambda item: (-item[0], item[1]))
+                rel_v, fi_v, _var_v = risk_candidates[0]
+                checked_fis.add(fi_v)
                 allow_verify = (
                     config.max_anchors is None
                     or len(anchor_indices) < int(config.max_anchors)
@@ -1488,6 +1494,7 @@ def _solve_single_space(
                 s_rb_prev = S_out[fi_v].copy()
                 A_chk = None if use_mkl_pool else get_A(fi_v)
                 build_anchor(fi_v, A_chk)
+                rb_skipped_meta.pop(fi_v, None)
                 accounting.n_variational_skips = max(0, accounting.n_variational_skips - 1)
                 direct_verified_freqs.append(f_chk)
                 err_chk = float(np.max(np.abs(S_out[fi_v] - s_rb_prev)))
@@ -1498,6 +1505,30 @@ def _solve_single_space(
                         f"(|dS|={err_chk:.3e} > tau_abs={float(tau_arr[fi_v]):.3e}, "
                         f"rb_rel_res={rel_v:.3e}); directly verified."
                     )
+                    # Re-project all remaining skipped points with the newly enriched basis
+                    # so resonance skirts around the uncovered mode are updated cleanly.
+                    rem_skip_ids = sorted(rb_skipped_meta.keys())
+                    if rem_skip_ids and rb is not None and all_coeffs is not None:
+                        obs_arg_r = None if is_full_sym_ports else C_obs
+                        re_out = rb.predict_roussopoulos_r2_batch(
+                            all_coeffs[rem_skip_ids], B_exc, obs_C=obs_arg_r
+                        )
+                        if re_out is not None:
+                            S_re, rel_re, var_re, val_re = re_out
+                            for _loc_r, _fi_r in enumerate(rem_skip_ids):
+                                if bool(val_re[_loc_r]):
+                                    for loc_c, port_i in enumerate(excited_cols):
+                                        S_out[_fi_r, :, port_i] = S_re[_loc_r, :, loc_c]
+                                    rb_skipped_meta[_fi_r] = (
+                                        float(rel_re[_loc_r]),
+                                        float(var_re[_loc_r]),
+                                    )
+                                    checked_fis.discard(_fi_r)
+                                    if float(rel_re[_loc_r]) > risk_thr:
+                                        continue
+                                else:
+                                    rb_skipped_meta[_fi_r] = (float("inf"), float("inf"))
+                                    checked_fis.discard(_fi_r)
     finally:
         # P1-6: Close standalone non-pool anchor backends to avoid leaking native solver handles
         for _sb in standalone_backends:
@@ -2228,15 +2259,22 @@ def run_frequency_sweep(
             S_phys[fi] = s_postprocess_fn(float(f_hz), S_total[fi])
         S_total = S_phys
 
-    # Gold-7 (RF-013): Populate reciprocal-inferred target entries ONLY when reciprocal,
+    # Gold-7 (RF-013): Populate reciprocal-inferred target entries ONLY when reciprocal
+    # AND observation matrix C matches excitation B (S = B^T A^{-1} B is symmetric only then!),
     # keeping measured_mask strictly True for directly excited columns only.
     exc_set_final = set(excited_cols)
     evidence_kind_matrix: list[list[str]] | None = None
+    has_unmeasured_target = False
     sweep_warnings: list[str] = list(verify_meta.get("warnings", []))
     if target_pairs is not None:
+        obs_matches_b = obs is None or (
+            obs_all.shape == B_all.shape
+            and bool(np.allclose(obs_all, B_all, rtol=1.0e-12, atol=1.0e-12))
+        )
         can_infer = bool(
             (True if is_reciprocal is None else is_reciprocal)
             and accounting.is_complex_symmetric
+            and obs_matches_b
         )
         evidence_kind_matrix = [
             ["directly_solved" if c in exc_set_final else "unmeasured" for c in range(n_ports)]
@@ -2249,9 +2287,16 @@ def run_frequency_sweep(
             elif can_infer and r_i in exc_set_final:
                 S_total[:, r_i, c_j] = S_total[:, c_j, r_i]
                 evidence_kind_matrix[r_i][c_j] = "inferred_by_reciprocity"
-        if not can_infer and any(int(p[1]) not in exc_set_final for p in target_pairs):
+            else:
+                has_unmeasured_target = True
+        if not can_infer and has_unmeasured_target:
+            reason = (
+                "obs != B (asymmetric observation projection)"
+                if not obs_matches_b
+                else "non-reciprocal operator"
+            )
             sweep_warnings.append(
-                "Reciprocity inference disabled for non-reciprocal operator; "
+                f"Reciprocity inference disabled ({reason}); "
                 "unexcited target columns remain unmeasured."
             )
 
@@ -2308,7 +2353,7 @@ def run_frequency_sweep(
     conv_dict["unverified_risk_freqs"] = unver_list
     conv_dict["rb_dark_mode_detected"] = bool(verify_meta.get("rb_dark_mode_detected", False))
     conv_dict["numerically_converged"] = True
-    conv_dict["signoff_eligible"] = not bool(unver_list)
+    conv_dict["signoff_eligible"] = (not bool(unver_list)) and (not has_unmeasured_target)
     artifacts_dict: dict[str, Any] = {"sparams": "memory:SParamData"}
     if evidence_kind_matrix is not None:
         conv_dict["evidence_kind_matrix"] = evidence_kind_matrix

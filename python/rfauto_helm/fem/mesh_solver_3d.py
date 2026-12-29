@@ -1364,6 +1364,7 @@ class General3DPortSystem:
                     u0_norm = max(float(np.linalg.norm(u0)), 1.0e-30)
 
                     it_cnt = [0]
+                    port_gm_info = 0
 
                     def _cb(_rk: Any, _c: list[int] = it_cnt) -> None:
                         _c[0] += 1
@@ -1408,7 +1409,7 @@ class General3DPortSystem:
                                 callback=_cb,
                                 callback_type="pr_norm",
                             )
-                            gmres_infos.append(int(gm_info))
+                            port_gm_info = int(gm_info)
                             u_p = u_init + _P_mv(y_p)
 
                     dy_p = coupler.apply_delta_y11(f, u_p)
@@ -1438,9 +1439,10 @@ class General3DPortSystem:
                             )
                             / max(float(np.linalg.norm(rhs)), 1e-30)
                         )
-                        if gmres_infos and res_p <= max(float(tol) * 10.0, 1e-9):
-                            gmres_infos[-1] = 0
+                        if res_p <= max(float(tol) * 10.0, 1e-9):
+                            port_gm_info = 0
 
+                    gmres_infos.append(int(port_gm_info))
                     X_sol[:, p] = sol_p
                     U_sol[:, p] = u_p
                     ctx.append_recycle(u_p)
@@ -1503,7 +1505,10 @@ class General3DPortSystem:
         s_raw = self.B.T @ X_sol
         s_phys = self.s_postprocess(f, s_raw)
         first_nonzero_info = next((inf for inf in gmres_infos if inf != 0), 0)
-        gmres_converged = bool(first_nonzero_info == 0 and np.isfinite(rel_res_max))
+        res_converged = bool(
+            np.isfinite(rel_res_max) and rel_res_max <= max(float(tol) * 100.0, 1.0e-6)
+        )
+        gmres_converged = bool(first_nonzero_info == 0 and res_converged)
         info_warnings: list[str] = []
         if not gmres_converged:
             import warnings as _warnings

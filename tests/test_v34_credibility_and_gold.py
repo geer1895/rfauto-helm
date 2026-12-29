@@ -422,3 +422,242 @@ def test_h5_ndf_178dim_matches_independent_slogdet() -> None:
         s_r, l_r = np.linalg.slogdet(j_ref)
         log_r += (l_a - l_r) + np.log(s_a / s_r)
     assert abs(_eval_ndf(44, {}) - complex(np.exp(log_r))) < 1e-12
+
+
+def test_auditor_regressions_all_6_defects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rfauto_helm import _helm_core
+    from rfauto_helm.io.neutral_contract import write_touchstone
+
+    # 1. H1 dark-mode on n_freqs > 16 (21 and 41 pts, rel_res ~ 4.08e-3 < old 5e-3 loophole)
+    a = np.array([1.0, 1.5, 2.5, 3.0, 4.5, 5.0, 2.0], dtype=np.float64)
+    g = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 0.0004], dtype=np.float64)
+    k = np.array([10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 1.0], dtype=np.float64)
+    b = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.01], dtype=np.complex128)
+    rhs = (math.sqrt(2.0) * b)[:, None]
+    a0 = sparse.diags((k * a * a).astype(np.complex128), format="csr")
+    a1 = sparse.diags((1j * g).astype(np.complex128), format="csr")
+    a2 = sparse.diags((-k).astype(np.complex128), format="csr")
+
+    def coeff_fn(f_hz: float) -> tuple[complex, complex, complex]:
+        fg = f_hz / 1.0e9
+        return (1.0 + 0.0j, complex(fg), complex(fg * fg))
+
+    def asm(f_hz: float) -> sparse.csr_matrix:
+        c0, c1, c2 = coeff_fn(f_hz)
+        return (c0 * a0 + c1 * a1 + c2 * a2).tocsr()
+
+    true_2g_db = 20.0 * math.log10(
+        abs(complex(rhs[:, 0] @ np.linalg.solve(asm(2e9).toarray(), rhs[:, 0])))
+    )
+    for n_pts in (21, 41):
+        fs = np.linspace(1.0e9, 5.0e9, n_pts)
+        idx_2g = int(np.argmin(np.abs(fs - 2.0e9)))
+        rec_h1, _ = run_frequency_sweep(
+            fs, asm, rhs, semi_affine_components=(a0, a1, a2), coeff_fn=coeff_fn
+        )
+        got_db = 20.0 * math.log10(max(abs(complex(rec_h1.s_params.s_matrix[idx_2g, 0, 0])), 1e-30))
+        assert abs(got_db - true_2g_db) < 0.1
+        assert rec_h1.convergence["rb_dark_mode_detected"] is True
+
+    # 2. H2 regression_diff return_loss_db & insertion_loss_db sign convention
+    f_rl = np.array([1.0e9, 2.0e9], dtype=np.float64)
+    s_base = np.full((2, 2, 2), 10.0 ** (-20.0 / 20.0), dtype=np.complex128)
+    s_cand = np.full((2, 2, 2), 10.0 ** (-25.0 / 20.0), dtype=np.complex128)
+    base_p = tmp_path / "rl_base.s2p"
+    write_touchstone(
+        base_p,
+        SParamData(freqs_hz=f_rl, s_matrix=s_base, port_z=np.array([50.0, 50.0]), source="t"),
+    )
+    rl_mask = {
+        "schema_version": "1.1",
+        "bands": [
+            {
+                "id": "rl1",
+                "f_min_hz": 1.0e9,
+                "f_max_hz": 2.0e9,
+                "metric": "return_loss_db",
+                "port_out": 1,
+                "port_in": 1,
+                "op": ">=",
+                "limit": 15.0,
+                "unit": "dB",
+            }
+        ],
+    }
+    rd_rl = compute_regression_diff(base_p, f_rl, s_cand, contract_mask=rl_mask)
+    assert rd_rl["pareto_status"] == "strictly_better"
+    assert rd_rl["improved_bands"][0]["baseline_margin_db"] == pytest.approx(5.0, abs=1e-3)
+    assert rd_rl["improved_bands"][0]["candidate_margin_db"] == pytest.approx(10.0, abs=1e-3)
+    assert rd_rl["improved_bands"][0]["delta_db"] == pytest.approx(5.0, abs=1e-3)
+
+    # 3. H3 2-port Woodbury: Port 1 refine must NOT overwrite Port 0 GMRES failure
+    import rfauto_helm.fem.mesh_solver_3d as m3d
+
+    n_dof = 4
+
+    class _Dummy2PCoupler:
+        b_p1_dofs = np.arange(n_dof, dtype=np.int64)
+        M_abc_equiv = sparse.eye(n_dof, format="csr", dtype=np.complex128)
+        last_aca_stats: dict[str, Any] = {}
+        _M11_lu = None
+
+        def build_U_chunk(self, c0: int, c1: int) -> np.ndarray:
+            return np.eye(n_dof, dtype=np.complex128)[:, c0:c1]
+
+        def pin_anchor_freq(self, freq_hz: float) -> None:
+            pass
+
+        def get_delta_y11_dense(self, freq_hz: float) -> np.ndarray:
+            return 0.05 * np.eye(n_dof, dtype=np.complex128)
+
+        def get_operator(self, freq_hz: float) -> Any:
+            return None
+
+        def apply_U_T(self, v: np.ndarray) -> np.ndarray:
+            return np.asarray(v, dtype=np.complex128)
+
+        def apply_U(self, v: np.ndarray) -> np.ndarray:
+            return np.asarray(v, dtype=np.complex128)
+
+        def apply_delta_y11(self, freq_hz: float, v: np.ndarray) -> np.ndarray:
+            arr = np.asarray(v, dtype=np.complex128)
+            # Make Port 0 (index 0) fail residual check even after re-anchor refine,
+            # while Port 1 (index 1) refines cleanly to exact convergence.
+            return 0.999 * arr if abs(arr[0]) > 1.0e-3 else 0.05 * arr
+
+        def apply_boundary_matvec(self, freq_hz: float, v: np.ndarray) -> np.ndarray:
+            return 0.05 * np.asarray(v, dtype=np.complex128)
+
+    class _Dummy2PBk:
+        def factorize(self, mat: Any, **_kw: Any) -> None:
+            self._m = mat.toarray()
+
+        def solve(self, rhs_in: np.ndarray) -> np.ndarray:
+            return np.linalg.solve(self._m, rhs_in)
+
+        def close(self) -> None:
+            pass
+
+    class _Mini2PFEBI(m3d.General3DPortSystem):
+        def assemble_volume_only(self, freq_hz: float) -> sparse.csr_matrix:
+            return sparse.eye(n_dof, format="csr", dtype=np.complex128)
+
+        def s_postprocess(self, freq_hz: float, s_raw: np.ndarray) -> np.ndarray:
+            return s_raw
+
+    s2p = object.__new__(_Mini2PFEBI)
+    s2p.n_free_dofs = n_dof
+    s2p.n_ports = 2
+    s2p.B = np.eye(n_dof, 2, dtype=np.complex128)
+    s2p.febi_coupler = _Dummy2PCoupler()
+    s2p.port_z_refs = np.array([50.0, 50.0])
+
+    # Fail GMRES on Port 0 with zero solution -> huge residual, Port 1 gets refined
+    call_cnt = [0]
+
+    def _gmres_fail_p0(A: Any, b_in: np.ndarray, **kw: Any) -> tuple[np.ndarray, int]:
+        call_cnt[0] += 1
+        return (np.zeros_like(b_in), 5)
+
+    monkeypatch.setattr("scipy.sparse.linalg.gmres", _gmres_fail_p0)
+    with pytest.warns(RuntimeWarning, match="GMRES failed to converge"):
+        _x2, _s2, info2 = s2p.solve_febi_at_freq(
+            1.0e9,
+            use_local_precond=True,
+            shared_backend=_Dummy2PBk(),
+            anchor_freq_hz=2.0e9,
+            maxiter=5,
+        )
+    assert info2["converged"] is False
+    assert info2["max_rel_res"] > 1.0e-2
+
+    # 4. H5 overflow (y_diag=1e5, n_h=44) must NOT produce NaN in det_full_im
+    n_h = 44
+    n_sb = 2 * n_h + 1
+    n_u = 1 + 2 * n_h
+    x_ov = np.zeros(2 * n_u, dtype=np.float64)
+    y_ov = np.zeros((n_sb, 2, 2), dtype=np.complex128)
+    for k_i in range(n_sb):
+        y_ov[k_i] = np.diag([1.0e5, 1.0e5])
+    raw_ov = _helm_core.solve_hb_conversion_matrix_rs(
+        3.5e9,
+        n_h,
+        x_ov,
+        np.array([1.0e8]),
+        y_ov.real,
+        y_ov.imag,
+        "angelov_hemt",
+        {"c_gs0": 0.0, "c_gs1": 0.0, "c_gd0": 0.0, "c_gd1": 0.0, "c_ds0": 0.0},
+        2,
+        None,
+        None,
+        None,
+        None,
+        300.15,
+        None,
+        True,
+        300.15,
+        1,
+        0,
+        0,
+        0,
+        0.0,
+        1.0,
+    )
+    assert not math.isnan(float(raw_ov["det_full_im"][0]))
+    assert not math.isnan(float(raw_ov["det_full_re"][0]))
+
+    # 5a. Gold-7: obs != B must disable reciprocity inference & set signoff_eligible=False
+    a_sym = sparse.csr_matrix(np.diag([2.0, 2.5, 3.0, 3.5]) + 0.1)
+    b_eye = np.eye(4, dtype=np.complex128)
+    c_asym = np.diag([1.0, 1.0, 2.0, 1.0]).astype(np.complex128)
+    rec_obs, _ = run_frequency_sweep(
+        np.array([1.0e9]),
+        lambda _f: a_sym,
+        b_eye,
+        obs=c_asym,
+        target_pairs=[(2, 0), (0, 2)],
+    )
+    assert rec_obs.convergence["evidence_kind_matrix"][0][2] == "unmeasured"
+    assert rec_obs.convergence["signoff_eligible"] is False
+    assert any("obs != B" in w for w in rec_obs.warnings)
+
+    # 5b. Gold-7: non-symmetric A with target_pairs leaves (0,2) unmeasured & signoff_eligible=False
+    a_nsym = sparse.csr_matrix(
+        np.diag([2.0, 2.5, 3.0, 3.5]) + np.array(
+            [[0, 0, 0.3, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]
+        )
+    )
+    rec_nsym, _ = run_frequency_sweep(
+        np.array([1.0e9]),
+        lambda _f: a_nsym,
+        b_eye,
+        target_pairs=[(2, 0), (0, 2)],
+    )
+    assert rec_nsym.convergence["evidence_kind_matrix"][0][2] == "unmeasured"
+    assert rec_nsym.convergence["signoff_eligible"] is False
+
+    # 6. X1: mismatched (metric, unit) pairs must fail loudly
+    for bad_pair in (
+        {"metric": "s_mag", "unit": "dB", "limit": -10.0, "limit_db": -10.0},
+        {"metric": "s_db", "unit": "linear", "limit": 0.1},
+    ):
+        with pytest.raises(ValueError, match="mismatched"):
+            load_contract_mask(
+                {
+                    "schema_version": "1.1",
+                    "bands": [
+                        {
+                            "id": "bad",
+                            "f_min_hz": 1.0e9,
+                            "f_max_hz": 2.0e9,
+                            "port_out": 1,
+                            "port_in": 1,
+                            "op": "<=",
+                            **bad_pair,
+                        }
+                    ],
+                }
+            )
