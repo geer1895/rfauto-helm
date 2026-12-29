@@ -31,18 +31,6 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
     f_start = float(args.f_start)
     f_stop = float(args.f_stop)
     n_freqs = int(args.n_freqs)
-    if (
-        not math.isfinite(f_start)
-        or not math.isfinite(f_stop)
-        or f_start < 0.0
-        or f_stop <= f_start
-        or n_freqs < 2
-    ):
-        print(
-            "Invalid frequency sweep range: require 0.0 <= f_start < f_stop and n_freqs >= 2",
-            file=sys.stderr,
-        )
-        return 2
 
     spec_overrides: dict[str, Any] = {}
     case_name = str(args.case)
@@ -69,6 +57,54 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
             return 2
 
     eff_layout_arg = getattr(args, "layout_file", None) or spec_overrides.get("layout_file")
+    if bool(getattr(args, "dry_run", False)):
+        from rfauto_helm.solver.preflight import preflight_spec
+
+        pf_spec = dict(spec_overrides)
+        pf_spec.update(
+            {
+                "case": case_name,
+                "f_start_hz": f_start,
+                "f_stop_hz": f_stop,
+                "n_freqs": n_freqs,
+            }
+        )
+        pf = preflight_spec(
+            pf_spec,
+            mode="board",
+            layout_file=eff_layout_arg,
+            max_rss_mb=getattr(args, "max_rss_mb", None),
+        )
+        if args.json:
+            print(json.dumps(pf, allow_nan=False, indent=2))
+        else:
+            print(
+                f"Dry-run solve-board {case_name}: ok={pf['ok']}, "
+                f"est_dofs={pf['est_n_dofs']}, tier={pf['wall_clock_tier']}, "
+                f"elapsed={pf['elapsed_ms']:.2f} ms"
+            )
+        return 0 if pf["ok"] else 2
+
+    if (
+        not math.isfinite(f_start)
+        or not math.isfinite(f_stop)
+        or f_start < 0.0
+        or f_stop <= f_start
+        or n_freqs < 2
+    ):
+        print(
+            "Invalid frequency sweep range: require 0.0 <= f_start < f_stop and n_freqs >= 2",
+            file=sys.stderr,
+        )
+        return 2
+
+    max_rss_arg = getattr(args, "max_rss_mb", None)
+    if max_rss_arg is not None:
+        from rfauto_helm.limits import check_memory_budget
+        from rfauto_helm.solver.preflight import _estimate_dofs
+
+        est_d, est_nz = _estimate_dofs("board", {"case": case_name, **spec_overrides}, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_arg))
     if args.gradients_out and not args.adjoint:
         print("Error: --gradients-out requires --adjoint", file=sys.stderr)
         return 2
@@ -395,7 +431,10 @@ def _cmd_solve_board(args: argparse.Namespace) -> int:
         "fsi_early_kill": res.get("fsi_early_kill"),
     }
     if args.json:
-        print(json.dumps(payload, allow_nan=False, indent=2))
+        from rfauto_helm.limits import compact_payload
+
+        detail = str(getattr(args, "detail", "full") or "full")
+        print(json.dumps(compact_payload(payload, detail=detail), allow_nan=False, indent=2))
     else:
         print(
             f"Solved board {case_name}: {model.n_free} DOFs, {sw.n_factorizations} anchors, "

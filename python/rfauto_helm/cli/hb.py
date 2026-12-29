@@ -27,6 +27,45 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         solve_autonomous_oscillator_hb,
     )
 
+    if bool(getattr(args, "dry_run", False)):
+        from rfauto_helm.solver.preflight import preflight_spec
+
+        pf_spec: dict[str, Any] = {"case": str(args.case)}
+        if args.spec:
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            raw_pf = json.loads(read_text_bom_safe(Path(args.spec)))
+            if isinstance(raw_pf, dict):
+                pf_spec.update(raw_pf)
+        if args.f0_ghz is not None:
+            pf_spec["f0_ghz"] = float(args.f0_ghz)
+        if args.n_harmonics is not None:
+            pf_spec["n_harmonics"] = int(args.n_harmonics)
+        pf = preflight_spec(
+            pf_spec,
+            mode="hb",
+            max_rss_mb=getattr(args, "max_rss_mb", None),
+        )
+        if args.json:
+            print(json.dumps(pf, allow_nan=False, indent=2))
+        else:
+            print(
+                f"Dry-run solve-hb {args.case}: ok={pf['ok']}, "
+                f"tier={pf['wall_clock_tier']}, elapsed={pf['elapsed_ms']:.2f} ms"
+            )
+        return 0 if pf["ok"] else 2
+
+    max_rss_hb = getattr(args, "max_rss_mb", None)
+    if max_rss_hb is not None:
+        from rfauto_helm.limits import check_memory_budget
+        from rfauto_helm.solver.preflight import _estimate_dofs
+
+        hb_pf_sp: dict[str, Any] = {"case": str(args.case)}
+        if args.n_harmonics is not None:
+            hb_pf_sp["n_harmonics"] = int(args.n_harmonics)
+        est_d, est_nz = _estimate_dofs("hb", hb_pf_sp, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_hb))
+
     if getattr(args, "autonomous", False):
         spec_d: dict[str, Any] = {}
         if args.spec:
@@ -238,7 +277,10 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
             "rfpack": lp_rfpack_str,
         }
         if args.json:
-            print(json.dumps(lp_payload, allow_nan=False, indent=2))
+            from rfauto_helm.limits import compact_payload
+
+            detail = str(getattr(args, "detail", "full") or "full")
+            print(json.dumps(compact_payload(lp_payload, detail=detail), allow_nan=False, indent=2))
         else:
             op = lp["opt_pae"]
             ou = lp["opt_pout"]
@@ -458,7 +500,10 @@ def _cmd_solve_hb(args: argparse.Namespace) -> int:
         ),
     }
     if args.json:
-        print(json.dumps(payload, allow_nan=False, indent=2))
+        from rfauto_helm.limits import compact_payload
+
+        detail = str(getattr(args, "detail", "full") or "full")
+        print(json.dumps(compact_payload(payload, detail=detail), allow_nan=False, indent=2))
     else:
         mm = hb_receipt["metrics"]
         print(

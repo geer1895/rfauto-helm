@@ -336,6 +336,20 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
             print(f"Error loading --solver-hints {args.solver_hints!r}: {exc}", file=sys.stderr)
             return 2
 
+    max_rss_bm = getattr(args, "max_rss_mb", None)
+    if max_rss_bm is not None:
+        from rfauto_helm.limits import check_memory_budget
+
+        k_mat = getattr(sys_em, "K", None)
+        if k_mat is None and getattr(sys_em, "semi_affine_components", None):
+            k_mat = sys_em.semi_affine_components[0]
+        if k_mat is not None:
+            check_memory_budget(
+                int(k_mat.shape[0]),
+                nnz=int(getattr(k_mat, "nnz", int(k_mat.shape[0]) * 20)),
+                max_rss_mb=float(max_rss_bm),
+            )
+
     rec, acc = run_frequency_sweep(
         freqs,
         sys_em.assemble,
@@ -693,11 +707,11 @@ def _cmd_deembed(args: argparse.Namespace) -> int:
 
 
 
-def _cmd_mcp(_args: argparse.Namespace) -> int:
+def _cmd_mcp(args: argparse.Namespace) -> int:
     from rfauto_helm.mcp_server import run_stdio_server
 
     try:
-        run_stdio_server()
+        run_stdio_server(profile=str(getattr(args, "profile", "full") or "full"))
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 2

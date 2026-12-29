@@ -37,14 +37,89 @@ pub mod thermal_cpu;
 pub mod topology_p2;
 
 use pyo3::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+
+type BudgetPool = Option<(usize, Arc<rayon::ThreadPool>)>;
 
 static DETERMINISTIC_MODE: AtomicBool = AtomicBool::new(false);
+static THREAD_BUDGET: AtomicUsize = AtomicUsize::new(0);
+static LOCAL_POOL: OnceLock<Mutex<BudgetPool>> = OnceLock::new();
 
 /// Query whether strict bit-exact sequential reduction mode is active.
 #[inline]
 pub fn is_deterministic_mode() -> bool {
     DETERMINISTIC_MODE.load(Ordering::Relaxed)
+}
+
+fn apply_faer_parallelism(deterministic: bool, n_threads: usize) {
+    if deterministic || n_threads == 1 {
+        faer::set_global_parallelism(faer::Par::Seq);
+    } else {
+        faer::set_global_parallelism(faer::Par::rayon(n_threads));
+    }
+}
+
+/// Set process-wide Rust thread budget (`0` = unrestricted/auto, `1` = sequential, `>= 2` = capped pool).
+/// Deterministic mode always takes precedence (`1` thread / `faer::Par::Seq`).
+/// Returns the previous configured thread budget.
+#[pyfunction]
+fn set_num_threads_rs(n_threads: usize) -> usize {
+    let prev = THREAD_BUDGET.swap(n_threads, Ordering::SeqCst);
+    apply_faer_parallelism(is_deterministic_mode(), n_threads);
+    let slot = LOCAL_POOL.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        if n_threads == 0 {
+            *guard = None;
+        } else {
+            let needs_rebuild = match guard.as_ref() {
+                Some((sz, _)) => *sz != n_threads,
+                None => true,
+            };
+            if needs_rebuild {
+                match rayon::ThreadPoolBuilder::new().num_threads(n_threads).build() {
+                    Ok(pool) => *guard = Some((n_threads, Arc::new(pool))),
+                    Err(_) => *guard = None,
+                }
+            }
+        }
+    }
+    prev
+}
+
+/// Query configured Rust thread budget (`0` = unrestricted/auto, `>= 1` = explicit cap).
+#[pyfunction]
+fn get_num_threads_rs() -> usize {
+    THREAD_BUDGET.load(Ordering::Relaxed)
+}
+
+/// Execute `f` inside the active thread budget (`deterministic` always forces 1-thread pool).
+pub fn with_thread_budget<R: Send, F: FnOnce() -> R + Send>(f: F) -> R {
+    let n = if is_deterministic_mode() {
+        1
+    } else {
+        THREAD_BUDGET.load(Ordering::Relaxed)
+    };
+    if n == 0 {
+        return f();
+    }
+    let slot = LOCAL_POOL.get_or_init(|| Mutex::new(None));
+    let pool_opt: Option<Arc<rayon::ThreadPool>> = slot.lock().ok().and_then(|mut guard| {
+        match guard.as_ref() {
+            Some((sz, p)) if *sz == n => Some(Arc::clone(p)),
+            _ => {
+                let built = rayon::ThreadPoolBuilder::new().num_threads(n).build().ok()?;
+                let arc = Arc::new(built);
+                *guard = Some((n, Arc::clone(&arc)));
+                Some(arc)
+            }
+        }
+    });
+    if let Some(pool) = pool_opt {
+        pool.install(f)
+    } else {
+        f()
+    }
 }
 
 #[pyfunction]
@@ -57,11 +132,7 @@ fn core_version() -> &'static str {
 #[pyfunction]
 fn set_deterministic_mode_rs(enabled: bool) -> bool {
     let prev = DETERMINISTIC_MODE.swap(enabled, Ordering::SeqCst);
-    if enabled {
-        faer::set_global_parallelism(faer::Par::Seq);
-    } else {
-        faer::set_global_parallelism(faer::Par::rayon(0));
-    }
+    apply_faer_parallelism(enabled, THREAD_BUDGET.load(Ordering::Relaxed));
     prev
 }
 
@@ -69,6 +140,8 @@ fn set_deterministic_mode_rs(enabled: bool) -> bool {
 fn _helm_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(core_version, m)?)?;
     m.add_function(wrap_pyfunction!(set_deterministic_mode_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(set_num_threads_rs, m)?)?;
+    m.add_function(wrap_pyfunction!(get_num_threads_rs, m)?)?;
     m.add_class::<roofline_fsm::RooflineFsm>()?;
 
     // Hilbert ordering

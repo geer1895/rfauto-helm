@@ -2122,9 +2122,11 @@ impl RwgFebiAcaOperatorRs {
         let leaf_sz = leaf_size.max(4);
 
         let (static_cache, op_l, op_k) = py.allow_threads(|| {
-            let cache = Arc::new(build_static_febi_cache(mesh, leaf_sz, eta, near_ratio));
-            let (ol, ok) = HMatrixStorage::build_fused(&cache, k0, build_k, tol, enable_h2);
-            (cache, ol, ok)
+            crate::with_thread_budget(|| {
+                let cache = Arc::new(build_static_febi_cache(mesh, leaf_sz, eta, near_ratio));
+                let (ol, ok) = HMatrixStorage::build_fused(&cache, k0, build_k, tol, enable_h2);
+                (cache, ol, ok)
+            })
         });
 
         Ok(Self {
@@ -2149,7 +2151,9 @@ impl RwgFebiAcaOperatorRs {
         let build_k = self.has_k;
         let enable_h2 = self.enable_h2;
         let (op_l, op_k) = py.allow_threads(|| {
-            HMatrixStorage::build_fused(&cache, k0, build_k, eff_tol, enable_h2)
+            crate::with_thread_budget(|| {
+                HMatrixStorage::build_fused(&cache, k0, build_k, eff_tol, enable_h2)
+            })
         });
         Ok(Self {
             n_edges: self.n_edges,
@@ -2178,7 +2182,7 @@ impl RwgFebiAcaOperatorRs {
             .zip(xi.iter())
             .map(|(&r, &i)| Complex64::new(r, i))
             .collect();
-        let y = py.allow_threads(|| self.op_l.matvec(self.n_edges, &x));
+        let y = py.allow_threads(|| crate::with_thread_budget(|| self.op_l.matvec(self.n_edges, &x)));
         let yr: Vec<f64> = y.iter().map(|z| z.re).collect();
         let yi: Vec<f64> = y.iter().map(|z| z.im).collect();
         Ok((
@@ -2205,7 +2209,7 @@ impl RwgFebiAcaOperatorRs {
             .zip(xi.iter())
             .map(|(&r, &i)| Complex64::new(r, i))
             .collect();
-        let y = py.allow_threads(|| ok.matvec(self.n_edges, &x));
+        let y = py.allow_threads(|| crate::with_thread_budget(|| ok.matvec(self.n_edges, &x)));
         let yr: Vec<f64> = y.iter().map(|z| z.re).collect();
         let yi: Vec<f64> = y.iter().map(|z| z.im).collect();
         Ok((
@@ -2217,14 +2221,16 @@ impl RwgFebiAcaOperatorRs {
     fn to_dense_l<'py>(&self, py: Python<'py>) -> PyResult<PyComplexMatPair> {
         let n = self.n_edges;
         let (re, im) = py.allow_threads(|| {
-            let z = self.op_l.to_dense(n);
-            let mut re = Vec::with_capacity(z.len());
-            let mut im = Vec::with_capacity(z.len());
-            for v in z {
-                re.push(v.re);
-                im.push(v.im);
-            }
-            (re, im)
+            crate::with_thread_budget(|| {
+                let z = self.op_l.to_dense(n);
+                let mut re = Vec::with_capacity(z.len());
+                let mut im = Vec::with_capacity(z.len());
+                for v in z {
+                    re.push(v.re);
+                    im.push(v.im);
+                }
+                (re, im)
+            })
         });
         Ok((
             PyArray1::from_vec(py, re).reshape([n, n])?.unbind(),
@@ -2252,14 +2258,16 @@ impl RwgFebiAcaOperatorRs {
         };
         let n = self.n_edges;
         let (re, im) = py.allow_threads(|| {
-            let z = ok.to_dense(n);
-            let mut re = Vec::with_capacity(z.len());
-            let mut im = Vec::with_capacity(z.len());
-            for v in z {
-                re.push(v.re);
-                im.push(v.im);
-            }
-            (re, im)
+            crate::with_thread_budget(|| {
+                let z = ok.to_dense(n);
+                let mut re = Vec::with_capacity(z.len());
+                let mut im = Vec::with_capacity(z.len());
+                for v in z {
+                    re.push(v.re);
+                    im.push(v.im);
+                }
+                (re, im)
+            })
         });
         Ok((
             PyArray1::from_vec(py, re).reshape([n, n])?.unbind(),

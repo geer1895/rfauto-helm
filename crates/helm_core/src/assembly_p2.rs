@@ -736,139 +736,141 @@ pub fn assemble_nedelec_p2_tet_csr<'py>(
     let mi_v = mi.to_vec();
 
     let (indptr, indices, k_re_all, k_im_all, m_re_all, m_im_all) = py
-        .allow_threads(|| -> Result<_, String> {
-            let rt = ref_tensors_p2();
-            let gather = build_gather_by_dof_map_rs(&flat_dofs, n_elems, 20, n_dofs);
+        .allow_threads(|| {
+            crate::with_thread_budget(|| -> Result<_, String> {
+                let rt = ref_tensors_p2();
+                let gather = build_gather_by_dof_map_rs(&flat_dofs, n_elems, 20, n_dofs);
 
-            // Single contiguous allocation for all element K and M matrices (zero per-tet Vec!)
-            let mut k_all = vec![0.0f64; n_elems * 400];
-            let mut m_all = vec![0.0f64; n_elems * 400];
+                // Single contiguous allocation for all element K and M matrices (zero per-tet Vec!)
+                let mut k_all = vec![0.0f64; n_elems * 400];
+                let mut m_all = vec![0.0f64; n_elems * 400];
 
-            // Phase 1: Inter-element SIMD packed (8-wide chunks) parallel Kirby-Logg contraction
-            let err_opt: Option<String> = k_all
-                .par_chunks_mut(8 * 400)
-                .zip(m_all.par_chunks_mut(8 * 400))
-                .enumerate()
-                .find_map_any(|(blk_idx, (k_blk, m_blk))| {
-                    let e0 = blk_idx * 8;
-                    let cnt = k_blk.len() / 400;
-                    let mut gm_batch = [[0.0f64; 6]; 8];
-                    let mut gc_batch = [[0.0f64; 6]; 8];
-                    let mut orients = [ElemOrient {
-                        signs_edge: [1.0; 6],
-                        face_t: [None; 4],
-                    }; 8];
+                // Phase 1: Inter-element SIMD packed (8-wide chunks) parallel Kirby-Logg contraction
+                let err_opt: Option<String> = k_all
+                    .par_chunks_mut(8 * 400)
+                    .zip(m_all.par_chunks_mut(8 * 400))
+                    .enumerate()
+                    .find_map_any(|(blk_idx, (k_blk, m_blk))| {
+                        let e0 = blk_idx * 8;
+                        let cnt = k_blk.len() / 400;
+                        let mut gm_batch = [[0.0f64; 6]; 8];
+                        let mut gc_batch = [[0.0f64; 6]; 8];
+                        let mut orients = [ElemOrient {
+                            signs_edge: [1.0; 6],
+                            face_t: [None; 4],
+                        }; 8];
 
-                    for l in 0..cnt {
-                        let e = e0 + l;
-                        let nd = tets_vec[e];
-                        let vs = [
-                            verts_vec[nd[0] as usize],
-                            verts_vec[nd[1] as usize],
-                            verts_vec[nd[2] as usize],
-                            verts_vec[nd[3] as usize],
-                        ];
-                        let (e_cols, g_rows, abs_det) = match tet_jacobian_frames(vs) {
-                            Ok(v) => v,
-                            Err(msg) => return Some(msg),
-                        };
-                        gm_batch[l] = sym6_metric_from_diag(g_rows, [1.0, 1.0, 1.0], abs_det);
-                        gc_batch[l] = sym6_metric_from_diag(e_cols, [1.0, 1.0, 1.0], 1.0 / abs_det);
-                        orients[l] = ElemOrient::from_elem(nd, signs6_vec[e]);
-                    }
-
-                    let mut um_batch = [[0.0f64; 210]; 8];
-                    let mut uc_batch = [[0.0f64; 105]; 8];
-                    contract_batch(&rt.t_mass, &gm_batch, cnt, &mut um_batch);
-                    contract_batch(&rt.t_curl, &gc_batch, cnt, &mut uc_batch);
-
-                    let mut tmp_k = [0.0f64; 400];
-                    let mut tmp_m = [0.0f64; 400];
-                    for l in 0..cnt {
-                        unpack_curl_and_orient(&uc_batch[l], &orients[l], &mut tmp_k);
-                        unpack_mass_and_orient(&um_batch[l], &orients[l], &mut tmp_m);
-                        k_blk[l * 400..(l + 1) * 400].copy_from_slice(&tmp_k);
-                        m_blk[l * 400..(l + 1) * 400].copy_from_slice(&tmp_m);
-                    }
-                    None
-                });
-
-            if let Some(msg) = err_opt {
-                return Err(msg);
-            }
-
-            // Phase 2: Deterministic Gather-by-DOF reduction (zero FP64 atomics, sorted column keys)
-            type RowTuple = (Vec<i64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
-            let rows_data: Vec<RowTuple> = (0..n_dofs)
-                .into_par_iter()
-                .map(|row| {
-                    let start = gather.dof_ptr[row];
-                    let end = gather.dof_ptr[row + 1];
-                    let mut entries: Vec<(i64, f64, f64, f64, f64)> =
-                        Vec::with_capacity((end - start) * 20);
-                    for p in start..end {
-                        let e = gather.elem_ids[p];
-                        let li = gather.local_pos[p];
-                        let row_off = e * 400 + li * 20;
-                        let er_e = er_v[e];
-                        let ei_e = ei_v[e];
-                        let mr_e = mr_v[e];
-                        let mi_e = mi_v[e];
-                        let dof_base = e * 20;
-                        for lj in 0..20 {
-                            let col = flat_dofs[dof_base + lj] as i64;
-                            let kv = k_all[row_off + lj];
-                            let mv = m_all[row_off + lj];
-                            entries.push((col, kv * mr_e, kv * mi_e, mv * er_e, mv * ei_e));
+                        for l in 0..cnt {
+                            let e = e0 + l;
+                            let nd = tets_vec[e];
+                            let vs = [
+                                verts_vec[nd[0] as usize],
+                                verts_vec[nd[1] as usize],
+                                verts_vec[nd[2] as usize],
+                                verts_vec[nd[3] as usize],
+                            ];
+                            let (e_cols, g_rows, abs_det) = match tet_jacobian_frames(vs) {
+                                Ok(v) => v,
+                                Err(msg) => return Some(msg),
+                            };
+                            gm_batch[l] = sym6_metric_from_diag(g_rows, [1.0, 1.0, 1.0], abs_det);
+                            gc_batch[l] = sym6_metric_from_diag(e_cols, [1.0, 1.0, 1.0], 1.0 / abs_det);
+                            orients[l] = ElemOrient::from_elem(nd, signs6_vec[e]);
                         }
-                    }
-                    entries.sort_unstable_by_key(|t| t.0);
-                    let mut cols = Vec::with_capacity(entries.len());
-                    let mut kre = Vec::with_capacity(entries.len());
-                    let mut kim = Vec::with_capacity(entries.len());
-                    let mut mre = Vec::with_capacity(entries.len());
-                    let mut mim = Vec::with_capacity(entries.len());
-                    for (c, kr, ki, mrv, miv) in entries {
-                        if let Some(&last_c) = cols.last() {
-                            if last_c == c {
-                                let idx = cols.len() - 1;
-                                kre[idx] += kr;
-                                kim[idx] += ki;
-                                mre[idx] += mrv;
-                                mim[idx] += miv;
-                                continue;
+
+                        let mut um_batch = [[0.0f64; 210]; 8];
+                        let mut uc_batch = [[0.0f64; 105]; 8];
+                        contract_batch(&rt.t_mass, &gm_batch, cnt, &mut um_batch);
+                        contract_batch(&rt.t_curl, &gc_batch, cnt, &mut uc_batch);
+
+                        let mut tmp_k = [0.0f64; 400];
+                        let mut tmp_m = [0.0f64; 400];
+                        for l in 0..cnt {
+                            unpack_curl_and_orient(&uc_batch[l], &orients[l], &mut tmp_k);
+                            unpack_mass_and_orient(&um_batch[l], &orients[l], &mut tmp_m);
+                            k_blk[l * 400..(l + 1) * 400].copy_from_slice(&tmp_k);
+                            m_blk[l * 400..(l + 1) * 400].copy_from_slice(&tmp_m);
+                        }
+                        None
+                    });
+
+                if let Some(msg) = err_opt {
+                    return Err(msg);
+                }
+
+                // Phase 2: Deterministic Gather-by-DOF reduction (zero FP64 atomics, sorted column keys)
+                type RowTuple = (Vec<i64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+                let rows_data: Vec<RowTuple> = (0..n_dofs)
+                    .into_par_iter()
+                    .map(|row| {
+                        let start = gather.dof_ptr[row];
+                        let end = gather.dof_ptr[row + 1];
+                        let mut entries: Vec<(i64, f64, f64, f64, f64)> =
+                            Vec::with_capacity((end - start) * 20);
+                        for p in start..end {
+                            let e = gather.elem_ids[p];
+                            let li = gather.local_pos[p];
+                            let row_off = e * 400 + li * 20;
+                            let er_e = er_v[e];
+                            let ei_e = ei_v[e];
+                            let mr_e = mr_v[e];
+                            let mi_e = mi_v[e];
+                            let dof_base = e * 20;
+                            for lj in 0..20 {
+                                let col = flat_dofs[dof_base + lj] as i64;
+                                let kv = k_all[row_off + lj];
+                                let mv = m_all[row_off + lj];
+                                entries.push((col, kv * mr_e, kv * mi_e, mv * er_e, mv * ei_e));
                             }
                         }
-                        cols.push(c);
-                        kre.push(kr);
-                        kim.push(ki);
-                        mre.push(mrv);
-                        mim.push(miv);
-                    }
-                    (cols, kre, kim, mre, mim)
-                })
-                .collect();
+                        entries.sort_unstable_by_key(|t| t.0);
+                        let mut cols = Vec::with_capacity(entries.len());
+                        let mut kre = Vec::with_capacity(entries.len());
+                        let mut kim = Vec::with_capacity(entries.len());
+                        let mut mre = Vec::with_capacity(entries.len());
+                        let mut mim = Vec::with_capacity(entries.len());
+                        for (c, kr, ki, mrv, miv) in entries {
+                            if let Some(&last_c) = cols.last() {
+                                if last_c == c {
+                                    let idx = cols.len() - 1;
+                                    kre[idx] += kr;
+                                    kim[idx] += ki;
+                                    mre[idx] += mrv;
+                                    mim[idx] += miv;
+                                    continue;
+                                }
+                            }
+                            cols.push(c);
+                            kre.push(kr);
+                            kim.push(ki);
+                            mre.push(mrv);
+                            mim.push(miv);
+                        }
+                        (cols, kre, kim, mre, mim)
+                    })
+                    .collect();
 
-            let mut indptr = Vec::with_capacity(n_dofs + 1);
-            indptr.push(0i64);
-            let mut total_nnz = 0usize;
-            for r in &rows_data {
-                total_nnz += r.0.len();
-                indptr.push(total_nnz as i64);
-            }
-            let mut indices = Vec::with_capacity(total_nnz);
-            let mut k_re_all = Vec::with_capacity(total_nnz);
-            let mut k_im_all = Vec::with_capacity(total_nnz);
-            let mut m_re_all = Vec::with_capacity(total_nnz);
-            let mut m_im_all = Vec::with_capacity(total_nnz);
-            for (c, kr, ki, mrv, miv) in rows_data {
-                indices.extend(c);
-                k_re_all.extend(kr);
-                k_im_all.extend(ki);
-                m_re_all.extend(mrv);
-                m_im_all.extend(miv);
-            }
-            Ok((indptr, indices, k_re_all, k_im_all, m_re_all, m_im_all))
+                let mut indptr = Vec::with_capacity(n_dofs + 1);
+                indptr.push(0i64);
+                let mut total_nnz = 0usize;
+                for r in &rows_data {
+                    total_nnz += r.0.len();
+                    indptr.push(total_nnz as i64);
+                }
+                let mut indices = Vec::with_capacity(total_nnz);
+                let mut k_re_all = Vec::with_capacity(total_nnz);
+                let mut k_im_all = Vec::with_capacity(total_nnz);
+                let mut m_re_all = Vec::with_capacity(total_nnz);
+                let mut m_im_all = Vec::with_capacity(total_nnz);
+                for (c, kr, ki, mrv, miv) in rows_data {
+                    indices.extend(c);
+                    k_re_all.extend(kr);
+                    k_im_all.extend(ki);
+                    m_re_all.extend(mrv);
+                    m_im_all.extend(miv);
+                }
+                Ok((indptr, indices, k_re_all, k_im_all, m_re_all, m_im_all))
+            })
         })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
@@ -1547,136 +1549,138 @@ pub fn assemble_nedelec_p2_tet_full_tensor_csr<'py>(
     let mi_v = to_vec9(mi);
 
     let (indptr, indices, k_re, k_im, m_re, m_im, c_re, c_im) = py
-        .allow_threads(|| -> Result<_, String> {
-            let gather = build_gather_by_dof_map_rs(&flat_dofs, n_elems, 20, n_dofs);
-            type ElemFullRes = (
-                [f64; 400],
-                [f64; 400],
-                [f64; 400],
-                [f64; 400],
-                [f64; 400],
-                [f64; 400],
-            );
-            let elem_res: Result<Vec<ElemFullRes>, String> = (0..n_elems)
-                .into_par_iter()
-                .map(|e| {
-                    let nd = tets_vec[e];
-                    let vs = [
-                        verts_vec[nd[0] as usize],
-                        verts_vec[nd[1] as usize],
-                        verts_vec[nd[2] as usize],
-                        verts_vec[nd[3] as usize],
-                    ];
-                    compute_elem_p2_full_tensor(
-                        vs,
-                        nd,
-                        signs6_vec[e],
-                        er_v[e],
-                        ei_v[e],
-                        mr_v[e],
-                        mi_v[e],
-                        xr_opt.as_ref().map(|v| v[e]),
-                        xi_opt.as_ref().map(|v| v[e]),
-                        zr_opt.as_ref().map(|v| v[e]),
-                        zi_opt.as_ref().map(|v| v[e]),
-                    )
-                })
-                .collect();
-            let elems = elem_res?;
+        .allow_threads(|| {
+            crate::with_thread_budget(|| -> Result<_, String> {
+                let gather = build_gather_by_dof_map_rs(&flat_dofs, n_elems, 20, n_dofs);
+                type ElemFullRes = (
+                    [f64; 400],
+                    [f64; 400],
+                    [f64; 400],
+                    [f64; 400],
+                    [f64; 400],
+                    [f64; 400],
+                );
+                let elem_res: Result<Vec<ElemFullRes>, String> = (0..n_elems)
+                    .into_par_iter()
+                    .map(|e| {
+                        let nd = tets_vec[e];
+                        let vs = [
+                            verts_vec[nd[0] as usize],
+                            verts_vec[nd[1] as usize],
+                            verts_vec[nd[2] as usize],
+                            verts_vec[nd[3] as usize],
+                        ];
+                        compute_elem_p2_full_tensor(
+                            vs,
+                            nd,
+                            signs6_vec[e],
+                            er_v[e],
+                            ei_v[e],
+                            mr_v[e],
+                            mi_v[e],
+                            xr_opt.as_ref().map(|v| v[e]),
+                            xi_opt.as_ref().map(|v| v[e]),
+                            zr_opt.as_ref().map(|v| v[e]),
+                            zi_opt.as_ref().map(|v| v[e]),
+                        )
+                    })
+                    .collect();
+                let elems = elem_res?;
 
-            type Row6 = (
-                Vec<i64>,
-                Vec<f64>,
-                Vec<f64>,
-                Vec<f64>,
-                Vec<f64>,
-                Vec<f64>,
-                Vec<f64>,
-            );
-            let rows_data: Vec<Row6> = (0..n_dofs)
-                .into_par_iter()
-                .map(|row| {
-                    let start = gather.dof_ptr[row];
-                    let end = gather.dof_ptr[row + 1];
-                    let mut entries: Vec<(i64, f64, f64, f64, f64, f64, f64)> =
-                        Vec::with_capacity((end - start) * 20);
-                    for p in start..end {
-                        let e = gather.elem_ids[p];
-                        let li = gather.local_pos[p];
-                        let row_off = li * 20;
-                        let dof_base = e * 20;
-                        let (kr, ki, mr_l, mi_l, cr, ci_l) = &elems[e];
-                        for lj in 0..20 {
-                            let col = flat_dofs[dof_base + lj] as i64;
-                            let idx = row_off + lj;
-                            entries.push((
-                                col,
-                                kr[idx],
-                                ki[idx],
-                                mr_l[idx],
-                                mi_l[idx],
-                                cr[idx],
-                                ci_l[idx],
-                            ));
-                        }
-                    }
-                    entries.sort_unstable_by_key(|t| t.0);
-                    let mut cols = Vec::with_capacity(entries.len());
-                    let mut kre = Vec::with_capacity(entries.len());
-                    let mut kim = Vec::with_capacity(entries.len());
-                    let mut mre = Vec::with_capacity(entries.len());
-                    let mut mim = Vec::with_capacity(entries.len());
-                    let mut cre = Vec::with_capacity(entries.len());
-                    let mut cim = Vec::with_capacity(entries.len());
-                    for (c, vkr, vki, vmr, vmi, vcr, vci) in entries {
-                        if let Some(&last_c) = cols.last() {
-                            if last_c == c {
-                                let idx = cols.len() - 1;
-                                kre[idx] += vkr;
-                                kim[idx] += vki;
-                                mre[idx] += vmr;
-                                mim[idx] += vmi;
-                                cre[idx] += vcr;
-                                cim[idx] += vci;
-                                continue;
+                type Row6 = (
+                    Vec<i64>,
+                    Vec<f64>,
+                    Vec<f64>,
+                    Vec<f64>,
+                    Vec<f64>,
+                    Vec<f64>,
+                    Vec<f64>,
+                );
+                let rows_data: Vec<Row6> = (0..n_dofs)
+                    .into_par_iter()
+                    .map(|row| {
+                        let start = gather.dof_ptr[row];
+                        let end = gather.dof_ptr[row + 1];
+                        let mut entries: Vec<(i64, f64, f64, f64, f64, f64, f64)> =
+                            Vec::with_capacity((end - start) * 20);
+                        for p in start..end {
+                            let e = gather.elem_ids[p];
+                            let li = gather.local_pos[p];
+                            let row_off = li * 20;
+                            let dof_base = e * 20;
+                            let (kr, ki, mr_l, mi_l, cr, ci_l) = &elems[e];
+                            for lj in 0..20 {
+                                let col = flat_dofs[dof_base + lj] as i64;
+                                let idx = row_off + lj;
+                                entries.push((
+                                    col,
+                                    kr[idx],
+                                    ki[idx],
+                                    mr_l[idx],
+                                    mi_l[idx],
+                                    cr[idx],
+                                    ci_l[idx],
+                                ));
                             }
                         }
-                        cols.push(c);
-                        kre.push(vkr);
-                        kim.push(vki);
-                        mre.push(vmr);
-                        mim.push(vmi);
-                        cre.push(vcr);
-                        cim.push(vci);
-                    }
-                    (cols, kre, kim, mre, mim, cre, cim)
-                })
-                .collect();
+                        entries.sort_unstable_by_key(|t| t.0);
+                        let mut cols = Vec::with_capacity(entries.len());
+                        let mut kre = Vec::with_capacity(entries.len());
+                        let mut kim = Vec::with_capacity(entries.len());
+                        let mut mre = Vec::with_capacity(entries.len());
+                        let mut mim = Vec::with_capacity(entries.len());
+                        let mut cre = Vec::with_capacity(entries.len());
+                        let mut cim = Vec::with_capacity(entries.len());
+                        for (c, vkr, vki, vmr, vmi, vcr, vci) in entries {
+                            if let Some(&last_c) = cols.last() {
+                                if last_c == c {
+                                    let idx = cols.len() - 1;
+                                    kre[idx] += vkr;
+                                    kim[idx] += vki;
+                                    mre[idx] += vmr;
+                                    mim[idx] += vmi;
+                                    cre[idx] += vcr;
+                                    cim[idx] += vci;
+                                    continue;
+                                }
+                            }
+                            cols.push(c);
+                            kre.push(vkr);
+                            kim.push(vki);
+                            mre.push(vmr);
+                            mim.push(vmi);
+                            cre.push(vcr);
+                            cim.push(vci);
+                        }
+                        (cols, kre, kim, mre, mim, cre, cim)
+                    })
+                    .collect();
 
-            let mut indptr = Vec::with_capacity(n_dofs + 1);
-            indptr.push(0i64);
-            let mut total_nnz = 0usize;
-            for r in &rows_data {
-                total_nnz += r.0.len();
-                indptr.push(total_nnz as i64);
-            }
-            let mut indices = Vec::with_capacity(total_nnz);
-            let mut kr_all = Vec::with_capacity(total_nnz);
-            let mut ki_all = Vec::with_capacity(total_nnz);
-            let mut mr_all = Vec::with_capacity(total_nnz);
-            let mut mi_all = Vec::with_capacity(total_nnz);
-            let mut cr_all = Vec::with_capacity(total_nnz);
-            let mut ci_all = Vec::with_capacity(total_nnz);
-            for (c, kr, ki, mrv, miv, crv, civ) in rows_data {
-                indices.extend(c);
-                kr_all.extend(kr);
-                ki_all.extend(ki);
-                mr_all.extend(mrv);
-                mi_all.extend(miv);
-                cr_all.extend(crv);
-                ci_all.extend(civ);
-            }
-            Ok((indptr, indices, kr_all, ki_all, mr_all, mi_all, cr_all, ci_all))
+                let mut indptr = Vec::with_capacity(n_dofs + 1);
+                indptr.push(0i64);
+                let mut total_nnz = 0usize;
+                for r in &rows_data {
+                    total_nnz += r.0.len();
+                    indptr.push(total_nnz as i64);
+                }
+                let mut indices = Vec::with_capacity(total_nnz);
+                let mut kr_all = Vec::with_capacity(total_nnz);
+                let mut ki_all = Vec::with_capacity(total_nnz);
+                let mut mr_all = Vec::with_capacity(total_nnz);
+                let mut mi_all = Vec::with_capacity(total_nnz);
+                let mut cr_all = Vec::with_capacity(total_nnz);
+                let mut ci_all = Vec::with_capacity(total_nnz);
+                for (c, kr, ki, mrv, miv, crv, civ) in rows_data {
+                    indices.extend(c);
+                    kr_all.extend(kr);
+                    ki_all.extend(ki);
+                    mr_all.extend(mrv);
+                    mi_all.extend(miv);
+                    cr_all.extend(crv);
+                    ci_all.extend(civ);
+                }
+                Ok((indptr, indices, kr_all, ki_all, mr_all, mi_all, cr_all, ci_all))
+            })
         })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
@@ -1777,18 +1781,20 @@ pub fn assemble_nedelec_p2_tet_aniso_csr<'py>(
 
     let (indptr, indices, k_re_all, k_im_all, m_re_all, m_im_all) = py
         .allow_threads(|| {
-            assemble_aniso_or_deriv_core(
-                &verts_vec,
-                None,
-                &tets_vec,
-                &signs6_vec,
-                &flat_dofs,
-                n_dofs,
-                &er_v,
-                &ei_v,
-                &mr_v,
-                &mi_v,
-            )
+            crate::with_thread_budget(|| {
+                assemble_aniso_or_deriv_core(
+                    &verts_vec,
+                    None,
+                    &tets_vec,
+                    &signs6_vec,
+                    &flat_dofs,
+                    n_dofs,
+                    &er_v,
+                    &ei_v,
+                    &mr_v,
+                    &mi_v,
+                )
+            })
         })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
@@ -1900,18 +1906,20 @@ pub fn assemble_nedelec_p2_shape_deriv_csr<'py>(
 
     let (indptr, indices, dk_re, dk_im, dm_re, dm_im) = py
         .allow_threads(|| {
-            assemble_aniso_or_deriv_core(
-                &verts_vec,
-                Some(&dverts_vec),
-                &tets_vec,
-                &signs6_vec,
-                &flat_dofs,
-                n_dofs,
-                &er_v,
-                &ei_v,
-                &mr_v,
-                &mi_v,
-            )
+            crate::with_thread_budget(|| {
+                assemble_aniso_or_deriv_core(
+                    &verts_vec,
+                    Some(&dverts_vec),
+                    &tets_vec,
+                    &signs6_vec,
+                    &flat_dofs,
+                    n_dofs,
+                    &er_v,
+                    &ei_v,
+                    &mr_v,
+                    &mi_v,
+                )
+            })
         })
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
 

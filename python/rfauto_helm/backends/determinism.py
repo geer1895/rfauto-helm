@@ -144,8 +144,12 @@ def _restore_all_openblas_threads(saved: list[tuple[Any, int]]) -> None:
             set_fn(int(max(1, prev_count)))
 
 
-def _set_mkl_global_threads_and_cbwr() -> tuple[Any, int, Any, int, Any, int] | None:
-    """Best-effort lock Intel oneMKL global threads=1, dynamic=0, and CBWR=COMPATIBLE."""
+def _set_mkl_global_threads_and_cbwr(
+    n_threads: int = 1,
+    *,
+    lock_cbwr: bool = True,
+) -> tuple[Any, int, Any, int, Any, int] | None:
+    """Best-effort set Intel oneMKL global threads, dynamic=0, and optional CBWR=COMPATIBLE."""
     try:
         from rfauto_helm.backends.mkl_pardiso_backend import _load_mkl_rt
 
@@ -154,21 +158,23 @@ def _set_mkl_global_threads_and_cbwr() -> tuple[Any, int, Any, int, Any, int] | 
         return None
     if lib is None:
         return None
+    target = int(max(1, n_threads))
     saved_cbwr: tuple[Any, int] | None = None
     saved_thr: tuple[Any, int] | None = None
     saved_dyn: tuple[Any, int] | None = None
 
-    get_cbwr = getattr(lib, "MKL_CBWR_Get", None) or getattr(lib, "mkl_cbwr_get", None)
-    set_cbwr = getattr(lib, "MKL_CBWR_Set", None) or getattr(lib, "mkl_cbwr_set", None)
-    if get_cbwr is not None and set_cbwr is not None:
-        with contextlib.suppress(Exception):
-            get_cbwr.argtypes = [ctypes.c_int32]
-            get_cbwr.restype = ctypes.c_int32
-            set_cbwr.argtypes = [ctypes.c_int32]
-            set_cbwr.restype = ctypes.c_int32
-            prev_cbwr = int(get_cbwr(_MKL_CBWR_BRANCH))
-            if int(set_cbwr(_MKL_CBWR_COMPATIBLE)) == 0 and prev_cbwr >= 0:
-                saved_cbwr = (set_cbwr, prev_cbwr)
+    if lock_cbwr:
+        get_cbwr = getattr(lib, "MKL_CBWR_Get", None) or getattr(lib, "mkl_cbwr_get", None)
+        set_cbwr = getattr(lib, "MKL_CBWR_Set", None) or getattr(lib, "mkl_cbwr_set", None)
+        if get_cbwr is not None and set_cbwr is not None:
+            with contextlib.suppress(Exception):
+                get_cbwr.argtypes = [ctypes.c_int32]
+                get_cbwr.restype = ctypes.c_int32
+                set_cbwr.argtypes = [ctypes.c_int32]
+                set_cbwr.restype = ctypes.c_int32
+                prev_cbwr = int(get_cbwr(_MKL_CBWR_BRANCH))
+                if int(set_cbwr(_MKL_CBWR_COMPATIBLE)) == 0 and prev_cbwr >= 0:
+                    saved_cbwr = (set_cbwr, prev_cbwr)
 
     get_thr = getattr(lib, "MKL_Get_Max_Threads", None) or getattr(lib, "mkl_get_max_threads", None)
     set_thr = getattr(lib, "MKL_Set_Num_Threads", None) or getattr(lib, "mkl_set_num_threads", None)
@@ -180,7 +186,7 @@ def _set_mkl_global_threads_and_cbwr() -> tuple[Any, int, Any, int, Any, int] | 
                 prev_thr = int(get_thr())
             set_thr.argtypes = [ctypes.c_int32]
             set_thr.restype = None
-            set_thr(1)
+            set_thr(target)
             if prev_thr > 0:
                 saved_thr = (set_thr, prev_thr)
 
@@ -239,6 +245,59 @@ def _set_macos_accelerate_single_thread() -> tuple[Any, int] | None:
     return None
 
 
+def _apply_blas_thread_quota(
+    n_threads: int,
+    *,
+    lock_cbwr: bool = False,
+) -> dict[str, Any]:
+    """Apply thread quota across env vars, OpenBLAS, Intel oneMKL, and macOS Accelerate."""
+    target = int(max(1, n_threads))
+    env_keys = (*_THREAD_ENV_KEYS, "MKL_CBWR") if lock_cbwr else _THREAD_ENV_KEYS
+    prev_env: dict[str, str | None] = {k: os.environ.get(k) for k in env_keys}
+    for k in _THREAD_ENV_KEYS:
+        os.environ[k] = str(target)
+    if lock_cbwr:
+        os.environ["MKL_CBWR"] = "COMPATIBLE"
+
+    saved_oblas = _set_all_openblas_threads(target)
+    saved_mkl = _set_mkl_global_threads_and_cbwr(target, lock_cbwr=lock_cbwr)
+    saved_acc = _set_macos_accelerate_single_thread() if target == 1 else None
+    return {
+        "prev_env": prev_env,
+        "saved_oblas": saved_oblas,
+        "saved_mkl": saved_mkl,
+        "saved_acc": saved_acc,
+    }
+
+
+def _restore_blas_thread_quota(state: dict[str, Any]) -> None:
+    """Restore BLAS/env thread state captured by :func:`_apply_blas_thread_quota`."""
+    saved_acc = state.get("saved_acc")
+    if saved_acc is not None:
+        set_acc_fn, prev_acc = saved_acc
+        with contextlib.suppress(Exception):
+            set_acc_fn(int(prev_acc))
+    saved_mkl = state.get("saved_mkl")
+    if saved_mkl is not None:
+        s_cbwr, p_cbwr, s_thr, p_thr, s_dyn, p_dyn = saved_mkl
+        if s_dyn is not None:
+            with contextlib.suppress(Exception):
+                s_dyn(int(p_dyn))
+        if s_thr is not None:
+            with contextlib.suppress(Exception):
+                s_thr(int(p_thr))
+        if s_cbwr is not None:
+            with contextlib.suppress(Exception):
+                s_cbwr(int(p_cbwr))
+    _restore_all_openblas_threads(state.get("saved_oblas", []))
+    prev_env: dict[str, str | None] = state.get("prev_env", {})
+    for k, v in prev_env.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
 @contextlib.contextmanager
 def deterministic_execution(enabled: bool = True) -> Iterator[bool]:
     """Context manager enforcing bit-reproducible single-threaded ordered reductions."""
@@ -249,12 +308,6 @@ def deterministic_execution(enabled: bool = True) -> Iterator[bool]:
     from rfauto_helm.backends.mkl_pardiso_backend import mkl_local_threads
 
     with _DET_LOCK:
-        env_keys = (*_THREAD_ENV_KEYS, "MKL_CBWR")
-        prev_env: dict[str, str | None] = {k: os.environ.get(k) for k in env_keys}
-        for k in _THREAD_ENV_KEYS:
-            os.environ[k] = "1"
-        os.environ["MKL_CBWR"] = "COMPATIBLE"
-
         prev_rust: bool | None = None
         set_rust = None
         try:
@@ -266,37 +319,20 @@ def deterministic_execution(enabled: bool = True) -> Iterator[bool]:
         except ImportError:
             set_rust = None
 
-        saved_oblas = _set_all_openblas_threads(1)
-        saved_mkl = _set_mkl_global_threads_and_cbwr()
-        saved_acc = _set_macos_accelerate_single_thread()
+        quota_state = _apply_blas_thread_quota(1, lock_cbwr=True)
         try:
             with mkl_local_threads(1):
                 yield True
         finally:
-            if saved_acc is not None:
-                set_acc_fn, prev_acc = saved_acc
-                with contextlib.suppress(Exception):
-                    set_acc_fn(int(prev_acc))
-            if saved_mkl is not None:
-                s_cbwr, p_cbwr, s_thr, p_thr, s_dyn, p_dyn = saved_mkl
-                if s_dyn is not None:
-                    with contextlib.suppress(Exception):
-                        s_dyn(int(p_dyn))
-                if s_thr is not None:
-                    with contextlib.suppress(Exception):
-                        s_thr(int(p_thr))
-                if s_cbwr is not None:
-                    with contextlib.suppress(Exception):
-                        s_cbwr(int(p_cbwr))
-            _restore_all_openblas_threads(saved_oblas)
+            _restore_blas_thread_quota(quota_state)
             if set_rust is not None and prev_rust is not None:
                 with contextlib.suppress(Exception):
                     set_rust(prev_rust)
-            for k, v in prev_env.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
 
 
-__all__ = ["deterministic_execution"]
+__all__ = [
+    "_THREAD_ENV_KEYS",
+    "_apply_blas_thread_quota",
+    "_restore_blas_thread_quota",
+    "deterministic_execution",
+]

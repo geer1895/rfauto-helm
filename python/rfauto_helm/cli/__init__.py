@@ -8,6 +8,7 @@ import sys
 from collections.abc import Sequence
 
 from rfauto_helm import __version__
+from rfauto_helm.cli.batch import _cmd_batch_eval
 from rfauto_helm.cli.board import _cmd_solve_board
 from rfauto_helm.cli.cam import _cmd_cam_equiv
 from rfauto_helm.cli.common import _normalize_version_pep440
@@ -118,6 +119,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
     )
+    p_bm.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
+    p_bm.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
     p_bm.add_argument("--json", action="store_true")
 
     p_am = sub.add_parser(
@@ -171,6 +174,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
     )
+    p_sm.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
+    p_sm.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
     p_sm.add_argument("--json", action="store_true")
 
     p_cn = sub.add_parser("corners", help="Generate nominal + Gaussian corner .s2p & manifest")
@@ -380,6 +385,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enforce single-threaded sequential reductions for bit-reproducible hashes",
     )
+    p_sg.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
+    p_sg.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
+    p_sg.add_argument(
+        "--dry-run", action="store_true", help="Run <20 ms preflight checks without solving"
+    )
+    p_sg.add_argument(
+        "--detail", choices=("full", "verdict", "diagnostic"), default="full"
+    )
     p_sg.add_argument("--json", action="store_true")
 
     p_sb = sub.add_parser(
@@ -515,6 +528,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_sb.add_argument("--solver-hints", type=str, default=None)
     p_sb.add_argument("--contract-mask", type=str, default=None)
     p_sb.add_argument("--rfpack", type=str, default=None)
+    p_sb.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
+    p_sb.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
+    p_sb.add_argument(
+        "--dry-run", action="store_true", help="Run <20 ms preflight checks without solving"
+    )
+    p_sb.add_argument(
+        "--detail", choices=("full", "verdict", "diagnostic"), default="full"
+    )
     p_sb.add_argument("--json", action="store_true")
 
     p_hb = sub.add_parser(
@@ -693,6 +714,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--deterministic",
         action="store_true",
         help="Enforce deterministic sequential reductions for bit-reproducible hashes",
+    )
+    p_hb.add_argument("--threads", type=int, default=None, help="Thread budget (0=auto, >=1 cap)")
+    p_hb.add_argument("--max-rss-mb", type=float, default=None, help="Pre-flight peak RSS cap MiB")
+    p_hb.add_argument(
+        "--dry-run", action="store_true", help="Run <20 ms preflight checks without solving"
+    )
+    p_hb.add_argument(
+        "--detail", choices=("full", "verdict", "diagnostic"), default="full"
     )
     p_hb.add_argument("--rfpack", type=str, default=None)
     p_hb.add_argument("--json", action="store_true")
@@ -888,7 +917,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_ddm.add_argument("--out", type=str, default=None, help="Optional JSON output path")
     p_ddm.add_argument("--json", action="store_true")
 
-    sub.add_parser("mcp", help="Run optional stdio MCP server (requires mcp>=1.2.0)")
+    p_be = sub.add_parser(
+        "batch-eval",
+        help="Run 3-stage concurrent batch evaluation funnel (preflight -> FSI -> Top-K)",
+    )
+    p_be.add_argument("--input", type=str, required=True, help="JSONL or JSON list of candidates")
+    p_be.add_argument("--workers", type=int, default=0, help="Worker processes (0=auto)")
+    p_be.add_argument("--threads-per-worker", type=int, default=1)
+    p_be.add_argument("--max-rss-mb", type=float, default=None)
+    p_be.add_argument("--contract-mask", type=str, default=None)
+    p_be.add_argument("--top-k", type=int, default=None)
+    p_be.add_argument("--stream-ndjson", type=str, default=None)
+    p_be.add_argument("--state-out", type=str, default=None)
+    p_be.add_argument("--rfjit-cache-dir", type=str, default=None)
+    p_be.add_argument("--deterministic", action="store_true")
+    p_be.add_argument(
+        "--detail", choices=("full", "verdict", "diagnostic"), default="verdict"
+    )
+    p_be.add_argument("--json", action="store_true")
+
+    p_mcp = sub.add_parser("mcp", help="Run optional stdio MCP server (requires mcp>=1.2.0)")
+    p_mcp.add_argument(
+        "--profile",
+        choices=("full", "compact"),
+        default="full",
+        help="Tool profile: 'full' (13 tools) or 'compact' (5 intent-oriented tools)",
+    )
     return p
 
 
@@ -1003,23 +1057,41 @@ def main(argv: Sequence[str] | None = None) -> int:
                     msg = err_buf.getvalue().strip() or f"CLI argument error (exit {code})"
                     if msg:
                         print(msg, file=real_err)
-                    print(json.dumps({"ok": False, "error": msg, "exit_code": code}))
+                    from rfauto_helm.limits import format_error_envelope
+
+                    env_err = format_error_envelope(
+                        ValueError(msg),
+                        exit_code=code,
+                        error_code="CLI_ARG_ERROR",
+                    )
+                    env_err["error"] = msg
+                    print(json.dumps(env_err))
                     return code
                 try:
                     from rfauto_helm.backends.determinism import deterministic_execution
+                    from rfauto_helm.limits import resource_guard
 
                     det_flag = bool(getattr(args, "deterministic", False)) or (
                         "--deterministic" in (norm_argv or ())
                     )
-                    with deterministic_execution(det_flag):
+                    thr_arg = getattr(args, "threads", None)
+                    rss_arg = getattr(args, "max_rss_mb", None)
+                    with (
+                        resource_guard(
+                            threads=thr_arg, max_rss_mb=rss_arg, deterministic=det_flag
+                        ),
+                        deterministic_execution(det_flag),
+                    ):
                         rc = _dispatch_command(args)
                 except Exception as exc:  # noqa: BLE001
                     sys.stderr = real_err
                     sys.stdout = real_out
-                    msg = f"{type(exc).__name__}: {exc}"
-                    print(msg, file=real_err)
-                    print(json.dumps({"ok": False, "error": msg, "exit_code": 2}))
-                    return 2
+                    from rfauto_helm.limits import format_error_envelope
+
+                    env_err = format_error_envelope(exc, exit_code=2)
+                    print(env_err["error"], file=real_err)
+                    print(json.dumps(env_err))
+                    return int(env_err["exit_code"])
             finally:
                 sys.stderr = real_err
                 sys.stdout = real_out
@@ -1031,7 +1103,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 real_out.write(out_txt)
             elif rc != 0:
                 msg = err_txt.strip() or f"Command failed with exit code {rc}"
-                print(json.dumps({"ok": False, "error": msg, "exit_code": int(rc)}), file=real_out)
+                from rfauto_helm.limits import format_error_envelope
+
+                env_err = format_error_envelope(
+                    ValueError(msg),
+                    exit_code=int(rc),
+                    error_code="COMMAND_FAILED",
+                )
+                env_err["error"] = msg
+                print(json.dumps(env_err), file=real_out)
             return int(rc)
         args = parser.parse_args(norm_argv)
         if getattr(args, "show_version", False):
@@ -1040,12 +1120,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not getattr(args, "command", None):
             parser.error("the following arguments are required: command")
         from rfauto_helm.backends.determinism import deterministic_execution
+        from rfauto_helm.limits import HelmStructuredError, resource_guard
 
         det_flag = bool(getattr(args, "deterministic", False)) or (
             "--deterministic" in (norm_argv or ())
         )
-        with deterministic_execution(det_flag):
-            return _dispatch_command(args)
+        thr_arg = getattr(args, "threads", None)
+        rss_arg = getattr(args, "max_rss_mb", None)
+        try:
+            with (
+                resource_guard(threads=thr_arg, max_rss_mb=rss_arg, deterministic=det_flag),
+                deterministic_execution(det_flag),
+            ):
+                return _dispatch_command(args)
+        except HelmStructuredError as exc:
+            print(f"Error [{exc.error_code}]: {exc}", file=sys.stderr)
+            if exc.remediation:
+                print(f"Remediation: {exc.remediation}", file=sys.stderr)
+            return int(exc.exit_code)
     finally:
         if _prev_det_env is not None:
             for _k, _v in _prev_det_env.items():
@@ -1094,6 +1186,8 @@ def _dispatch_command(args: argparse.Namespace) -> int:
         return _cmd_solve_thermal(args)
     if args.command == "solve-ddm":
         return _cmd_solve_ddm(args)
+    if args.command == "batch-eval":
+        return _cmd_batch_eval(args)
     if args.command == "mcp":
         return _cmd_mcp(args)
     return 2

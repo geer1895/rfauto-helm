@@ -785,52 +785,56 @@ pub fn ruiz_equilibrate_and_solve_sym_csc_rs<'py>(
     };
 
     let (x_col, ruiz, report, unscaled_err) = py
-        .allow_threads(|| -> Result<(Vec<Complex64>, RuizScaling, SolveReport, f64), String> {
-            let a_orig = CscSymComplex::new(dim, cp, ri, vals)?;
-            let mut a_bal = a_orig.clone();
-            let ruiz = a_bal.apply_ruiz_equilibration_in_place(num_ruiz_iters);
+        .allow_threads(|| {
+            crate::with_thread_budget(
+                || -> Result<(Vec<Complex64>, RuizScaling, SolveReport, f64), String> {
+                    let a_orig = CscSymComplex::new(dim, cp, ri, vals)?;
+                    let mut a_bal = a_orig.clone();
+                    let ruiz = a_bal.apply_ruiz_equilibration_in_place(num_ruiz_iters);
 
-            let mut b_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-            for c in 0..nrhs {
-                for i in 0..dim {
-                    b_bal[c * dim + i] = b_col[c * dim + i] * ruiz.diag[i];
-                }
-            }
+                    let mut b_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                    for c in 0..nrhs {
+                        for i in 0..dim {
+                            b_bal[c * dim + i] = b_col[c * dim + i] * ruiz.diag[i];
+                        }
+                    }
 
-            let mut solver = FaerRuizDirectBackend::new();
-            solver.factorize(&a_bal, prec)?;
-            let mut y_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-            let report = solver.solve_multi_rhs(
-                &a_bal,
-                &b_bal,
-                &mut y_bal,
-                nrhs,
-                tol_backward,
-                max_gmres_iters,
-            )?;
+                    let mut solver = FaerRuizDirectBackend::new();
+                    solver.factorize(&a_bal, prec)?;
+                    let mut y_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                    let report = solver.solve_multi_rhs(
+                        &a_bal,
+                        &b_bal,
+                        &mut y_bal,
+                        nrhs,
+                        tol_backward,
+                        max_gmres_iters,
+                    )?;
 
-            // Unscale x = D y and audit exact unscaled relative backward error
-            let mut x_col = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-            let a_inf = a_orig.inf_norm().max(1e-30);
-            let mut ax = vec![Complex64::new(0.0, 0.0); dim];
-            let mut worst_unscaled = 0.0_f64;
-            for c in 0..nrhs {
-                for i in 0..dim {
-                    x_col[c * dim + i] = y_bal[c * dim + i] * ruiz.diag[i];
-                }
-                let xc = &x_col[c * dim..(c + 1) * dim];
-                let bc = &b_col[c * dim..(c + 1) * dim];
-                a_orig.sym_matvec(xc, &mut ax);
-                let mut r_inf = 0.0_f64;
-                for i in 0..dim {
-                    r_inf = r_inf.max((bc[i] - ax[i]).norm());
-                }
-                let denom = a_inf * vec_inf_norm(xc) + vec_inf_norm(bc);
-                if denom > 0.0 {
-                    worst_unscaled = worst_unscaled.max(r_inf / denom);
-                }
-            }
-            Ok((x_col, ruiz, report, worst_unscaled))
+                    // Unscale x = D y and audit exact unscaled relative backward error
+                    let mut x_col = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                    let a_inf = a_orig.inf_norm().max(1e-30);
+                    let mut ax = vec![Complex64::new(0.0, 0.0); dim];
+                    let mut worst_unscaled = 0.0_f64;
+                    for c in 0..nrhs {
+                        for i in 0..dim {
+                            x_col[c * dim + i] = y_bal[c * dim + i] * ruiz.diag[i];
+                        }
+                        let xc = &x_col[c * dim..(c + 1) * dim];
+                        let bc = &b_col[c * dim..(c + 1) * dim];
+                        a_orig.sym_matvec(xc, &mut ax);
+                        let mut r_inf = 0.0_f64;
+                        for i in 0..dim {
+                            r_inf = r_inf.max((bc[i] - ax[i]).norm());
+                        }
+                        let denom = a_inf * vec_inf_norm(xc) + vec_inf_norm(bc);
+                        if denom > 0.0 {
+                            worst_unscaled = worst_unscaled.max(r_inf / denom);
+                        }
+                    }
+                    Ok((x_col, ruiz, report, worst_unscaled))
+                },
+            )
         })
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
@@ -1069,50 +1073,53 @@ impl RuizFaerSymbolicPool {
         let num_ruiz = self.num_ruiz_iters;
 
         let (a_orig_inf_norm, a_bal, ruiz, backend) = py
-            .allow_threads(|| -> Result<_, String> {
-                let mut a_bal = CscSymComplex::new(dim, cp, ri, vals)?;
-                let a_orig_inf_norm = a_bal.inf_norm().max(1e-30);
-                let ruiz = a_bal.apply_ruiz_equilibration_in_place(num_ruiz);
-                let sym_mat = SymbolicSparseColMatRef::new_checked(dim, dim, full_cp, None, full_ri);
-                let full_nnz = full_ri.len();
-                let factor = match prec {
-                    FactorPrecision::Complex32WithFp64GmresIr => {
-                        let mut full_vals = vec![c32::new(0.0, 0.0); full_nnz];
-                        for (idx, &z) in a_bal.values.iter().enumerate() {
-                            let v = c32::new(z.re as f32, z.im as f32);
-                            let (p_u, p_l_opt) = u2f[idx];
-                            full_vals[p_u] = v;
-                            if let Some(p_l) = p_l_opt {
-                                full_vals[p_l] = v;
+            .allow_threads(|| {
+                crate::with_thread_budget(|| -> Result<_, String> {
+                    let mut a_bal = CscSymComplex::new(dim, cp, ri, vals)?;
+                    let a_orig_inf_norm = a_bal.inf_norm().max(1e-30);
+                    let ruiz = a_bal.apply_ruiz_equilibration_in_place(num_ruiz);
+                    let sym_mat =
+                        SymbolicSparseColMatRef::new_checked(dim, dim, full_cp, None, full_ri);
+                    let full_nnz = full_ri.len();
+                    let factor = match prec {
+                        FactorPrecision::Complex32WithFp64GmresIr => {
+                            let mut full_vals = vec![c32::new(0.0, 0.0); full_nnz];
+                            for (idx, &z) in a_bal.values.iter().enumerate() {
+                                let v = c32::new(z.re as f32, z.im as f32);
+                                let (p_u, p_l_opt) = u2f[idx];
+                                full_vals[p_u] = v;
+                                if let Some(p_l) = p_l_opt {
+                                    full_vals[p_l] = v;
+                                }
                             }
+                            let mat = SparseColMatRef::new(sym_mat, &full_vals);
+                            let lu = Lu::try_new_with_symbolic(sym, mat)
+                                .map_err(|e| format!("RuizFaerSymbolicPool Lu(c32) failed: {e}"))?;
+                            FaerFactor::C32(lu)
                         }
-                        let mat = SparseColMatRef::new(sym_mat, &full_vals);
-                        let lu = Lu::try_new_with_symbolic(sym, mat)
-                            .map_err(|e| format!("RuizFaerSymbolicPool Lu(c32) failed: {e}"))?;
-                        FaerFactor::C32(lu)
-                    }
-                    FactorPrecision::Complex64Direct => {
-                        let mut full_vals = vec![c64::new(0.0, 0.0); full_nnz];
-                        for (idx, &z) in a_bal.values.iter().enumerate() {
-                            let v = c64::new(z.re, z.im);
-                            let (p_u, p_l_opt) = u2f[idx];
-                            full_vals[p_u] = v;
-                            if let Some(p_l) = p_l_opt {
-                                full_vals[p_l] = v;
+                        FactorPrecision::Complex64Direct => {
+                            let mut full_vals = vec![c64::new(0.0, 0.0); full_nnz];
+                            for (idx, &z) in a_bal.values.iter().enumerate() {
+                                let v = c64::new(z.re, z.im);
+                                let (p_u, p_l_opt) = u2f[idx];
+                                full_vals[p_u] = v;
+                                if let Some(p_l) = p_l_opt {
+                                    full_vals[p_l] = v;
+                                }
                             }
+                            let mat = SparseColMatRef::new(sym_mat, &full_vals);
+                            let lu = Lu::try_new_with_symbolic(sym, mat)
+                                .map_err(|e| format!("RuizFaerSymbolicPool Lu(c64) failed: {e}"))?;
+                            FaerFactor::C64(lu)
                         }
-                        let mat = SparseColMatRef::new(sym_mat, &full_vals);
-                        let lu = Lu::try_new_with_symbolic(sym, mat)
-                            .map_err(|e| format!("RuizFaerSymbolicPool Lu(c64) failed: {e}"))?;
-                        FaerFactor::C64(lu)
-                    }
-                };
-                let backend = FaerRuizDirectBackend {
-                    dim,
-                    precision: prec,
-                    factor: Some(factor),
-                };
-                Ok((a_orig_inf_norm, a_bal, ruiz, backend))
+                    };
+                    let backend = FaerRuizDirectBackend {
+                        dim,
+                        precision: prec,
+                        factor: Some(factor),
+                    };
+                    Ok((a_orig_inf_norm, a_bal, ruiz, backend))
+                })
             })
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
@@ -1164,46 +1171,48 @@ impl RuizFaerSymbolicPool {
         let max_gmres = self.max_gmres_iters;
 
         let (x_col, report, unscaled_err) = py
-            .allow_threads(|| -> Result<(Vec<Complex64>, SolveReport, f64), String> {
-                let mut b_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-                for c in 0..nrhs {
-                    for i in 0..dim {
-                        b_bal[c * dim + i] = b_col[c * dim + i] * ruiz.diag[i];
+            .allow_threads(|| {
+                crate::with_thread_budget(|| -> Result<(Vec<Complex64>, SolveReport, f64), String> {
+                    let mut b_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                    for c in 0..nrhs {
+                        for i in 0..dim {
+                            b_bal[c * dim + i] = b_col[c * dim + i] * ruiz.diag[i];
+                        }
                     }
-                }
-                let mut y_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-                let report = backend.solve_multi_rhs(
-                    a_bal,
-                    &b_bal,
-                    &mut y_bal,
-                    nrhs,
-                    tol_bw,
-                    max_gmres,
-                )?;
-                let mut x_col = vec![Complex64::new(0.0, 0.0); dim * nrhs];
-                let mut ax = vec![Complex64::new(0.0, 0.0); dim];
-                let mut worst_unscaled = 0.0_f64;
-                for c in 0..nrhs {
-                    let yc = &y_bal[c * dim..(c + 1) * dim];
-                    for i in 0..dim {
-                        x_col[c * dim + i] = yc[i] * ruiz.diag[i];
+                    let mut y_bal = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                    let report = backend.solve_multi_rhs(
+                        a_bal,
+                        &b_bal,
+                        &mut y_bal,
+                        nrhs,
+                        tol_bw,
+                        max_gmres,
+                    )?;
+                    let mut x_col = vec![Complex64::new(0.0, 0.0); dim * nrhs];
+                    let mut ax = vec![Complex64::new(0.0, 0.0); dim];
+                    let mut worst_unscaled = 0.0_f64;
+                    for c in 0..nrhs {
+                        let yc = &y_bal[c * dim..(c + 1) * dim];
+                        for i in 0..dim {
+                            x_col[c * dim + i] = yc[i] * ruiz.diag[i];
+                        }
+                        let xc = &x_col[c * dim..(c + 1) * dim];
+                        let bc = &b_col[c * dim..(c + 1) * dim];
+                        // Exact identity: A_orig * x = D^{-1} * (A_bal * (D^{-1} * x)) = D^{-1} * (A_bal * y_bal)
+                        // Zero redundant CSC matrix in RAM!
+                        a_bal.sym_matvec(yc, &mut ax);
+                        let mut r_inf = 0.0_f64;
+                        for i in 0..dim {
+                            let ax_i = ax[i] / ruiz.diag[i].max(1e-300);
+                            r_inf = r_inf.max((bc[i] - ax_i).norm());
+                        }
+                        let denom = a_inf * vec_inf_norm(xc) + vec_inf_norm(bc);
+                        if denom > 0.0 {
+                            worst_unscaled = worst_unscaled.max(r_inf / denom);
+                        }
                     }
-                    let xc = &x_col[c * dim..(c + 1) * dim];
-                    let bc = &b_col[c * dim..(c + 1) * dim];
-                    // Exact identity: A_orig * x = D^{-1} * (A_bal * (D^{-1} * x)) = D^{-1} * (A_bal * y_bal)
-                    // Zero redundant CSC matrix in RAM!
-                    a_bal.sym_matvec(yc, &mut ax);
-                    let mut r_inf = 0.0_f64;
-                    for i in 0..dim {
-                        let ax_i = ax[i] / ruiz.diag[i].max(1e-300);
-                        r_inf = r_inf.max((bc[i] - ax_i).norm());
-                    }
-                    let denom = a_inf * vec_inf_norm(xc) + vec_inf_norm(bc);
-                    if denom > 0.0 {
-                        worst_unscaled = worst_unscaled.max(r_inf / denom);
-                    }
-                }
-                Ok((x_col, report, worst_unscaled))
+                    Ok((x_col, report, worst_unscaled))
+                })
             })
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 

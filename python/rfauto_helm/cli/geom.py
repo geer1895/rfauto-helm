@@ -273,6 +273,15 @@ def _cmd_solve_mesh(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"Error building 3D FEM system from mesh: {exc}", file=sys.stderr)
             return 2
+        max_rss_sm = getattr(args, "max_rss_mb", None)
+        if max_rss_sm is not None:
+            from rfauto_helm.limits import check_memory_budget
+
+            check_memory_budget(
+                int(sys_em.n_free_dofs),
+                nnz=int(sys_em.n_free_dofs) * 24,
+                max_rss_mb=float(max_rss_sm),
+            )
         t_load_s = time.perf_counter() - t_load_0
         rec, acc = run_frequency_sweep(
             freqs,
@@ -1514,6 +1523,52 @@ def _execute_solve_geom(
 
 
 def _cmd_solve_geom(args: argparse.Namespace) -> int:
+    if bool(getattr(args, "dry_run", False)):
+        from rfauto_helm.solver.preflight import preflight_spec
+
+        pf_spec: dict[str, Any] = {}
+        if args.spec:
+            raw_pf = json.loads(read_text_bom_safe(args.spec))
+            if isinstance(raw_pf, dict):
+                pf_spec.update(raw_pf)
+        if args.archetype is not None:
+            pf_spec["archetype"] = args.archetype
+        if args.f_start is not None:
+            pf_spec["f_start_hz"] = float(args.f_start)
+        if args.f_stop is not None:
+            pf_spec["f_stop_hz"] = float(args.f_stop)
+        pf_spec["n_freqs"] = int(args.n_freqs)
+        pf = preflight_spec(
+            pf_spec,
+            mode="geom",
+            layout_file=getattr(args, "layout_file", None),
+            max_rss_mb=getattr(args, "max_rss_mb", None),
+        )
+        if args.json:
+            print(json.dumps(pf, allow_nan=False, indent=2))
+        else:
+            print(
+                f"Dry-run solve-geom: ok={pf['ok']}, est_dofs={pf['est_n_dofs']}, "
+                f"tier={pf['wall_clock_tier']}, elapsed={pf['elapsed_ms']:.2f} ms"
+            )
+        return 0 if pf["ok"] else 2
+
+    max_rss_sg = getattr(args, "max_rss_mb", None)
+    if max_rss_sg is not None:
+        from rfauto_helm.limits import check_memory_budget
+        from rfauto_helm.solver.preflight import _estimate_dofs
+
+        pf_sp_sg: dict[str, Any] = {}
+        if args.spec:
+            with __import__("contextlib").suppress(Exception):
+                raw_s = json.loads(read_text_bom_safe(args.spec))
+                if isinstance(raw_s, dict):
+                    pf_sp_sg.update(raw_s)
+        if args.archetype is not None:
+            pf_sp_sg["archetype"] = args.archetype
+        est_d, est_nz = _estimate_dofs("geom", pf_sp_sg, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_sg))
+
     from rfauto_helm.backends.determinism import deterministic_execution
 
     det_flag = bool(getattr(args, "deterministic", False))
@@ -1564,7 +1619,10 @@ def _cmd_solve_geom(args: argparse.Namespace) -> int:
         return 2
 
     if args.json:
-        print(json.dumps(payload, allow_nan=False, indent=2))
+        from rfauto_helm.limits import compact_payload
+
+        detail = str(getattr(args, "detail", "full") or "full")
+        print(json.dumps(compact_payload(payload, detail=detail), allow_nan=False, indent=2))
     else:
         print(
             f"Solved {payload['archetype']}: {payload['n_free_dofs']} DOFs "

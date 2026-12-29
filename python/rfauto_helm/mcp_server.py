@@ -22,7 +22,10 @@ from rfauto_helm.signoff.rf_signoff import audit_sparam_physics
 
 
 def helm_info() -> dict[str, Any]:
-    """Return engine version, available compute backends, and plugin capabilities."""
+    """Return engine version, backends, hardware profile & capabilities (read-only).
+
+    Do NOT call this tool to run a solve or validate geometry; use `helm_solve_*` instead.
+    """
     caps = rfauto_helm_solver.capabilities()
     return {
         "name": "rfauto-helm",
@@ -36,7 +39,11 @@ def helm_info() -> dict[str, Any]:
 
 
 def helm_recommend_plugins(problem: Mapping[str, Any]) -> dict[str, Any]:
-    """Read-only plugin recommendation from a :class:`ProblemDescriptor` mapping."""
+    """Recommend default and specialized plugins for a ProblemDescriptor dict (read-only).
+
+    Units: `n_dofs>=0`, `n_freqs>=1`. Do NOT call this tool when you already chose a CLI
+    subcommand/archetype or want S-parameters.
+    """
     valid_fields = set(ProblemDescriptor.__dataclass_fields__.keys())
     unknown = sorted(str(k) for k in problem if k not in valid_fields)
     if unknown:
@@ -56,7 +63,11 @@ def helm_recommend_plugins(problem: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def helm_audit_snp(path: str) -> dict[str, Any]:
-    """Audit a Touchstone ``.sNp`` file for passivity, reciprocity, and Kramers-Kronig causality."""
+    """Audit Touchstone `.sNp` passivity, reciprocity & Kramers-Kronig causality (read-only).
+
+    Expects an existing `.sNp` path (zero mutation, zero passivity enforcement). Do NOT call
+    this tool for CAD/CAM layout comparison (use `helm_verify_cam_equiv`) or de-embedding.
+    """
     sp = read_touchstone(path)
     aud = audit_sparam_physics(sp.freqs_hz, sp.s_matrix)
     return {
@@ -78,7 +89,12 @@ def helm_solve_case(
     deterministic: bool = False,
     out_touchstone: str | None = None,
 ) -> dict[str, Any]:
-    """Run a deterministic built-in case sweep and return accounting & summary metrics."""
+    """Run a built-in EM benchmark case sweep.
+
+    Units: `f_start_hz`, `f_stop_hz` in Hz (`0 <= f_start_hz < f_stop_hz`), `n_freqs >= 2`.
+    Do NOT call this tool for custom `.kicad_pcb`/`.xml`/Gerber layouts (use `helm_solve_board`
+    or `helm_solve_geom`) or nonlinear PA/mixer HB (use `helm_solve_hb`).
+    """
     if n_freqs < 2:
         raise ValueError("n_freqs must be >= 2")
     if f_stop_hz <= f_start_hz:
@@ -129,7 +145,11 @@ def helm_export_rfpack(
     compute_adjoint: bool = False,
     deterministic: bool = False,
 ) -> dict[str, Any]:
-    """Solve a built-in case and bundle results into a §10 ``.rfpack.zip`` archive."""
+    """Solve a built-in case and bundle results into a neutral `.rfpack.zip` archive.
+
+    Units: `f_start_hz`, `f_stop_hz` in Hz (`0 <= f_start_hz < f_stop_hz`), `n_freqs >= 2`.
+    Do NOT call this tool when you only need metrics without creating a zip archive.
+    """
     if n_freqs < 2:
         raise ValueError("n_freqs must be >= 2")
     if f_stop_hz <= f_start_hz:
@@ -193,17 +213,22 @@ def helm_solve_board(
     out_gradients: str | None = None,
     out_spice: str | None = None,
     out_rfpack: str | None = None,
+    dry_run: bool = False,
+    threads: int | None = None,
+    max_rss_mb: float | None = None,
+    detail: str = "full",
 ) -> dict[str, Any]:
-    """Run a 2.5D board-level prism FEM + DC-anchored affine rational Krylov sweep."""
+    """Run 2.5D board-level prism FEM + DC-anchored Krylov sweep (or `dry_run=True` preflight).
+
+    Units: `f_start_hz`/`f_stop_hz` in Hz (`0 <= f_start_hz < f_stop_hz`), `n_freqs >= 2`,
+    dimensions in meters (`sub_height_m <= 0.2`). Do NOT call for full-3D radiation/far-field
+    (use `helm_solve_geom`) or nonlinear active circuits (use `helm_solve_hb`).
+    """
     import json
 
     from rfauto_helm.fem.prism_board_solver import run_board_case
+    from rfauto_helm.limits import check_memory_budget, compact_payload, resource_guard
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
-
-    if n_freqs < 2:
-        raise ValueError("n_freqs must be >= 2")
-    if f_start_hz < 0.0 or f_stop_hz <= f_start_hz:
-        raise ValueError("Require 0.0 <= f_start_hz < f_stop_hz")
 
     spec_overrides: dict[str, Any] = {}
     eff_case = str(case)
@@ -219,6 +244,36 @@ def helm_solve_board(
     if "case" in spec_overrides and isinstance(spec_overrides["case"], str):
         eff_case = str(spec_overrides["case"])
 
+    if dry_run:
+        from rfauto_helm.solver.preflight import preflight_spec
+
+        pf_spec = dict(spec_overrides)
+        pf_spec.update(
+            {
+                "case": eff_case,
+                "f_start_hz": float(f_start_hz),
+                "f_stop_hz": float(f_stop_hz),
+                "n_freqs": int(n_freqs),
+            }
+        )
+        return preflight_spec(
+            pf_spec,
+            mode="board",
+            layout_file=layout_file,
+            max_rss_mb=max_rss_mb,
+        )
+
+    if n_freqs < 2:
+        raise ValueError("n_freqs must be >= 2")
+    if f_start_hz < 0.0 or f_stop_hz <= f_start_hz:
+        raise ValueError("Require 0.0 <= f_start_hz < f_stop_hz")
+
+    if max_rss_mb is not None:
+        from rfauto_helm.solver.preflight import _estimate_dofs
+
+        est_d, est_nz = _estimate_dofs("board", {"case": eff_case, **spec_overrides}, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_mb))
+
     opt_alpha: float | None = None
     if bool(optimize):
         opt_alpha = float(homotopy_alpha) if homotopy_alpha is not None else 1.5e9
@@ -226,27 +281,28 @@ def helm_solve_board(
         opt_alpha = float(homotopy_alpha)
 
     freqs = np.linspace(float(f_start_hz), float(f_stop_hz), int(n_freqs), dtype=np.float64)
-    res = run_board_case(
-        eff_case,
-        freqs,
-        layout_file=layout_file,
-        smd_bindings=smd_bindings,
-        smd_tune=bool(smd_tune),
-        emit_layout_patch=emit_layout_patch,
-        deterministic=bool(deterministic),
-        compute_adjoint=bool(compute_adjoint),
-        compute_sensitivity_map=bool(compute_sensitivity_map),
-        export_spice_subckt_path=out_spice,
-        max_anchors=int(max_anchors),
-        spec_overrides=spec_overrides,
-        use_voronoi_lfs=bool(use_voronoi_lfs),
-        solver_hints=solver_hints,
-        contract_mask=contract_mask,
-        optimize_homotopy_alpha=opt_alpha,
-        etch_corners_um=None if etch_corners_um is None else float(etch_corners_um),
-        etch_out_dir=etch_out_dir,
-        rfjit_cache_dir=rfjit_cache_dir,
-    )
+    with resource_guard(threads=threads, max_rss_mb=max_rss_mb, deterministic=bool(deterministic)):
+        res = run_board_case(
+            eff_case,
+            freqs,
+            layout_file=layout_file,
+            smd_bindings=smd_bindings,
+            smd_tune=bool(smd_tune),
+            emit_layout_patch=emit_layout_patch,
+            deterministic=bool(deterministic),
+            compute_adjoint=bool(compute_adjoint),
+            compute_sensitivity_map=bool(compute_sensitivity_map),
+            export_spice_subckt_path=out_spice,
+            max_anchors=int(max_anchors),
+            spec_overrides=spec_overrides,
+            use_voronoi_lfs=bool(use_voronoi_lfs),
+            solver_hints=solver_hints,
+            contract_mask=contract_mask,
+            optimize_homotopy_alpha=opt_alpha,
+            etch_corners_um=None if etch_corners_um is None else float(etch_corners_um),
+            etch_out_dir=etch_out_dir,
+            rfjit_cache_dir=rfjit_cache_dir,
+        )
     model = res["model"]
     sw = res["sweep"]
     poy = res["poynting_audit"]
@@ -438,7 +494,7 @@ def helm_solve_board(
             "max_det_ratio": float(res["adjoint"]["max_det_ratio"]),
             "max_abs_dS_dp": float(np.max(np.abs(res["adjoint"]["dS_dp"]))),
         }
-    return out
+    return compact_payload(out, detail=detail)
 
 
 def helm_solve_hb(
@@ -466,22 +522,53 @@ def helm_solve_hb(
     hb_noise_out: str | None = None,
     deterministic: bool = False,
     out_rfpack: str | None = None,
+    dry_run: bool = False,
+    threads: int | None = None,
+    max_rss_mb: float | None = None,
+    detail: str = "full",
 ) -> dict[str, Any]:
-    """Run clean-room multi-port Piecewise Harmonic Balance (built-in, `.sNp`, or OSDI).
+    """Run nonlinear Piecewise Harmonic Balance (or `dry_run=True` preflight).
 
-    Supports `case` in `{diode_mixer_match, hemt_pa_match, doherty_pa_match, balanced_pa_match}`,
-    `autonomous=True` oscillator mode, and optional `xparam_out`, `ndf_out`, `hb_noise_out` exports.
+    Units: `f0_ghz` in GHz (`0 < f0_ghz <= 1e5`), `n_harmonics >= 1`, `pin_dbm` in dBm.
+    Do NOT call for passive linear S-parameter sweeps (use `helm_solve_board`/`helm_solve_geom`)
+    or Smith-chart sweeps (use `helm_load_pull`).
     """
     import json
     import math
 
+    from rfauto_helm.limits import compact_payload, resource_guard
     from rfauto_helm.solver.piecewise_hb import run_hb_case
     from rfauto_helm.spi import EngineIdentity, SolveReceipt, SParamData
+
+    if dry_run:
+        from rfauto_helm.solver.preflight import preflight_spec
+
+        pf_spec: dict[str, Any] = {"case": str(case)}
+        if spec_path is not None:
+            from rfauto_helm.io.text_io import read_text_bom_safe
+
+            raw_pf = json.loads(read_text_bom_safe(spec_path))
+            if isinstance(raw_pf, dict):
+                pf_spec.update(raw_pf)
+        if f0_ghz is not None:
+            pf_spec["f0_ghz"] = float(f0_ghz)
+        if n_harmonics is not None:
+            pf_spec["n_harmonics"] = int(n_harmonics)
+        return preflight_spec(pf_spec, mode="hb", max_rss_mb=max_rss_mb)
 
     if f0_ghz is not None and (not math.isfinite(float(f0_ghz)) or float(f0_ghz) <= 0.0):
         raise ValueError("f0_ghz must be finite and > 0")
     if n_harmonics is not None and n_harmonics < 1:
         raise ValueError("n_harmonics must be >= 1")
+    if max_rss_mb is not None:
+        from rfauto_helm.limits import check_memory_budget
+        from rfauto_helm.solver.preflight import _estimate_dofs
+
+        hb_sp_est: dict[str, Any] = {"case": str(case)}
+        if n_harmonics is not None:
+            hb_sp_est["n_harmonics"] = int(n_harmonics)
+        est_d, est_nz = _estimate_dofs("hb", hb_sp_est, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_mb))
 
     if autonomous:
         from rfauto_helm.io.text_io import read_text_bom_safe
@@ -522,7 +609,10 @@ def helm_solve_hb(
     df_hz = None if two_tone_df_mhz is None else float(two_tone_df_mhz) * 1.0e6
     f0_hz_arg = None if f0_ghz is None else float(f0_ghz) * 1.0e9
     n_harm_arg = None if n_harmonics is None else int(n_harmonics)
-    with deterministic_execution(bool(deterministic)):
+    with (
+        resource_guard(threads=threads, max_rss_mb=max_rss_mb, deterministic=bool(deterministic)),
+        deterministic_execution(bool(deterministic)),
+    ):
         res = run_hb_case(
             case=str(case),
             spec=spec_path,
@@ -639,32 +729,35 @@ def helm_solve_hb(
         )
         xparam_written = str(xp_path)
 
-    return {
-        "ok": bool(res["converged"]),
-        "engine_version": __version__,
-        "case": str(res["case"]),
-        "device_kind": str(res["device_kind"]),
-        "f0_hz": float(res["f0_hz"]),
-        "n_harmonics": int(res["n_harmonics"]),
-        "has_dc_anchor": True,
-        "converged": bool(res["converged"]),
-        "residual_norm": float(res["residual_norm"]),
-        "rel_residual": float(res["rel_residual"]),
-        "newton_iters": int(res["newton_iters"]),
-        "anderson_accepts": int(res["anderson_accepts"]),
-        "source_steps_taken": int(res["source_steps_taken"]),
-        "wall_time_ms": float(res["wall_time_ms"]),
-        "continuation_strategy": str(res["continuation_strategy"]),
-        "metrics": hb_receipt["metrics"],
-        "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
-        "pin_sweep": res.get("pin_sweep"),
-        "two_tone": res.get("two_tone"),
-        "hb_receipt": hb_receipt,
-        "rfpack_path": rfp_written,
-        "xparam_out": xparam_written,
-        "ndf_out": ndf_written,
-        "hb_noise_out": hb_noise_written,
-    }
+    return compact_payload(
+        {
+            "ok": bool(res["converged"]),
+            "engine_version": __version__,
+            "case": str(res["case"]),
+            "device_kind": str(res["device_kind"]),
+            "f0_hz": float(res["f0_hz"]),
+            "n_harmonics": int(res["n_harmonics"]),
+            "has_dc_anchor": True,
+            "converged": bool(res["converged"]),
+            "residual_norm": float(res["residual_norm"]),
+            "rel_residual": float(res["rel_residual"]),
+            "newton_iters": int(res["newton_iters"]),
+            "anderson_accepts": int(res["anderson_accepts"]),
+            "source_steps_taken": int(res["source_steps_taken"]),
+            "wall_time_ms": float(res["wall_time_ms"]),
+            "continuation_strategy": str(res["continuation_strategy"]),
+            "metrics": hb_receipt["metrics"],
+            "layout_adjoint_gradients": hb_receipt["layout_adjoint_gradients"],
+            "pin_sweep": res.get("pin_sweep"),
+            "two_tone": res.get("two_tone"),
+            "hb_receipt": hb_receipt,
+            "rfpack_path": rfp_written,
+            "xparam_out": xparam_written,
+            "ndf_out": ndf_written,
+            "hb_noise_out": hb_noise_written,
+        },
+        detail=detail,
+    )
 
 
 def helm_load_pull(
@@ -692,7 +785,11 @@ def helm_load_pull(
     out_report_html: str | None = None,
     out_rfpack: str | None = None,
 ) -> dict[str, Any]:
-    """Run Smith-chart Load-Pull / Source-Pull with tangent continuation & adjoint gradients."""
+    """Run Smith-chart Load-Pull / Source-Pull with tangent continuation & adjoint gradients.
+
+    Units: `f0_ghz` in GHz, `0 < gamma_max < 1`, `n_rings >= 1`, `n_angles >= 1`.
+    Do NOT call for single-impedance HB (`helm_solve_hb`) or linear passive EM sweeps.
+    """
     from rfauto_helm.backends.determinism import deterministic_execution
     from rfauto_helm.report_html import write_load_pull_report_html
     from rfauto_helm.solver.piecewise_hb import run_hb_load_pull
@@ -810,7 +907,11 @@ def helm_extract_poles_q(
     deterministic: bool = False,
     out_json: str | None = None,
 ) -> dict[str, Any]:
-    """Extract complex resonant frequencies `f_n` and unloaded `Q_u` via sparse CORK/FEAST."""
+    """Extract complex resonant frequencies `f_n` and unloaded `Q_u` via sparse CORK/FEAST.
+
+    Units: `f_start_hz`, `f_stop_hz` in Hz (`0 < f_start_hz < f_stop_hz`), `n_modes >= 1`.
+    Do NOT call for broadband S-parameter sweeps (use `helm_solve_board` or `helm_solve_geom`).
+    """
     import json
     import math
 
@@ -898,7 +999,11 @@ def helm_mesh_gen(
     out_quality_json: str | None = None,
     out_spec_json: str | None = None,
 ) -> dict[str, Any]:
-    """Generate & audit a clean-room 3D RF tetrahedral mesh (archetype, CAD, or CAM layout)."""
+    """Generate & audit a clean-room 3D RF tetrahedral mesh (archetype, CAD, or CAM layout).
+
+    Units: `f_max_hz` in Hz, `copper_thickness_um >= 0`. Do NOT call when you need S-parameters
+    directly (use `helm_solve_geom` instead).
+    """
     from rfauto_helm.backends.determinism import deterministic_execution
     from rfauto_helm.cli import _execute_mesh_gen
 
@@ -945,13 +1050,53 @@ def helm_solve_geom(
     out_report_html: str | None = None,
     out_manifest: str | None = None,
     out_rfpack: str | None = None,
+    dry_run: bool = False,
+    threads: int | None = None,
+    max_rss_mb: float | None = None,
+    detail: str = "full",
 ) -> dict[str, Any]:
-    """Run 3D RF geometry/layout p=2 sweep (`floquet_unit_cell` incl.), DWR, far-field & adjoint."""
+    """Run 3D RF geometry/layout p=2 sweep, far-field & adjoint (or `dry_run=True` preflight).
+
+    Units: `f_start_hz`/`f_stop_hz` in Hz (`0 <= f_start_hz < f_stop_hz`), `n_freqs >= 2`,
+    dimensions in meters. Do NOT call for fast 2.5D PCB sweeps (`helm_solve_board`) or
+    nonlinear PA/mixer HB (`helm_solve_hb`).
+    """
     from rfauto_helm.backends.determinism import deterministic_execution
     from rfauto_helm.cli import _execute_solve_geom
+    from rfauto_helm.limits import check_memory_budget, compact_payload, resource_guard
 
-    with deterministic_execution(bool(deterministic)):
-        return _execute_solve_geom(
+    if dry_run:
+        from rfauto_helm.solver.preflight import preflight_spec
+
+        pf_spec: dict[str, Any] = dict(spec) if isinstance(spec, Mapping) else {}
+        if archetype is not None:
+            pf_spec["archetype"] = archetype
+        if f_start_hz is not None:
+            pf_spec["f_start_hz"] = float(f_start_hz)
+        if f_stop_hz is not None:
+            pf_spec["f_stop_hz"] = float(f_stop_hz)
+        pf_spec["n_freqs"] = int(n_freqs)
+        return preflight_spec(
+            pf_spec,
+            mode="geom",
+            layout_file=layout_file,
+            max_rss_mb=max_rss_mb,
+        )
+
+    if max_rss_mb is not None:
+        from rfauto_helm.solver.preflight import _estimate_dofs
+
+        pf_sp: dict[str, Any] = dict(spec) if isinstance(spec, Mapping) else {}
+        if archetype is not None:
+            pf_sp["archetype"] = archetype
+        est_d, est_nz = _estimate_dofs("geom", pf_sp, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_mb))
+
+    with (
+        resource_guard(threads=threads, max_rss_mb=max_rss_mb, deterministic=bool(deterministic)),
+        deterministic_execution(bool(deterministic)),
+    ):
+        res_g = _execute_solve_geom(
             archetype=archetype,
             spec=spec,
             layout_file=layout_file,
@@ -979,6 +1124,7 @@ def helm_solve_geom(
             out_manifest=out_manifest,
             out_rfpack=out_rfpack,
         )
+    return compact_payload(res_g, detail=detail)
 
 
 def helm_verify_cam_equiv(
@@ -993,7 +1139,11 @@ def helm_verify_cam_equiv(
     out_json: str | None = None,
     out_cam_signoff_manifest: str | None = None,
 ) -> dict[str, Any]:
-    """Verify exact CAD-vs-CAM polygon XOR, Hausdorff (um), scale/chirality & plated-via LVS."""
+    """Verify exact CAD-vs-CAM polygon XOR, Hausdorff (um), scale/chirality & plated-via LVS.
+
+    Units: `tol_hausdorff_um >= 0` (micrometers), `tol_xor_ratio >= 0`. Do NOT call for
+    Touchstone `.sNp` passivity audits (use `helm_audit_snp`).
+    """
     import json
 
     from rfauto_helm.io.layout_importers import verify_cam_layout_equivalence
@@ -1036,7 +1186,11 @@ def helm_deembed(
     alpha_db_per_m: float = 0.0,
     eps_eff: float = 1.0,
 ) -> dict[str, Any]:
-    """Deterministic per-port phase & optional lossy dispersive de-embedding (no passivity clip)."""
+    """Deterministic per-port phase & optional lossy dispersive de-embedding (no passivity clip).
+
+    Units: `delay_ps` in picoseconds, `alpha_db_per_m >= 0`, `eps_eff > 0`. Do NOT call to
+    audit passivity without mutating files (use `helm_audit_snp`).
+    """
     import math
 
     from rfauto_helm.io.neutral_contract import read_touchstone, write_touchstone
@@ -1090,8 +1244,118 @@ def helm_deembed(
     }
 
 
-def run_stdio_server() -> None:
-    """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
+def _wrap_mcp_boundary(fn: Any) -> Any:
+    """Wrap direct Python tool so FastMCP boundary returns `error_envelope_v1` dicts."""
+    import functools
+
+    @functools.wraps(fn)
+    def _wrapped(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        try:
+            return fn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            from rfauto_helm.limits import format_error_envelope
+
+            return format_error_envelope(exc, exit_code=2)
+
+    return _wrapped
+
+
+def _compact_info() -> dict[str, Any]:
+    """Engine version & backends."""
+    return {"name": "rfauto-helm", "version": __version__, "backends": _probe_backends()}
+
+
+def _compact_solve(mode: str, params: Mapping[str, Any]) -> dict[str, Any]:
+    """Run solver (`case|board|geom|hb|load_pull|eigen`). Supports `dry_run`, `detail`."""
+    from rfauto_helm.limits import check_memory_budget, compact_payload, resource_guard
+    from rfauto_helm.solver.preflight import _estimate_dofs, preflight_spec
+
+    m = str(mode).strip().lower()
+    p = dict(params)
+    if m == "board":
+        return helm_solve_board(**p)
+    if m == "geom":
+        return helm_solve_geom(**p)
+    if m == "hb":
+        return helm_solve_hb(**p)
+
+    dry_run = bool(p.pop("dry_run", False))
+    threads = p.pop("threads", None)
+    max_rss_mb = p.pop("max_rss_mb", None)
+    detail = str(p.pop("detail", "full") or "full")
+    det_flag = bool(p.get("deterministic", False))
+
+    if m not in ("case", "load_pull", "eigen"):
+        raise ValueError(f"Unsupported mode {mode!r}; expected case|board|geom|hb|load_pull|eigen")
+
+    if dry_run:
+        pf_mode = "hb" if m == "load_pull" else ("geom" if m == "eigen" else "board")
+        return preflight_spec(p, mode=pf_mode, max_rss_mb=max_rss_mb)
+
+    if max_rss_mb is not None:
+        est_mode = "hb" if m == "load_pull" else "geom"
+        est_d, est_nz = _estimate_dofs(est_mode, p, None)
+        check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(max_rss_mb))
+
+    with resource_guard(threads=threads, max_rss_mb=max_rss_mb, deterministic=det_flag):
+        if m == "case":
+            out = helm_solve_case(**p)
+        elif m == "load_pull":
+            out = helm_load_pull(**p)
+        else:
+            out = helm_extract_poles_q(**p)
+    return compact_payload(out, detail=detail)
+
+
+def _compact_audit(mode: str, params: Mapping[str, Any]) -> dict[str, Any]:
+    """Audit (`audit_snp|cam_equiv|deembed`)."""
+    m = str(mode).strip().lower()
+    p = dict(params)
+    if m == "audit_snp":
+        return helm_audit_snp(**p)
+    if m == "cam_equiv":
+        return helm_verify_cam_equiv(**p)
+    if m == "deembed":
+        return helm_deembed(**p)
+    raise ValueError(f"Unsupported audit mode {mode!r}; expected audit_snp|cam_equiv|deembed")
+
+
+def _compact_batch_eval(
+    candidates: Sequence[Mapping[str, Any]],
+    opts: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Batch funnel (`preflight->FSI->Top-K`)."""
+    from rfauto_helm.solver.batch_eval import batch_evaluate
+
+    return batch_evaluate(candidates, **dict(opts or {}))
+
+
+def _compact_get_schema(target: str = "all") -> dict[str, Any]:
+    """JSON Schema for spec targets."""
+    from rfauto_helm.cli.schemas import _build_cli_spec_schemas
+
+    schemas = _build_cli_spec_schemas()
+    if target == "all":
+        return {"ok": True, "schemas": schemas}
+    if target not in schemas:
+        raise ValueError(f"Unknown schema target {target!r}")
+    return {"ok": True, "target": target, "schema": schemas[target]}
+
+
+def _rename_tool(fn: Any, name: str) -> Any:
+    import functools
+
+    @functools.wraps(fn)
+    def _renamed(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return fn(*args, **kwargs)
+
+    _renamed.__name__ = name
+    _renamed.__qualname__ = name
+    return _renamed
+
+
+def build_mcp_server(profile: str = "full") -> Any:
+    """Construct a FastMCP server instance for `profile` in `{'full', 'compact'}`."""
     try:
         from mcp.server.fastmcp import FastMCP
     except ImportError as exc:
@@ -1100,24 +1364,46 @@ def run_stdio_server() -> None:
             "Install with: pip install 'rfauto-helm[mcp] @ git+https://github.com/geer1895/rfauto-helm.git'"
         ) from exc
 
+    eff_profile = str(profile or "full").strip().lower()
+    if eff_profile not in ("full", "compact"):
+        raise ValueError(f"Unsupported MCP profile {profile!r}; expected 'full' or 'compact'")
+
     server = FastMCP("rfauto-helm")
-    server.tool()(helm_info)
-    server.tool()(helm_recommend_plugins)
-    server.tool()(helm_audit_snp)
-    server.tool()(helm_solve_case)
-    server.tool()(helm_solve_board)
-    server.tool()(helm_solve_hb)
-    server.tool()(helm_load_pull)
-    server.tool()(helm_extract_poles_q)
-    server.tool()(helm_export_rfpack)
-    server.tool()(helm_mesh_gen)
-    server.tool()(helm_solve_geom)
-    server.tool()(helm_verify_cam_equiv)
-    server.tool()(helm_deembed)
+    if eff_profile == "compact":
+        server.tool()(_wrap_mcp_boundary(_rename_tool(_compact_info, "helm_info")))
+        server.tool()(_wrap_mcp_boundary(_rename_tool(_compact_solve, "helm_solve")))
+        server.tool()(_wrap_mcp_boundary(_rename_tool(_compact_audit, "helm_audit")))
+        server.tool()(_wrap_mcp_boundary(_rename_tool(_compact_batch_eval, "helm_batch_eval")))
+        server.tool()(_wrap_mcp_boundary(_rename_tool(_compact_get_schema, "helm_get_schema")))
+        return server
+
+    for fn in (
+        helm_info,
+        helm_recommend_plugins,
+        helm_audit_snp,
+        helm_solve_case,
+        helm_solve_board,
+        helm_solve_hb,
+        helm_load_pull,
+        helm_extract_poles_q,
+        helm_export_rfpack,
+        helm_mesh_gen,
+        helm_solve_geom,
+        helm_verify_cam_equiv,
+        helm_deembed,
+    ):
+        server.tool()(_wrap_mcp_boundary(fn))
+    return server
+
+
+def run_stdio_server(profile: str = "full") -> None:
+    """Launch the optional stdio MCP server (requires ``mcp>=1.2.0``)."""
+    server = build_mcp_server(profile=profile)
     server.run(transport="stdio")
 
 
 __all__ = [
+    "build_mcp_server",
     "helm_audit_snp",
     "helm_deembed",
     "helm_export_rfpack",

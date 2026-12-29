@@ -1607,14 +1607,16 @@ pub fn assemble_prism_2p5d_rs<'py>(
 
     let asm = py
         .allow_threads(|| {
-            assemble_prism_2p5d_core_opts(
-                &verts_vec,
-                &tris_vec,
-                &z_vec,
-                &pz_vec,
-                &cu_masks,
-                layer_has_pml.as_deref(),
-            )
+            crate::with_thread_budget(|| {
+                assemble_prism_2p5d_core_opts(
+                    &verts_vec,
+                    &tris_vec,
+                    &z_vec,
+                    &pz_vec,
+                    &cu_masks,
+                    layer_has_pml.as_deref(),
+                )
+            })
         })
         .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 

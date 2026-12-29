@@ -197,13 +197,13 @@ def test_v2161_symmetry_p2_deterministic_mgs2_projector() -> None:
 
 
 def test_v2161_version_parity_and_skill_mirrors() -> None:
-    assert __version__ == "2.16.1"
-    assert rfauto_helm.__version__ == "2.16.1"
-    assert _helm_core.core_version() == "2.16.1"
+    assert __version__ == "2.17.0"
+    assert rfauto_helm.__version__ == "2.17.0"
+    assert _helm_core.core_version() == "2.17.0"
     pyproject = (_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     cargo = (_ROOT / "crates" / "helm_core" / "Cargo.toml").read_text(encoding="utf-8")
-    assert re.search(r'^version\s*=\s*"2\.16\.1"', pyproject, re.M)
-    assert re.search(r'^version\s*=\s*"2\.16\.1"', cargo, re.M)
+    assert re.search(r'^version\s*=\s*"2\.17\.0"', pyproject, re.M)
+    assert re.search(r'^version\s*=\s*"2\.17\.0"', cargo, re.M)
 
     s1 = (_ROOT / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     s2 = (_ROOT / ".agents" / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()

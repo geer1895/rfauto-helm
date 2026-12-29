@@ -151,6 +151,7 @@ class RfAutoHelmSolverPlugin:
         `assemble_fn(freq_hz)` + `rhs` (+ optional `obs`, `param_derivatives`, `excited_ports`,
         `port_z`, `ir_hash`) or a built-in `case` (`cavity_2p5d`, `wr90_waveguide`,
         `combline_cavity`, `microstrip_filter`, `wr90_3d_fem`, `parallel_plate_3d`).
+        Honors optional `threads` and `max_rss_mb` resource caps.
         """
         if not isinstance(spec, Mapping):
             raise TypeError(
@@ -158,6 +159,45 @@ class RfAutoHelmSolverPlugin:
                 "('assemble_fn', 'rhs') or ('case',); "
                 f"got {type(spec).__name__}"
             )
+        raw_threads = spec.get("threads")
+        raw_max_rss = spec.get("max_rss_mb")
+        det_flag = coerce_bool(spec.get("deterministic", False), field="deterministic")
+        from rfauto_helm.limits import check_memory_budget, resource_guard
+
+        if raw_max_rss is not None:
+            from rfauto_helm.solver.preflight import _estimate_dofs
+
+            mode_est = "hb" if str(spec.get("mode", "")).lower().startswith("hb") else (
+                "board" if str(spec.get("case", "")).startswith("prism_") or spec.get("case") in {
+                    "microstrip_50ohm", "stripline_50ohm", "coupled_filter",
+                    "waveguide_prism", "cpwg_50ohm", "diff_microstrip_100ohm",
+                } else "geom"
+            )
+            est_d, est_nz = _estimate_dofs(mode_est, spec, None)
+            check_memory_budget(est_d, nnz=est_nz, max_rss_mb=float(raw_max_rss))
+
+        with resource_guard(
+            threads=int(raw_threads) if raw_threads is not None else None,
+            max_rss_mb=float(raw_max_rss) if raw_max_rss is not None else None,
+            deterministic=det_flag,
+        ):
+            return self._solve_impl(
+                spec,
+                compute_adjoint=compute_adjoint,
+                progress_cb=progress_cb,
+                cancel_token=cancel_token,
+                **kwargs,
+            )
+
+    def _solve_impl(
+        self,
+        spec: Mapping[str, Any],
+        *,
+        compute_adjoint: bool = False,
+        progress_cb: Callable[[Mapping[str, Any]], Any] | None = None,
+        cancel_token: Any | None = None,
+        **kwargs: Any,
+    ) -> SolveReceipt:
         eff_compute_adjoint = bool(compute_adjoint) or coerce_bool(
             spec.get("compute_adjoint", False), field="compute_adjoint"
         )

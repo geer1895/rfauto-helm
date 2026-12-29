@@ -315,7 +315,9 @@ impl FaerSparseSymbolicPool {
         let sym = self.symbolic.clone();
 
         let slot = py
-            .allow_threads(|| factorize_stored_values(nrows, ncols, cp, ri, sym, &stored))
+            .allow_threads(|| {
+                crate::with_thread_budget(|| factorize_stored_values(nrows, ncols, cp, ri, sym, &stored))
+            })
             .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
 
         let tick = self.next_tick();
@@ -363,7 +365,11 @@ impl FaerSparseSymbolicPool {
             let sym = self.symbolic.clone();
             let values_ref = &self.slots[slot_id].values;
             let rebuilt = py
-                .allow_threads(|| factorize_stored_values(nrows, ncols, cp, ri, sym, values_ref))
+                .allow_threads(|| {
+                    crate::with_thread_budget(|| {
+                        factorize_stored_values(nrows, ncols, cp, ri, sym, values_ref)
+                    })
+                })
                 .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
             self.slots[slot_id].factor = Some(rebuilt);
             self.n_refactorizations += 1;
@@ -379,47 +385,49 @@ impl FaerSparseSymbolicPool {
             .as_ref()
             .expect("slot factor guaranteed resident");
 
-        let (xr, xi) = py.allow_threads(|| match slot {
-            LuSlot::C64(lu) => {
-                let mut rhs = Mat::<c64>::from_fn(nrows, nrhs, |r, c| {
-                    c64::new(br_flat[r * nrhs + c], bi_flat[r * nrhs + c])
-                });
-                if transpose {
-                    lu.solve_transpose_in_place_with_conj(Conj::No, rhs.as_mut());
-                } else {
-                    lu.solve_in_place_with_conj(Conj::No, rhs.as_mut());
-                }
-                let mut out_r = vec![0.0f64; nrows * nrhs];
-                let mut out_i = vec![0.0f64; nrows * nrhs];
-                for r in 0..nrows {
-                    for c in 0..nrhs {
-                        let v = rhs[(r, c)];
-                        out_r[r * nrhs + c] = v.re;
-                        out_i[r * nrhs + c] = v.im;
+        let (xr, xi) = py.allow_threads(|| {
+            crate::with_thread_budget(|| match slot {
+                LuSlot::C64(lu) => {
+                    let mut rhs = Mat::<c64>::from_fn(nrows, nrhs, |r, c| {
+                        c64::new(br_flat[r * nrhs + c], bi_flat[r * nrhs + c])
+                    });
+                    if transpose {
+                        lu.solve_transpose_in_place_with_conj(Conj::No, rhs.as_mut());
+                    } else {
+                        lu.solve_in_place_with_conj(Conj::No, rhs.as_mut());
                     }
-                }
-                (out_r, out_i)
-            }
-            LuSlot::C32(lu) => {
-                let mut rhs = Mat::<c32>::from_fn(nrows, nrhs, |r, c| {
-                    c32::new(br_flat[r * nrhs + c] as f32, bi_flat[r * nrhs + c] as f32)
-                });
-                if transpose {
-                    lu.solve_transpose_in_place_with_conj(Conj::No, rhs.as_mut());
-                } else {
-                    lu.solve_in_place_with_conj(Conj::No, rhs.as_mut());
-                }
-                let mut out_r = vec![0.0f64; nrows * nrhs];
-                let mut out_i = vec![0.0f64; nrows * nrhs];
-                for r in 0..nrows {
-                    for c in 0..nrhs {
-                        let v = rhs[(r, c)];
-                        out_r[r * nrhs + c] = v.re as f64;
-                        out_i[r * nrhs + c] = v.im as f64;
+                    let mut out_r = vec![0.0f64; nrows * nrhs];
+                    let mut out_i = vec![0.0f64; nrows * nrhs];
+                    for r in 0..nrows {
+                        for c in 0..nrhs {
+                            let v = rhs[(r, c)];
+                            out_r[r * nrhs + c] = v.re;
+                            out_i[r * nrhs + c] = v.im;
+                        }
                     }
+                    (out_r, out_i)
                 }
-                (out_r, out_i)
-            }
+                LuSlot::C32(lu) => {
+                    let mut rhs = Mat::<c32>::from_fn(nrows, nrhs, |r, c| {
+                        c32::new(br_flat[r * nrhs + c] as f32, bi_flat[r * nrhs + c] as f32)
+                    });
+                    if transpose {
+                        lu.solve_transpose_in_place_with_conj(Conj::No, rhs.as_mut());
+                    } else {
+                        lu.solve_in_place_with_conj(Conj::No, rhs.as_mut());
+                    }
+                    let mut out_r = vec![0.0f64; nrows * nrhs];
+                    let mut out_i = vec![0.0f64; nrows * nrhs];
+                    for r in 0..nrows {
+                        for c in 0..nrhs {
+                            let v = rhs[(r, c)];
+                            out_r[r * nrhs + c] = v.re as f64;
+                            out_i[r * nrhs + c] = v.im as f64;
+                        }
+                    }
+                    (out_r, out_i)
+                }
+            })
         });
 
         Ok((

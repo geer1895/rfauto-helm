@@ -104,8 +104,8 @@ def _build_1d_slab_mesh(
 
 def test_version_215_and_skill_mirror_parity() -> None:
     root = Path(__file__).resolve().parent.parent
-    assert rfauto_helm.__version__ == "2.16.1"
-    assert _helm_core.core_version() == "2.16.1"
+    assert rfauto_helm.__version__ == "2.17.0"
+    assert _helm_core.core_version() == "2.17.0"
     s1 = (root / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     s2 = (root / ".agents" / "skills" / "rfauto-helm" / "SKILL.md").read_bytes()
     assert s1 == s2
