@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.16.1" src="https://img.shields.io/badge/Version-2.16.1-EA580C?style=flat-square" />
+  <img alt="Version: 2.17.0" src="https://img.shields.io/badge/Version-2.17.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,7 +119,7 @@
 
 *注*：28.8k DOFs × 201f 下稳态调优 MKL PARDISO `phase=22` 复用基线约 `2.39 s`。**进程外真机 3D `p=2` 对决 `NGSolve 6.2.2607`（51 频点，经 `rfauto-contract` 仲裁 `PASS`）**：WR-90 `50 Ω`（`6,260` 自由度）`rfauto-helm` **`0.183 s`**（仅 3/51 锚点，`max|dS|=1.02e-3`）vs `NGSolve` `214.78 s`（`5.71e-4`，**1,171×**）；失配平行板 TEM（`Z0≈30.1 vs 50 Ω`）`rfauto-helm` **`0.056 s`**（`1,786` 自由度，`5.68e-4`，**1,682×**）/ **`0.123 s`**（`4,588` 自由度，`3.19e-5`，**761×**）vs `NGSolve` `93.58 s`（`1.56e-6`）。
 
-## 通用默认开启 vs 专属按需插件架构（v2.16.1 — 共 19 项）
+## 通用默认开启 vs 专属按需插件架构（v2.17.0 — 共 19 项）
 
 对**所有器件通用**的优化默认开启（数学无损或带自动精确回退）；`14` 项针对特定器件或工作流的专用插件默认严格**关闭（Opt-In）**，可通过只读推荐检测器 `recommend_plugins(ProblemDescriptor)` 或 `rfauto-helm plugins --json` 查看并显式启用。
 
@@ -145,10 +145,11 @@
 | 专属 | `electro_thermal` | 关闭 | 同网格纯 Rust `P1` 稳态/瞬态/辐射电热传导与 Robin 对流（`solve-thermal`） |
 | 专属 | `ddm_3d` | 关闭 | 3D 区域分解（`SubdomainSchur3D`、平衡 `ORASDDMSolver3D`、`EliminationTreeSchur3D`，`solve-ddm`） |
 
-## v2.16.1 核心能力
+## v2.17.0 核心能力
 
-| 模块（`v2.16.1`） | 核心升级 |
+| 模块（`v2.17.0`） | 核心升级 |
 | :--- | :--- |
+| **Agent-Native、v3.4 物理可信与 RX 9070 XT 审计修复（`v2.17.0`）** | 新增 Rust 线程预算硬隔离、`limits.py` 错误/载荷信封、PID+UUID 原子 LRU `.rfjit.op`、`--dry-run`、`batch-eval --stream-ndjson`、MCP `--profile compact`（5 工具，`92.4%` 瘦身）、`--contract-mask` 闭环、`loss_waterfall`、`model_validity` 雷达、`--worst-case-corner` 与 `--baseline` `regression_diff`；修复 v3.4 H1–H5/X1/X2/Gold-7、干净 wheel 打包、内置 specs 回退、FE-BI/board `--backend`、TE `--renorm-ohm`、按需 `--order 1|mixed|2`、Windows 核数、Linux `libmkl_rt.so.3` 以及 STRUMPACK `disable_gpu` / 默认 `none`+`complex128` / 尾部残差刷新 / `libstrumpack.so.8.1` / MKL 优先级（`cargo test 62/62`、`pytest 351/351`）。 |
 | **CI 加固、边界细缝修复与无锁 `.rfjit.op` 缓存（`v2.16.1`）** | 将 `clean_layout_polygons_rs` 的 `grid_m` 从 `1e-6` 对齐至 `1e-9` 并对 PSLG 亚微米边界顶点执行贴墙吸附（保留真实 `>= 10 µm` 间隙），无 MKL `kicad_blind_via`（`spade`）从 `6,477` 三角形 / `116,626` 四面体 / OOM 降至 **`262` 三角形 / `4,638` 四面体 / `1,636.6 MB` 峰值 RSS / `5.14 s`**（`max_sv=0.997836`）；加固跨平台 `--deterministic`（`spla.eigs` `rng` 守护、确定性两遍 MGS `symmetry_p2` 投影、`sweep_engine.py` 串行化、统一 8 键线程锁 + `openblas_*64_`、Windows CLI 发现与 `cli/__main__.py`）；新增无锁 `.rfjit.op` 热盒伴随缓存（无 MKL 热命中 **`1,932.05 ms -> 43.29 ms`**，`rel_s=rel_x=0.0`），并迁移 CI/Release runner 至 `macos-15`。 |
 | **FE-BI 60k 加速与共形 Floquet 网格（`v2.16.0`）** | 消除 MKL-vs-`rayon` `matvec` 争用（`n_edges <= 8192` 顺序无分配累加、`kr.sin_cos()`），新增贪婪降阶基 + 二阶 Galerkin-Roussopoulos 对偶门控跳过（`bw_frac <= 0.26` 护栏、尾系数认证实轴 Chebyshev `Delta_Y11` 配合 `5/5` 种子算子缓存命中、最差跳过频点精确算子复核）：无竞争 60,422 自由度 21f `8.5–10.5 GHz` **`48.00 s -> 21.41 s`**（`2.24×` vs 暴力解 / `2.36×` vs `50.56 s`，`exact=6, skip=15`，`E_max_dB=-123.05 dB`，`var_s=5.25e-4`，`peak_rss=2670.3 MB`），`9.0–10.0 GHz` **`45.28 s -> 18.12 s`**（`2.50×`，`E_max_dB=-147.46 dB`）；`floquet.py` 新增 `conformal_patch_grid=True`（`ms_ring_patch` `ring_w=0.4910 mm`，`inv=0, unmatch=0, max_sv <= 1 + 1e-12`）；修复 `combline_cavity`/`fdfd_2p5d` Z 镜面对称（`FSV_GDM: 0.548 -> 0.017`，`E_max_dB: -1.31 -> -24.45 dB`）。 |
 | **四大插件注册表与重型物理插件（`v2.15.0`–`v2.15.1`）** | 新增 4 大懒加载 `entry_points` 注册表（`backends`、`importers`、`hb_devices`、`solvers`），零急切 GPU/MKL 导入，坏 EP 显式告警、对齐 CAM 扩展名、工厂函数 `is_available()` 探测，模块化 `rfauto_helm.cli/`，以及 `solve-pixel`/`solve-thermal`/`solve-ddm` 与诚实 `strumpack_rocm`（`available=False`、`interface_only=True`）。 |
@@ -205,13 +206,13 @@
 
 ```bash
 # 0. 从 GitHub Release 预编译 wheel 或源码安装（永不发布至 PyPI）
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.17.0/rfauto_helm-2.17.0-cp311-abi3-win_amd64.whl
 # x86_64 CPU 强烈建议安装 Intel oneMKL（3D p=2 提速 2x-6x、60k+ DOF 可达 9.4x、内存降 3x-6x，对比默认纯 Rust faer_sparse；极小 <5k DOF 有约 1.9 s MKL 加载税）。
 # Windows（mkl_rt.3.dll）与 Linux（libmkl_rt.so.3）均自动探测：
-# pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl"
-# pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
+# pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.17.0/rfauto_helm-2.17.0-cp311-abi3-win_amd64.whl"
+# pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.17.0"
 # 可选 NVIDIA CUDA GPU（nvmath-python cuDSS 稀疏直解；用 `rfauto-helm info --json` 核验当前实际后端）：
-# pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
+# pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git@v2.17.0"
 # 或本地编译 Rust 核心扩展（可移植 CPU 栈，零 OpenMP）
 maturin develop --release
 
@@ -280,4 +281,4 @@ rfauto-helm plugins --json
 
 ## 更新日志
 
-更新日志：本次更新了无锁 SHA-256 校验的 `.rfjit.op` 热盒伴随缓存（可选 `b_rhs` 键哈希，热命中跳过 `A_II` 稀疏分解）与 `tests/test_v2161_ci_hardening.py` 回归套件，优化了 `layout_ir.py` 亚微米边界细缝（`grid_m: 1e-6 -> 1e-9` 与 `wall_snap`，无 MKL `kicad_blind_via` `spade` 从 `6,477` 三角形 / `116,626` 四面体 / OOM 降至 **`262` 三角形 / `4,638` 四面体 / `1,636.6 MB` 峰值 RSS / `5.14 s`**，`max_sv=0.997836`）以及热盒缓存命中耗时（无 MKL **`1,932.05 ms -> 43.29 ms`**，`rel_s = rel_x = 0.0`），以及对于跨平台 `--deterministic` 位级一致性（`spla.eigs` `rng` 守护、确定性两遍 MGS `symmetry_p2` 投影、`general_symmetry_involutions` 串行守护、统一 8 键线程锁 + `MKL_CBWR=COMPATIBLE` + `openblas_*64_`、Windows CLI 发现与 `cli/__main__.py`）和 GitHub Actions `macos-latest -> macos-15`（`timeout-minutes: 30`）实现了更改。目前版本 v2.16.1（线上已发布；本地开发 HEAD `2.17.0`，`77` 项 PyO3 导出：`70` 函数 + `7` 类；`19` 项插件 `5+14`；`13` 全量 / `5` 精简 MCP 工具）。
+更新日志：`rfauto-helm v2.17.0`（Cargo `2.17.0`）交付 Agent-Native 真金加固（Rust 线程预算、`limits.py`、原子 LRU `.rfjit.op`、`--dry-run`、`batch-eval --stream-ndjson`、5 工具精简 MCP、`--close-to-contract`、`loss_waterfall`、`model_validity`、`--worst-case-corner`、`--baseline`）、v3.4 物理可信修复（`H1–H5`、`X1/X2`、`Gold-7`）以及 RX 9070 XT Round 2/3 与 Route B STRUMPACK 修复（干净 wheel 打包、内置 specs 回退、FE-BI/board `--backend`、TE `--renorm-ohm`、按需 `--order 1|mixed|2`、Windows 核数、Linux `libmkl_rt.so.3`、`STRUMPACK_disable_gpu`、默认 `none`/`complex128`、IR 尾部残差刷新与 1 基 `ir_iters`、`libstrumpack.so.8.1` 以及 `mkl_pardiso` 优先于 `strumpack_rocm`）。当前版本：`v2.17.0`（`77` 项 PyO3 导出：`70` 函数 + `7` 类；`19` 项插件 `5+14`；`13` 全量 / `5` 精简 MCP 工具；`cargo test 62/62`、`pytest 351/351`）。

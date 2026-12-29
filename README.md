@@ -11,7 +11,7 @@
 <h1 align="center">rfauto-helm</h1>
 
 <p align="center">
-  <img alt="Version: 2.16.1" src="https://img.shields.io/badge/Version-2.16.1-EA580C?style=flat-square" />
+  <img alt="Version: 2.17.0" src="https://img.shields.io/badge/Version-2.17.0-EA580C?style=flat-square" />
   <img alt="License: Apache-2.0" src="https://img.shields.io/badge/License-Apache--2.0-EA580C?style=flat-square" />
   <img alt="Python + Rust" src="https://img.shields.io/badge/Python%20%2B%20Rust-PyO3%20%2F%20rayon%20%2F%20faer-334155?style=flat-square" />
   <img alt="RFAuto Ecosystem" src="https://img.shields.io/badge/RFAuto-Compute%20Plane-EA580C?style=flat-square" />
@@ -119,7 +119,7 @@ All binaries are built portably without `target-cpu=native`; SIMD kernels (`AVX-
 
 *Note*: On the 28.8k-DOF × 201f benchmark, a steady-state tuned MKL PARDISO `phase=22` reuse baseline takes ~`2.39 s`. **Real 3D `p=2` out-of-process shootout vs live `NGSolve 6.2.2607` (51 freqs, `rfauto-contract` arbitrated `PASS`)**: WR-90 `50 Ω` (`6,260` free DOFs): `rfauto-helm` **`0.183 s`** (3/51 anchors, `max|dS|=1.02e-3`) vs `NGSolve` `214.78 s` (`max|dS|=5.71e-4`, **1,171×**); Parallel-Plate TEM `Z0≈30.1 vs 50 Ω`: `rfauto-helm` **`0.056 s`** (`1,786` DOFs, `5.68e-4`, **1,682×**) / **`0.123 s`** (`4,588` DOFs, `3.19e-5`, **761×**) vs `NGSolve` `93.58 s` (`1.56e-6`).
 
-## Universal Default-ON vs Opt-In Specialized Plugins (v2.16.1 — 19 Total)
+## Universal Default-ON vs Opt-In Specialized Plugins (v2.17.0 — 19 Total)
 
 Universal optimizations run by default for every device (mathematically lossless or guarded with automatic exact fallback); `14` specialized domain accelerators remain strictly **OFF by default** and are surfaced via the read-only detector `recommend_plugins(ProblemDescriptor)` or listed via `rfauto-helm plugins --json`.
 
@@ -145,10 +145,11 @@ Universal optimizations run by default for every device (mathematically lossless
 | Specialized | `electro_thermal` | OFF | Same-mesh pure-Rust `P1` steady/transient/radiation thermal conduction + Robin convection (`solve-thermal`) |
 | Specialized | `ddm_3d` | OFF | 3D Domain Decomposition (`SubdomainSchur3D`, balanced `ORASDDMSolver3D`, `EliminationTreeSchur3D`, `solve-ddm`) |
 
-## Key Capabilities in v2.16.1
+## Key Capabilities in v2.17.0
 
-| Pillar (`v2.16.1`) | Key Upgrade |
+| Pillar (`v2.17.0`) | Key Upgrade |
 | :--- | :--- |
+| **Agent-Native, v3.4 Credibility & RX 9070 XT Audit (`v2.17.0`)** | Added Rust thread-budget hard limits, `limits.py` error/payload envelopes, PID+UUID atomic LRU `.rfjit.op`, `--dry-run`, `batch-eval --stream-ndjson`, MCP `--profile compact` (5 tools, `92.4%` reduction), `--contract-mask` closure, `loss_waterfall`, `model_validity` radar, `--worst-case-corner`, and `--baseline` `regression_diff`; fixed v3.4 H1–H5/X1/X2/Gold-7, clean wheel packaging, bundled specs, FE-BI/board `--backend`, TE `--renorm-ohm`, on-demand `--order 1|mixed|2`, Windows cores, Linux `libmkl_rt.so.3`, and STRUMPACK `disable_gpu` / default `none`+`complex128` / post-update IR residual / `libstrumpack.so.8.1` / MKL priority (`cargo test 62/62`, `pytest 351/351`). |
 | **CI Hardening, Boundary Slit Fix & Lock-Free `.rfjit.op` (`v2.16.1`)** | Aligned `clean_layout_polygons_rs` `grid_m` (`1e-6 -> 1e-9`) and snapped sub-micron PSLG boundary vertices flush onto domain walls (preserving `>= 10 µm` clearances), shrinking no-MKL `kicad_blind_via` (`spade`) from `6,477` tris / `116,626` tets / OOM to **`262` tris / `4,638` tets / `1,636.6 MB` RSS / `5.14 s`** (`max_sv=0.997836`). Added deterministic `spla.eigs(..., rng=...)`, 2-pass MGS projector in `symmetry_p2.py`, `not cfg.deterministic` guard in `sweep_engine.py`, unified 8-key thread lock + `openblas_*64_`, runnable `python -m rfauto_helm.cli`, lock-free `.rfjit.op` hotbox sidecar (`1,932.05 ms -> 43.29 ms` no-MKL warm hit, `rel_s=rel_x=0.0`), and `macos-15` CI/Release migration. |
 | **FE-BI 60k Acceleration & Conformal Floquet Grid (`v2.16.0`)** | Eliminated MKL-vs-`rayon` matvec contention (`HMatrixStorage::matvec` sequential + zero-alloc scratch for `n_edges <= 8192`, `kr.sin_cos()`) and added Greedy RB + second-order Galerkin-Roussopoulos dual-gate skipping (`bw_frac <= 0.26` guard, tail-certified real-axis Chebyshev `Delta_Y11` with `5/5` seed op cache hits, worst-skip exact-operator audit), cutting unloaded 60,422-DOF 21f FE-BI `8.5–10.5 GHz` **`48.00 s -> 21.41 s`** (`2.24×` vs brute / `2.36×` vs `50.56 s`, `exact=6, skip=15`, `E_max_dB=-123.05 dB`, `var_s=5.25e-4`, `peak_rss=2670.3 MB`) and `9.0–10.0 GHz` **`45.28 s -> 18.12 s`** (`2.50×`, `E_max_dB=-147.46 dB`). Added `conformal_patch_grid=True` in `floquet.py` (`ms_ring_patch`, `ring_w=0.4910 mm`, `inv=0, unmatch=0, max_sv <= 1 + 1e-12`) and fixed `combline_cavity`/`fdfd_2p5d` Z-mirror symmetry (`FSV_GDM: 0.548 -> 0.017`, `E_max_dB: -1.31 -> -24.45 dB`). |
 | **Plugin Architecture & Heavyweight Physics (`v2.15.0`–`v2.15.1`)** | 4 lazy `entry_points`-backed registries (`backends`, `importers`, `hb_devices`, `solvers`) with zero eager GPU/MKL imports, diagnostic warnings on broken EPs, aligned CAM importer extensions, factory-EP `is_available()` probing, modular `rfauto_helm.cli/` package, and opt-in `solve-pixel`/`solve-thermal`/`solve-ddm` + honest `strumpack_rocm` (`available=False`, `interface_only=True`). |
@@ -205,14 +206,14 @@ Universal optimizations run by default for every device (mathematically lossless
 
 ```bash
 # 0. Install from GitHub Release wheel or source (not published to PyPI)
-# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl
+# pip install https://github.com/geer1895/rfauto-helm/releases/download/v2.17.0/rfauto_helm-2.17.0-cp311-abi3-win_amd64.whl
 # Strongly recommended on x86_64 CPUs: add Intel oneMKL for 2x-6x faster 3D p=2 sweeps (up to 9.4x
 # on 60k+ DOF) and 3x-6x lower RAM vs default pure-Rust faer_sparse (tiny <5k DOF runs see ~1.9 s MKL load).
 # Auto-detected on both Windows (mkl_rt.3.dll) and Linux (libmkl_rt.so.3):
-# pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.16.1/rfauto_helm-2.16.1-cp311-abi3-win_amd64.whl"
-# pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
+# pip install "rfauto-helm[cpu-mkl] @ https://github.com/geer1895/rfauto-helm/releases/download/v2.17.0/rfauto_helm-2.17.0-cp311-abi3-win_amd64.whl"
+# pip install "rfauto-helm[cpu-mkl] @ git+https://github.com/geer1895/rfauto-helm.git@v2.17.0"
 # Optional NVIDIA CUDA GPU (nvmath-python cuDSS direct LU; verify active backend via `rfauto-helm info --json`):
-# pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git@v2.16.1"
+# pip install "rfauto-helm[gpu] @ git+https://github.com/geer1895/rfauto-helm.git@v2.17.0"
 # Or build the Rust core extension locally (portable CPU stack, zero OpenMP)
 maturin develop --release
 
@@ -281,4 +282,4 @@ rfauto-helm plugins --json
 
 ## Release Notes
 
-Release Notes: `rfauto-helm v2.16.1` (Cargo `2.16.1`) fixes sub-micron PSLG boundary slits (`grid_m: 1e-6 -> 1e-9`, `wall_snap`, shrinking no-MKL `kicad_blind_via` `spade` from `6,477` tris / `116,626` tets / OOM to **`262` tris / `4,638` tets / `1,636.6 MB` RSS / `5.14 s`**, `max_sv=0.997836`), hardens cross-platform `--deterministic` bit-exactness (`spla.eigs` `rng` guard, deterministic 2-pass MGS `symmetry_p2` projector, `not cfg.deterministic` guard in `general_symmetry_involutions`, unified 8-key thread env lock + `MKL_CBWR=COMPATIBLE` + `openblas_*64_`, Windows CLI discovery & `cli/__main__.py`), adds a lock-free SHA-256-verified `.rfjit.op` hotbox companion cache eliminating redundant `A_II` factorization on warm hits (no-MKL **`1,932.05 ms -> 43.29 ms`**, `rel_s = rel_x = 0.0`), and migrates GitHub Actions runners from `macos-latest` to `macos-15` (`timeout-minutes: 30`). Current version: `v2.16.1` published (local HEAD `2.17.0`; `77` PyO3 exports: `70` fn + `7` class; `19` plugins `5+14`; `13` full / `5` compact MCP tools).
+Release Notes: `rfauto-helm v2.17.0` (Cargo `2.17.0`) delivers Agent-Native hardening (Rust thread budget, `limits.py`, atomic LRU `.rfjit.op`, `--dry-run`, `batch-eval --stream-ndjson`, compact 5-tool MCP, `--close-to-contract`, `loss_waterfall`, `model_validity`, `--worst-case-corner`, `--baseline`), v3.4 physical credibility fixes (`H1–H5`, `X1/X2`, `Gold-7`), and RX 9070 XT Round 2/3 & Route B STRUMPACK fixes (clean wheel packaging, bundled specs fallback, FE-BI/board `--backend`, TE `--renorm-ohm`, on-demand `--order 1|mixed|2`, Windows core detection, Linux `libmkl_rt.so.3`, `STRUMPACK_disable_gpu`, default `none`/`complex128`, post-update IR residual with 1-based `ir_iters`, `libstrumpack.so.8.1`, and `mkl_pardiso` priority ahead of `strumpack_rocm`). Current version: `v2.17.0` (`77` PyO3 exports: `70` fn + `7` class; `19` plugins `5+14`; `13` full / `5` compact MCP tools; `cargo test 62/62`, `pytest 351/351`).

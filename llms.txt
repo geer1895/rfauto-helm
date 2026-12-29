@@ -36,6 +36,6 @@
 - `rfauto-helm batch-eval --input cands.jsonl [--workers 0 --threads-per-worker 1 --max-rss-mb N --contract-mask m.json --top-k K --stream-ndjson out.ndjson --state-out batch_state.json --detail verdict] --json`
 - `rfauto-helm mcp [--profile {full,compact}]` (optional stdio MCP server, 13 full / 5 compact tools, requires `.[mcp]`)
 
-## Installation (GitHub-Only, No PyPI — latest published `v2.16.1`, local HEAD `2.17.0`)
-- Published Release wheels (`v2.16.1`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.16.1
+## Installation (GitHub-Only, No PyPI — `v2.17.0`)
+- Published Release wheels (`v2.17.0`): https://github.com/geer1895/rfauto-helm/releases/tag/v2.17.0
 - Source build (requires Rust toolchain): `git clone https://github.com/geer1895/rfauto-helm.git && cd rfauto-helm && maturin build --release`

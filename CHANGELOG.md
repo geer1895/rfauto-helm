@@ -2,6 +2,22 @@
 
 All notable changes to `rfauto-helm` are documented in this file.
 
+## [2.17.0] - 2026-12-29 — Agent-Native Hardening, v3.4 Physical Credibility & RX 9070 XT Route B Audit Fixes
+
+- **Agent-Native True Gold Hardening (Waves 1–2)**:
+  - Added Rust thread-budget control (`set_num_threads_rs` / `get_num_threads_rs` / `with_thread_budget`; `--deterministic` enforces 1-thread `rayon` + `faer::Par::Seq`).
+  - Added centralized `limits.py` (`ResourceLimits`, `parse_duration_s`, `resource_guard`, `check_memory_budget`, `error_envelope_v1`, `compact_payload` with `full` / `verdict <500 B` / `diagnostic <2 KB` + `artifacts_on_disk`).
+  - Hardened `.rfjit`/`.rfjit.op` companion cache with PID+UUID Windows-safe atomic replacement + LRU quota eviction.
+  - Added `<20 ms` `--dry-run` unit/slit preflight, `batch-eval --stream-ndjson` 3-stage funnel (Stage 0 -> Stage 1 Iron-Law-9 FSI -> Stage 2 Top-K, `batch_state.json`, `cancel_token`), and MCP `--profile {full,compact}` (`13` full / `5` compact tools, `92.4%` schema+docstring reduction).
+  - Wired `--contract-mask` across `solve-geom`/`solve-hb`, added `--close-to-contract --verify-full-cold`, honest separated-block `loss_waterfall`, 2.5D `model_validity` anti-reward-hacking radar, 2-solve `--worst-case-corner`, and `--baseline` `regression_diff`.
+- **v3.4 Physical Credibility Fixes (`H1–H5`, `X1/X2`, `Gold-7`)**:
+  - Weak-coupling dark-mode RB re-projection guard (`H1`), per-port Touchstone V2 `Z0` in HB and unified reference impedance in `regression_diff` (`H2`), explicit FE-BI GMRES non-convergence warning & honest `n_iter_converged` (`H3`), JSON Layout IR `spec_overrides` material perturbation & honest `n_solves` in `hunt_worst_case_corner` (`H4`), and log-determinant NDF ratio preventing high-dim underflow/NaN (`H5`).
+  - Added linear `s_mag` contract mask v1.1 parsing (`X1`), `apply_solver_hints(insert_missing=True)` (`X2`), and Gold-7 reciprocal minimal excitation planning.
+- **RX 9070 XT External Audit & Route B STRUMPACK Fixes**:
+  - Fixed clean wheel packaging (`rfauto_helm/` + `.dist-info/` only, zero repo-root pollution), bundled `examples_specs/*.json` fallback via `resolve_spec_path`, FE-BI `--backend` honoring (`febi_aca_gmres+<bk>`), `solve-board --backend` + `backend_name` + timing breakdown, `--renorm-ohm` on all 3D archetypes, true on-demand `--order 1|mixed|2` / `--hybrid-hp`, early `--backend` validation before assembly, Windows `physical_cores` + friendly `cpu_brand`, Linux `libmkl_rt.so.3` auto-detection, README `[cpu-mkl]`/`PDSessionPool`/`--pin-sweep` vs `--load-pull` fixes, and AMR `amr_converged` / Touchstone version telemetry.
+  - Fixed `strumpack_bridge.rs` & `strumpack_backend.py`: `enable_gpu=False` now invokes `STRUMPACK_disable_gpu` (and fails loudly if `enable_gpu` exists without `disable_gpu`); default `compression="none"` and `precision="complex128"` (opt-in `blr`/`hss`/`complex64` avoiding the >=300k DOF BLR hang); outer IR loop refreshes post-update residual and reports 1-based `ir_iters`/`ir_steps`; `StrumpackROCmBackend` preserves `last_solve_stats` on both converged and failed solves; Linux SONAME candidates include `libstrumpack.so.8.1/.8.2/.8.0`; `backend_registry` priority and `hardware/profile.py` rank `mkl_pardiso` (30) ahead of `strumpack_rocm` (38) > `faer_sparse` (40); documented WSL2/ROCm 6.4.4 `rocr4wsl`, `clang++` build deps, `MAGMA`, and AMD `rocBLAS` `gfx1201` WSL2 caveats honestly in `docs/FIDELITY.md`.
+- **Hygiene & Parity**: Python `2.17.0` == Cargo `2.17.0`, `77` active PyO3 exports (`70` fn + `7` class, `UNUSED_PYO3=0`), `19` plugins (`5+14`), `13` full / `5` compact MCP tools, `VDOT_AST_NODES=0`, `STRAY_PYDS=0`, `cargo test 62/62`, full `pytest 351/351`.
+
 ## [2.16.1] - 2026-12-28 — Cross-Platform CI Hardening, Sub-Micron Slit Fix, Lock-Free `.rfjit.op` Cache & `macos-15`
 
 - **Bug #1 — Sub-Micron Boundary Slit OOM Fix (`python/rfauto_helm/io/layout_ir.py`)**:
